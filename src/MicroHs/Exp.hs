@@ -8,6 +8,8 @@ module MicroHs.Exp(
   app2, app3,
   allVarsExp, freeVars,
   lams, apps,
+  unLams,
+  getLet,
   mkForExp, getForExp,
   ) where
 import qualified Prelude(); import MHSPrelude
@@ -47,7 +49,7 @@ instance Pretty Exp where
   pPrintPrec _ _ = ppExp
 
 ppExp :: Exp -> Doc
-ppExp (App (Lam i b) e) =
+ppExp ee | Just (i, e, b) <- getLet ee =
   parens $ sep [text "let" <+> ppIdent i <+> text "=" <+> ppExp e, text "in" <+> ppExp b]
 ppExp ae =
   case ae of
@@ -97,8 +99,18 @@ allVarsExp ae =
 lams :: [Ident] -> Exp -> Exp
 lams xs e = foldr Lam e xs
 
+-- inverse of lams
+unLams :: Exp -> ([Ident], Exp)
+unLams = loop []
+  where loop vs (Lam v e) = loop (v:vs) e
+        loop vs e = (reverse vs, e)
+
 apps :: Exp -> [Exp] -> Exp
 apps f = foldl App f
+
+getLet :: Exp -> Maybe (Ident, Exp, Exp)
+getLet (App (Lam v b) e) = Just (v, e, b)
+getLet _ = Nothing
 
 -- Encoding for 'foreign export' definitions.
 mkForExp :: Exp -> CType -> Exp

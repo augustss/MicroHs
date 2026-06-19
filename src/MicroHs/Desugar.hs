@@ -31,7 +31,7 @@ type LDef = (Ident, Exp)
 
 desugar :: Flags -> TModule [EDef] -> TModule [LDef]
 desugar flags tm =
-  setBindings tm $ map lazier $ checkDup $ concat $ zipWith (dsDef flags (tModuleName tm)) [1..] (tBindingsOf tm)
+  setBindings tm $ map liftDicts $ map lazier $ checkDup $ concat $ zipWith (dsDef flags (tModuleName tm)) [1..] (tBindingsOf tm)
 
 dsDef :: Flags -> IdentModule -> Int -> EDef -> [LDef]
 dsDef flags mn ffiNo adef =
@@ -647,3 +647,25 @@ mkForImp mn no cc ms i ty =
             if isValidC n then n else fno
           _ -> fno
   in  LForImp mn impent cid cty
+
+liftDicts :: LDef -> LDef
+liftDicts def@(fcn, Lam dict (App y@(Lit (LPrim "Y")) fn)) =
+  -- probably a recursive function with dictionary an outer dictionary argument.
+  let (vs, body) = unLams fn
+      (binds, body') = getLets [] [dict] body
+      getLets bs fv ee | Just (i, e, b) <- getLet ee, null (nub (freeVars e) \\ fv) = getLets ((i, e):bs) (i:fv) b
+                       | otherwise = (reverse bs, ee)
+      res = Lam dict $ eLets binds $ App y $ lams vs body'
+  in  if null binds then
+        def
+      else
+        trace ("liftDicts:\n" ++ prettyShow def ++ "\n" ++ prettyShow (fcn, res) ++ "\n")
+        (fcn, res)
+liftDicts def = def
+
+eLets :: [(Ident, Exp)] -> Exp -> Exp
+eLets [] b = b
+eLets ((i, e):bs) b = eLet' i e $ eLets bs b
+
+eLet' :: Ident -> Exp -> Exp -> Exp
+eLet' i e b = App (Lam i b) e
