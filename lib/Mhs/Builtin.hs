@@ -43,7 +43,7 @@ module Mhs.Builtin(
 import qualified Prelude()  -- no Prelude
 import Control.Applicative(Applicative(pure, (<*>)))
 import Control.Error(error)
-import Control.Monad(Monad(..))
+import Control.Monad(Monad(..), return)
 import Control.Monad.Fail(MonadFail(..))
 import {-# SOURCE #-} Control.Monad.Fix(_mfix)
 import Data.Bool((&&), Bool(..))
