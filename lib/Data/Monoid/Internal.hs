@@ -1,4 +1,12 @@
-module Data.Monoid.Internal(module Data.Monoid.Internal) where
+module Data.Monoid.Internal(
+  Monoid(mempty, mconcat, mappend),
+  Endo(..), Dual(..), Max(..), Min(..), Sum(..),
+  Product(..), All(..), Any(..), Arg(..), Alt(..),
+  ArgMin, ArgMax,
+  Semigroup(..),
+  stimesIdempotent, stimesIdempotentMonoid,
+  stimesMonoid,
+  ) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative

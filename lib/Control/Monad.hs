@@ -2,7 +2,7 @@
 -- See LICENSE file for full license.
 module Control.Monad(
   Functor(..),
-  Monad(..), return,
+  Monad((>>=), (>>), return),
   MonadPlus(..),
   mapM,
   mapM_,

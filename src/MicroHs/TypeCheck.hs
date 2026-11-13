@@ -1542,8 +1542,8 @@ expandInst dinst@(Instance act xbs extra) = do
       monrCls accs = case accs of
                   [EApp (EVar x) _] -> i == "Control.Monad.Monad" || i == "Data.Monoid.Internal.Monoid" where i = unIdent x
                   _ -> False
-      isMonr (Fcn x _) = isMonrMet x
-        && trace ("Warning: Monad Of No Return ignores " ++ prettyShow x) True
+      isMonr b@(Fcn x _) = isMonrMet x
+        && trace ("Warning: Monad Of No Return ignores " ++ prettyShow b) True
       isMonr (Sign [x] _) = isMonrMet x
       isMonr _ = False
       isMonrMet x = i == "return" || i == "mappend"
