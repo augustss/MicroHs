@@ -14,6 +14,8 @@ module JitNfib(main) where
 import Mhs.Extract
 import qualified Mhs.IntMap as M
 import Mhs.Reflect(decompile, ppProg)
+import Mhs.JIT
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 import Foreign.Ptr(Ptr)
 import System.Exit
 import System.IO
@@ -34,13 +36,16 @@ jit p = do
   mx <- extractFunction defaultLimit p
   case mx of
     Just (f, x) | size x >= minSize -> do
-      let (prog, refs) = extractionProg x
+      let progrefs@(prog, refs) = extractionProg x
       putStrLn ("hot node " ++ show p ++ ", function " ++ show f)
+{-
       putStrLn (extractionSummary x)
       putStrLn (ppProg (decompile prog))
       putStrLn (unwords ("free:" : map fst refs))
-      hFlush stdout
-      exitSuccess
+-}
+      let cprog = genProg progrefs
+      putStrLn $ prettyShow cprog
+      error "jit"
     _ -> return ()              -- not a function, or too small
 
 main :: IO ()
