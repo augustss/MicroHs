@@ -366,7 +366,7 @@ mainCompile flags mn = do
     -- With --profile the names of the labels come after the program, for the profiling runtime.
     outData = toStringCMdl outCMdl ++
               (if profile flags then "\n#names\n" ++ unlines [ l ++ " " ++ showIdent i | (l, i) <- labelNames ] else "")
-    numOutDefs = length outData
+    numOutDefs = length outDefs
     numDefs = length allDefs
   when (verbosityGT flags 0) $
     putStrLn $ "top level defns:      " ++ padLeft 6 (show numOutDefs) ++ " (unpruned " ++ show numDefs ++ ")"
