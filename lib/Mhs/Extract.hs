@@ -44,6 +44,7 @@ module Mhs.Extract(
   -- Extraction
   Extraction(..), EntryNo, Entry(..), Why(..), Opnd(..),
   defaultLimit, extract, extractPtr, extractionProg, extractionSummary,
+  extractionCode, extractFunction, codeCost,
   ) where
 import Control.Exception(SomeException, catch, fromException, throwIO)
 import Control.Monad
@@ -51,6 +52,7 @@ import Data.Bits
 import Data.ByteString(packCStringLen)
 import Data.Char(toLower)
 import Data.Int(Int64)
+import Data.List(sortOn)
 import Data.Maybe(fromMaybe, isJust, isNothing)
 import Data.Word(Word8, Word16)
 import Foreign.C.String(CString, peekCString)
@@ -59,7 +61,7 @@ import Foreign.Ptr
 import Foreign.Storable
 import Mhs.IntMap(IntMap)
 import qualified Mhs.IntMap as M
-import Mhs.Reflect(Exp(..), Literal(..), Prog(..))
+import Mhs.Reflect(Exp(..), Literal(..), Prog(..), decompile)
 import System.Exit(ExitCode)
 import System.IO.Unsafe(unsafePerformIO)
 
@@ -624,3 +626,88 @@ extractionSummary x@(Extraction es) =
   show (count Whnf) ++ ", redex " ++ show (count Redex) ++ ", cycle " ++
   show (count Cycle) ++ ", depth " ++ show (count Depth)
   where count w = length [ () | (_, e) <- M.toList es, entryWhy e == w ]
+
+-----------------------------------------------------------------------------
+-- The function a hot node belongs to
+
+-- | The nodes of the code, i.e., the copied ones.
+extractionCode :: Extraction -> [Ptr Cell]
+extractionCode (Extraction es) = [ entryNode e | (_, e) <- M.toList es, entryWhy e == Copy ]
+
+-- The copied entries, other than the root, that are on a cycle through the
+-- root, i.e., that the root can be reached from.  Every copied entry can be
+-- reached from the root.
+onCycle :: Extraction -> [EntryNo]
+onCycle (Extraction es) = filter (/= 0) (M.keys (go M.empty [0]))
+  where
+    preds = foldr (\ (j, i) -> M.insertWith (++) j [i]) M.empty
+              [ (j, i) | (i, e) <- M.toList es, entryWhy e == Copy, Index j <- [entryFun e, entryArg e] ]
+    go seen [] = seen
+    go seen (j:js) =
+      let ps = [ i | i <- fromMaybe [] (M.lookup j preds), isNothing (M.lookup i seen) ]
+      in  go (foldr (\ i -> M.insert i ()) seen ps) (ps ++ js)
+
+-- | How complicated the code of an extraction is, lower is simpler.
+--  - The references to nodes that start cycles of their own: the code is
+--    only part of a recursive function, which calls the rest.
+--  - The definitions other than the root, and the lambdas other than the
+--    parameters of the root.  The code of a recursive function is a tree,
+--    except for the references to the function itself, so rooted at the
+--    function it needs neither.  Rooted at another node of the cycle, the
+--    function is inside the code: a lambda, and a definition when it is
+--    called in more than one place.
+--  - The number of parameters, since another node of the cycle can take,
+--    e.g., the value of the test of an if as a parameter.
+--  - The size of the code.  When the function has one call of itself it is
+--    not a definition, and the decompiler substitutes the arguments of the
+--    call for its parameters, so the code is larger.
+codeCost :: Extraction -> (Int, Int, Int, Int)
+codeCost x@(Extraction es) = (cycles, length others + inner, params, size)
+  where
+    Prog defs body = decompile (fst (extractionProg x))
+    others = filter ((/= "self") . fst) defs
+    (params, rootBody) = lams (fromMaybe body (lookup "self" defs))
+    inner = lamsIn rootBody + sum (map (lamsIn . snd) others)
+    cycles = length [ () | (_, e) <- M.toList es, entryWhy e == Cycle ]
+    size = sum (map (sizeOf . snd) defs) + sizeOf body
+    lams (Lam _ e) = let (n, b) = lams e in (n + 1, b)
+    lams e = (0, e)
+    lamsIn e =
+      case e of
+        Lam _ b -> 1 + lamsIn b
+        App f a -> lamsIn f + lamsIn a
+        Case c as d -> lamsIn c + sum (map (lamsIn . snd) as) + maybe 0 lamsIn d
+        Let bs b -> sum (map (lamsIn . snd) bs) + lamsIn b
+        Array as -> sum (map lamsIn as)
+        _ -> 0
+    sizeOf e =
+      1 + case e of
+            Lam _ b -> sizeOf b
+            App f a -> sizeOf f + sizeOf a
+            Case c as d -> sizeOf c + sum (map (sizeOf . snd) as) + maybe 0 sizeOf d
+            Let bs b -> sum (map (sizeOf . snd) bs) + sizeOf b
+            Array as -> sum (map sizeOf as)
+            _ -> 0
+
+-- | Extract the code of the function that a hot node belongs to, and the
+-- node of the function.  Every node on the cycle of a recursive function is
+-- a function too, a rotation of it, and any of them can get hot.  The
+-- function as written is the rotation with the simplest code, see codeCost.
+-- So the other nodes of the cycle, and the nodes that start cycles of their
+-- own, are tried as the root, and the simplest code that has the current
+-- code in it is taken, until there is no simpler one.
+extractFunction :: Int -> Ptr Cell -> IO (Maybe (Ptr Cell, Extraction))
+extractFunction limit p = do
+  mx <- extractPtr limit p
+  case mx of
+    Nothing -> return Nothing
+    Just x -> Just <$> simplest p x
+  where
+    simplest q x@(Extraction es) = do
+      let cands = [ entryNode (es M.! i) | i <- onCycle x ] ++
+                  [ entryNode e | (_, e) <- M.toList es, entryWhy e == Cycle ]
+          cost = codeCost x
+      ys <- forM cands $ \ c -> fmap ((,) c) <$> extractPtr limit c
+      case sortOn (codeCost . snd) [ cy | Just cy@(_, y) <- ys, codeCost y < cost, q `elem` extractionCode y ] of
+        [] -> return (q, x)
+        (c, y) : _ -> simplest c y

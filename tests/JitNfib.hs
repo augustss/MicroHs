@@ -6,8 +6,10 @@
 --      src/runtime/main.c src/runtime/eval.c tests/JitNfib.c -lm -o JitNfib
 --   ./JitNfib
 -- The JIT is called on each node that gets hot.  It extracts the code of
--- the node, and ignores it if it is small, e.g., the (< 2) in nfib.  For the
--- first one that is not small, which is nfib, it prints the code and exits.
+-- the function the node belongs to, which can be another node, since every
+-- node on the cycle of nfib is a rotation of it, see extractFunction.  It
+-- ignores the code if it is small, e.g., the (< 2) in nfib.  For the first
+-- one that is not small, which is nfib, it prints the code and exits.
 module JitNfib(main) where
 import Mhs.Extract
 import qualified Mhs.IntMap as M
@@ -29,11 +31,11 @@ size (Extraction es) = length [ () | (_, e) <- M.toList es, entryWhy e == Copy ]
 
 jit :: Ptr Cell -> IO ()
 jit p = do
-  mx <- extractPtr defaultLimit p
+  mx <- extractFunction defaultLimit p
   case mx of
-    Just x | size x >= minSize -> do
+    Just (f, x) | size x >= minSize -> do
       let (prog, refs) = extractionProg x
-      putStrLn ("hot node " ++ show p)
+      putStrLn ("hot node " ++ show p ++ ", function " ++ show f)
       putStrLn (extractionSummary x)
       putStrLn (ppProg (decompile prog))
       putStrLn (unwords ("free:" : map fst refs))
