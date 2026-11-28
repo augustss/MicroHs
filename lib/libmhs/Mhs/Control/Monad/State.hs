@@ -1,8 +1,8 @@
 {-# OPTIONS_GHC -Wno-noncanonical-monad-instances #-}
-module MicroHs.State(
-  module MicroHs.State,
+module Mhs.Control.Monad.State(
+  module Mhs.Control.Monad.State,
   ) where
-import qualified Prelude(); import MHSPrelude hiding(fail)
+import qualified Prelude(); import MiniPrelude hiding(fail)
 import Control.Monad.Fail
 import Control.Monad
 

@@ -23,7 +23,7 @@ import MicroHs.Graph
 import MicroHs.Ident
 import MicroHs.List
 import MicroHs.Names
-import MicroHs.State as S
+import Mhs.Control.Monad.State as S
 import MicroHs.TypeCheck
 import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 

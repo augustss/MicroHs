@@ -14,7 +14,7 @@ import MicroHs.Exp
 import MicroHs.Expr(Lit(..), showLit, errorMessage, HasLoc(..), CType)
 import MicroHs.Ident(Ident, showIdent, mkIdent, showSLoc)
 import MicroHs.List(groupSort)
-import MicroHs.State
+import Mhs.Control.Monad.State
 import MicroHs.TypeCheck(isInstId)
 
 type CMdl = ([LDef], Exp)

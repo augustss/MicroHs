@@ -158,6 +158,7 @@ import Mhs.Print
 import Mhs.Reflect
 import Mhs.Extract
 import Mhs.IntMap
+import Mhs.Control.Monad.State
 import Mhs.Text.ParserComb
 import Mhs.Text.PrettyPrint.HughesPJLite
 import Mhs.Text.PrettyPrint.HughesPJLiteClass

@@ -14,7 +14,7 @@ import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
 import qualified Mhs.IntMap as IM
 import MicroHs.Names
-import MicroHs.State
+import Mhs.Control.Monad.State
 import MicroHs.SymTab
 import System.IO.Unsafe(unsafePerformIO)
 import Mhs.Text.PrettyPrint.HughesPJLiteClass

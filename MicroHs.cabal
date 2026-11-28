@@ -92,13 +92,13 @@ executable mhs
                        MicroHs.MakeCArray
                        MicroHs.Package
                        MicroHs.Parse
-                       MicroHs.State
                        MicroHs.StateIO
                        MicroHs.SymTab
                        MicroHs.TCMonad
                        MicroHs.Translate
                        MicroHs.TypeCheck
                        MicroHs.Version
+                       Mhs.Control.Monad.State
                        Mhs.Text.ParserComb
                        Mhs.Text.PrettyPrint.HughesPJLite
                        Mhs.Text.PrettyPrint.HughesPJLiteClass
