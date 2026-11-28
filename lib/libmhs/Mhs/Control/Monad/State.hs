@@ -39,6 +39,9 @@ runState (S x) = x
 evalState :: forall s a . State s a -> (s -> a)
 evalState sa = fst . runState sa
 
+execState :: forall s a . State s a -> (s -> s)
+execState sa = snd . runState sa
+
 modify :: forall s . (s -> s) -> State s ()
 modify f = S $ \ s -> ((), f s)
 
