@@ -1600,6 +1600,7 @@ static bool jit_hs_running;             /* the JIT is running: no sampling and n
 static int jit_hs_slice;                /* the glob_slice of the evaluation it interrupted */
 static struct handler *jit_hs_handler;  /* the cur_handler of the evaluation it interrupted */
 #define JIT_HS_SLICE (1 << 30)          /* the glob_slice while it runs */
+
 #if WANT_SAMPLE
 static counter_t num_jit_hs_calls;
 extern counter_t sample_interval, sample_left;
@@ -15607,3 +15608,4 @@ hs_free_fun_ptr(HsFunPtr fp)
 {
   ERR("hs_free_fun_ptr not implemented");
 }
+
