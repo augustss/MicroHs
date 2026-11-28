@@ -632,6 +632,7 @@ enum node_tag { D_NONE,
                 T_IO_GC, T_IO_STATS,
                 T_IO_LAZYBIND, T_IO_STRICT, T_IO_LAZYBINDST,
                 T_IO_FORK, T_IO_THID, T_THNUM, T_IO_THROWTO, T_IO_YIELD,
+                T_IO_REGISTERJIT,
                 T_IO_NEWMVAR,
                 T_IO_TAKEMVAR, T_IO_PUTMVAR, T_IO_READMVAR,
                 T_IO_TRYTAKEMVAR, T_IO_TRYPUTMVAR, T_IO_TRYREADMVAR,
@@ -1593,6 +1594,29 @@ struct mthread* new_thread(NODEPTR root);
 void gc(void);
 void async_throwto(struct mthread*, NODEPTR);
 
+/* A JIT written in Haskell, registered with IO.register_jit, see jit_hs_call. */
+static NODEPTR jit_hs_fun;              /* NIL when no function is registered */
+static bool jit_hs_running;             /* the JIT is running: no sampling and no thread switches */
+static int jit_hs_slice;                /* the glob_slice of the evaluation it interrupted */
+#define JIT_HS_SLICE (1 << 30)          /* the glob_slice while it runs */
+#if WANT_SAMPLE
+static counter_t num_jit_hs_calls;
+extern counter_t sample_interval, sample_left;
+#endif
+
+/* The JIT is done, or its evaluation is abandoned: turn sampling and thread
+ * switching back on. */
+static void
+jit_hs_done(void)
+{
+  jit_hs_running = false;
+  num_reductions += JIT_HS_SLICE - glob_slice;
+  glob_slice = jit_hs_slice;
+#if WANT_SAMPLE
+  sample_left = sample_interval ? sample_interval : ~(counter_t)0;
+#endif
+}
+
 #if WANT_STDIO
 void pp(FILE*, NODEPTR);
 #endif
@@ -1782,6 +1806,10 @@ cleanup(struct mthread *mt, enum th_state ts)
     printf("cleanup: %d state=%d\n", (int)mt->mt_id, ts);
 #endif  /* THREAD_DEBUG */
   mt->mt_slice = stack_ptr;   /* we need stack_ptr reductions to just reach where we left off */
+  if (jit_hs_running)
+    /* The JIT blocked, so its evaluation is abandoned, like the rest of the
+     * thread's.  It is abandoned midway, and the hot node is not given to it again. */
+    jit_hs_done();
   mt->mt_state = ts;
   CLEARSTK();                 /* reset stack */
   doing_rnf = false;
@@ -2534,6 +2562,11 @@ raise_exn(NODEPTR exn)
   }
 #endif  /* THREAD_DEBUG */
 
+  if (jit_hs_running)
+    /* An exception from the JIT, which registerJit only lets through for
+     * exitWith.  It goes to the evaluation the JIT interrupted. */
+    jit_hs_done();
+
   if (cur_handler) {
     /* Pass the exception to the handler */
     cur_handler->hdl_exn = exn;
@@ -2689,6 +2722,36 @@ sample_count(NODEPTR p)
 
 static bool jx_is_redex(NODEPTR p);
 
+static INLINE NODEPTR new_ap(NODEPTR f, NODEPTR a);
+NODEPTR evali(NODEPTR n);
+
+/*
+ * Call the Haskell JIT, registered with IO.register_jit, on a node that just
+ * got hot.  It is called at once, from evali, between two reductions: the JIT
+ * applied to a Ptr to the node is evaluated as an IO action, like performIO,
+ * by a nested evali, and then evaluation resumes.  n, the node evali is
+ * evaluating, may not be on the stack, so it is pushed to survive a GC.
+ * While the JIT runs there is no sampling and no thread switching.  A JIT
+ * that blocks, e.g., on an MVar, reschedules anyway, see cleanup.
+ */
+static void
+jit_hs_call(NODEPTR n, NODEPTR hot)
+{
+  PUSH(n);
+  PUSH(hot);
+  gc_check(4);
+  /* JIT (Ptr hot) World K */
+  TOP(0) = new_ap(new_ap(new_ap(jit_hs_fun, mkPtr(NPTR(TOP(0)))), combWorld), combK);
+  jit_hs_slice = glob_slice;
+  glob_slice = JIT_HS_SLICE;
+  sample_left = ~(counter_t)0;
+  jit_hs_running = true;
+  num_jit_hs_calls++;
+  (void)evali(TOP(0));
+  jit_hs_done();
+  POP(2);
+}
+
 void
 sample_node(NODEPTR n)
 {
@@ -2742,13 +2805,18 @@ sample_node(NODEPTR n)
    * function, e.g., C f g x applied to y.  It recurs while it is evaluated,
    * but it is evaluated once, and the function is inside it. */
   bool hit = false;
+  NODEPTR hot = NIL_NODEPTR;
   for (int j = 1; j < ns; j++) {
     struct sample_entry *e = sample_count(spine[j]);
     if (e && !hit && !jx_is_redex(spine[j])) {
       e->outer++;
       hit = true;
-      if (jx_limit && e->outer == (counter_t)jx_threshold)
-        jx_hot(e);              /* it just got hot */
+      if (e->outer == (counter_t)jx_threshold) { /* it just got hot */
+        if (!is_NIL(jit_hs_fun))
+          hot = e->node;        /* called below, when the sampling is done */
+        else if (jx_limit)
+          jx_hot(e);
+      }
     }
   }
   if (ns <= 1) {
@@ -2761,6 +2829,8 @@ sample_node(NODEPTR n)
     if (t <= T_LAST_TAG)
       sample_miss_heads[t]++;
   }
+  if (!is_NIL(hot))
+    jit_hs_call(n, hot);
 }
 
 /* Drop the entries for nodes that were not marked by the GC. */
@@ -3479,6 +3549,7 @@ struct {
   { "thnum", T_THNUM, 1 },
   { "IO.throwto", T_IO_THROWTO, 3 },
   { "IO.yield", T_IO_YIELD, 1 },
+  { "IO.register_jit", T_IO_REGISTERJIT, 2 },
   { "IO.newmvar", T_IO_NEWMVAR, 1 },
   { "IO.takemvar", T_IO_TAKEMVAR, 2 },
   { "IO.putmvar", T_IO_PUTMVAR, 3 },
@@ -4314,6 +4385,10 @@ gc(void)
       mark((NODEPTR*)&f->ffe_value);
     }
   }
+
+  /* Mark the Haskell JIT */
+  if (!is_NIL(jit_hs_fun))
+    mark(&jit_hs_fun);
 
   /* Mark used stable pointers */
   for (size_t i = 0; i < sp_capacity; i++) {
@@ -9520,6 +9595,8 @@ static counter_t num_jit_lifted, num_jit_lifted_run;
 static void
 jx_report(void)
 {
+  if (verbose && num_jit_hs_calls)
+    fprintf(stderr, "jit: the Haskell JIT was called on %"PRIcounter" hot nodes\n", num_jit_hs_calls);
   if (!jx_limit)
     return;
   if (jx_file)
@@ -11919,6 +11996,17 @@ evalprimop(NODEPTR n, enum node_tag tag, stackptr_t stk)
     yield();
     GOPAIRUNIT;
 
+  case T_IO_REGISTERJIT:
+    CHKARG2;                    /* x = the JIT, a function Ptr Cell -> IO () */
+    jit_hs_fun = x;
+#if WANT_SAMPLE
+    if (!sample_interval) {     /* the hot nodes come from the sampler */
+      sample_interval = sample_left = 1000;
+      sample_quiet = true;
+    }
+#endif
+    GOPAIRUNIT;
+
   case T_IO_NEWMVAR:
     {
       GCCHECK(2);
@@ -12605,6 +12693,7 @@ evali(NODEPTR an)
   if (--sample_left == 0) {
     EV_SAVE();                  /* sample_node looks at the stack */
     sample_node(n);
+    EV_LOAD();                  /* it can call the Haskell JIT, see jit_hs_call */
   }
 #endif
   if (--glob_slice <= 0) {
