@@ -1598,6 +1598,7 @@ void async_throwto(struct mthread*, NODEPTR);
 static NODEPTR jit_hs_fun;              /* NIL when no function is registered */
 static bool jit_hs_running;             /* the JIT is running: no sampling and no thread switches */
 static int jit_hs_slice;                /* the glob_slice of the evaluation it interrupted */
+static struct handler *jit_hs_handler;  /* the cur_handler of the evaluation it interrupted */
 #define JIT_HS_SLICE (1 << 30)          /* the glob_slice while it runs */
 #if WANT_SAMPLE
 static counter_t num_jit_hs_calls;
@@ -2562,10 +2563,11 @@ raise_exn(NODEPTR exn)
   }
 #endif  /* THREAD_DEBUG */
 
-  if (jit_hs_running)
-    /* An exception from the JIT, which registerJit only lets through for
-     * exitWith.  It goes to the evaluation the JIT interrupted. */
-    jit_hs_done();
+  if (jit_hs_running && cur_handler == jit_hs_handler)
+    /* An exception that the JIT does not catch.  It does not go to the
+     * evaluation the JIT interrupted, it kills the program, and exitWith
+     * exits. */
+    die_exn(exn);
 
   if (cur_handler) {
     /* Pass the exception to the handler */
@@ -2732,7 +2734,8 @@ NODEPTR evali(NODEPTR n);
  * by a nested evali, and then evaluation resumes.  n, the node evali is
  * evaluating, may not be on the stack, so it is pushed to survive a GC.
  * While the JIT runs there is no sampling and no thread switching.  A JIT
- * that blocks, e.g., on an MVar, reschedules anyway, see cleanup.
+ * that blocks, e.g., on an MVar, reschedules anyway, see cleanup.  An
+ * exception that the JIT does not catch kills the program, see raise_exn.
  */
 static void
 jit_hs_call(NODEPTR n, NODEPTR hot)
@@ -2743,6 +2746,7 @@ jit_hs_call(NODEPTR n, NODEPTR hot)
   /* JIT (Ptr hot) World K */
   TOP(0) = new_ap(new_ap(new_ap(jit_hs_fun, mkPtr(NPTR(TOP(0)))), combWorld), combK);
   jit_hs_slice = glob_slice;
+  jit_hs_handler = cur_handler;
   glob_slice = JIT_HS_SLICE;
   sample_left = ~(counter_t)0;
   jit_hs_running = true;

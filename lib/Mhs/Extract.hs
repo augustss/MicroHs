@@ -46,7 +46,6 @@ module Mhs.Extract(
   defaultLimit, extract, extractPtr, extractionProg, extractionSummary,
   extractionCode, extractFunction, codeCost,
   ) where
-import Control.Exception(SomeException, catch, fromException, throwIO)
 import Control.Monad
 import Data.Bits
 import Data.ByteString(packCStringLen)
@@ -62,7 +61,6 @@ import Foreign.Storable
 import Mhs.IntMap(IntMap)
 import qualified Mhs.IntMap as M
 import Mhs.Reflect(Exp(..), Literal(..), Prog(..), decompile)
-import System.Exit(ExitCode)
 import System.IO.Unsafe(unsafePerformIO)
 
 -----------------------------------------------------------------------------
@@ -79,19 +77,12 @@ primRtsInfo = _primitive "IO.rtsinfo"
 -- sample_node in eval.c) the JIT is called at once with a pointer to the
 -- node, in the middle of the evaluation that found it, which resumes when
 -- the JIT returns.  While it runs there is no sampling and no thread
--- switching; it must not block.  An exception in it is ignored, except
--- for exitWith, which goes to the evaluation the JIT interrupted.
+-- switching; it must not block.  An exception that it does not catch
+-- kills the program, e.g., exitWith exits.
 -- Without a registered JIT hot nodes are ignored.  Registering turns on the
 -- sampler if it is not on, but the runtime must be compiled with WANT_SAMPLE.
 registerJit :: (Ptr Cell -> IO ()) -> IO ()
-registerJit jit = primRegisterJit (\ p -> jit p `catch` ignore)
-  where ignore :: SomeException -> IO ()
-        ignore e = case fromException e of
-                     Just c  -> throwIO (c :: ExitCode)
-                     Nothing -> return ()
-
-primRegisterJit :: (Ptr Cell -> IO ()) -> IO ()
-primRegisterJit = _primitive "IO.register_jit"
+registerJit = _primitive "IO.register_jit"
 
 -- Keep a value alive until this runs.
 keepAlive :: a -> IO ()
