@@ -25,7 +25,7 @@ import MicroHs.List
 import MicroHs.Names
 import MicroHs.State as S
 import MicroHs.TypeCheck
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 
 type LDef = (Ident, Exp)
 
@@ -45,7 +45,7 @@ dsDef flags mn ffiNo adef =
                  map fst (either id (map snd) ets)   -- strict flags
           in (qualIdent mn c, encConstr i n ss)
       in  zipWith dsConstr [0::Int ..] cs
-    Newtype _ (Constr _ _ c _ _) _ -> [ (qualIdent mn c, Lit (LPrim "I")) ]
+    Newtype _ (Constr _ _ c _ _) _ -> [ (qualIdent mn c, Lit (LPrim PI)) ]
     Fcn f eqns -> [(f, wrapTick (useTicks flags) f $ dsEqns (getSLoc f) eqns)]
     ForImp cc _ ie i at ->
       -- An explicit forall (as GHC allows) does not change the C type.
@@ -85,7 +85,7 @@ ccall t f =
       -- pure function, need a performIO.
       --   ^f  -->  \ x1 ... xn -> performIO (^f x1 ... xn)
       let xs = map (\ i -> mkIdent $ '_' : show i) [1..length as]
-          perf = Lit $ LPrim "IO.performIO"
+          perf = litPrim "IO.performIO"
           call = App perf $ apps f (map Var xs)
       in  foldr Lam call xs
 
@@ -171,9 +171,11 @@ dsBinds ads ret =
     node ie@(i, e) = (ie, i, freeVars e)
     gr = map node $ checkDup ds
     asccs = stronglyConnComp gr
+    dicts = [ i | b@(Fcn i _) <- ads, isDictBind b ]
     loop _ [] = ret
-    loop vs (AcyclicSCC (i, e) : sccs) =
-      letE i e $ loop vs sccs
+    loop vs (AcyclicSCC (i, e) : sccs)
+      | i `elem` dicts = substExp i e $ loop vs sccs
+      | otherwise      = letE i e $ loop vs sccs
     loop vs (CyclicSCC [(i, e)] : sccs) =
       case lazier (i, e) of
         (i', e')
@@ -184,6 +186,31 @@ dsBinds ads ret =
       mutualRec v ies (loop vs sccs)
   in loop mvs asccs
 
+-- Is this the binding of a dictionary that is built from other dictionaries,
+-- by selecting a superclass or a constraint in a tuple of constraints, or by
+-- applying an instance?  E.g.,
+--   dict$19 = (\ (_, $x) -> $x) adict$3
+--   dict$23 = inst$Data.Eq.Eq@(Data.List_Type.[]@a) adict$4
+-- The type checker binds a solved constraint where it is solved, often
+-- inside a lambda.  As a let there, a method selection on it, e.g.,
+-- (+) dict$19, would be redone at every call of the lambda.  So these
+-- bindings are substituted, like variables: then (+) (sel adict$3) is free
+-- in the lambda, and the translation to combinators shares it.  A dictionary
+-- that is used in several places is then built once for each.
+-- XXX A better way would be let floating: move each dictionary binding out
+-- to where the variables it uses are bound.  That shares the dictionary
+-- without building it once for every use.
+isDictBind :: EBind -> Bool
+isDictBind (Fcn i [Eqn [] (EAlts [([], ae)] [])]) = dictPrefixDollar `isPrefixOf` unIdent i && dict ae
+  where dict (EVar _) = True
+        dict (EApp f e) = dfun f && dict e
+        dict _ = False
+        dfun (EVar s) = "$super" `isInfixOf` unIdent s || "inst$" `isPrefixOf` unIdent s
+        dfun (EApp f e) = dfun f && dict e
+        dfun (ELam _ [Eqn [ETuple _] (EAlts [([], EVar _)] [])]) = True
+        dfun _ = False
+isDictBind _ = False
+
 letE :: Ident -> Exp -> Exp -> Exp
 letE i e b = eLet i e b          -- do some minor optimizations
              --App (Lam i b) e
@@ -191,7 +218,7 @@ letE i e b = eLet i e b          -- do some minor optimizations
 -- Do a single recursive definition 'let i = e in b'
 -- by 'let i = Y (\i.e) in b'
 letRecE :: Ident -> Exp -> Exp -> Exp
-letRecE i e b = letE i (App (Lit (LPrim "Y")) (Lam i e)) b
+letRecE i e b = letE i (App (Lit (LPrim PY)) (Lam i e)) b
 
 -- Do mutual recursion by tupling up all the definitions.
 --  let f = ... g ...
@@ -207,6 +234,9 @@ letRecE i e b = letE i (App (Lit (LPrim "Y")) (Lam i e)) b
 --        g = sel_1_2 v
 --    in  body
 mutualRec :: Ident -> [LDef] -> Exp -> Exp
+mutualRec _ ies _ | length ies > maxFields =
+  errorMessage (getSLoc (fst (head ies))) $
+    "too many mutually recursive local definitions, " ++ show (length ies) ++ ", the maximum is " ++ show maxFields
 mutualRec v ies body =
   let (is, es) = unzip ies
       n = length is
@@ -386,7 +416,7 @@ dsLazy (ps, sub, rhs) =
   in  (ps', sub, \ d -> dsBinds (reverse rbs) $ foldr eSeq (rhs d) (reverse ris))
 
 eSeq :: Exp -> Exp -> Exp
-eSeq e1 e2 = App (App (Lit (LPrim "seq")) e1) e2
+eSeq e1 e2 = App (App (litPrim "seq") e1) e2
 
 -- XXX quadratic.  but only used for short lists
 groupEq :: forall a . (a -> a -> Bool) -> [a] -> [[a]]
@@ -516,7 +546,8 @@ eLet i e b =
         case filter (== i) (freeVars b) of
           []  -> b                -- no occurences, no need to bind
           -- The single use substitution is essential for performance.
-          [_] -> substExp i e b   -- single occurrence, substitute  XXX could be worse if under lambda
+          [_] -> substExp i e b   -- single occurrence, substitute  XXX could be worse if under lambda,
+                                  -- see the note on Z in MicroHs.Abstract
           _   -> App (Lam i b) e  -- just use a beta redex
 
 -- Change from x to y inside e.
@@ -692,9 +723,9 @@ optCase ae = opt [] ae
         linear var ((k, rhs):kes) dflt = encIf (eqInt k var) rhs (linear var kes dflt)
 
         eqInt :: Int -> Exp -> Exp
-        eqInt i x = app2 (Lit (LPrim "==")) (Lit (LInt i)) x
+        eqInt i x = app2 (litPrim "==") (Lit (LInt i)) x
         gtInt :: Int -> Exp -> Exp
-        gtInt i x = app2 (Lit (LPrim ">")) (Lit (LInt i)) x
+        gtInt i x = app2 (litPrim ">") (Lit (LInt i)) x
 
 -- Switch to binary search with >= binLimit arms
 -- Experimentally, this seems to be the sweet spot.

@@ -1,6 +1,6 @@
 cabal-version:  3.0
 name:           base
-version:        0.16.14.0
+version:        0.17.3.0
 license:        Apache-2.0
 license-file:   LICENSE
 maintainer:     lennart@augustsson.net
@@ -17,9 +17,9 @@ flag gmp
 
 library base
     if flag(gmp)
-      hs-source-dirs: gmp .
+      hs-source-dirs: gmp . libmhs
     else
-      hs-source-dirs: .
+      hs-source-dirs: . libmhs
     exposed-modules:
         Control.Applicative
         Control.Arrow
@@ -182,6 +182,12 @@ library base
         Mhs.MutUArr
         Mhs.UArr
         Mhs.Print
+        Mhs.Reflect
+        Mhs.Extract
+        Mhs.IntMap
+        Mhs.Text.ParserComb
+        Mhs.Text.PrettyPrint.HughesPJLite
+        Mhs.Text.PrettyPrint.HughesPJLiteClass
         Numeric
         Numeric.FormatFloat
         Numeric.Natural
@@ -223,7 +229,10 @@ library base
         Control.Monad.ST_Type
         Data.ByteString.Internal
         Data.ByteString.Lazy.Internal
-        Primitives   -- temporarily
+        MiniPrelude
+        System.IO.Base
+        -- temporarily
+        Primitives
 
     other-modules:
         Control.Concurrent.STM.Internal
@@ -261,11 +270,11 @@ library base
         Data.Ratio_Type
         Data.Text.Internal
         Foreign.ForeignPtr_Type
-        MiniPrelude
+--        MiniPrelude
         Numeric.Read
         Numeric.Show
 --        Primitives
-        System.IO.Base
+--        System.IO.Base
         System.IO.Internal
         System.IO.Open
         System.IO_Handle

@@ -14,12 +14,14 @@ import MicroHs.Names
 -- The export table has (internal-name, external-name, external-type)
 makeFFI :: Flags -> [(Ident, Ident, CType, IsJavascript)] -> [IdentModule ]-> [[LDef]] -> (String, String)
 makeFFI _ forExps exclude dss =
-  let ffiImports = nubBy eq [ (ie, n, t, mn) | ds <- dss, (_, d) <- ds, Lit (LForImp mn ie n (CType t)) <- [get d] ]
+  let ffiImports = nubBy eq [ (ie, n, cRep ie t, mn) | ds <- dss, (_, d) <- ds, Lit (LForImp mn ie n (CType t)) <- [get d] ]
                  where get (App _ a) = a   -- if there is no IO type, we have (App primPerform (LForImp ...))
                        get a = a
                        eq (_, n, _, _) (_, n', _, _) = n == n'
+                       -- Only a call through a pointer needs the C types.
+                       cRep ImpDynamic t = t
+                       cRep _          t = repType t
       wrappers = [ t | (ImpWrapper, _, t, _) <- ffiImports]
-      dynamics = [ t | (ImpDynamic, _, t, _) <- ffiImports]
       imps     = filter ((`notElem` exclude) . impModule) $ filter ((`notElem` runtimeFFI) . impName) ffiImports
       includes = jsincs ++ nub [ inc | (ImpStatic iincs _ _, _, _, _) <- imps, inc <- iincs ]
       jsincs   = if any isJS ffiImports then ["emscripten.h"] else []
@@ -38,7 +40,7 @@ makeFFI _ forExps exclude dss =
          "#endif"
         ]
   in
-    if not (null wrappers) || not (null dynamics) then mhsError "Unimplemented FFI feature" else
+    if not (null wrappers) then mhsError "Unimplemented FFI feature: foreign import \"wrapper\"" else
     (unlines $
       map (\ fn -> "#include \"" ++ fn ++ "\"") includes ++
       (if any (\ (_, _, _, js) -> js) forExps then
@@ -105,8 +107,9 @@ impModule (_, _, _, m) = m
 mkEntry :: (ImpEnt, String, EType, IdentModule) -> String
 mkEntry (ImpStatic _ IFunc  _, f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t) ++ ", mhs_" ++ f ++ "},"
 mkEntry (ImpStatic _ IPtr   _, f, _, _) = "{ \"&" ++ f ++ "\", 0, mhs_addr_" ++ f ++ "},"
-mkEntry (ImpStatic _ IValue _, f, _, _) = "{ \"" ++ f ++ "\", 0, mhs_" ++ f ++ "},"
+mkEntry (ImpStatic _ IValue _, f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t) ++ ", mhs_" ++ f ++ "},"
 mkEntry (ImpJS _,              f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t) ++ ", mhs_" ++ f ++ "},"
+mkEntry (ImpDynamic,           f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t) ++ ", mhs_" ++ f ++ "},"
 mkEntry _ = undefined
 
 mkMhsFun :: String -> String -> String
@@ -162,12 +165,7 @@ mkHdr (ImpStatic _ IValue val, f, t, _) =
   let (as, ior) = getArrows t
       r = checkIO ior
       len = length as
-      call = expand val
-      expand [] = []
-      expand ('$':c:cs) | isDigit c =
-        let n = digitToInt c - 1
-        in mkArg (as !! n) n ++ expand cs
-      expand (c:cs) = c : expand cs
+      call = expandArgs t len (\ i -> mkArg (as !! i) i) val
       fcall =
         if isUnit r then
           call ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
@@ -183,14 +181,67 @@ mkHdr (ImpJS s, f, ty, _) =
       arg t i = ", " ++ mkJSArg t i
       call = "EM_ASM" ++
              (if isUnit rt then "" else '_':jsr) ++
-             "({ " ++ s ++ " }" ++ args ++ ")"
+             "({ " ++ expandArgs ty n (\ i -> '$' : show i) s ++ " }" ++ args ++ ")"  -- EM_ASM counts from $0
       fcall =
         if isUnit rt then
           call ++ "; return mhs_from_Unit(s, " ++ show n ++ ")"
         else
           "return " ++ mkRet rt n call
   in  mkMhsFun f fcall
+-- Call the function pointer in the first argument with the other arguments.
+-- The pointer is cast to the exact C type of the function.
+mkHdr (ImpDynamic, f, t, _) =
+  let (ats, ior) = getArrows t
+      (fpt, as) =
+        case ats of
+          fp : as' | Just ft <- dropApp identFunPtr fp
+                   , let (fas, fr) = getArrows ft
+                   , length fas == length as' && and (zipWith eqEType fas as') && eqEType fr ior
+                   -> (fp, as')
+          _ -> errorMessage (getSLoc t) $ "foreign import dynamic must have type FunPtr ft -> ft: " ++ showEType t
+      r = checkIO ior
+      len = length ats
+      cfun = cCallTypeName r ++ " (*)(" ++ (if null as then "void" else intercalate ", " (map cCallTypeName as)) ++ ")"
+      call = "((" ++ cfun ++ ")" ++ mkArg fpt 0 ++ ")(" ++ intercalate ", " (zipWith mkArg (map repType as) [1..]) ++ ")"
+      fcall =
+        if isUnit r then
+          call ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
+        else
+          "return " ++ mkRet (repType r) len call
+  in  mkMhsFun f fcall
 mkHdr _ = undefined
+
+-- Replace $1, $2, ... (up to $9) in the code of a "value" or javascript import
+-- by the arguments, numbered from 1 as in GHC.  The function gets the argument
+-- number counted from 0.  Any other $k is an error.
+expandArgs :: EType -> Int -> (Int -> String) -> String -> String
+expandArgs t len arg = expand
+  where
+    expand [] = []
+    expand ('$':c:cs) | isDigit c =
+      let k = digitToInt c
+      in  if k < 1 || k > len then
+            errorMessage (getSLoc t) $ "foreign import: $" ++ show k ++ " is not an argument: " ++ argsAre ++
+              (if k == 0 then " (they start at $1, not $0)" else "")
+          else
+            arg (k - 1) ++ expand cs
+    expand (c:cs) = c : expand cs
+    argsAre | len == 0  = "the import has no arguments"
+            | len == 1  = "the argument is $1"
+            | otherwise = "the arguments are $1 .. $" ++ show len
+
+-- Replace the newtypes for C types by the types that represent them.
+repType :: EType -> EType
+repType (EApp f a) = EApp (repType f) (repType a)
+repType t@(EVar i) | Just (_, r) <- lookup (unIdent i) cNewtypes = EVar (mkIdentSLoc (getSLoc i) r)
+                   | otherwise = t
+repType t = t
+
+-- The C type of an argument or the result of a call through a pointer.
+cCallTypeName :: EType -> String
+cCallTypeName (EApp (EVar ptr) _) | ptr == identFunPtr = "HsFunPtr"
+cCallTypeName (EVar i) | Just (c, _) <- lookup (unIdent i) cNewtypes = c
+cCallTypeName t = cTypeName t
 
 arity :: EType -> Int
 arity = length . fst . getArrows
@@ -272,15 +323,15 @@ runtimeFFI :: [String]
 runtimeFFI = [
   "GETRAW", "GETTIMEMICRO", "GETBOOTTIMEMICRO", "acos", "add_FILE", "add_fd", "open", "add_utf8", "add_buf", "add_crlf",
   "asin", "atan", "atan2", "calloc", "closeb",
-  "cos", "exp", "flushb", "fopen", "free", "getb", "getenv", "isattyb", "filesizeb", "islinux", "ismacos", "iswindows", "log", "malloc",
+  "cos", "exp", "flushb", "fopen", "free", "getb", "getenv", "isattyb", "filesizeb", "islinux", "ismacos", "ismingw", "iswindows", "log", "malloc",
   "md5Array", "md5BFILE", "md5String", "memcpy", "memmove", "realloc", "strlen", "strcpy",
-  "putb", "sin", "sqrt", "system", "tan", "tmpname", "ungetb", "remove",
+  "putb", "putchar", "sin", "sqrt", "system", "tan", "tmpname", "ungetb", "remove",
   "acosf", "asinf", "atanf", "atan2f", "cosf", "expf", "logf", "sinf", "sqrtf", "tanf",
   "scalbn", "scalbnf", "pow", "powf",
   "js_debug", "js_eval_run", "js_eval_call", "js_set_haskellCallback",
   "readb", "writeb",
   "peekPtr", "pokePtr", "pokeWord", "peekWord",
-  "add_lz77_compressor", "add_lz77_decompressor",
+  "add_lz77_compressor", "add_lz77_decompressor", "lz77c",
   "add_lzma_compressor", "add_lzma_decompressor",
   "add_rle_compressor", "add_rle_decompressor",
   "add_base64_encoder", "add_base64_decoder",
@@ -309,7 +360,7 @@ runtimeFFI = [
   "want_gmp",
   "want_imath",
   "gettimeofday",
-  "EOK", "E2BIG", "EACCES", "EADDRINUSE", "EADDRNOTAVAIL", "EADV", "EAFNOSUPPORT", "EAGAIN",
+  "E2BIG", "EACCES", "EADDRINUSE", "EADDRNOTAVAIL", "EADV", "EAFNOSUPPORT", "EAGAIN",
   "EALREADY", "EBADF", "EBADMSG", "EBADRPC", "EBUSY", "ECHILD", "ECOMM", "ECONNABORTED",
   "ECONNREFUSED", "ECONNRESET", "EDEADLK", "EDESTADDRREQ", "EDIRTY", "EDOM", "EDQUOT",
   "EEXIST", "EFAULT", "EFBIG", "EFTYPE", "EHOSTDOWN", "EHOSTUNREACH", "EIDRM", "EILSEQ",

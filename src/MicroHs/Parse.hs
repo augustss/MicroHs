@@ -10,7 +10,7 @@ import Data.Char
 import Data.Either
 import Data.List
 import Data.Maybe
-import Text.ParserComb as P
+import Mhs.Text.ParserComb as P
 import MicroHs.Builtin(builtinMdl)
 --import MicroHs.Error(MhsError(MhsSyntaxError))
 import MicroHs.Lex
@@ -18,7 +18,7 @@ import MicroHs.List
 import MicroHs.Expr hiding (getSLoc)
 import qualified MicroHs.Expr as E
 import MicroHs.Ident
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 --import Debug.Trace
 
 -- Hugs can't define the efficient *>
@@ -909,7 +909,7 @@ pAExpr' =
   <|> (lpar *> (ESectL <$> pExprOp) <*> (pOperComma <* rpar))
   <|> (lpar *> (ESectR <$> pOperCommaNoMinus) <*> (pExprOp <* rpar))
   <|> (lpar *> (ESelect <$> some pSelect <* rpar))
-  <|> (pKeyword "_primitive" *> (ELit noSLoc . LPrim <$> pString))
+  <|> (pKeyword "_primitive" *> (ELit noSLoc . LPrim . mkPrimOp <$> pString))
   <|> (pSpec '@' *> (ETypeArg <$> pAType))
   <|> (pSpec 'L' *> (uTuple <$> sepBy pExpr comma <* pSpec 'R'))
   <|> pUSummand pExpr
@@ -925,8 +925,8 @@ pListish = do
       ((\ es -> LList (e1:e2:es)) <$> (some (comma *> pExpr) <* optional comma) )
        <|> (LFromThenTo e1 e2 <$> (pSymbol ".." *> pExpr))
        <|> (LFromThen e1 e2 <$ pSymbol "..")
-       <|> pure (LList [e1,e2])
-  (comma *> pMore)
+       <|> (LList [e1,e2] <$ optional comma)     -- [e1, e2,]
+  (comma *> (pMore <|> pure (LList [e1])))        -- [e1,]
    <|> (LCompr e1 <$> (bar *> sepSEBy1 pStmt comma))
    <|> (LFromTo e1 <$> (pSymbol ".." *> pExpr))
    <|> (LFrom e1 <$ pSymbol "..")

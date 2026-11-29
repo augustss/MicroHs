@@ -30,6 +30,7 @@ import System.IO
 import System.IO.MD5
 import System.IO.Serialize
 import System.IO.TimeMilli
+import System.Info(os, arch)
 import System.Process
 import MicroHs.Abstract
 import MicroHs.Builtin
@@ -50,7 +51,7 @@ import MicroHs.SymTab
 import MicroHs.TCMonad(TCState)
 import MicroHs.TypeCheck
 import MicroHs.Version
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 
 mhsVersion :: String
 mhsVersion = showVersion version
@@ -84,11 +85,15 @@ loadEmbedded flags ach =
 getCached :: Flags -> IO Cache
 getCached flags | not (readCache flags) = return emptyCache
 getCached flags = do
-  mcash <- loadCached (cacheName flags)
+  mcash <- loadCached mhsVersion (cacheName flags)
   case mcash of
-    Nothing ->
+    NoCacheFile ->
       return emptyCache
-    Just cash -> do
+    OtherCompiler -> do
+      when (verbosityGT flags 0) $
+        putStrLn $ "Ignoring saved cache " ++ show (cacheName flags) ++ ", it was written by another compiler"
+      return emptyCache
+    LoadedCache cash -> do
       when (loading flags || verbosityGT flags 0) $
         putStrLn $ "Loading saved cache " ++ show (cacheName flags)
       validateCache flags cash
@@ -98,7 +103,7 @@ maybeSaveCache flags cash =
   when (writeCache flags) $ do
     when (verbosityGT flags 0) $
       putStrLn $ "Saving cache " ++ show (cacheName flags)
-    saveCache (cacheName flags) cash
+    saveCache mhsVersion (cacheName flags) cash
 
 -- Load the real modules for imported boot modules.
 -- Doing so can result in more boot imports, so we recurse.
@@ -237,6 +242,11 @@ compileModule flags impt mn pathfn file = do
   case impt of
     ImpNormal -> modify $ workToDone (cmdl, map snd imported, chksum)
     ImpBoot   -> return ()
+  -- It is possible to do a GC with reductions (System.Mem.performGCWithReduction)
+  -- here, after the first module has been compiled.  By then many CAFs and partial
+  -- applications in the compiler have been evaluated, and the GC simplifies them.
+  -- In a self-compile it saves about 0.5% of the instructions, which is too little
+  -- to bother.
   return (cmdl, syms, tThis + tImp)
 
 compileModuleP :: Flags -> ImpType -> EModule -> CM ((TModule [LDef], Symbols, [(ImpType, IdentModule)], Time, Time), TCState)
@@ -397,7 +407,7 @@ hasLangCPP fn = do
       scanFor s (_:cs) = scanFor s cs
       scanFor' _ [] = False
       scanFor' s ('#':'-':'}':cs) = scanFor s cs
-      scanFor' s (' ':cs) | s `isPrefixOf` cs = True
+      scanFor' s (c:cs) | (c == ' ' || c == ',') && s `isPrefixOf` cs = True
       scanFor' s (_:cs) = scanFor' s cs
   scanFor "cpp" . map toLower <$> readFile fn
 
@@ -463,7 +473,14 @@ runPreString flags pgm args fn ifile = do
 mhsDefines :: [String]
 mhsDefines =
   [ "-D__MHS__"                                 -- We are MHS
+  -- The same symbols as GHC, e.g., darwin_HOST_OS and aarch64_HOST_ARCH.
+  -- The compiled program runs where the compiler does, so BUILD is HOST.
+  , "-D" ++ sym os   ++ "_HOST_OS"
+  , "-D" ++ sym arch ++ "_HOST_ARCH"
+  , "-D" ++ sym os   ++ "_BUILD_OS"
+  , "-D" ++ sym arch ++ "_BUILD_ARCH"
   ]
+  where sym = map (\ c -> if isAlphaNum c then c else '_')
 
 runCPP :: Flags -> FilePath -> FilePath -> IO ()
 runCPP flags infile outfile = do
@@ -600,13 +617,18 @@ unlit fn = unlines . un 1 True . lines
 
 ---------------
 
+-- The source directories of the library: lib, and lib/libmhs, with the
+-- modules that the compiler uses too.
+libDirs :: FilePath -> [FilePath]
+libDirs lib = [lib, lib </> "libmhs"]
+
 getPaths :: IO (FilePath, [FilePath], Maybe FilePath)
 getPaths = do
   mdir <- lookupEnv "MHSDIR"
   let srcs = ["."]
   case mdir of
     -- If MHSDIR is set, use that and no package directories
-    Just dir -> return (dir, srcs ++ [dir </> "lib"], Nothing)
+    Just dir -> return (dir, srcs ++ libDirs (dir </> "lib"), Nothing)
     Nothing -> do
       -- There are two scenarios: either we are running inplace or installed
       binDir <- takeDirectory <$> catch getExecutablePath (\ (_ :: SomeException) -> getProgName) -- ~/.mcabal/bin
@@ -616,7 +638,7 @@ getPaths = do
         let libDir = upDir </> "lib"
             nogmpDir | not (wantGMP || wantImath) = [libDir </> "no-gmp"]
                      | otherwise                  = []
-        return (upDir, srcs ++ nogmpDir ++ [libDir], Nothing)
+        return (upDir, srcs ++ nogmpDir ++ libDirs libDir, Nothing)
        else do
         let pkgDir = upDir </> "mhs-" ++ mhsVersion                                   -- ~/.mcabal/bin/../mhs-VERSION
             mhsDir = pkgDir </> "packages" </> "MicroHs-" ++ mhsVersion </> "data"    -- ~/.mcabal/bin/../mhs-VERSION/packages/MicroHs-VERSION/data
