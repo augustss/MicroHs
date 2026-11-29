@@ -25,11 +25,13 @@ data Insn
   = MkAp Reg Reg Reg
   --x | Move Reg Reg
   | MkInt Reg Reg
+  | MkCon Reg Int Int
   | LitInt Reg Int
   | GetInt Reg Reg
   | Arith2 AOp Reg Reg Reg
   | CBranch COp Reg Reg Label Label    -- true & false labels
   | Branch Label
+  | Eval Reg Reg
   | Enter
   | Ret Reg
   deriving (Show)
@@ -52,6 +54,7 @@ instance Pretty Reg where
 instance Pretty Insn where
   pPrintPrec l _ (MkAp r1 r2 r3) = insn2 l "MKAP" r1 r2 r3
   pPrintPrec l _ (MkInt r1 r2)   = insn1 l "MKINT" r1 r2
+  pPrintPrec l _ (MkCon r1 r2 r3) = insn2 l "MKCON" r1 r2 r3
   pPrintPrec l _ (LitInt r1 r2)  = insn1 l "LITINT" r1 r2
   pPrintPrec l _ (GetInt r1 r2)  = insn1 l "GETINT" r1 r2
   pPrintPrec l _ (Arith2 op r1 r2 r3)  = insn2 l (tail (show op)) r1 r2 r3
@@ -59,6 +62,7 @@ instance Pretty Insn where
     text ('B' : tail (show op)) <> parens (pPrintPrec l 0 r1 <> text "," <> pPrintPrec l 0 r2) <+>
     pPrintPrec l 0 l1 <+> pPrintPrec l 0 l2
   pPrintPrec l _ (Branch l1) = text "BR" <+> pPrintPrec l 0 l1
+  pPrintPrec l _ (Eval r1 r2) = insn1 l "EVAL" r1 r2
   pPrintPrec _ _ Enter = text "ENTER"
   pPrintPrec l _ (Ret r) = text "RET" <+> pPrintPrec l 0 r
 
@@ -108,13 +112,32 @@ closeBlk :: S ()
 closeBlk = modify $ \ st -> st{ insns = [], bblocks = bblocks st ++ [BBlock (Label 0) $ reverse $ insns st] }
 
 genExp :: HeapTable -> ([Ident], Exp) -> CProg
-genExp refs (is, e) = CProg $ bblocks $ execState g (St m 0 [] [])
+genExp refs (is, e) = CProg $ bblocks $ execState (genR e) (St m 0 [] [])
  where
    m = zip is (map APtr [0..]) ++ [(s, HPtr p) | (s, p) <- refs]
-   g = do
-     r <- genE e
-     emit $ Ret r
-     closeBlk
+
+genR :: Exp -> S ()
+genR (Case e pes me) = do
+  l <- newLabel
+  emit $ PUSHRET l
+  emit $ TAILEVAL
+genR e = do
+  r <- genE e
+  emit $ Ret r
+  closeBlk
 
 genE :: Exp -> S Reg
 genE (Var s) = fromMaybe (error $ "Var " ++ show s) . lookup s <$> gets vars
+genE (Lam _ _) = error "genE Lam"
+genE e@(App _ _) = do
+  r2 <- getC e
+  r1 <- newReg
+  emit $ Eval r1 r2
+  return r1
+genE (Con i j) = do
+  r <- newReg
+  emit $ MkCon i j
+  return r
+genE (Case _ _ _) = error "genE Case"
+genE (Let _ _) = error "genE Let"
+genE (Array _) = error "genE Array"
