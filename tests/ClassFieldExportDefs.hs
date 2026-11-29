@@ -4,4 +4,4 @@ module ClassFieldExportDefs (OptionSet(..), Options(..)) where
 class Options a where
   options :: OptionSet a
 
-data OptionSet a = OptionSet { options :: [a] }
+newtype OptionSet a = OptionSet { options :: [a] }
