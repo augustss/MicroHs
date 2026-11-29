@@ -2166,6 +2166,7 @@ tcExprR mt ae =
           es' <- mapM (tCheckExpr te) es
           return (EListish (LList es'))
     EListish (LCompr eret ass) -> do
+      tr <- newUVar
       let
         doStmts :: [EStmt] -> [EStmt] -> T ([EStmt], Typed Expr)
         doStmts rss xs =
@@ -2178,7 +2179,7 @@ tcExprR mt ae =
                 SBind p a -> do
                   v <- newUVar
                   ea <- tCheckExprAndSolve (tApp (tList loc) v) a
-                  tCheckPatC v p $ \ ep -> doStmts (SBind ep ea : rss) ss
+                  tCheckPatC tr v p $ \ ep -> doStmts (SBind ep ea : rss) ss
                 SThen a -> do
                   ea <- tCheckExprAndSolve (tBool (getSLoc a)) a
                   doStmts (SThen ea : rss) ss
@@ -2188,8 +2189,7 @@ tcExprR mt ae =
                 SRec _ ->
                   tcError (getSLoc as) "rec not allowed"
       (rss, (ea, ta)) <- doStmts [] ass
-      let
-        tr = tApp (tList loc) ta
+      unify loc tr (tApp (tList loc) ta)
       munify loc mt tr
       return (EListish (LCompr ea rss))
     EListish (LFrom       e)        -> tcExpr mt (enumCall loc "From" [e])
@@ -2824,7 +2824,7 @@ tcPats at pps ta =
         p:ps -> do
           (tp, tr) <- unArrow (getSLoc p) at'
           -- tCheckPatC dicts used in tcAlt solve
-          tCheckPatC tp p $ \ p' -> tcPats tr ps $ \ t' ps' -> ta t' (p' : ps')
+          tCheckPatC tr tp p $ \ p' -> tcPats tr ps $ \ t' ps' -> ta t' (p' : ps')
         [] -> ta at' []   -- base case, no more arguments, explicit or implicit
 
 
@@ -2838,34 +2838,35 @@ tcAlts t (EAlts alts bs) =
 
 tcAlt :: HasCallStack => EType -> EAlt -> T EAlt
 --tcAlt t (_, rhs) | trace ("tcAlt: " ++ showExpr rhs ++ " :: " ++ showEType t) False = undefined
-tcAlt t (ss, rhs) = tcGuards ss $ \ ss' -> do
+tcAlt t (ss, rhs) = tcGuards t ss $ \ ss' -> do
   rhs' <- tCheckExprAndSolve t rhs
   return (ss', rhs')
 
-tcGuards :: [EStmt] -> ([EStmt] -> T EAlt) -> T EAlt
-tcGuards [] ta = ta []
-tcGuards (s:ss) ta = tcGuard s $ \ rs -> tcGuards ss $ \ rss -> ta (rs:rss)
+tcGuards :: EType -> [EStmt] -> ([EStmt] -> T EAlt) -> T EAlt
+tcGuards _ [] ta = ta []
+tcGuards t (s:ss) ta = tcGuard t s $ \ rs -> tcGuards t ss $ \ rss -> ta (rs:rss)
 
-tcGuard :: EStmt -> (EStmt -> T EAlt) -> T EAlt
-tcGuard (SBind p e) ta = do
+-- The EType is the type of the alternative's right hand side.
+tcGuard :: EType -> EStmt -> (EStmt -> T EAlt) -> T EAlt
+tcGuard t (SBind p e) ta = do
   --traceM ("tcGuard: " ++ show p ++ " <- " ++ show e)
   ((e', tt), bs) <- solveLocalConstraints $ tInferExpr e
   let e'' = eLetB (eBinds bs) e'
   -- tCheckPatC dicts used in solving in tcAlt
-  tCheckPatC tt p $ \ p' -> ta (SBind p' e'')
-tcGuard (SThen e) ta = do
+  tCheckPatC t tt p $ \ p' -> ta (SBind p' e'')
+tcGuard _ (SThen e) ta = do
   e' <- tCheckExprAndSolve (tBool (getSLoc e)) e
   ta (SThen e')
 -- XXX do we have solves
-tcGuard (SLet bs) ta = tcBinds bs $ \ bs' -> ta (SLet bs')
-tcGuard (SRec ss) _ = tcError (getSLoc ss) "rec not allowed"
+tcGuard _ (SLet bs) ta = tcBinds bs $ \ bs' -> ta (SLet bs')
+tcGuard _ (SRec ss) _ = tcError (getSLoc ss) "rec not allowed"
 
 tcArm :: EType -> EType -> ECaseArm -> T ECaseArm
 tcArm t tpat arm =
   case arm of
     -- The dicts introduced by tCheckPatC are
     -- used in the tCheckExprAndSolve in tcAlt.
-    (p, alts) -> tCheckPatC tpat p $ \ pp -> do
+    (p, alts) -> tCheckPatC t tpat p $ \ pp -> do
       alts' <- tcAlts t alts
       return (pp, alts')
 
@@ -2902,23 +2903,35 @@ subsCheck loc exp1 sigma1 sigma2 = do -- Rule DEEP-SKOL
     tcErrorTK loc "Subsumption check failed"
   return exp1'
 
-tCheckPatC :: forall a . EType -> EPat -> (EPat -> T a) -> T a
-tCheckPatC t p@(EVar v) ta | not (isConIdent v) = do  -- simple special case
+-- The first EType is the type of the context of the pattern match, e.g., the result type of a case.
+-- Existential type variables bound by the pattern must not escape into it,
+-- nor into the pattern type, nor into the types of the variables in the environment.
+tCheckPatC :: forall a . EType -> EType -> EPat -> (EPat -> T a) -> T a
+tCheckPatC _ t p@(EVar v) ta | not (isConIdent v) = do  -- simple special case
   withExtVals [(v, t)] $ ta p
-tCheckPatC t app ta = do
+tCheckPatC rt t app ta = do
 --  tcTrace $ "tCheckPatC: " ++ show app ++ " :: " ++ show t
   app' <- dsEFields app
   let vs = patVars app'
   multCheck vs
   env <- mapM (\ v -> (,) v <$> newUVar) vs
-  withExtVals env $ do
-    (_sks, ds, pp) <- tCheckPat t app'
+  (sks, r) <- withExtVals env $ do
+    (sks, ds, pp) <- tCheckPat t app'
 --    tcTrace ("tCheckPatC: " ++ show pp)
 --    xt <- derefUVar t
 --    tcTrace ("tCheckPatC ds=" ++ show ds ++ "t=" ++ show xt)
-    -- XXX must check for leaking skolems
-    withDicts ds $
+    r <- withDicts ds $
       ta pp
+    return (sks, r)
+  -- Check for escaping existentials (skolems).
+  -- The pattern variables are no longer in the environment.
+  unless (null sks) $ do
+    env_tys <- getEnvTypes
+    esc_tvs <- getFreeTyVars (rt : t : env_tys)
+    let bad_tvs = filter (`elem` esc_tvs) sks
+    unless (null bad_tvs) $
+      tcError (getSLoc app) $ "existential type variable escapes its scope: " ++ unwords (map (showTypeUser . EVar) bad_tvs)
+  return r
 
 type EPatRet = ([TyVar], [(Ident, EConstraint)], EPat)  -- skolems, dictionaries, pattern
 
