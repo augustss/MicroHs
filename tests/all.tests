@@ -87,6 +87,7 @@ OrPat
 PartRed
 PatSyn
 Coerce
+Roles
 PatBind
 NumUnder
 LocalFix

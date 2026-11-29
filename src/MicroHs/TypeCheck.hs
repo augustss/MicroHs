@@ -701,12 +701,6 @@ expandSyn at = do
   chk rt
   return rt
 
-expandSynNoChk :: HasCallStack =>
-                  EType -> T EType
-expandSynNoChk t = do
-  syns <- gets synTable
-  return $ expandSyn' syns t
-
 -- Expand with the given synonym table.
 expandSyn' :: HasCallStack =>
               SynTable -> EType -> EType
@@ -3904,13 +3898,15 @@ solveTypeEq _ _ _ = impossible
 solveCoercible :: HasCallStack => SolveOne
 solveCoercible loc iCls [t1, t2] = do
 --  traceM $ "solveCoercible " ++ prettyShow [t1, t2]
+  hasRoles <- coercibleHeads iCls
   -- pretend newtypes are type synonyms
-  (t1', t2') <- withNewtypeAsSyns $
-    (,) <$> expandSynNoChk t1 <*> expandSynNoChk t2
+  (t1', t2') <- withNewtypeAsSyns $ do
+    syns <- gets synTable
+    pure (expandSynCo hasRoles syns t1, expandSynCo hasRoles syns t2)
   -- walk over the types in parallel,
   -- and generate new Coercible constraints when not equal.
 --  traceM $ "solveCoercible: " ++ showExprRaw t1' ++ " and " ++ showExprRaw t2'
-  case genCoerce t1' t2' of
+  case genCoerce hasRoles t1' t2' of
     Nothing -> solveInstCoercible loc iCls t1 t2  -- look for a dict argument
     Just [(u1, u2)] | u1 `eqEType` t1 && u2 `eqEType` t2 -> solveInstCoercible loc iCls t1 t2  -- look for a dict argument
     Just tts -> do
@@ -3921,14 +3917,62 @@ solveCoercible loc iCls [t1, t2] = do
       return $ Just (ETuple [], ncs, [])
 solveCoercible _ _ _ = impossible
 
-genCoerce :: EType -> EType -> Maybe [(EType, EType)]
-genCoerce t1 t2 | eqEType t1 t2 = Just []
-genCoerce t1@(EUVar _) t2 = Just [(t1, t2)]
-genCoerce t1@(EVar _)  t2 = Just [(t1, t2)]
-genCoerce t1 t2@(EUVar _) = Just [(t1, t2)]
-genCoerce t1 t2@(EVar _)  = Just [(t1, t2)]
-genCoerce (EApp f1 a1) (EApp f2 a2) = (++) <$> genCoerce f1 f2 <*> genCoerce a1 a2
-genCoerce _ _ = Nothing
+-- Walk over the types in parallel and generate Coercible constraints where they differ.
+-- An application of a type constructor that has a Coercible instance (i.e., a role
+-- annotation) is not decomposed, instead it is left for the instance to solve.
+genCoerce :: ((Ident, Int) -> Bool) -> EType -> EType -> Maybe [(EType, EType)]
+genCoerce hasRoles = gen
+  where
+    gen t1 t2 | eqEType t1 t2 = Just []
+    gen t1@(EUVar _) t2 = Just [(t1, t2)]
+    gen t1@(EVar _)  t2 = Just [(t1, t2)]
+    gen t1 t2@(EUVar _) = Just [(t1, t2)]
+    gen t1 t2@(EVar _)  = Just [(t1, t2)]
+    gen t1@(EApp f1 a1) t2@(EApp f2 a2)
+      | Just h1 <- tyConApp t1, Just h2 <- tyConApp t2, h1 == h2, hasRoles h1 = Just [(t1, t2)]
+      | otherwise = (++) <$> gen f1 f2 <*> gen a1 a2
+    gen _ _ = Nothing
+
+-- Expand synonyms, but not inside applications of type constructors that have roles,
+-- since e.g. a nominal argument must not have its newtypes expanded.
+-- Synonym arguments are substituted unexpanded, so that an application with roles
+-- in the synonym body gets the original arguments.
+expandSynCo :: ((Ident, Int) -> Bool) -> SynTable -> EType -> EType
+expandSynCo hasRoles syns = esyn
+  where
+    esyn = syn []
+    syn ts t =
+      case t of
+        EApp f a -> syn (a : ts) f
+        EVar i
+          | hasRoles (i, length ts) -> eApps t ts
+          | Just (EForall _ vks tt) <- M.lookup i syns, length vks <= length ts ->
+              let (as, ts') = splitAt (length vks) ts
+              in  syn ts' (subst (zip (map idKindIdent vks) as) tt)
+          | otherwise -> eApps t (map esyn ts)
+        EUVar _ -> eApps t (map esyn ts)
+        ESign a _ -> syn ts a
+        EForall b iks tt | null ts -> EForall b iks (esyn tt)
+        ELit _ _ -> t
+        _ -> impossiblePP t
+
+-- Get the type constructor and number of arguments of a type application.
+tyConApp :: EType -> Maybe (Ident, Int)
+tyConApp = go 0
+  where go n (EApp f _) = go (n + 1) f
+        go n (EVar i) | isConIdent i = Just (i, n)
+        go _ _ = Nothing
+
+-- The type constructors (and their arity) that have Coercible instances.
+-- These instances come from role annotations.
+coercibleHeads :: Ident -> T ((Ident, Int) -> Bool)
+coercibleHeads iCls = do
+  it <- gets instTable
+  case M.lookup iCls it of
+    Nothing -> return (const False)
+    Just (InstInfo _ insts _) -> do
+      let hds = [ h | InstDict _ f <- insts, t : _ <- [snd (f 0)], Just h <- [tyConApp t] ]
+      return (`elem` hds)
 
 solveInstCoercible :: SLoc -> Ident -> EType -> EType -> T (Maybe (Expr, [Goal], [Improve]))
 solveInstCoercible loc iCls t1 t2 = do
