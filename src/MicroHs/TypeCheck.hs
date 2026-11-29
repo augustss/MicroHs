@@ -3073,7 +3073,7 @@ tcPatApCon mt args con xpt = do
       (sks, spt) <- shallowSkolemise avs apt
       (df, pf, pt) <-
         case getImplies spt of
-          Nothing -> return ([], con, apt)
+          Nothing -> return ([], con, spt)
           Just (ctx, pt') -> do
             di <- newADictIdent loc
             return ([(di, ctx)], EApp con (EVar di), pt')
