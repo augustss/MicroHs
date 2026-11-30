@@ -34,6 +34,9 @@ insert x t@(Node l y r) | primIntLT x y = Node (insert x l) y r
 data T3 = T3 Int Int Int
 upd :: T3 -> Int -> T3
 upd = _primitive "U_3_1"
+-- A field selection, the F_n_j combinator used directly.
+sel :: T3 -> Int
+sel = _primitive "F_3_2"
 
 -- The strings are redexes, fromUTF8 applied to a ByteString.
 answer :: Bool -> String
@@ -68,6 +71,7 @@ cells = do
       j = Just i
   nodeOf True >>= print
   nodeOf upd >>= print
+  nodeOf sel >>= print
   cellOf i >>= print
   cellOf d >>= print
   cj <- cellOf j
@@ -76,7 +80,7 @@ cells = do
     _      -> putStrLn "not an application"
   -- encodeNodePtr is the inverse of decodeNodePtr
   let inverse x = encodeNodePtr (decodeNodePtr (nodeAddr x)) == nodeAddr x
-  print (inverse True, inverse i, inverse j, inverse not, inverse upd)
+  print (inverse True, inverse i, inverse j, inverse not, inverse upd, inverse sel)
   -- poke and peek, outside the heap
   p <- malloc :: IO (Ptr Cell)
   let roundTrip c = do
@@ -84,7 +88,7 @@ cells = do
         c' <- peek p
         return (c' == c, c')
   mapM_ (roundTrip >=> print)
-    [ AP (Comb (C 1 2)) (Comb (D 3)), IND (Comb (E 4)), AP (Comb (U 3 1)) (Comb (C 0 3)), INT (-7), INT64 (-3),
+    [ AP (Comb (C 1 2)) (Comb (D 3)), IND (Comb (E 4)), AP (Comb (U 3 1)) (Comb (C 0 3)), IND (Comb (F 3 2)), INT (-7), INT64 (-3),
       DBL 2.5, FLT32 0.5, IO_CCALL 1, TICK 2, DATA 0 5 ]
   roundTrip (AP (CellPtr p) (CellPtr p)) >>= print . fst
   free p
@@ -115,4 +119,5 @@ main = do
   sh 5 insert                   -- the nodes furthest from the root are cut
   sh defaultLimit answer
   sh defaultLimit (\ t -> upd t 7)
+  sh defaultLimit (\ t -> upd t (sel t))
   sh defaultLimit (42 :: Int)

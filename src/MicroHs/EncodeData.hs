@@ -13,7 +13,7 @@ module MicroHs.EncodeData(
   ) where
 import qualified Prelude(); import MHSPrelude
 import Data.Ord(comparing)
-import Data.List(sortBy, intersect)
+import Data.List(sortBy, intersect, elemIndex)
 import MicroHs.Error(mhsError)
 import MicroHs.Exp
 import MicroHs.Expr(Con(..), Lit(..), PrimOp(..), impossible)
@@ -56,7 +56,8 @@ data SPat = SPat Con [Ident]    -- simple pattern
 -- The exact point where we switch from dense to sparse case isn't critical.
 -- It's roughly the same around the current point.
 encCase :: Exp -> [(SPat, Exp)] -> Exp -> Exp
-encCase var pes _ | Just e <- encUpdate var pes = e
+encCase var pes _ | Just e <- encSelect var pes = e
+                  | Just e <- encUpdate var pes = e
 encCase var pes@((SPat (ConData cs _ _ _) _, _) : _) dflt =
   let m = length cs                    -- number of constructors
       a = length pes                   -- number of present arms
@@ -111,6 +112,18 @@ encUpdate var@(Var r) [(SPat (ConData [(_, n)] c _ ss) xs, rhs)] | n > 0, n <= m
     spine f as = (f, as)
 encUpdate _ _ = Nothing
 
+-- Recognize a field selection, i.e., a case on a single constructor that
+-- returns one of the fields:
+--   case r of C x0 ... x{n-1} -> xj   ==>  F_n_j r
+-- F_n_j allocates nothing, it just picks the field.
+encSelect :: Exp -> [(SPat, Exp)] -> Maybe Exp
+encSelect var [(SPat (ConData [(_, n)] _ _ _) xs, Var x)]
+  | n > 0, n <= maxFields, Just j <- elemIndex x xs = Just $ App (cSel n j) var
+encSelect _ _ = Nothing
+
+cSel :: Int -> Int -> Exp
+cSel n j = Lit $ LPrim $ PSel n j
+
 -- constructor k out of m
 encConstr :: Int -> Int -> [Bool] -> Exp
 encConstr k _m ss | or ss     = encConstrStrict k ss
@@ -152,9 +165,7 @@ encTuple :: [Exp] -> Exp
 encTuple es = apps (encConstrLazy 0 (length es)) es
 
 encTupleSel :: Int -> Int -> Exp -> Exp
-encTupleSel m n tup =
-  let xs = [mkIdent ("x" ++ show i) | i <- [1 .. n] ]
-  in  apps (cCaseD [n]) [foldr Lam (Var (xs !! m)) xs, tup]
+encTupleSel m n tup = checkFields n $ App (cSel n m) tup
 
 -- A dense case, given the number of fields of each constructor.
 cCaseD :: [Int] -> Exp

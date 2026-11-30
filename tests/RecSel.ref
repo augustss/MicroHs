@@ -1,0 +1,14 @@
+(1,2,5,8)
+900000
+(1,2)
+(2,3,4)
+no field: exception
+('x',2)
+(1,'a')
+((True,False),(False,True))
+302
+2
+(1,"a",True)
+2
+[1,2,3,4,5]
+undefined record: exception

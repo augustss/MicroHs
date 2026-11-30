@@ -89,6 +89,7 @@ PatSyn
 Coerce
 Roles
 RecUpd
+RecSel
 PatBind
 NumUnder
 LocalFix

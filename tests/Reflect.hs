@@ -38,6 +38,9 @@ fac n = n * fac (n - 1)
 data T3 = T3 Int Int Int
 upd :: T3 -> Int -> T3
 upd = _primitive "U_3_1"
+-- A field selection, the F_n_j combinator used directly.
+sel :: T3 -> Int
+sel = _primitive "F_3_2"
 
 answer :: Bool -> String
 answer b = if b then "yes" else "no"
@@ -76,3 +79,5 @@ main = do
   sh pick
   sh upd
   sh (\ t -> upd t 7)
+  sh sel
+  sh (\ t -> upd t (sel t))

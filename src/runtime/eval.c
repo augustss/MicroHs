@@ -559,7 +559,7 @@ enum node_tag { D_NONE,
                 D_BADDYN, D_TICK,
 
                 /* Tags with extra info */
-                V_CONSTR, V_TAG, V_CASED, V_LOOKD, V_CASES, V_LOOKS, V_UPD, V_UPDM,
+                V_CONSTR, V_TAG, V_CASED, V_LOOKD, V_CASES, V_LOOKS, V_UPD, V_UPDM, V_SEL, V_SELM,
 
                 T_FIRST_REAL_TAG,
                 /* NODEPTR with a "virtual" pointer, and regular tags */
@@ -634,7 +634,7 @@ static const char* tag_names [T_LAST_TAG+1] =
     [D_FUNPTR] = "FUNPTR", [D_FORPTR] = "FORPTR", [D_ARR] = "ARR", [D_THID] = "THID", [D_MVAR] = "MVAR", [D_WEAK] = "WEAK",
     [D_IO_CCALL] = "IO.ccall", [D_BADDYN] = "BADDYN", [D_TICK] = "TICK",
     [V_CONSTR] = "C_", [V_TAG] = "TAG", [V_CASED] = "D_", [V_LOOKD] = "L_", [V_CASES] = "E_", [V_LOOKS] = "M_",
-    [V_UPD] = "U_", [V_UPDM] = "N_",
+    [V_UPD] = "U_", [V_UPDM] = "N_", [V_SEL] = "F_", [V_SELM] = "G_",
   };
 #define TAGNAME(t) tag_names[t]
 /* The arity of each tag, from primops[], see arity_virt. */
@@ -674,6 +674,8 @@ static uint8_t tag_arity[T_LAST_TAG+1];
  *     V_LOOKS        as V_CASES
  *     V_UPD          kkk = field index, nnn = number of constructor arguments
  *     V_UPDM         as V_UPD
+ *     V_SEL          kkk = field index, nnn = number of constructor arguments
+ *     V_SELM         as V_SEL
  *     otherwise      kkk, nnn unused
  * 
  */
@@ -1144,19 +1146,19 @@ static struct {
   /* Tags */
   uintptr_t                d_ind, d_int, d_int64, d_dbl, d_flt32, d_ptr, d_funptr, d_forptr,
                            d_arr, d_thid, d_mvar, d_weak, d_io_ccall, d_baddyn, d_tick;
-  uintptr_t                v_constr, v_cased, v_cases, v_upd;
+  uintptr_t                v_constr, v_cased, v_cases, v_upd, v_sel;
   /* Bytestrings */
   uintptr_t                forptr_finalizer;  /* offsetof(struct forptr, finalizer) */
   uintptr_t                forptr_payload;    /* offsetof(struct forptr, payload) */
   uintptr_t                final_fptype;      /* offsetof(struct final, fptype) */
   uintptr_t                fp_bstr;           /* FP_BSTR */
 } rts_info = {
-  3,
+  4,
   sizeof(struct node), offsetof(struct node, uarg),
   T_LAST_TAG, tag_names, tag_arity, &case_arities, ffi_table, &num_ffi, &xffi_table,
   D_IND, D_INT, D_INT64, D_DBL, D_FLT32, D_PTR, D_FUNPTR, D_FORPTR,
   D_ARR, D_THID, D_MVAR, D_WEAK, D_IO_CCALL, D_BADDYN, D_TICK,
-  V_CONSTR, V_CASED, V_CASES, V_UPD,
+  V_CONSTR, V_CASED, V_CASES, V_UPD, V_SEL,
   offsetof(struct forptr, finalizer), offsetof(struct forptr, payload),
   offsetof(struct final, fptype), FP_BSTR,
 };
@@ -3037,6 +3039,7 @@ struct {
   { "M_", V_LOOKS, 0 },
   { "C_", V_CONSTR, 0 },
   { "U_", V_UPD, 2 },
+  { "F_", V_SEL, 1 },
 };
 
 #if GCRED
@@ -4685,6 +4688,21 @@ parse(struct parse_ctx *pc, BFILE *f)
       } else {
         goto def;
       }      
+    case 'F':
+      if (gobble(f, '_')) {
+        /* F_n_j, select field j of a constructor with n fields */
+        int n = parse_int(f);
+        if (!gobble(f, '_'))
+          ERR("parse F");
+        int j = parse_int(f);
+        if (n < 1 || n > PTR_TAG_NARG_MASK || j < 0 || j >= n)
+          ERR("parse F");
+        r = mk_CON(V_SEL, j, n);
+        PUSH(r);
+        break;
+      } else {
+        goto def;
+      }
     case 'U':
       if (gobble(f, '_')) {
         /* U_n_j, update field j of a constructor with n fields */
@@ -5192,10 +5210,12 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
     break;
   case V_UPD:
   case V_UPDM:
+  case V_SEL:
+  case V_SELM:
     {
       int j, nn;
       get_CON_info(n, &j, &nn);
-      putb(tag == V_UPD ? 'U' : 'N', f);
+      putb(tag == V_UPD ? 'U' : tag == V_UPDM ? 'N' : tag == V_SEL ? 'F' : 'G', f);
       putb('_', f);
       putdecb((value_t)nn, f);
       putb('_', f);
@@ -6208,9 +6228,12 @@ arity_virt(NODEPTR h)
   case V_LOOKD:
   case V_LOOKS:
   case V_UPDM:
+  case V_SELM:
     return -1;
   case V_UPD:
     return 2;
+  case V_SEL:
+    return 1;
   case V_CASED:
     return get_case_arity(h)->m + 1;
   case V_CASES:
@@ -8252,9 +8275,23 @@ evali(NODEPTR an)
       PUSH(mk_CON(V_UPDM, j, un));
       goto top;
     }
+  /* Field selection:
+   *   F_n_j r
+   * Push a virtual SELM_n_j as a continuation marker and evaluate r.
+   */
+  case V_SEL:
+    {
+      int j, un;
+      get_CON_info(n, &j, &un);
+      CHECK(1);
+      n = ARG(TOP(0));
+      PUSH(mk_CON(V_SELM, j, un));
+      goto top;
+    }
   case V_LOOKD:
   case V_LOOKS:
   case V_UPDM:
+  case V_SELM:
     RET;
   case V_CONSTR:
     {
@@ -8277,6 +8314,22 @@ evali(NODEPTR an)
         /* CONSTR_k_n e1 ... en LOOKD_m (CASED_a0_..._a{m-1} f0 ... f{m-1} _)  -->  fk e1 ... en */
         fidx = nn + 1 + k;
         npop = nn + 2 + get_CASE_size(p);
+      } else if (ltag == V_SELM) {
+        /* CONSTR_k_n e0 ... e{n-1} SELM_n_j (F_n_j r)  -->  ej
+         * Stack layout:
+         *   TOP(0) .. TOP(nn-1)   constructor spine, ARG(TOP(i)) is field i
+         *   TOP(nn)               SELM_n_j marker
+         *   TOP(nn+1)             (F_n_j r), the redex
+         * Nothing is allocated, the redex becomes an indirection to the field.
+         */
+        int j, un;
+        get_CON_info(p, &j, &un);
+        if (un != nn || j >= nn)
+          ERR("CONSTR: bad SELM");
+        NODEPTR a = ARG(TOP(j));
+        POP(nn + 2);
+        n = TOP(-1);
+        GOIND(a);
       } else if (ltag == V_UPDM) {
         /* CONSTR_k_n e0 ... e{n-1} UPDM_n_j (U_n_j r v)  -->  CONSTR_k_n e0 ... e{j-1} v e{j+1} ... e{n-1}
          * Stack layout:

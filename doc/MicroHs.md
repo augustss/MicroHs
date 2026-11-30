@@ -789,7 +789,7 @@ where `e` is the scrutinee, `ak` is the number of fields of constructor `k`, and
 case xs of { [] -> a; y:ys -> b }    becomes    D_0_2 a (\ y ys -> b) xs
 if c then t else e                   becomes    D_0_0 e t c
 ```
-Mutually recursive local definitions are combined into a tuple `v`, and the `i`th of `n` components is selected with `D_n (\ x1 ... xn -> xi) v`.
+Mutually recursive local definitions are combined into a tuple `v`, and the `i`th of `n` components (counting from 0) is selected with `F_n_i v`, see [Record update and field selection](#record-update-and-field-selection).
 
 The runtime does not need the arities `ak`, since a constructor knows its number of fields. They are there so that the combinator code can be turned back into lambda expressions, e.g., by `Mhs.Reflect`: after bracket abstraction the number of fields cannot be read from an arm (`\ x xs -> x` is just `K`). Below, `D_m` stands for a dense `case` with `m` arms.
 
@@ -801,8 +801,14 @@ Here `m` is the number of arms, `d` is the default, and the arm `fj` is for cons
 
 The scrutinee comes last so that `\ x -> case x of ...` becomes just `D_m f0 ... f{m-1}` after bracket abstraction, without any extra combinators.
 
-### Record update
-A `case` on a type with a single constructor that rebuilds the value with one lazy field changed is a record update, and it uses its own combinator:
+### Record update and field selection
+A `case` on a type with a single constructor that just returns one of the fields is a field selection, and it uses its own combinator:
+```
+case r of C x0 ... x{n-1} -> xj                              becomes    F_n_j r
+```
+So the record field selectors, `fst`, and `snd` are just `F_n_j`.
+
+A `case` on a type with a single constructor that rebuilds the value with one lazy field changed is a record update, and it also uses its own combinator:
 ```
 case r of C x0 ... x{n-1} -> C x0 ... e ... x{n-1}           becomes    U_n_j r e
 case r of C x0 ... x{n-1} -> \ v -> C x0 ... v ... x{n-1}    becomes    \ v -> U_n_j r v
@@ -815,6 +821,8 @@ The constructor and `case` combinators take no space in the heap. Their tag, the
 To reduce `D_m f0 ... f{m-1} e`, the runtime leaves the arms on the stack, pushes a marker, and evaluates `e`. When the evaluation of `e` reaches a constructor `C_k_n` applied to its `n` fields, the marker is right below it on the stack. The runtime then selects the arm `fk` and overwrites the case redex with `fk e1 ... en`, which needs `n-1` new cells (or with an indirection to `fk` when `n` is 0). For `E_m`, the arm is found by binary search on the constructor numbers in the table, and if there is no match the result is `d`. A constructor that is not directly above a marker is a value.
 
 A record update `U_n_j r v` also pushes a marker, `N_n_j`, and evaluates `r`. When `r` reaches its constructor, the spine nodes of `r` are on the stack, and the node for `C_k_n e0 ... e{j-1}` is shared by the new value. Only the rest of the spine is rebuilt, `v` and the fields after it, so the update needs `n-j-1` new cells, and the redex is overwritten with the top of the new spine. Updating the last field allocates nothing.
+
+A field selection `F_n_j r` pushes a marker, `G_n_j`, and evaluates `r`. When `r` reaches its constructor, the redex is overwritten with an indirection to field `j`, and nothing is allocated.
 
 ### Class dictionaries
 

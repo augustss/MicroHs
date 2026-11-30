@@ -372,6 +372,7 @@ data PrimOp
   | PCaseD [Int]            -- D_a0_..._a{m-1}, dense case, ak is the number of fields of constructor k
   | PCaseS [(Int, Int)]     -- E_k1_n1_..._km_nm, sparse case, with arms for constructors ki with ni fields
   | PUpd Int Int            -- U_n_j,      update field j of a constructor with n fields, U_n_j r v
+  | PSel Int Int            -- F_n_j,      select field j of a constructor with n fields, F_n_j r
   | POther String
   deriving (Eq, Show)
 
@@ -380,6 +381,7 @@ instance NFData PrimOp where
   rnf (PCaseD a) = rnf a
   rnf (PCaseS a) = rnf a
   rnf (PUpd a b) = rnf a `seq` rnf b
+  rnf (PSel a b) = rnf a `seq` rnf b
   rnf (POther a) = rnf a
   rnf p = p `seq` ()
 
@@ -424,6 +426,7 @@ primOpName p =
     PCaseD as -> 'D' : concatMap (('_' :) . show) as
     PCaseS kns -> 'E' : concat [ '_' : show k ++ '_' : show n | (k, n) <- kns ]
     PUpd n j  -> "U_" ++ show n ++ "_" ++ show j
+    PSel n j  -> "F_" ++ show n ++ "_" ++ show j
     POther s  -> s
 
 instance NFData Lit where
