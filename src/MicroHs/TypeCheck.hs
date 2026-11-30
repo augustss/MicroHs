@@ -361,6 +361,9 @@ mkTCState mdlName globs mdls =
 
     dflts = foldr (mergeDefaults . tDefaults . snd) M.empty mdls
 
+    -- Every import makes its names available qualified with one of these.
+    quals = nub $ mdlName : [ fromMaybe mn mas | (ImportSpec _ _ _ mas _, TModule mn _ _ _ _ _) <- mdls ]
+
   in TC { moduleName = mdlName,
           unique = 1,
           fixTable = addPrimFixs allFixes,
@@ -374,7 +377,8 @@ mkTCState mdlName globs mdls =
           classTable = gClassTable globs,
           ctxTables = (gInstInfo globs, [], [], []),
           constraints = [],
-          defaults = dflts
+          defaults = dflts,
+          importQuals = quals
         }
 
 mergeDefaults :: Defaults -> Defaults -> Defaults
@@ -3899,10 +3903,11 @@ solveCoercible :: HasCallStack => SolveOne
 solveCoercible loc iCls [t1, t2] = do
 --  traceM $ "solveCoercible " ++ prettyShow [t1, t2]
   hasRoles <- coercibleHeads iCls
-  -- pretend newtypes are type synonyms
-  (t1', t2') <- withNewtypeAsSyns $ do
-    syns <- gets synTable
-    pure (expandSynCo hasRoles syns t1, expandSynCo hasRoles syns t2)
+  -- pretend newtypes are type synonyms, if their constructor is in scope
+  ntSyn <- getNewtypeSyn
+  syns <- gets synTable
+  let t1' = expandSynCo hasRoles ntSyn syns t1
+      t2' = expandSynCo hasRoles ntSyn syns t2
   -- walk over the types in parallel,
   -- and generate new Coercible constraints when not equal.
 --  traceM $ "solveCoercible: " ++ showExprRaw t1' ++ " and " ++ showExprRaw t2'
@@ -3937,8 +3942,8 @@ genCoerce hasRoles = gen
 -- since e.g. a nominal argument must not have its newtypes expanded.
 -- Synonym arguments are substituted unexpanded, so that an application with roles
 -- in the synonym body gets the original arguments.
-expandSynCo :: ((Ident, Int) -> Bool) -> SynTable -> EType -> EType
-expandSynCo hasRoles syns = esyn
+expandSynCo :: ((Ident, Int) -> Bool) -> (Ident -> Maybe EType) -> SynTable -> EType -> EType
+expandSynCo hasRoles ntSyn syns = esyn
   where
     esyn = syn []
     syn ts t =
@@ -3946,7 +3951,7 @@ expandSynCo hasRoles syns = esyn
         EApp f a -> syn (a : ts) f
         EVar i
           | hasRoles (i, length ts) -> eApps t ts
-          | Just (EForall _ vks tt) <- M.lookup i syns, length vks <= length ts ->
+          | Just (EForall _ vks tt) <- M.lookup i syns <|> ntSyn i, length vks <= length ts ->
               let (as, ts') = splitAt (length vks) ts
               in  syn ts' (subst (zip (map idKindIdent vks) as) tt)
           | otherwise -> eApps t (map esyn ts)
@@ -3955,6 +3960,35 @@ expandSynCo hasRoles syns = esyn
         EForall b iks tt | null ts -> EForall b iks (esyn tt)
         ELit _ _ -> t
         _ -> impossiblePP t
+
+-- Get a function that gives the representation type of a newtype, as a type synonym.
+-- It only does so if the newtype constructor is in scope, i.e.,
+-- it is visible unqualified or qualified with one of the import qualifiers.
+-- Directly recursive newtypes are not expanded.
+getNewtypeSyn :: T (Ident -> Maybe EType)
+getNewtypeSyn = do
+  dt <- gets dataTable
+  venv <- gets valueTable
+  quals <- gets importQuals
+  let ntSyn qi =
+        case M.lookup qi dt of
+          Just (Newtype (_, vs) (Constr _ _ c _ et) _) ->
+            let t = either (snd . head) (snd . snd . head) et
+            in  if qi `notElem` allVarsExpr t && visible (qualIdent (qualOf qi) c) c then
+                  case etaReduce vs t of (vs', t') -> Just (EForall QExpl vs' t')
+                else
+                  Nothing
+          _ -> Nothing
+      -- Check if the constructor qc is in scope, under the name c or q.c.
+      visible qc c = any isCon (c : map (`qualIdent` c) quals)
+        where isCon i =
+                case stLookupST i venv of
+                  STOne e   -> isQc e
+                  STMany es -> any isQc es
+                  STNone    -> False
+              isQc (Entry (ECon con) _) = conIdent con == qc
+              isQc _ = False
+  return ntSyn
 
 -- Get the type constructor and number of arguments of a type application.
 tyConApp :: EType -> Maybe (Ident, Int)

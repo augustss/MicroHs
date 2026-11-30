@@ -4,7 +4,6 @@ import Primitives
 import Control.DeepSeq.Class
 import Control.Error
 import Data.Bool
-import Data.Coerce
 import Data.Enum
 import Data.Eq
 import Data.Function
@@ -185,7 +184,7 @@ instance Show ByteString where
   showsPrec p bs = showsPrec p (toString bs)
 
 instance IsString ByteString where
-  fromString = coerce pack
+  fromString = primUnsafeCoerce pack  -- Char and Word8 have the same representation
 
 instance Semigroup ByteString where
   (<>) = append
@@ -194,7 +193,7 @@ instance Monoid ByteString where
   mempty = empty
 
 toString :: ByteString -> String
-toString = coerce unpack
+toString = primUnsafeCoerce unpack  -- Char and Word8 have the same representation
 
 empty :: ByteString
 empty = pack []

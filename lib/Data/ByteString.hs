@@ -161,7 +161,6 @@ import Control.Exception (evaluate)
 import Control.Monad.Fail
 import Data.Bits.Base
 import Data.ByteString.Internal
-import Data.Coerce
 import Data.Function (($!))
 import Data.List.NonEmpty (NonEmpty, fromList)
 import Data.Monoid.Internal
@@ -636,5 +635,5 @@ instance Read ByteString where
   readPrec =
     parens
     ( do L.String s <- lexP     -- Looks for "foo"
-         return (pack (coerce s))
+         return (fromString s)
     )

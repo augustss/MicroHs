@@ -177,7 +177,8 @@ data TCState = TC {
                   ArgDicts              -- dictionary arguments
                  ),
   constraints :: Constraints,           -- constraints that have to be solved
-  defaults    :: Defaults              -- current defaults
+  defaults    :: Defaults,              -- current defaults
+  importQuals :: [IdentModule]          -- qualifiers of imported names, and the current module
   }
   deriving (Show)
 
