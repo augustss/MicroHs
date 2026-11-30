@@ -193,10 +193,10 @@ identCons = mkIdent $ listPrefix ++ ":"
 -----
 
 conCons :: Expr
-conCons = ECon $ ConData conTyInfoList identCons []
+conCons = ECon $ ConData conTyInfoList identCons [] []
 
 conNil :: Expr
-conNil = ECon $ ConData conTyInfoList identNil []
+conNil = ECon $ ConData conTyInfoList identNil [] []
 
 conTyInfoList :: ConTyInfo
 conTyInfoList = [(identNil, 0), (identCons, 2)]
@@ -205,7 +205,7 @@ tupleCon :: SLoc -> Int -> Expr
 tupleCon loc n =
   let
     c = tupleConstr loc n
-  in ECon $ ConData [(c, n)] c []
+  in ECon $ ConData [(c, n)] c [] []
 
 -----
 

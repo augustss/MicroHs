@@ -295,13 +295,13 @@ oneAlt e = EAlts [([], e)] []
 type FieldName = Ident
 
 data Con
-  = ConData ConTyInfo Ident [FieldName]
+  = ConData ConTyInfo Ident [FieldName] [Bool]  -- the Bools are the field strictness, missing ones are lazy
   | ConNew Ident [FieldName]
   | ConSyn Ident Int (Expr, EType)
   deriving(Show)
 
 instance NFData Con where
-  rnf (ConData a b c) = rnf a `seq` rnf b `seq` rnf c
+  rnf (ConData a b c d) = rnf a `seq` rnf b `seq` rnf c `seq` rnf d
   rnf (ConNew a b) = rnf a `seq` rnf b
   rnf (ConSyn a b c) = rnf a `seq` rnf b `seq` rnf c
 
@@ -324,22 +324,22 @@ instance NFData Listish where
 
 conIdent :: HasCallStack =>
             Con -> Ident
-conIdent (ConData _ i _) = i
+conIdent (ConData _ i _ _) = i
 conIdent (ConNew i _) = i
 conIdent (ConSyn i _ _) = i
 
 conArity :: Con -> Int
-conArity (ConData cs i _) = fromMaybe (error "conArity") $ lookup i cs
+conArity (ConData cs i _ _) = fromMaybe (error "conArity") $ lookup i cs
 conArity (ConNew _ _) = 1
 conArity (ConSyn _ n _) = n
 
 conFields :: Con -> [FieldName]
-conFields (ConData _ _ fs) = fs
+conFields (ConData _ _ fs _) = fs
 conFields (ConNew _ fs) = fs
 conFields ConSyn{} = []
 
 instance Eq Con where
-  (==) (ConData _ i _)   (ConData _ j _)   = i == j
+  (==) (ConData _ i _ _) (ConData _ j _ _) = i == j
   (==) (ConNew    i _)   (ConNew    j _)   = i == j
   (==) (ConSyn    i _ _) (ConSyn    j _ _) = i == j
   (==) _                 _                 = False
@@ -371,6 +371,7 @@ data PrimOp
   | PCon Int Int            -- C_k_n,      constructor k with n fields
   | PCaseD [Int]            -- D_a0_..._a{m-1}, dense case, ak is the number of fields of constructor k
   | PCaseS [(Int, Int)]     -- E_k1_n1_..._km_nm, sparse case, with arms for constructors ki with ni fields
+  | PUpd Int Int            -- U_n_j,      update field j of a constructor with n fields, U_n_j r v
   | POther String
   deriving (Eq, Show)
 
@@ -378,6 +379,7 @@ instance NFData PrimOp where
   rnf (PCon a b) = rnf a `seq` rnf b
   rnf (PCaseD a) = rnf a
   rnf (PCaseS a) = rnf a
+  rnf (PUpd a b) = rnf a `seq` rnf b
   rnf (POther a) = rnf a
   rnf p = p `seq` ()
 
@@ -421,6 +423,7 @@ primOpName p =
     PCon k n  -> "C_" ++ show k ++ "_" ++ show n
     PCaseD as -> 'D' : concatMap (('_' :) . show) as
     PCaseS kns -> 'E' : concat [ '_' : show k ++ '_' : show n | (k, n) <- kns ]
+    PUpd n j  -> "U_" ++ show n ++ "_" ++ show j
     POther s  -> s
 
 instance NFData Lit where
@@ -695,7 +698,7 @@ instance HasLoc IdKind where
   getSLoc (IdKind i _) = getSLoc i
 
 instance HasLoc Con where
-  getSLoc (ConData _ i _) = getSLoc i
+  getSLoc (ConData _ i _ _) = getSLoc i
   getSLoc (ConNew i _) = getSLoc i
   getSLoc (ConSyn i _ _) = getSLoc i
 
@@ -901,7 +904,7 @@ setSLocExpr _ e@(EUVar _) = e
 setSLocExpr _ e = error $ "setSLocExpr: unimpl " ++ show e  -- what other cases do we need?
 
 setSLocCon :: SLoc -> Con -> Con
-setSLocCon l (ConData ti i fs) = ConData ti (setSLocIdent l i) fs
+setSLocCon l (ConData ti i fs ss) = ConData ti (setSLocIdent l i) fs ss
 setSLocCon l (ConNew i fs) = ConNew (setSLocIdent l i) fs
 setSLocCon l (ConSyn i n m) = ConSyn (setSLocIdent l i) n m
 
@@ -1150,7 +1153,7 @@ ppListish l (LFromThen e1 e2) = brackets $ pPrint0 l e1 <> text "," <> pPrint0 l
 ppListish l (LFromThenTo e1 e2 e3) = brackets $ pPrint0 l e1 <> text "," <> pPrint0 l e2 <> text ".." <> pPrint0 l e3
 
 ppCon :: PrettyLevel -> Con -> Doc
-ppCon l (ConData _ s _) = pPrint0 l s
+ppCon l (ConData _ s _ _) = pPrint0 l s
 ppCon l (ConNew s _) = pPrint0 l s
 ppCon l (ConSyn s _ _) = pPrint0 l s
 

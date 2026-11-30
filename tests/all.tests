@@ -88,6 +88,7 @@ PartRed
 PatSyn
 Coerce
 Roles
+RecUpd
 PatBind
 NumUnder
 LocalFix

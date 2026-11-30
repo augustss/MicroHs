@@ -1,0 +1,21 @@
+R {f1 = 101, f2 = 2, f3 = 3, f4 = 4, f5 = 5, f6 = 6, f7 = 7, f8 = 8}
+R {f1 = 1, f2 = 2, f3 = 3, f4 = 104, f5 = 5, f6 = 6, f7 = 7, f8 = 8}
+R {f1 = 1, f2 = 2, f3 = 3, f4 = 4, f5 = 5, f6 = 6, f7 = 7, f8 = 108}
+R {f1 = 0, f2 = 2, f3 = 3, f4 = 4, f5 = 5, f6 = 6, f7 = 7, f8 = 0}
+R {f1 = 1, f2 = 2, f3 = 3, f4 = 4, f5 = 5, f6 = 6, f7 = 7, f8 = 8}
+R {f1 = 1, f2 = 2, f3 = 333, f4 = 44, f5 = 5, f6 = 6, f7 = 7, f8 = 8}
+R {f1 = 1, f2 = 2, f3 = 3, f4 = 4, f5 = 5, f6 = 6, f7 = 7, f8 = 5000050008}
+(One {o1 = 1},One {o1 = 2})
+(S {s1 = 10, s2 = 2},S {s1 = 1, s2 = 20})
+strict field: exception
+1
+(MA {m1 = 1, m2 = 3},MB {m2 = 4})
+(P {p1 = True, p2 = 1},P {p1 = 'x', p2 = 2})
+N {unN = 2}
+(Q {q1 = 1, q2 = 9},Q {q1 = 2, q2 = 1})
+(55,555,6)
+(T 2 "a" True,T 1 "b" True,T 1 "a" False,T 1 "a" True)
+T 3 "c" False
+(1,"d",True)
+(4,"e",False)
+undefined record: exception

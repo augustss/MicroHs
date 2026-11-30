@@ -1,10 +1,12 @@
 Comb (C 1 0)
+Comb (U 3 1)
 INT 42
 DBL 1.5
 Comb (C 1 1)
-(True,True,True,True)
+(True,True,True,True,True)
 (True,AP (Comb (C 1 2)) (Comb (D 3)))
 (True,IND (Comb (E 4)))
+(True,AP (Comb (U 3 1)) (Comb (C 0 3)))
 (True,INT (-7))
 (True,INT64 (-3))
 (True,DBL 2.5)
@@ -56,6 +58,10 @@ free: depth_5=AP depth_6=AP
 2 nodes copied, 0 references back to the root, references that stopped the copy: whnf 0, redex 2, cycle 0, depth 0
 \x1 -> case x1 of { C_0_0 -> redex_2; C_1_0 -> redex_3 }
 free: redex_2=AP redex_3=AP
+
+2 nodes copied, 0 references back to the root, references that stopped the copy: whnf 1, redex 0, cycle 0, depth 0
+\x1 -> case x1 of { C_0_3 x2 _ x4 -> C_0_3 x2 7 x4 }
+free:
 
 not a partial application
 

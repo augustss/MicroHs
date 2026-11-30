@@ -66,6 +66,9 @@
 - ignore: {name: Use newtype instead of data, within: [Via]}
 # Role annotations are for data types, newtypes get unwrapped.
 - ignore: {name: Use newtype instead of data, within: [RolesDefs]}
+# Record updates of a one field data type, and of a hand written lambda.
+- ignore: {name: Use newtype instead of data, within: [RecUpd]}
+- ignore: {name: Avoid lambda, within: [RecUpd]}
 - ignore: {name: Use const, within: [Control.Exception.Internal]}
 - ignore: {name: Use writeList2Chan, within: [Control.Concurrent.Chan]}
 - ignore: {name: Redundant fromInteger, within: [FArith, DArith]}

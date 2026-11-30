@@ -7,7 +7,8 @@
 -- by reducing the combinators symbolically.  Constructors (C_k_n) and the
 -- case combinators (D_a0_..._a{m-1} and E_k1_n1_..._km_nm) become constructors
 -- and case expressions.  The number of fields of each arm comes from the
--- arities in the case combinator.
+-- arities in the case combinator.  A record update (U_n_j) becomes a case
+-- that rebuilds the record; it is only used for types with one constructor.
 -- The definitions are named by their labels, or by their names when the
 -- file has them (mhs -oFILE.combffi).
 module Mhs.Reflect(
@@ -290,6 +291,11 @@ caseComb ('E':'_':r) | Just kns <- nums r >>= pairs = Just (CaseS kns)
         pairs _ = Nothing
 caseComb _ = Nothing
 
+-- The record update combinator, U_n_j: update field j of a constructor with n fields.
+updComb :: String -> Maybe (Int, Int)
+updComb ('U':'_':r) | Just [n, j] <- nums r = Just (n, j)
+updComb _ = Nothing
+
 -- Numbers separated by _
 nums :: String -> Maybe [Int]
 nums r =
@@ -346,6 +352,21 @@ dec = go
                       CaseD ars -> dense ars cas
                       CaseS kns -> sparse kns cas
               apps c' <$> mapM go rest
+        (Lit (LPrim c), as)
+          | Just (n, j) <- updComb c ->
+            case as of
+              r : v : rest -> do
+                -- U_n_j r v = case r of C_0_n x0 ... x{n-1} -> C_0_n x0 ... v ... x{n-1}
+                xs <- fresh n
+                r' <- go r
+                v' <- go v
+                let fld i x = if i == j then v' else Var x
+                apps (Case r' [(PCon 0 n xs, apps (Con 0 n) (zipWith fld [0 ..] xs))] Nothing) <$> mapM go rest
+              _ -> do
+                -- Too few arguments, so eta expand.
+                vs <- fresh (2 - length as)
+                b <- go (apps e (map Var vs))
+                return (foldr Lam b vs)
         (f, as) -> apps f <$> mapM go as
 
     -- D_a0_..._a{m-1} f0 ... f{m-1} e

@@ -801,10 +801,20 @@ Here `m` is the number of arms, `d` is the default, and the arm `fj` is for cons
 
 The scrutinee comes last so that `\ x -> case x of ...` becomes just `D_m f0 ... f{m-1}` after bracket abstraction, without any extra combinators.
 
+### Record update
+A `case` on a type with a single constructor that rebuilds the value with one lazy field changed is a record update, and it uses its own combinator:
+```
+case r of C x0 ... x{n-1} -> C x0 ... e ... x{n-1}           becomes    U_n_j r e
+case r of C x0 ... x{n-1} -> \ v -> C x0 ... v ... x{n-1}    becomes    \ v -> U_n_j r v
+```
+Here `e` is in field `j` (counting from 0), and it must not mention any `xi`. The second form is what the `SetField` instances that implement the record update syntax look like, so `r { f = e }` becomes `U_n_j r e`. A strict field is not changed this way, since the constructor function must evaluate it. Since `U_n_j` is only used for a type with one constructor, `Mhs.Reflect` can turn it back into a `case` with the constructor `C_0_n`.
+
 ### Evaluation
 The constructor and `case` combinators take no space in the heap. Their tag, the constructor number, and the number of fields (or arms) are stored in the pointer itself (see [Memory layout](#memory-layout)). There are 11 bits for the constructor number and 8 bits for the number of fields. A `D_m` or `E_m` uses those 19 bits for an index into a table of case arities, where each entry holds `m`, the arities, and for an `E_m` the constructor numbers. Equal entries are shared, and the table is never freed.
 
 To reduce `D_m f0 ... f{m-1} e`, the runtime leaves the arms on the stack, pushes a marker, and evaluates `e`. When the evaluation of `e` reaches a constructor `C_k_n` applied to its `n` fields, the marker is right below it on the stack. The runtime then selects the arm `fk` and overwrites the case redex with `fk e1 ... en`, which needs `n-1` new cells (or with an indirection to `fk` when `n` is 0). For `E_m`, the arm is found by binary search on the constructor numbers in the table, and if there is no match the result is `d`. A constructor that is not directly above a marker is a value.
+
+A record update `U_n_j r v` also pushes a marker, `N_n_j`, and evaluates `r`. When `r` reaches its constructor, the spine nodes of `r` are on the stack, and the node for `C_k_n e0 ... e{j-1}` is shared by the new value. Only the rest of the spine is rebuilt, `v` and the fields after it, so the update needs `n-j-1` new cells, and the redex is overwritten with the top of the new spine. Updating the last field allocates nothing.
 
 ### Class dictionaries
 

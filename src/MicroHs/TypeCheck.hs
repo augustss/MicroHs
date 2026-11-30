@@ -651,7 +651,7 @@ primValues =
         vks = [idk i | i <- enumFromTo 1 n]
         ts = map tVarK vks
         r = tApps c ts
-      in  (c, [Entry (ECon $ ConData [(c, n)] c []) $ EForall QExpl vks $ EForall QExpl [] $ foldr tArrow r ts ])
+      in  (c, [Entry (ECon $ ConData [(c, n)] c [] []) $ EForall QExpl vks $ EForall QExpl [] $ foldr tArrow r ts ])
     tyCons = EForall QExpl [ka] $ EForall QExpl [] $ a `tArrow` la `tArrow` la
     tyNil = EForall QExpl [ka] $ EForall QExpl [] la
     ka = idk 1
@@ -1728,7 +1728,9 @@ addValueType adef = do
           let ts = either id (map snd) ets
               cty = EForall QExpl vks $ EForall QExpl evks $ addConstraints ectx $ foldr (tArrow . snd) tret ts
               fs = either (const []) (map fst) ets
-          extValETop c cty (ECon $ ConData cti (qualIdent mn c) fs)
+              -- strictness, as in the constructor encoding, see MicroHs.Desugar
+              ss = (if null ectx then [] else [False]) ++ map fst (either id (map snd) ets)
+          extValETop c cty (ECon $ ConData cti (qualIdent mn c) fs ss)
       mapM_ addCon cs
       mapM_ (addConFields tycon) cs
     Newtype (tycon, vks) con@(Constr _ _ c _ ets) _ -> do
@@ -1773,7 +1775,7 @@ addValueClass ctx iCls vks fds ms = do
       tvs = map (EVar . idKindIdent) vks
       methIdTys' = map (\ (i, t) -> (i, EForall QExpl vks $ tApps qiCls tvs `tImplies` t)) methIdTys
       addMethod (i, t) = extValETop i t (EVar $ qualIdent mn i)
-  extValETop iCon iConTy (ECon $ ConData cti (qualIdent mn iCon) [])
+  extValETop iCon iConTy (ECon $ ConData cti (qualIdent mn iCon) [] [])
   mapM_ addMethod methIdTys'
   -- Update class table, now with actual constructor type.
 --  traceM $ "addValueClass " ++ show (iCls, vks)
@@ -2484,7 +2486,7 @@ failureFreeAp bs (EVar v) | not (isConIdent v) = return True
                               (con, _) <- tLookupV v
                               return $ case con of
                                 ECon (ConNew _ _) -> and bs
-                                ECon (ConData [_] _ _) -> and bs  -- single constructor
+                                ECon (ConData [_] _ _ _) -> and bs  -- single constructor
                                 _ -> False
 failureFreeAp bs (ESign p _) = failureFreeAp bs p
 failureFreeAp _ _ = return False  -- bad pattern, just ignore
@@ -3538,8 +3540,8 @@ mkMatchDataTypeConstr qi at =
       mi = addIdentSuffix qi "M"
       ni = addIdentSuffix qi "N"
       cti = [ (mi, n + if isEmptyCtx ctx2 then 0 else 1), (ni, 0) ]
-      conm = ConData cti mi []
-      conn = ConData cti ni []
+      conm = ConData cti mi [] []
+      conn = ConData cti ni [] []
       tycon = mkMatchDataTypeName qi
       tr = tApps tycon $ map (EVar . idKindIdent) vks1
       tn = EForall QExpl vks1 $ EForall QExpl [] tr

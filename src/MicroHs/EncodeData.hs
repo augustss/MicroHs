@@ -13,7 +13,7 @@ module MicroHs.EncodeData(
   ) where
 import qualified Prelude(); import MHSPrelude
 import Data.Ord(comparing)
-import Data.List(sortBy)
+import Data.List(sortBy, intersect)
 import MicroHs.Error(mhsError)
 import MicroHs.Exp
 import MicroHs.Expr(Con(..), Lit(..), PrimOp(..), impossible)
@@ -56,12 +56,13 @@ data SPat = SPat Con [Ident]    -- simple pattern
 -- The exact point where we switch from dense to sparse case isn't critical.
 -- It's roughly the same around the current point.
 encCase :: Exp -> [(SPat, Exp)] -> Exp -> Exp
-encCase var pes@((SPat (ConData cs _ _) _, _) : _) dflt =
+encCase var pes _ | Just e <- encUpdate var pes = e
+encCase var pes@((SPat (ConData cs _ _ _) _, _) : _) dflt =
   let m = length cs                    -- number of constructors
       a = length pes                   -- number of present arms
       encCaseDense = apps (cCaseD (map snd cs)) (map arm cs ++ [var])
         where arm (c, k) =
-                head $ [ lams xs e | (SPat (ConData _ i _) xs, e) <- pes, c == i ] ++
+                head $ [ lams xs e | (SPat (ConData _ i _ _) xs, e) <- pes, c == i ] ++
                        [ lams (replicate k dummyIdent) dflt ]
 
   in  if m > 4 && 3*m > 4*a then  -- more than 4 constructors and less than 75% (=3/4) filled
@@ -77,6 +78,38 @@ encCaseSparse var pes dflt =
   in  apps (cCaseS [ (k, length xs) | (k, (xs, _)) <- pes' ])
            (dflt : [ lams xs e | (_, (xs, e)) <- pes' ] ++ [var])
 
+
+-- Recognize a record update, i.e., a case on a single constructor C that
+-- rebuilds the scrutinee with one lazy field changed:
+--   case r of C x1 ... xn -> C x1 ... e ... xn          ==>  U_n_j r e
+--   case r of C x1 ... xn -> \ v -> C x1 ... v ... xn   ==>  \ v -> U_n_j r v
+-- where the C on the right is the same constructor as in the pattern, no xi is
+-- free in e, and r is a variable.
+-- U_n_j shares the part of the record before field j.
+encUpdate :: Exp -> [(SPat, Exp)] -> Maybe Exp
+encUpdate var@(Var r) [(SPat (ConData [(_, n)] c _ ss) xs, rhs)] | n > 0, n <= maxFields =
+  case rhs of
+    Lam v body | v /= r, Just (j, Var v') <- changed (Just v) body, v' == v
+               -> Just $ Lam v $ app2 (cUpd j) var (Var v)
+    _          | Just (j, e) <- changed Nothing rhs, null (freeVars e `intersect` xs)
+               -> Just $ app2 (cUpd j) var e
+    _          -> Nothing
+  where
+    cUpd j = Lit $ LPrim $ PUpd n j
+    strict j = or (take 1 (drop j ss))
+    -- The rhs must be C applied to the xi, except for one lazy field j.
+    -- A variable bound by the lambda (mv) is never an xi.
+    changed mv e =
+      case spine e [] of
+        (Var c', as) | c' == c, length as == n
+                     , [(j, a)] <- [ (j, a) | (j, a, x) <- zip3 [0..] as xs, not (isX a x) ]
+                     , not (strict j) -> Just (j, a)
+        _ -> Nothing
+      where isX (Var y) x = y == x && Just x /= mv
+            isX _ _ = False
+    spine (App f a) as = spine f (a : as)
+    spine f as = (f, as)
+encUpdate _ _ = Nothing
 
 -- constructor k out of m
 encConstr :: Int -> Int -> [Bool] -> Exp
@@ -135,5 +168,5 @@ cCon :: Int -> Int -> Exp
 cCon k n = checkCons (k + 1) $ checkFields n $ Lit $ LPrim $ PCon k n
 
 conNo :: Con -> Int
-conNo (ConData cks i _) = length $ takeWhile ((/= i) . fst) cks
+conNo (ConData cks i _ _) = length $ takeWhile ((/= i) . fst) cks
 conNo _ = undefined

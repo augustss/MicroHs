@@ -49,9 +49,10 @@ Atoms are distinguished by the first (or first two) characters. An atom ends at 
 | `C_k_n` | constructor number `k` with `n` fields |
 | `D_a0_..._a{m-1}` | a `case` with an arm for each of the `m` constructors, where `ak` is the number of fields of constructor `k`, e.g., `D_0_2` for a list and `D_0_0` for `Bool` |
 | `E_k1_n1_..._km_nm` | a sparse `case` with `m` arms, where arm `j` is for constructor `kj`, which has `nj` fields |
+| `U_n_j` | a record update, of field `j` of a constructor with `n` fields |
 | anything else | a combinator or primitive, e.g., `S`, `C'B`, `+`, `IO.>>=`, or `fromUTF8` |
 
-The data type atoms (`C_k_n`, `D_a0_..._a{m-1}`, and `E_k1_n1_..._km_nm`) are described in [Data type encoding](MicroHs.md#data-type-encoding), and the combinators in [Combinators](MicroHs.md#combinators). The runtime also has the atoms `L_m` and `M_k1_n1_..._km_nm` for the markers that `case` evaluation pushes on the stack, but they do not occur in files written by the compiler.
+The data type atoms (`C_k_n`, `D_a0_..._a{m-1}`, `E_k1_n1_..._km_nm`, and `U_n_j`) are described in [Data type encoding](MicroHs.md#data-type-encoding), and the combinators in [Combinators](MicroHs.md#combinators). The runtime also has the atoms `L_m`, `M_k1_n1_..._km_nm`, and `N_n_j` for the markers that `case` and record update evaluation push on the stack, but they do not occur in files written by the compiler.
 
 ### Strings
 A Haskell `String` literal with at least two characters is written as `fromUTF8` applied to its UTF-8 encoding as a `ByteString`, e.g., `fromUTF8 "hello" @`. A shorter string is written as a list, and a `Char` literal as its code, e.g., `#120` for `'x'`. A `ByteString` of more than 100 bytes uses the `$` form.

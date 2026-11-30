@@ -34,6 +34,11 @@ fac :: Int -> Int
 fac 0 = 1
 fac n = n * fac (n - 1)
 
+-- A record update, the U_n_j combinator used directly.
+data T3 = T3 Int Int Int
+upd :: T3 -> Int -> T3
+upd = _primitive "U_3_1"
+
 answer :: Bool -> String
 answer b = if b then "yes" else "no"
 
@@ -69,3 +74,5 @@ main = do
   sh (\ (x :: Int) -> (x, x))
   sh (123456789012345678901234567890 :: Integer)
   sh pick
+  sh upd
+  sh (\ t -> upd t 7)

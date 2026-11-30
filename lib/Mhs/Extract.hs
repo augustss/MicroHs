@@ -90,6 +90,7 @@ data Comb
   | C Int Int           -- C_k_n: constructor number k, with n fields
   | D Int               -- D_a0_..._am: a dense case: its index in the table of case arities
   | E Int               -- E_k0_a0_..._km_am: a sparse case: ditto
+  | U Int Int           -- U_n_j: update field j of a constructor with n fields
   deriving (Eq, Show)
 
 -- | A heap cell, i.e., a node: an application, or a value.  The values are
@@ -127,6 +128,7 @@ decodeNodePtr w =
       | t == vConstr info = C (x .&. 0x7ff) ((x `shiftR` 11) .&. 0xff)
       | t == vCaseD info  = D (x .&. 0x7ffff)
       | t == vCaseS info  = E (x .&. 0x7ffff)
+      | t == vUpd info    = U ((x `shiftR` 11) .&. 0xff) (x .&. 0x7ff)
       | otherwise         = Prim t
 
 -- | The NODEPTR of a NodePtr.
@@ -139,6 +141,7 @@ encodeNodePtr (Comb c) =
     C k n  -> virt (vConstr info) (n `shiftL` 11 .|. k)
     D i    -> virt (vCaseD info) i
     E i    -> virt (vCaseS info) i
+    U n j  -> virt (vUpd info) (n `shiftL` 11 .|. j)
   where virt t x = (x `shiftL` 11 .|. t) `shiftL` 2 .|. 2
 
 -- A cell is two NODEPTRs, the function and the argument, or a value tag and
@@ -205,12 +208,12 @@ data Info = Info
   , tagNames, tagArities, caseArities, ffiTable, numFfi, xffiTable :: Ptr ()
   , dInd, dInt, dInt64, dDbl, dFlt32, dPtr, dFunPtr, dForPtr
   , dArr, dThid, dMVar, dWeak, dCCall, dBadDyn, dTick
-  , vConstr, vCaseD, vCaseS
+  , vConstr, vCaseD, vCaseS, vUpd
   , forPtrFinalizer, forPtrPayload, finalFpType, fpBstr :: Int
   }
 
 rtsInfoVersion :: Int
-rtsInfoVersion = 2
+rtsInfoVersion = 3
 
 -- The unsafePerformIO is safe: rts_info is a static struct in the runtime,
 -- which is filled in before any Haskell code runs, and then never changes.
@@ -233,8 +236,8 @@ info = unsafePerformIO $ do
   [size, pl] <- mapM int [1, 2]
   [names, arities, cases, ffi, nffi, xffi] <- mapM ptr [4 .. 9]
   [ind, i, i64, dbl, flt, ptr', funptr, fp, arr, thid, mvar, weak, ccall, baddyn, tick,
-   con, cased, cases',
-   fin, fppayload, fptype, bstr] <- mapM int [10 .. 31]
+   con, cased, cases', upd,
+   fin, fppayload, fptype, bstr] <- mapM int [10 .. 32]
   return Info
     { wordBytes = ws, nodeSize = size, payload = pl
     , tagNames = names, tagArities = arities, caseArities = cases
@@ -242,7 +245,7 @@ info = unsafePerformIO $ do
     , dInd = ind, dInt = i, dInt64 = i64, dDbl = dbl, dFlt32 = flt, dPtr = ptr'
     , dFunPtr = funptr, dForPtr = fp, dArr = arr, dThid = thid, dMVar = mvar, dWeak = weak
     , dCCall = ccall, dBadDyn = baddyn, dTick = tick
-    , vConstr = con, vCaseD = cased, vCaseS = cases'
+    , vConstr = con, vCaseD = cased, vCaseS = cases', vUpd = upd
     , forPtrFinalizer = fin, forPtrPayload = fppayload, finalFpType = fptype, fpBstr = bstr
     }
 
@@ -294,6 +297,7 @@ combArity c =
     C _ _  -> return (-1)
     D i    -> (+ 1) . length . snd <$> caseArity i
     E i    -> (+ 2) . length . snd <$> caseArity i
+    U _ _  -> return 2
 
 combExp :: Comb -> IO Exp
 combExp c =
@@ -303,6 +307,7 @@ combExp c =
     D i    -> do (_, as) <- caseArity i; prim ('D' : nums as)
     E i    -> do (ts, as) <- caseArity i
                  prim ('E' : nums (concat (zipWith (\ k a -> [k, a]) (fromMaybe [] ts) as)))
+    U n j  -> prim ('U' : nums [n, j])
   where
     prim = return . Lit . LPrim
     nums = concatMap (\ i -> '_' : show i)
