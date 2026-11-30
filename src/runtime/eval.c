@@ -1176,25 +1176,32 @@ uvalue_t num_thread_create = MAIN_THREAD;
 stackptr_t max_stack_depth = 0;
 counter_t max_c_stack = 0;
 counter_t cur_c_stack = 0;
-#define MAXSTACK if (stack_ptr > max_stack_depth) max_stack_depth = stack_ptr
+#define MAXSTACK if (STACK_INDEX(stack_ptr) > max_stack_depth) max_stack_depth = STACK_INDEX(stack_ptr)
 #else
 #define MAXSTACK
 #endif
 
 NODEPTR atptr;
 
-NODEPTR *stack;
-stackptr_t stack_ptr;
+/* The stack grows downwards, stack_ptr points to the top element.
+ * The empty stack has stack_ptr == stack_bot, just past the end of the stack area. */
+NODEPTR *stack_bot;         /* the empty stack_ptr; the first element is stack_bot[-1] */
+NODEPTR *stack_ptr;         /* the top element */
+NODEPTR *stack_limit;       /* PUSH fails when stack_ptr reaches this */
 #if STACKOVL
-#define PUSH(x) do { if (stack_ptr >= stack_size-2) stackerr(); stack[++stack_ptr] = (x); MAXSTACK; } while(0)
+#define PUSH(x) do { if (stack_ptr <= stack_limit) stackerr(); *--stack_ptr = (x); MAXSTACK; } while(0)
 #else  /* STACKOVL */
-#define PUSH(x) do {                                            stack[++stack_ptr] = (x); MAXSTACK; } while(0)
+#define PUSH(x) do {                                        *--stack_ptr = (x); MAXSTACK; } while(0)
 #endif  /* STACKOVL */
-#define TOP(n) stack[stack_ptr - (n)]
-#define POP(n) stack_ptr -= (n)
-#define POPTOP() stack[stack_ptr--]
+#define TOP(n) stack_ptr[(n)]
+#define POP(n) stack_ptr += (n)
+#define POPTOP() (*stack_ptr++)
+/* The number of entries pushed after stack_ptr was p */
+#define STACK_ABOVE(p) ((p) - stack_ptr)
+/* The index of the stack slot p, counting from the bottom, i.e., stack_bot[-1] has index 0 */
+#define STACK_INDEX(p) (stack_bot - 1 - (p))
 #define GCCHECK(n) gc_check((n))
-#define CLEARSTK() do { stack_ptr = -1; } while(0)
+#define CLEARSTK() do { stack_ptr = stack_bot; } while(0)
 #define GCCHECKSAVE(p, n) do { PUSH(p); GCCHECK(n); (p) = TOP(0); POP(1); } while(0)
 
 heapoffs_t heap_size;       /* number of heap cells */
@@ -1663,7 +1670,7 @@ cleanup(struct mthread *mt, enum th_state ts)
   if (thread_trace)
     printf("cleanup: %d state=%d\n", (int)mt->mt_id, ts);
 #endif  /* THREAD_DEBUG */
-  mt->mt_slice = stack_ptr;   /* we need stack_ptr reductions to just reach where we left off */
+  mt->mt_slice = STACK_INDEX(stack_ptr); /* we need this many reductions to just reach where we left off */
   mt->mt_state = ts;
   CLEARSTK();                 /* reset stack */
   doing_rnf = false;
@@ -3354,7 +3361,7 @@ mark_mvar(struct mvar *mv)
 #if GCRED
 /* The evaluation stack pointer when the GC started.
  * The mark phase pushes on the same stack, so stack_ptr cannot be used by gc_red_ok(). */
-stackptr_t gc_eval_stack_ptr;
+NODEPTR *gc_eval_stack_ptr;
 
 /*
  * Only allow GC reductions when the node is not near the top of the stack.
@@ -3365,8 +3372,8 @@ stackptr_t gc_eval_stack_ptr;
 static int
 gc_red_ok(NODEPTR n)
 {
-  for (stackptr_t s = gc_eval_stack_ptr; s >= 0 && s >= gc_eval_stack_ptr - 5; s--)
-    if (n.node_ptr == stack[s].node_ptr)
+  for (NODEPTR *s = gc_eval_stack_ptr; s < stack_bot && s - gc_eval_stack_ptr <= 5; s++)
+    if (n.node_ptr == s->node_ptr)
       return 0;
   return 1;
 }
@@ -3528,7 +3535,7 @@ gc_reduce(NODEPTR n)
 void
 mark(NODEPTR *np)
 {
-  stackptr_t stk = stack_ptr;
+  NODEPTR *stk = stack_ptr;
   NODEPTR n;
   struct node *p;
 #if MARK_PFQ > 0
@@ -3570,7 +3577,7 @@ mark(NODEPTR *np)
     }
 #endif  /* GCRED */
 #if MARK_PFQ > 0
-    if (stack_ptr - stk <= MARK_PFQ_MAXDEPTH) {
+    if (STACK_ABOVE(stk) <= MARK_PFQ_MAXDEPTH) {
       /* The probe keeps already-marked (shared) nodes, and virtual pointers,
        * off the work stack; it only touches the bitmap, not the cell.
        * The cell itself is not read until the ring has prefetched it, which is
@@ -3661,11 +3668,11 @@ mark(NODEPTR *np)
 
  fin:
 #if MARK_PFQ > 0
-  if (stack_ptr - stk <= MARK_PFQ_MAXDEPTH) {
+  if (STACK_ABOVE(stk) <= MARK_PFQ_MAXDEPTH) {
     /* Top up the ring from the work stack, issuing a prefetch for each
      * pending cell, then process the oldest entry: by now its cell has had
      * MARK_PFQ-1 other visits worth of time to arrive in cache. */
-    while (pfq_n < MARK_PFQ && stack_ptr > stk) {
+    while (pfq_n < MARK_PFQ && STACK_ABOVE(stk) > 0) {
       NODEPTR *slot = POPTOP().node_pptr;
       MARK_PREFETCH(slot->node_ptr);
       pfq[pfq_tail] = slot;
@@ -3685,7 +3692,7 @@ mark(NODEPTR *np)
    * stack has drained; the ring's pending entries wait, they are picked up
    * again when the ring is resumed. */
 #endif  /* MARK_PFQ */
-  if (stack_ptr > stk) {
+  if (STACK_ABOVE(stk) > 0) {
     np = POPTOP().node_pptr;
     goto top;
   }
@@ -3704,6 +3711,7 @@ void
 gc(void)
 {
   stackptr_t i;
+  NODEPTR *sp;
   //printf("****** GC ********\n");
 
   // gc_tot += stack_ptr+1;
@@ -3720,8 +3728,8 @@ gc(void)
   gc_eval_stack_ptr = stack_ptr;
 #endif
   /* Mark everything reachable from the stack */
-  for (i = 0; i <= stack_ptr; i++)
-    mark(&stack[i]);
+  for (sp = stack_bot; sp > stack_ptr; )
+    mark(--sp);
 
   /* Mark everything reachable from permanent array nodes */
   for (struct ioarray *arr = array_root; arr; arr = arr->next) {
@@ -4465,7 +4473,7 @@ find_label(struct parse_ctx *pc, heapoffs_t label)
 NODEPTR
 parse(struct parse_ctx *pc, BFILE *f)
 {
-  stackptr_t stk = stack_ptr;
+  NODEPTR *stk = stack_ptr;
   NODEPTR r, x, y;
   NODEPTR *nodep;
   heapoffs_t l;
@@ -6247,7 +6255,7 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 
 /* Macros shared by evali, evalprimop, and evalprimret.  RET, GOTOP, CHECK,
  * and the GOxxx macros are defined separately for evali and for the other two. */
-#define HASNARGS(k) (stack_ptr - stk >= (k))
+#define HASNARGS(k) (STACK_ABOVE(stk) >= (k))
 /* Check that there are at least k arguments, return if not. */
 #if EXTRASANITY
 #define CHECK(k) do { check_arity(tag, (k)); if (!HASNARGS(k)) RET; } while(0)
@@ -6304,7 +6312,7 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 /* Reduce the primitive tag, which is at the head of the spine (n).
  * stk is the stack base of the calling evali. */
 static NOINLINE struct prim_res
-evalprimop(NODEPTR n, enum node_tag tag, stackptr_t stk)
+evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 {
   NODEPTR x, y, z, w;
   value_t xi, yi;
@@ -7048,7 +7056,7 @@ evalprimop(NODEPTR n, enum node_tag tag, stackptr_t stk)
       CHECK(arity);
       funptr_t f = FFI_IX(a).ffi_fun;
       PUSH(mkPtr(0));             /* placeholder for result, protected from GC */
-      int k = f(stk);             /* call FFI function, return number of arguments */
+      int k = f((int)STACK_INDEX(stk)); /* call FFI function, return number of arguments */
       if (k != arity) {
 #if WANT_STDIO
         fprintf(stderr, "ccall arity %s %d!=%d\n", FFI_IX(a).ffi_name, arity, k);
@@ -7058,7 +7066,7 @@ evalprimop(NODEPTR n, enum node_tag tag, stackptr_t stk)
       GCCHECK(1);                 /* room for pair */
       x = POPTOP();               /* pop actual result */
       POP(arity);                 /* pop the pushed arguments */
-      if (stack_ptr < 0)
+      if (stack_ptr >= stack_bot)
         ERR("CCALL POP");
       n = POPTOP();               /* node to update */
       GOPAIR(x);                  /* and this is the result */
@@ -7439,7 +7447,7 @@ evalprimop(NODEPTR n, enum node_tag tag, stackptr_t stk)
       struct handler *h = mmalloc(sizeof *h);
       h->hdl_old = cur_handler;
       cur_handler = h;
-      stackptr_t ostack = stack_ptr;;    /* old stack pointer */
+      NODEPTR *ostack = stack_ptr;      /* old stack pointer */
       if (setjmp(h->hdl_buf)) {
         /* An exception occurred: */
         stack_ptr = ostack;
@@ -7833,7 +7841,7 @@ evalprimret(NODEPTR n, enum node_tag tag)
 /*
  * evali keeps the hot globals in locals of the same name, so the C compiler
  * can keep them in registers: stack_ptr, glob_slice, bump_ptr, and bump_end,
- * and the ones it only reads: stack, stack_size, and (with BUMP_ALLOC, where
+ * and the ones it only reads: stack_limit, and (with BUMP_ALLOC, where
  * only refills and GC change it) num_free.  Inside evali the names refer to
  * the locals, so PUSH, TOP, CHKARGn, GCCHECK, etc. use them; the functions
  * below reach the globals.  EV_SAVE writes the locals back, and EV_LOAD reads them again.
@@ -7842,10 +7850,11 @@ evalprimret(NODEPTR n, enum node_tag tag)
  * exception or a thread switch), and EV_LOAD after the calls that return.
  * Allocation (new_ap) and GCCHECK have their own versions in evali.
  */
-static INLINE stackptr_t ev_get_stack_ptr(void) { return stack_ptr; }
-static INLINE void ev_set_stack_ptr(stackptr_t s) { stack_ptr = s; }
-static INLINE NODEPTR *ev_get_stack(void) { return stack; }
-static INLINE stackptr_t ev_get_stack_size(void) { return stack_size; }
+static INLINE NODEPTR *ev_get_stack_ptr(void) { return stack_ptr; }
+static INLINE void ev_set_stack_ptr(NODEPTR *s) { stack_ptr = s; }
+#if STACKOVL
+static INLINE NODEPTR *ev_get_stack_limit(void) { return stack_limit; }
+#endif  /* STACKOVL */
 static INLINE int ev_get_glob_slice(void) { return glob_slice; }
 static INLINE void ev_set_glob_slice(int s) { glob_slice = s; }
 #if BUMP_ALLOC
@@ -7894,7 +7903,7 @@ ev_new_ap(NODEPTR f, NODEPTR a, struct node **bpp, struct node **bep, counter_t 
  * which have a single caller each, into evali in spite of NOINLINE.  V8 does not
  * optimize the result ("Function is too big to be optimized"), so all of evali
  * runs slowly.  A call through a volatile pointer cannot be inlined. */
-static struct prim_res (* volatile evalprimop_p)(NODEPTR, enum node_tag, stackptr_t) = evalprimop;
+static struct prim_res (* volatile evalprimop_p)(NODEPTR, enum node_tag, NODEPTR *) = evalprimop;
 static struct prim_res (* volatile evalprimret_p)(NODEPTR, enum node_tag) = evalprimret;
 #define EVALPRIMOP evalprimop_p
 #define EVALPRIMRET evalprimret_p
@@ -7908,17 +7917,18 @@ NODEPTR
 evali(NODEPTR an)
 {
   /* The cached globals, see above. */
-  stackptr_t stack_ptr = ev_get_stack_ptr();
+  NODEPTR *stack_ptr = ev_get_stack_ptr();
   int glob_slice = ev_get_glob_slice();
-  NODEPTR * const stack = ev_get_stack();
-  const stackptr_t stack_size = ev_get_stack_size();
+#if STACKOVL
+  NODEPTR * const stack_limit = ev_get_stack_limit();
+#endif  /* STACKOVL */
 #if BUMP_ALLOC
   struct node *bump_ptr = ev_get_bump_ptr();
   struct node *bump_end = ev_get_bump_end();
   counter_t num_free = ev_get_num_free();
 #endif  /* BUMP_ALLOC */
   NODEPTR n = an;
-  stackptr_t stk = stack_ptr;
+  NODEPTR *stk = stack_ptr;
   NODEPTR x, y, z, w;
   enum node_tag tag;
 
@@ -8646,7 +8656,9 @@ MHS_INIT_ARGS(
 #endif
 
   init_nodes();
-  stack = mmalloc(sizeof(NODEPTR) * stack_size);
+  NODEPTR *stack_area = mmalloc(sizeof(NODEPTR) * stack_size);
+  stack_bot = stack_area + stack_size;   /* the stack grows down from here */
+  stack_limit = stack_area + 1;
   CLEARSTK();
   init_stableptr();
 
@@ -8898,7 +8910,7 @@ stackptr_t
 ffe_alloc(void)
 {
   PUSH(alloc_node(D_DBL));
-  return stack_ptr;
+  return STACK_INDEX(stack_ptr);
 }
 
 void
@@ -8934,7 +8946,7 @@ ffe_eval(void)
    * The wrapper will call with n=-1, so we need to put the result at ARG(TOP(0))
    */
   TOP(0) = new_ap(combI, TOP(0));
-  return stack_ptr;
+  return STACK_INDEX(stack_ptr);
 }
 
 stackptr_t
