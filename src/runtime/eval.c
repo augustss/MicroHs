@@ -1654,6 +1654,7 @@ find_and_unlink(struct mqueue *mq, struct mthread *mt)
 
 /* This is a yucky hack */
 bool doing_rnf = false;              /* REMOVE */
+jmp_buf rnf_skip;                    /* rnf() without errors: give up evaluating a node */
 #if THREAD_DEBUG
 const bool thread_trace = false;
 #endif  /* THREAD_DEBUG */
@@ -2416,6 +2417,8 @@ thread_intr(struct mthread *mt)
 NORETURN void
 raise_exn(NODEPTR exn)
 {
+  if (doing_rnf)
+    longjmp(rnf_skip, 1);
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("raise_exn: %p\n", exn.node_ptr);
@@ -6136,6 +6139,16 @@ rnf_rec(bits_t *done, NODEPTR n)
   if (test_bit(done, n))
     return;
   set_bit(done, n);
+  if (doing_rnf) {
+    /* If evaluating n raises an exception or does IO, leave n unevaluated.
+     * Returning a partly evaluated node instead (as before) would pass
+     * a value of the wrong type to a primitive. */
+    NODEPTR *stk = stack_ptr;
+    if (setjmp(rnf_skip)) {
+      stack_ptr = stk;
+      return;
+    }
+  }
   n = evali(n);
   if (get_XTAG(n) == X_AP) {
     PUSH(ARG(n));               /* protect from GC */
@@ -6738,7 +6751,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     RET;
 
   case T_BSFROMUTF8:
-    if (doing_rnf) RET;
+    if (doing_rnf) longjmp(rnf_skip, 1);
     CHECK(1);
 
     xfp = evalbstr(ARG(TOP(0)));
@@ -6749,7 +6762,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GOIND(mkStringU(xfp->payload));
 
   case T_BSUNPACK:
-    if (doing_rnf) RET;
+    if (doing_rnf) longjmp(rnf_skip, 1);
     CHECK(1);
     struct forptr *xfp = evalbstr(ARG(TOP(0)));
     GCCHECK(strNodes(xfp->payload.bs_size));
@@ -6882,7 +6895,6 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GOPAIRUNIT;
 
   case T_RAISE:
-    if (doing_rnf) RET;
     CHKARG1;
     raise_exn(x);               /* never returns */
 
@@ -6926,14 +6938,14 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
 
   case T_RNF:
-    if (doing_rnf) RET;
+    if (doing_rnf) longjmp(rnf_skip, 1);
     CHECK(2);
     xi = evalint(ARG(TOP(0)));
     rnf(xi, ARG(TOP(1))); POP(2); n = TOP(-1); GOIND(combUnit);
 
   case T_IO_PERFORMIO:
     GCCHECK(2);
-    if (doing_rnf) RET;
+    if (doing_rnf) longjmp(rnf_skip, 1);
     CHKARG1;
     /* Conjure up a new world and evaluate the io with that world, finally selecting the result */
     /* PERFORMIO io  -->  io World K */
@@ -7054,6 +7066,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       //printf("  %s\n", FFI_IX(a).ffi_name);
       int arity = FFI_IX(a).ffi_arity;
       CHECK(arity);
+      if (doing_rnf) longjmp(rnf_skip, 1);   /* do not call C from rnf() without errors */
       funptr_t f = FFI_IX(a).ffi_fun;
       PUSH(mkPtr(0));             /* placeholder for result, protected from GC */
       int k = f((int)STACK_INDEX(stk)); /* call FFI function, return number of arguments */

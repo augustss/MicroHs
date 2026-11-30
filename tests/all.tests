@@ -133,5 +133,6 @@ ExtraComma
 InterleaveIO
 CreateDir
 IOEFileName
+RnfNoErr
 DerivingBuiltin  - - -
 -                itest.ref   -   itest.in   --stdin -q
