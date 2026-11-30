@@ -140,13 +140,6 @@ size_t lz77d(uint8_t *src, size_t srclen, uint8_t **bufp);
 size_t lz77c(uint8_t *src, size_t srclen, uint8_t **bufp);
 #endif
 
-/* The register optimization is disabled for now since it breaks on some platforms. */
-#if 0 && defined(__GNUC__) && __GNUC__ >= 14 && defined(__aarch64__)
-#define REGISTER(dcl, reg) register dcl asm(#reg)
-#else
-#define REGISTER(dcl, reg) dcl
-#endif
-
 const struct ffi_entry ffi_table[];
 int num_ffi;
 #define FFI_IX(i) ((i) < num_ffi ? ffi_table[i] : xffi_table[i - num_ffi])
@@ -1158,7 +1151,6 @@ static struct {
   offsetof(struct final, fptype), FP_BSTR,
 };
 
-//REGISTER(counter_t num_reductions,r19);
 counter_t num_reductions = 0;
 counter_t num_alloc = 0;
 counter_t num_gc = 0;
@@ -1191,8 +1183,8 @@ counter_t cur_c_stack = 0;
 
 NODEPTR atptr;
 
-REGISTER(NODEPTR *stack,r20);
-REGISTER(stackptr_t stack_ptr,r21);
+NODEPTR *stack;
+stackptr_t stack_ptr;
 #if STACKOVL
 #define PUSH(x) do { if (stack_ptr >= stack_size-2) stackerr(); stack[++stack_ptr] = (x); MAXSTACK; } while(0)
 #else  /* STACKOVL */
@@ -1207,7 +1199,7 @@ REGISTER(stackptr_t stack_ptr,r21);
 
 heapoffs_t heap_size;       /* number of heap cells */
 heapoffs_t heap_start;      /* first location in heap that needs GC */
-REGISTER(stackptr_t stack_size,r22);      /* number of stack slots */
+stackptr_t stack_size;      /* number of stack slots */
 
 counter_t num_marked;
 counter_t max_num_marked = 0;
@@ -1406,8 +1398,7 @@ struct mvar      *all_mvars = 0;   /* all mvars */
 jmp_buf          sched;             /* jump here to yield */
 counter_t        slice = SLICE;     /* normal time slice;
                                      * on an M4 Mac this is about 0.3ms */
-//REGISTER(counter_t glob_slice,r23);
-REGISTER(int glob_slice,r23);
+int glob_slice;
 
 NODEPTR          the_exn;       /* Used to propagate the exception for longjmp(sched, mt_raise) */
 
