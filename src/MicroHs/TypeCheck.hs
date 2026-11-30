@@ -2080,10 +2080,13 @@ tcExprR mt ae =
         _ -> impossible
     ECase a arms -> do
       -- XXX should look more like EIf
-      (ea, ta) <- tInferExpr a
+      -- Solve the scrutinee's constraints before checking the arms.
+      -- Solving can refine its type (e.g., HasField for r.f), and a
+      -- GADT pattern needs the refined type for its given equalities.
+      ((ea, ta), bs) <- solveLocalConstraints $ tInferExpr a
       tt <- tGetExpType mt
       earms <- mapM (tcArm tt ta) arms
-      return (ECase ea earms)
+      return (ECase (eLetB (eBinds bs) ea) earms)
     ELet bs a -> tcBinds bs $ \ ebs -> do { ea <- tcExpr mt a; return (ELet ebs ea) }
     ETuple es ->
       case unTuple mt of
