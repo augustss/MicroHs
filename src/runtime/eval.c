@@ -43,6 +43,7 @@
 #include <locale.h>
 #endif
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <ctype.h>
 #include <setjmp.h>
@@ -318,12 +319,18 @@ FFS(bits_t x)
 /***** popcount *****/
 #if defined(__has_builtin)
 
-#if __has_builtin(__builtin_popcountl)
+#if UINTPTR_MAX == ULONG_MAX && __has_builtin(__builtin_popcountl)
 #define BUILTIN_POPCOUNT __builtin_popcountl
+#elif UINTPTR_MAX == ULLONG_MAX && __has_builtin(__builtin_popcountll)
+#define BUILTIN_POPCOUNT __builtin_popcountll
+#elif UINTPTR_MAX == UINT_MAX && __has_builtin(__builtin_popcount)
+#define BUILTIN_POPCOUNT __builtin_popcount
 #endif
 
-#if __has_builtin(__builtin_popcountll)
+#if ULLONG_MAX == UINT64_MAX && __has_builtin(__builtin_popcountll)
 #define BUILTIN_POPCOUNT64 __builtin_popcountll
+#elif ULONG_MAX == UINT64_MAX && __has_builtin(__builtin_popcountl)
+#define BUILTIN_POPCOUNT64 __builtin_popcountl
 #endif
 
 /* If there are compiler intrinsics to detect overflow, do so */
@@ -385,12 +392,18 @@ uvalue_t POPCOUNT64(uint64_t x) {
 /***** clz *****/
 #if defined(__has_builtin)
 
-#if __has_builtin(__builtin_clzl)
+#if UINTPTR_MAX == ULONG_MAX && __has_builtin(__builtin_clzl)
 #define BUILTIN_CLZ __builtin_clzl
+#elif UINTPTR_MAX == ULLONG_MAX && __has_builtin(__builtin_clzll)
+#define BUILTIN_CLZ __builtin_clzll
+#elif UINTPTR_MAX == UINT_MAX && __has_builtin(__builtin_clz)
+#define BUILTIN_CLZ __builtin_clz
 #endif
 
-#if __has_builtin(__builtin_clzll)
+#if ULLONG_MAX == UINT64_MAX && __has_builtin(__builtin_clzll)
 #define BUILTIN_CLZ64 __builtin_clzll
+#elif ULONG_MAX == UINT64_MAX && __has_builtin(__builtin_clzl)
+#define BUILTIN_CLZ64 __builtin_clzl
 #endif
 
 #endif
@@ -432,12 +445,18 @@ uvalue_t CLZ64(uint64_t x) {
 /***** ctz *****/
 #if defined(__has_builtin)
 
-#if __has_builtin(__builtin_ctzl)
+#if UINTPTR_MAX == ULONG_MAX && __has_builtin(__builtin_ctzl)
 #define BUILTIN_CTZ __builtin_ctzl
+#elif UINTPTR_MAX == ULLONG_MAX && __has_builtin(__builtin_ctzll)
+#define BUILTIN_CTZ __builtin_ctzll
+#elif UINTPTR_MAX == UINT_MAX && __has_builtin(__builtin_ctz)
+#define BUILTIN_CTZ __builtin_ctz
 #endif
 
-#if __has_builtin(__builtin_ctzll)
+#if ULLONG_MAX == UINT64_MAX && __has_builtin(__builtin_ctzll)
 #define BUILTIN_CTZ64 __builtin_ctzll
+#elif ULONG_MAX == UINT64_MAX && __has_builtin(__builtin_ctzl)
+#define BUILTIN_CTZ64 __builtin_ctzl
 #endif
 
 #endif  /* defined(__has_builtin) */

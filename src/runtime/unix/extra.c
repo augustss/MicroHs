@@ -21,8 +21,10 @@
 #define FFS ffsl
 
 #elif defined(__has_builtin)
-#if __has_builtin(__builtin__ffsl)
+#if UINTPTR_MAX == ULONG_MAX && __has_builtin(__builtin_ffsl)
 #define FFS __builtin_ffsl
+#elif UINTPTR_MAX == ULLONG_MAX && __has_builtin(__builtin_ffsll)
+#define FFS __builtin_ffsll
 #endif  /* __has_builtin(__builtin_ffsl) */
 #endif  /* if defined(...) */
 #endif  /* INTPTR_MAX == 0x7fffffff */
