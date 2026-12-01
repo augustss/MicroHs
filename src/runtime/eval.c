@@ -7140,8 +7140,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       CHKARG3NP;                /* sets x,y,z,n */
       {
       size_t size = evalint(x);
+      GCCHECK(2);               /* before arr_alloc, a GC would free the unreferenced array */
       struct ioarray *arr = arr_alloc(size, y);
-      GCCHECK(2);
       NODEPTR res = alloc_node(D_ARR);
       ARR(res) = arr;
       POP(3);
@@ -7155,8 +7155,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       NODEPTR a = evali(x);
       if (get_XTAG(a) != D_ARR)
         ERR("T_ARR_COPY tag");
+      GCCHECK(2);               /* before arr_copy, a GC would free the unreferenced array */
       struct ioarray *arr = arr_copy(ARR(a));
-      GCCHECK(2);
       NODEPTR res = alloc_node(D_ARR);
       ARR(res) = arr;
       POP(2);
