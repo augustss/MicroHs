@@ -3194,6 +3194,7 @@ counter_t red_bb, red_k4, red_k3, red_k2, red_ccb, red_z, red_r;
 void mark(NODEPTR *np);
 void mark_mvar(struct mvar *mv);
 void mark_thread(struct mthread *mt);
+void mark_parse(void);
 
 /* Follow indirections */
 static INLINE NODEPTR
@@ -3733,6 +3734,9 @@ gc(void)
   /* Mark everything reachable from the stack */
   for (sp = stack_bot; sp > stack_ptr; )
     mark(--sp);
+
+  /* Mark the labelled nodes of a parse in progress */
+  mark_parse();
 
   /* Mark everything reachable from permanent array nodes */
   for (struct ioarray *arr = array_root; arr; arr = arr->next) {
@@ -4448,6 +4452,29 @@ struct parse_ctx {
   const char *message;
 };
 
+/* The parse in progress, if any. */
+struct parse_ctx *cur_parse_ctx = 0;
+
+/* The labelled nodes are GC roots while parsing.
+ * They are usually reachable from the stack as well, but the GC can
+ * redirect all those references, e.g., past an indirection made for a
+ * forward reference, or to a permanent Int node.  The table would then
+ * refer to a freed node.  Marking the table redirects its entries too.
+ * An undefined forward reference is an indirection to NIL; the marking
+ * stops there, so the entry stays and can be filled in later.
+ */
+void
+mark_parse(void)
+{
+  struct parse_ctx *pc = cur_parse_ctx;
+  if (!pc)
+    return;
+  for (heapoffs_t i = 0; i < pc->shared_table_size; i++) {
+    if (!is_NIL(pc->shared_table[i].node))
+      mark(&pc->shared_table[i].node);
+  }
+}
+
 /* Look for the label in the table.
  * If it's found, return the node.
  * If not found, return the first empty entry.
@@ -4492,9 +4519,9 @@ parse(struct parse_ctx *pc, BFILE *f)
     case '\n':
       continue;
     }
-    if (num_free < 3)
+    GCCHECK(1);                 /* each step allocates at most one node */
+    if (num_free <= 1)
       DESER_ERR("out of heap reading code");
-    GCCHECK(1);
     switch(c) {
     case '@':
       x = TOP(0);
@@ -4772,6 +4799,7 @@ parse_top(BFILE *f, struct ffe_entry *ffe)
   pc->shared_table = 0;
   if (setjmp(pc->deser_err)) {
     /* exception */
+    cur_parse_ctx = 0;
     if (pc->shared_table)
       FREE(pc->shared_table);
     return NIL_NODEPTR;
@@ -4785,6 +4813,7 @@ parse_top(BFILE *f, struct ffe_entry *ffe)
     pc->shared_table = mmalloc(pc->shared_table_size * sizeof(struct shared_entry));
     for(i = 0; i < pc->shared_table_size; i++)
       pc->shared_table[i].node = NIL_NODEPTR;
+    cur_parse_ctx = pc;           /* the labels are GC roots */
     n = parse(pc, f);
     if (ffe) {
       for(struct ffe_entry *f = ffe; f->ffe_name; f++) {
@@ -4792,6 +4821,7 @@ parse_top(BFILE *f, struct ffe_entry *ffe)
         f->ffe_value = find_label(pc, l)->node_ptr;
       }
     }
+    cur_parse_ctx = 0;
     FREE(pc->shared_table);
     return n;
   }
@@ -7044,12 +7074,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_DESERIALIZE:
     CHKARG2NP;
     bfile = (struct BFILE*)evalptr(x);
-    gc();                     /* make sure we have room.  GC during parse is dodgy. */
     x = parse_top(bfile, 0);
     if (is_NIL(x))
       raise_rts(exn_deserialize);
+    GCCHECKSAVE(x, 1);        /* PAIR */
     POP(2);
-    GOPAIR(x);                /* allocates a cell, but we did a GC above */
+    GOPAIR(x);
 #endif
 #if WANT_ARGS
   case T_IO_GETARGREF:
