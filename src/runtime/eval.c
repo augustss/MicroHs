@@ -1056,7 +1056,7 @@ mk_AP(NODEPTR n, NODEPTR fun, NODEPTR arg)
   n.node_ptr->uarg.uuarg = arg;
 }
 
-#define HEAPREF(i) &cells[(i)]
+#define HEAPREF(i) &eng->cells[(i)]
 #define NPTR(n) ((n).node_ptr)
 #define GETVALUE(p) NPTR(p)->uarg.uuvalue
 #define GETINT64VALUE(p) NPTR(p)->uarg.uuint64value
@@ -1081,8 +1081,7 @@ mk_AP(NODEPTR n, NODEPTR fun, NODEPTR arg)
 #define WEAK(p) NPTR(p)->uarg.uuweak
 
 #define NODE_SIZE sizeof(node)
-#define LABEL(n) ((heapoffs_t)((n).node_ptr - cells))
-node *cells;                 /* All cells */
+#define LABEL(n) ((heapoffs_t)((n).node_ptr - eng->cells))
 
 /* Prefetch a node we know we'll need soon but haven't dereferenced yet. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -1127,7 +1126,6 @@ struct ioarray {
   size_t size;                  /* number of elements in the array */
   NODEPTR array[];              /* actual size may be bigger */
 };
-struct ioarray *array_root = 0; /* root of all allocated arrays, linked by next */
 
 enum fptype {
   FP_FORPTR = 0,                /* a regular foreign pointer to unknown memory */
@@ -1171,7 +1169,6 @@ struct forptr {
   struct bytestring payload; /* the actual pointer to allocated data, and maybe a size */
   //  char          *desc;
 };
-struct final *final_root = 0;   /* root of all allocated foreign pointers, linked by next */
 
 /*
  * For Haskell code that reads the graph, see lib/Mhs/Extract.hs.
@@ -1216,81 +1213,32 @@ static struct {
   offsetof(struct final, fptype), FP_BSTR,
 };
 
-counter_t num_reductions = 0;
-counter_t num_alloc = 0;
-counter_t num_gc = 0;
-counter_t num_yield = 0;
-counter_t num_resched = 0;
-counter_t num_thread_reap = 0;
-counter_t num_mvar_alloc = 0;
-counter_t num_mvar_free = 0;
-counter_t num_stable_alloc = 0;
-counter_t num_stable_free = 0;
-counter_t num_new_weak = 0;
-counter_t num_gc_weak = 0;
-uintptr_t gc_mark_time = 0;
-uintptr_t gc_scan_time = 0;
-uintptr_t run_time = 0;
-uintptr_t boot_time = 0;
-
 #define MAIN_THREAD 1
-uvalue_t num_thread_create = MAIN_THREAD;
 
 #define MAXSTACKDEPTH 0
 #if MAXSTACKDEPTH
-stackptr_t max_stack_depth = 0;
-counter_t max_c_stack = 0;
-counter_t cur_c_stack = 0;
-#define MAXSTACK if (STACK_INDEX(stack_ptr) > max_stack_depth) max_stack_depth = STACK_INDEX(stack_ptr)
+#define MAXSTACK if (STACK_INDEX(REG(stack_ptr)) > eng->max_stack_depth) eng->max_stack_depth = STACK_INDEX(REG(stack_ptr))
 #else
 #define MAXSTACK
 #endif
 
-NODEPTR atptr;
-
-/* The stack grows downwards, stack_ptr points to the top element.
- * The empty stack has stack_ptr == stack_bot, just past the end of the stack area. */
-NODEPTR *stack_bot;         /* the empty stack_ptr; the first element is stack_bot[-1] */
-NODEPTR *stack_ptr;         /* the top element */
-NODEPTR *stack_limit;       /* PUSH fails when stack_ptr reaches this */
 #if STACKOVL
-#define PUSH(x) do { if (stack_ptr <= stack_limit) stackerr(); *--stack_ptr = (x); MAXSTACK; } while(0)
+#define PUSH(x) do { if (REG(stack_ptr) <= REG(stack_limit)) stackerr(); *--REG(stack_ptr) = (x); MAXSTACK; } while(0)
 #else  /* STACKOVL */
-#define PUSH(x) do {                                        *--stack_ptr = (x); MAXSTACK; } while(0)
+#define PUSH(x) do {                                        *--REG(stack_ptr) = (x); MAXSTACK; } while(0)
 #endif  /* STACKOVL */
-#define TOP(n) stack_ptr[(n)]
-#define POP(n) stack_ptr += (n)
-#define POPTOP() (*stack_ptr++)
+#define TOP(n) REG(stack_ptr)[(n)]
+#define POP(n) REG(stack_ptr) += (n)
+#define POPTOP() (*REG(stack_ptr)++)
 /* The number of entries pushed after stack_ptr was p */
-#define STACK_ABOVE(p) ((p) - stack_ptr)
+#define STACK_ABOVE(p) ((p) - REG(stack_ptr))
 /* The index of the stack slot p, counting from the bottom, i.e., stack_bot[-1] has index 0 */
-#define STACK_INDEX(p) (stack_bot - 1 - (p))
-#define GCCHECK(n) gc_check((n))
-#define CLEARSTK() do { stack_ptr = stack_bot; } while(0)
+#define STACK_INDEX(p) (eng->stack_bot - 1 - (p))
+#define GCCHECK(n) eng_gc_check(eng, (n))
+#define CLEARSTK() do { REG(stack_ptr) = eng->stack_bot; } while(0)
 #define GCCHECKSAVE(p, n) do { PUSH(p); GCCHECK(n); (p) = TOP(0); POP(1); } while(0)
 
-heapoffs_t heap_size;       /* number of heap cells */
-heapoffs_t heap_start;      /* first location in heap that needs GC */
-stackptr_t stack_size;      /* number of stack slots */
-
-counter_t num_marked;
-counter_t max_num_marked = 0;
-counter_t num_free;
-counter_t num_arr_alloc;
-counter_t num_arr_free;
-counter_t num_fin_alloc;
-counter_t num_fin_free;
-counter_t num_bs_alloc;
-counter_t num_bs_alloc_max;
-counter_t num_bs_free;
-counter_t num_bs_bytes;
-counter_t num_bs_inuse;
-counter_t num_bs_inuse_max;
-
 #define BITS_PER_WORD (sizeof(bits_t) * 8)
-bits_t *free_map;             /* 1 bit per node, 0=free, 1=used */
-heapoffs_t free_map_nwords;
-heapoffs_t next_scan_index;
 
 int want_gc_red = 0;
 
@@ -1307,6 +1255,148 @@ stackerr(void)
   ERR("stack overflow");
 }
 
+#if !defined(BUMP_ALLOC)
+#define BUMP_ALLOC 1
+#endif
+
+struct mthread;
+struct mqueue {
+  struct mthread *mq_head;
+  struct mthread *mq_tail;
+};
+
+/*
+ * All the state of one evaluation engine.
+ * Things that are the same for all engines (the tables of primitives,
+ * flags from the command line, etc.) are ordinary globals.
+ */
+struct engine {
+  /* The heap */
+  node           *cells;            /* All cells */
+  heapoffs_t      heap_size;        /* number of heap cells */
+  heapoffs_t      heap_start;       /* first location in heap that needs GC */
+  bits_t         *free_map;         /* 1 bit per node, 0=free, 1=used */
+  heapoffs_t      free_map_nwords;
+  heapoffs_t      next_scan_index;
+  counter_t       num_free;
+#if BUMP_ALLOC
+  struct node    *bump_ptr, *bump_end; /* current run: [bump_ptr, bump_end) */
+#endif  /* BUMP_ALLOC */
+
+  /* The stack grows downwards, stack_ptr points to the top element.
+   * The empty stack has stack_ptr == stack_bot, just past the end of the stack area. */
+  NODEPTR        *stack_bot;        /* the empty stack_ptr; the first element is stack_bot[-1] */
+  NODEPTR        *stack_ptr;        /* the top element */
+  NODEPTR        *stack_limit;      /* PUSH fails when stack_ptr reaches this */
+  stackptr_t      stack_size;       /* number of stack slots */
+
+  /* Things in the heap */
+  NODEPTR         atptr;
+  NODEPTR         intTable[HIGH_INT - LOW_INT];
+  NODEPTR         spare_node;       /* an unused node in the heap, used in printrec */
+  NODEPTR         combShowExn;
+  NODEPTR         comb_stdin, comb_stdout, comb_stderr;
+  NODEPTR         combPFst, combPSnd;
+  NODEPTR         combPUnit;
+  NODEPTR         combWorld;
+#if WANT_ARGS
+  /* This single element array hold a list of the program arguments. */
+  struct ioarray *argarray;
+#endif  /* WANT_ARGS */
+
+  /* Things outside the heap */
+  struct ioarray *array_root;       /* root of all allocated arrays, linked by next */
+  struct final   *final_root;       /* root of all allocated foreign pointers, linked by next */
+  struct weak_ptr *allweaks;        /* head of all weak pointers */
+  size_t          sp_capacity;      /* size of stable pointer table */
+  NODEPTR        *sp_table;         /* stable pointer table */
+#if WANT_TICK
+  struct tick_entry *tick_table;
+  size_t          tick_table_size;
+  size_t          tick_index;
+#endif  /* WANT_TICK */
+
+  /* Threads and exceptions */
+  struct handler *cur_handler;
+  struct mthread *all_threads;      /* all threads */
+  struct mqueue   runq;             /* runnable threads */
+  struct mqueue   timeq;            /* waiting for a timer to expire, sorted in time order */
+  struct mqueue   pollq;            /* waiting for I/O on a file descriptor */
+  struct mvar    *all_mvars;        /* all mvars */
+  struct mthread *main_thread;      /* If this is non-0 it means that the threading system is active. */
+  jmp_buf         sched;            /* jump here to yield */
+  int             glob_slice;
+  NODEPTR         the_exn;          /* Used to propagate the exception for longjmp(sched, mt_raise) */
+  bool            in_raise;         /* Used to detect calls to error while we are already in a call to error. */
+  bool            doing_rnf;        /* This is a yucky hack */
+  jmp_buf         rnf_skip;         /* rnf() without errors: give up evaluating a node */
+  struct rnf_state *cur_rnf;        /* the active rnf() calls, innermost first */
+  struct parse_ctx *cur_parse_ctx;  /* the parse in progress, if any */
+
+  /* Statistics */
+  counter_t       num_reductions;
+  counter_t       num_alloc;
+  counter_t       num_gc;
+  counter_t       num_yield;
+  counter_t       num_resched;
+  counter_t       num_thread_reap;
+  counter_t       num_mvar_alloc;
+  counter_t       num_mvar_free;
+  counter_t       num_stable_alloc;
+  counter_t       num_stable_free;
+  counter_t       num_new_weak;
+  counter_t       num_gc_weak;
+  uintptr_t       gc_mark_time;
+  uintptr_t       gc_scan_time;
+  uintptr_t       run_time;
+  uintptr_t       boot_time;
+  uvalue_t        num_thread_create;
+  counter_t       num_marked;
+  counter_t       max_num_marked;
+  counter_t       num_arr_alloc;
+  counter_t       num_arr_free;
+  counter_t       num_fin_alloc;
+  counter_t       num_fin_free;
+  counter_t       num_bs_alloc;
+  counter_t       num_bs_alloc_max;
+  counter_t       num_bs_free;
+  counter_t       num_bs_bytes;
+  counter_t       num_bs_inuse;
+  counter_t       num_bs_inuse_max;
+#if MAXSTACKDEPTH
+  stackptr_t      max_stack_depth;
+  counter_t       max_c_stack;
+  counter_t       cur_c_stack;
+#endif  /* MAXSTACKDEPTH */
+#if GCRED
+  counter_t       red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp;
+  /* The evaluation stack pointer when the GC started.
+   * The mark phase pushes on the same stack, so stack_ptr cannot be used by gc_red_ok(). */
+  NODEPTR        *gc_eval_stack_ptr;
+#endif  /* GCRED */
+  counter_t       red_bb, red_k4, red_k3, red_k2, red_ccb, red_z, red_r;
+};
+
+/* REG(f) is the field f of the engine.  evali keeps some fields in locals
+ * (see EV_SAVE below), and inside evali REG(f) is that local. */
+#define REG(f) (eng->f)
+
+/* The engine that does a foreign call, or that a foreign export calls into.
+ * The FFI functions (mhs_to_*, mhs_from_*, ffe_*) have no engine argument. */
+struct engine *cur_engine;
+
+struct engine *
+new_engine(void)
+{
+  struct engine *eng = calloc(1, sizeof *eng);
+  if (!eng)
+    memerr();
+  eng->num_thread_create = MAIN_THREAD;
+  eng->sp_capacity = 4;         /* initial size of stable pointer table */
+  cur_engine = eng;
+  return eng;
+}
+
 /***************************************/
 
 #include "bfile.c"
@@ -1314,38 +1404,38 @@ stackerr(void)
 /***************************************/
 
 struct ioarray*
-arr_alloc(size_t sz, NODEPTR e)
+arr_alloc(struct engine *eng, size_t sz, NODEPTR e)
 {
   if (sz > (SIZE_MAX - offsetof(struct ioarray, array)) / sizeof(NODEPTR))
     ERR("ARR_ALLOC");
   struct ioarray *arr = mmalloc(offsetof(struct ioarray, array) + sz * sizeof(NODEPTR));
   size_t i;
 
-  arr->next = array_root;
-  array_root = arr;
+  arr->next = eng->array_root;
+  eng->array_root = arr;
   arr->marked = 0;
   arr->permanent = false;
   arr->size = sz;
   for(i = 0; i < sz; i++)
     arr->array[i] = e;
   //PRINT("arr_alloc(%d, %p) = %p\n", (int)sz, e, arr);
-  num_arr_alloc++;
+  eng->num_arr_alloc++;
   return arr;
 }
 
 struct ioarray*
-arr_copy(struct ioarray *oarr)
+arr_copy(struct engine *eng, struct ioarray *oarr)
 {
   size_t sz = oarr->size;
   struct ioarray *arr = mmalloc(offsetof(struct ioarray, array) + sz * sizeof(NODEPTR));
 
-  arr->next = array_root;
-  array_root = arr;
+  arr->next = eng->array_root;
+  eng->array_root = arr;
   arr->marked = 0;
   arr->permanent = false;
   arr->size = sz;
   memcpy(arr->array, oarr->array, sz * sizeof(NODEPTR));
-  num_arr_alloc++;
+  eng->num_arr_alloc++;
   return arr;
 }
 
@@ -1355,46 +1445,44 @@ arr_copy(struct ioarray *oarr)
 struct tick_entry {
   struct bytestring tick_name;
   counter_t tick_count;
-} *tick_table = 0;
-size_t tick_table_size;
-size_t tick_index;
+};
 
 /* Allocate a new tick table entry and return the index. */
 size_t
-add_tick_table(struct bytestring name)
+add_tick_table(struct engine *eng, struct bytestring name)
 {
-  if (!tick_table) {
-    tick_table_size = 100;
-    tick_table = mmalloc(tick_table_size * sizeof(struct tick_entry));
-    tick_index = 0;
+  if (!eng->tick_table) {
+    eng->tick_table_size = 100;
+    eng->tick_table = mmalloc(eng->tick_table_size * sizeof(struct tick_entry));
+    eng->tick_index = 0;
   }
-  if (tick_index >= tick_table_size) {
-    tick_table_size *= 2;
-    tick_table = mrealloc(tick_table, tick_table_size * sizeof(struct tick_entry));
+  if (eng->tick_index >= eng->tick_table_size) {
+    eng->tick_table_size *= 2;
+    eng->tick_table = mrealloc(eng->tick_table, eng->tick_table_size * sizeof(struct tick_entry));
   }
-  tick_table[tick_index].tick_name = name;
-  tick_table[tick_index].tick_count = 0;
-  return tick_index++;
+  eng->tick_table[eng->tick_index].tick_name = name;
+  eng->tick_table[eng->tick_index].tick_count = 0;
+  return eng->tick_index++;
 }
 
 /* Called with the tick index. */
 static INLINE void
-dotick(value_t i)
+dotick(struct engine *eng, value_t i)
 {
-  tick_table[i].tick_count++;
+  eng->tick_table[i].tick_count++;
 }
 
 void
-dump_tick_table(FILE *f)
+dump_tick_table(struct engine *eng, FILE *f)
 {
-  if (!tick_table) {
+  if (!eng->tick_table) {
     fprintf(f, "Tick table empty\n");
     return;
   }
-  for (size_t i = 0; i < tick_index; i++) {
-    counter_t n = tick_table[i].tick_count;
+  for (size_t i = 0; i < eng->tick_index; i++) {
+    counter_t n = eng->tick_table[i].tick_count;
     if (n)
-      fprintf(f, "%-60s %10"PRIcounter"\n", (char *)tick_table[i].tick_name.bs_array, n);
+      fprintf(f, "%-60s %10"PRIcounter"\n", (char *)eng->tick_table[i].tick_name.bs_array, n);
   }
 }
 #endif
@@ -1417,7 +1505,7 @@ struct handler {
   jmp_buf         hdl_buf;      /* env storage */
   struct handler *hdl_old;      /* old handler */
   NODEPTR         hdl_exn;      /* used temporarily to pass the exception value */
-} *cur_handler = 0;
+};
 
 /***************** THREAD ******************/
 
@@ -1450,15 +1538,6 @@ struct mthread {
   CLOCK_T         mt_at;         /* time to wake up when in threadDelay */
 #endif
 };
-struct mthread  *all_threads = 0;   /* all threads */
-
-struct mqueue {
-  struct mthread *mq_head;
-  struct mthread *mq_tail;
-};
-struct mqueue runq  = { 0, 0 }; /* runnable threads */
-struct mqueue timeq = { 0, 0 }; /* waiting for a timer to expire, sorted in time order */
-struct mqueue pollq = { 0, 0 }; /* waiting for I/O on a file descriptor */
 
 struct mvar {
   struct mvar    *mv_next;      /* all mvars linked together */
@@ -1468,66 +1547,57 @@ struct mvar {
   struct mqueue   mv_read;      /* queue of threads waiting for read (only when empty) */
   bool            mv_mark;      /* marked as accessible */
 };
-struct mvar      *all_mvars = 0;   /* all mvars */
-
-jmp_buf          sched;             /* jump here to yield */
 counter_t        slice = SLICE;     /* normal time slice;
                                      * on an M4 Mac this is about 0.3ms */
-int glob_slice;
-
-NODEPTR          the_exn;       /* Used to propagate the exception for longjmp(sched, mt_raise) */
 
 /****** StablePtr ******/
 
-size_t sp_capacity = 4;         /* initial size of stable pointer table */
-NODEPTR *sp_table;              /* stable pointer table */
-
 static void
-init_stableptr(void)
+init_stableptr(struct engine *eng)
 {
-  sp_table = mmalloc(sp_capacity * sizeof(NODEPTR)); /* stable pointer table, all free */
-  for (size_t i = 0; i < sp_capacity; i++)
-    sp_table[i] = NIL_NODEPTR;
+  eng->sp_table = mmalloc(eng->sp_capacity * sizeof(NODEPTR)); /* stable pointer table, all free */
+  for (size_t i = 0; i < eng->sp_capacity; i++)
+    eng->sp_table[i] = NIL_NODEPTR;
 }
 
 static uvalue_t
-new_stableptr(NODEPTR n)
+new_stableptr(struct engine *eng, NODEPTR n)
 {
   size_t i;
 
-  COUNT(num_stable_alloc);
+  COUNT(eng->num_stable_alloc);
   /* Linear search for an empty slot. */
   /* Not ideal, but fine for a small number of StablePtr. */
-  for(i = 1; i < sp_capacity; i++) { /* index 0 reserved according to the spec */
-    if (is_NIL(sp_table[i]))
+  for(i = 1; i < eng->sp_capacity; i++) { /* index 0 reserved according to the spec */
+    if (is_NIL(eng->sp_table[i]))
       break;
   }
-  if (i == sp_capacity) {
+  if (i == eng->sp_capacity) {
     /* table is full, so double its size */
-    sp_capacity *= 2;
-    sp_table = mrealloc(sp_table, sp_capacity * sizeof(NODEPTR));
-    for(size_t j = i; j < sp_capacity; j++)
-      sp_table[j] = NIL_NODEPTR;
+    eng->sp_capacity *= 2;
+    eng->sp_table = mrealloc(eng->sp_table, eng->sp_capacity * sizeof(NODEPTR));
+    for(size_t j = i; j < eng->sp_capacity; j++)
+      eng->sp_table[j] = NIL_NODEPTR;
   }
-  sp_table[i] = n;
+  eng->sp_table[i] = n;
   return (uvalue_t)i;
 }
 
 static NODEPTR
-deref_stableptr(uvalue_t sp)
+deref_stableptr(struct engine *eng, uvalue_t sp)
 {
-  if (sp >= sp_capacity || is_NIL(sp_table[sp]))
+  if (sp >= eng->sp_capacity || is_NIL(eng->sp_table[sp]))
     ERR("deref_stableptr");
-  return sp_table[sp];
+  return eng->sp_table[sp];
 }
 
 static void
-free_stableptr(uvalue_t sp)
+free_stableptr(struct engine *eng, uvalue_t sp)
 {
-  if (sp >= sp_capacity || is_NIL(sp_table[sp]))
+  if (sp >= eng->sp_capacity || is_NIL(eng->sp_table[sp]))
     ERR("free_stableptr");
-  COUNT(num_stable_free);
-  sp_table[sp] = NIL_NODEPTR;
+  COUNT(eng->num_stable_free);
+  eng->sp_table[sp] = NIL_NODEPTR;
 }
 
 /* The order of these must be kept in sync with Control.Exception.Internal.rtsExn */
@@ -1535,29 +1605,26 @@ enum rts_exn { exn_stackoverflow, exn_heapoverflow, exn_threadkilled, exn_userin
                exn_dividebyzero, exn_blockedmvar, exn_blockedstm, exn_overflow,
                exn_serialize, exn_deserialize, exn_nontermination, exn_last };
 
-NORETURN void raise_exn(NODEPTR exn);
-struct mvar* new_mvar(void);
-NODEPTR take_mvar(bool try, struct mvar *mv);
-NORETURN void die_exn(NODEPTR exn);
-static const char *exn_msg(NODEPTR exn);
-void thread_intr(struct mthread *mt);
-void check_thrown(bool intr);
-int put_mvar(bool try, struct mvar *mv, NODEPTR v);
-NODEPTR mkInt(value_t i);
-NODEPTR mkInt64(int64_t i);
-NODEPTR mkFlt32(flt32_t d);
-NODEPTR mkFlt64(flt64_t d);
-NODEPTR mkPtr(void* p);
-struct mthread* new_thread(NODEPTR root);
-void gc(void);
-void async_throwto(struct mthread*, NODEPTR);
+NORETURN void raise_exn(struct engine *eng, NODEPTR exn);
+struct mvar* new_mvar(struct engine *eng);
+NODEPTR take_mvar(struct engine *eng, bool try, struct mvar *mv);
+NORETURN void die_exn(struct engine *eng, NODEPTR exn);
+static const char *exn_msg(struct engine *eng, NODEPTR exn);
+void thread_intr(struct engine *eng, struct mthread *mt);
+void check_thrown(struct engine *eng, bool intr);
+int put_mvar(struct engine *eng, bool try, struct mvar *mv, NODEPTR v);
+NODEPTR mkInt(struct engine *eng, value_t i);
+NODEPTR mkInt64(struct engine *eng, int64_t i);
+NODEPTR mkFlt32(struct engine *eng, flt32_t d);
+NODEPTR mkFlt64(struct engine *eng, flt64_t d);
+NODEPTR mkPtr(struct engine *eng, void* p);
+struct mthread* new_thread(struct engine *eng, NODEPTR root);
+void gc(struct engine *eng);
+void async_throwto(struct engine *eng, struct mthread*, NODEPTR);
 
 #if WANT_STDIO
-void pp(FILE*, NODEPTR);
+void pp(struct engine *eng, FILE*, NODEPTR);
 #endif
-
-/* Needed during reduction */
-NODEPTR intTable[HIGH_INT - LOW_INT];
 
 #define combK               mk_TAG(T_K)
 #define combA               mk_TAG(T_A)
@@ -1606,20 +1673,7 @@ NODEPTR intTable[HIGH_INT - LOW_INT];
 #define combEQ              mk_CON(V_CONSTR, 1, 0)
 #define combGT              mk_CON(V_CONSTR, 2, 0)
 
-NODEPTR spare_node;             /* an unused node in the heap, used in printrec */
-NODEPTR combShowExn;
-NODEPTR comb_stdin, comb_stdout, comb_stderr;
-
-NODEPTR combPFst, combPSnd;
-NODEPTR combPUnit;
-NODEPTR combWorld;
-
 /*******************************/
-
-#if WANT_ARGS
-/* This single element array hold a list of the program arguments. */
-struct ioarray *argarray;
-#endif  /* WANT_ARGS */
 
 int verbose = 0;
 int gcbell = 0;
@@ -1636,20 +1690,28 @@ handle_sigint(int s)
 
 /* Run GC and verify at least k nodes are free afterward. */
 static NOINLINE void
-gc_for(size_t k)
+gc_for(struct engine *eng, size_t k)
 {
-  gc();
-  if (k >= num_free)
+  gc(eng);
+  if (k >= eng->num_free)
     ERR("heap exhausted");
 }
 
 /* Check that there are k nodes available, if not then GC. */
 INLINE void
+eng_gc_check(struct engine *eng, size_t k)
+{
+  if (k < eng->num_free)
+    return;
+  gc_for(eng, k);
+}
+
+/* For the FFI */
+void
 gc_check(size_t k)
 {
-  if (k < num_free)
-    return;
-  gc_for(k);
+  struct engine *eng = cur_engine;
+  eng_gc_check(eng, k);
 }
 
 /* Add the thread to the tail of runq */
@@ -1668,32 +1730,32 @@ add_q_tail(struct mqueue *q, struct mthread *mt)
 }
 
 void
-add_runq_tail(struct mthread *mt)
+add_runq_tail(struct engine *eng, struct mthread *mt)
 {
   mt->mt_state = ts_runnable;
-  add_q_tail(&runq, mt);
+  add_q_tail(&eng->runq, mt);
 }
 
 /* Add the thread to the head of runq */
 void
-add_runq_head(struct mthread *mt)
+add_runq_head(struct engine *eng, struct mthread *mt)
 {
   mt->mt_state = ts_runnable;
-  mt->mt_queue = runq.mq_head;
-  runq.mq_head = mt;
-  if (!runq.mq_tail)
-    runq.mq_tail = mt;           /* runq was empty */
+  mt->mt_queue = eng->runq.mq_head;
+  eng->runq.mq_head = mt;
+  if (!eng->runq.mq_tail)
+    eng->runq.mq_tail = mt;           /* runq was empty */
 }
 
 /* Add the thread k to runq right after mt, which is in runq */
 void
-add_runq_after(struct mthread *mt, struct mthread *k)
+add_runq_after(struct engine *eng, struct mthread *mt, struct mthread *k)
 {
   k->mt_state = ts_runnable;
   k->mt_queue = mt->mt_queue;
   mt->mt_queue = k;
-  if (runq.mq_tail == mt)
-    runq.mq_tail = k;            /* mt was last */
+  if (eng->runq.mq_tail == mt)
+    eng->runq.mq_tail = k;            /* mt was last */
 }
 
 struct mthread*
@@ -1731,21 +1793,18 @@ find_and_unlink(struct mqueue *mq, struct mthread *mt)
   return 1;
 }
 
-/* This is a yucky hack */
-bool doing_rnf = false;              /* REMOVE */
-jmp_buf rnf_skip;                    /* rnf() without errors: give up evaluating a node */
 struct rnf_state {
   bits_t           *rs_done;         /* visited-node bitmap to free on unwind */
   struct handler   *rs_hdl;          /* cur_handler active when rnf() started */
   struct rnf_state *rs_old;
-} *cur_rnf = 0;
+};
 #if THREAD_DEBUG
 const bool thread_trace = false;
 #endif  /* THREAD_DEBUG */
 
-/* clean up temporary globals to prepare for rescheduling */
+/* clean up temporary engine state to prepare for rescheduling */
 void
-cleanup(struct mthread *mt, enum th_state ts)
+cleanup(struct engine *eng, struct mthread *mt, enum th_state ts)
 {
   /* We are going to reschedule, so clean up thread state:
    *  stack pointer
@@ -1755,28 +1814,28 @@ cleanup(struct mthread *mt, enum th_state ts)
   if (thread_trace)
     printf("cleanup: %d state=%d\n", (int)mt->mt_id, ts);
 #endif  /* THREAD_DEBUG */
-  mt->mt_slice = STACK_INDEX(stack_ptr); /* we need this many reductions to just reach where we left off */
+  mt->mt_slice = STACK_INDEX(eng->stack_ptr); /* we need this many reductions to just reach where we left off */
   mt->mt_state = ts;
   CLEARSTK();                 /* reset stack */
-  doing_rnf = false;
-  for (struct rnf_state *rs = cur_rnf; rs; rs = rs->rs_old)
+  eng->doing_rnf = false;
+  for (struct rnf_state *rs = eng->cur_rnf; rs; rs = rs->rs_old)
     FREE(rs->rs_done);
-  cur_rnf = 0;
+  eng->cur_rnf = 0;
   /* free all error handlers */
-  for (struct handler *h = cur_handler; h; ) {
+  for (struct handler *h = eng->cur_handler; h; ) {
     struct handler *n = h;
     h = h->hdl_old;
     FREE(n);
   }
-  cur_handler = 0;
+  eng->cur_handler = 0;
 }
 
 /* reschedule, does not return */
 NORETURN void
-resched(struct mthread *mt, enum th_state ts)
+resched(struct engine *eng, struct mthread *mt, enum th_state ts)
 {
-  cleanup(mt, ts);
-  longjmp(sched, mt_resched);
+  cleanup(eng, mt, ts);
+  longjmp(eng->sched, mt_resched);
 }
 
 #if THREAD_DEBUG
@@ -1793,13 +1852,13 @@ dump_q(const char *s, struct mqueue q)
 
 /* Check if its time to wake up some threads waiting for a time. */
 void
-check_timeq(void)
+check_timeq(struct engine *eng)
 {
 #if defined(CLOCK_INIT)
   CLOCK_T now = CLOCK_GET();
-  while (timeq.mq_head && timeq.mq_head->mt_at <= now) {
-    struct mthread *mt = remove_q_head(&timeq);
-    add_runq_tail(mt);
+  while (eng->timeq.mq_head && eng->timeq.mq_head->mt_at <= now) {
+    struct mthread *mt = remove_q_head(&eng->timeq);
+    add_runq_tail(eng, mt);
     mt->mt_at = -1;             /* indicate that the delay has expired */
 #if THREAD_DEBUG
     if (thread_trace)
@@ -1809,20 +1868,20 @@ check_timeq(void)
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("check_timeq: exit\n");
-    dump_q("runq", runq);
+    dump_q("runq", eng->runq);
   }
 #endif  /* THREAD_DEBUG */
 #endif
 }
 
 void
-check_pollq(int timeout)
+check_pollq(struct engine *eng, int timeout)
 {
 #if WANT_IO_POLL
 #define MAX_POLL_FDS 100
   struct pollfd fds[MAX_POLL_FDS];
   int nfds = 0;
-  for(struct mthread *mt = pollq.mq_head; mt; mt = mt->mt_queue) {
+  for(struct mthread *mt = eng->pollq.mq_head; mt; mt = mt->mt_queue) {
     if (nfds >= MAX_POLL_FDS)
       ERR("check_pollq: too many FDs");
     fds[nfds].fd = mt->mt_fd;
@@ -1838,12 +1897,12 @@ check_pollq(int timeout)
     return;                     /* silently ignore errors */
   nfds = 0;
   struct mthread *next;
-  for(struct mthread *mt = pollq.mq_head; mt; mt = next) {
+  for(struct mthread *mt = eng->pollq.mq_head; mt; mt = next) {
     next = mt->mt_queue;
     if (fds[nfds].revents & (mt->mt_events | POLLHUP | POLLERR | POLLNVAL)) {
       /* Some event has happened, move the thread back to the runq. */
-      find_and_unlink(&pollq, mt); /* remove from I/O queue */
-      add_runq_tail(mt);
+      find_and_unlink(&eng->pollq, mt); /* remove from I/O queue */
+      add_runq_tail(eng, mt);
 #if THREAD_DEBUG
     if (thread_trace)
       printf("check_pollq: FD=%d thread=%d done\n", mt->mt_fd, (int)mt->mt_id);
@@ -1855,7 +1914,7 @@ check_pollq(int timeout)
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("check_pollq: exit\n");
-    dump_q("runq", runq);
+    dump_q("runq", eng->runq);
   }
 #endif  /* THREAD_DEBUG */
 #endif  /* WANT_IO_POLL */
@@ -1864,7 +1923,7 @@ check_pollq(int timeout)
 /* Wake every thread that is blocked in throwTo waiting for mt to take its
  * exception.  Called when mt takes one, and when mt finishes or dies. */
 void
-wake_throwto(struct mthread *mt)
+wake_throwto(struct engine *eng, struct mthread *mt)
 {
   for (struct mthread *k; (k = remove_q_head(&mt->mt_exn->mv_read)); ) {
 #if THREAD_DEBUG
@@ -1875,10 +1934,10 @@ wake_throwto(struct mthread *mt)
      * the tail of the run queue it would first wait for a slice of every
      * other runnable thread, which made a loop of killThread quadratic. */
     k->mt_throwdone = true;
-    if (runq.mq_head == mt)
-      add_runq_after(mt, k);    /* mt is the running thread (check_thrown): k goes right after it */
+    if (eng->runq.mq_head == mt)
+      add_runq_after(eng, mt, k);    /* mt is the running thread (check_thrown): k goes right after it */
     else
-      add_runq_head(k);
+      add_runq_head(eng, k);
   }
 }
 
@@ -1886,13 +1945,13 @@ wake_throwto(struct mthread *mt)
  * Wake all queued throwers rather than one: if the first woken thrower is itself
  * killed before running, remaining throwers must still proceed. */
 static NODEPTR
-take_exn(struct mvar *mv)
+take_exn(struct engine *eng, struct mvar *mv)
 {
   NODEPTR exn = mv->mv_data;
   if (!is_NIL(exn)) {
     mv->mv_data = NIL_NODEPTR;
     for (struct mthread *k; (k = remove_q_head(&mv->mv_put)); )
-      add_runq_tail(k);
+      add_runq_tail(eng, k);
   }
   return exn;
 }
@@ -1903,40 +1962,40 @@ take_exn(struct mvar *mv)
  * because the MVar is full.  Each of them runs throwTo again, finds mt gone,
  * and returns. */
 void
-release_throwto(struct mthread *mt)
+release_throwto(struct engine *eng, struct mthread *mt)
 {
-  wake_throwto(mt);
+  wake_throwto(eng, mt);
   mt->mt_exn->mv_data = NIL_NODEPTR; /* an exception that was never taken */
   for (struct mthread *k; (k = remove_q_head(&mt->mt_exn->mv_put)); ) {
 #if THREAD_DEBUG
     if (thread_trace)
       printf("release_throwto: wake %d, which threw to %d\n", (int)k->mt_id, (int)mt->mt_id);
 #endif  /* THREAD_DEBUG */
-    add_runq_tail(k);
+    add_runq_tail(eng, k);
   }
 }
 
 void
-throwto(struct mthread *mt, NODEPTR exn)
+throwto(struct engine *eng, struct mthread *mt, NODEPTR exn)
 {
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("throwto: id=%d\n", (int)mt->mt_id);
   }
 #endif  /* THREAD_DEBUG */
-  struct mthread *me = runq.mq_head;
+  struct mthread *me = eng->runq.mq_head;
 
   if (mt == me) {
     /* Throwing to ourselves: if unmasked, check_thrown(false) raises immediately
      * (matching GHC).  If masked, queue the exception for the next interruption
      * point / unmask. */
     if (!is_NIL(mt->mt_exn->mv_data)) {
-      me = remove_q_head(&runq);
+      me = remove_q_head(&eng->runq);
       add_q_tail(&mt->mt_exn->mv_put, me);
-      resched(me, ts_wait_mvar);        /* never returns */
+      resched(eng, me, ts_wait_mvar);        /* never returns */
     }
     mt->mt_exn->mv_data = exn;
-    check_thrown(false);
+    check_thrown(eng, false);
     return;
   }
   if (me->mt_throwto == mt) {
@@ -1949,7 +2008,7 @@ throwto(struct mthread *mt, NODEPTR exn)
     me->mt_throwto = 0;
     return;
   }
-  thread_intr(mt);
+  thread_intr(eng, mt);
   if (mt->mt_state == ts_died || mt->mt_state == ts_finished)
     return;                     /* there is nothing left to interrupt */
 #if THREAD_DEBUG
@@ -1959,9 +2018,9 @@ throwto(struct mthread *mt, NODEPTR exn)
 #endif  /* THREAD_DEBUG */
   if (!is_NIL(mt->mt_exn->mv_data)) {
     /* Another exception is already pending on mt; wait until mt takes it or exits. */
-    me = remove_q_head(&runq);
+    me = remove_q_head(&eng->runq);
     add_q_tail(&mt->mt_exn->mv_put, me);
-    resched(me, ts_wait_mvar);          /* never returns */
+    resched(eng, me, ts_wait_mvar);          /* never returns */
   }
   mt->mt_exn->mv_data = exn;
   /* GHC's throwTo does not return until the exception has been raised in the
@@ -1971,7 +2030,7 @@ throwto(struct mthread *mt, NODEPTR exn)
    * We wait on the read queue of the target's exception MVar: check_thrown and
    * a finishing thread wake it, and thread_intr searches it, so the wait is
    * itself interruptible. */
-  me = remove_q_head(&runq);
+  me = remove_q_head(&eng->runq);
   me->mt_throwto = mt;
   me->mt_throwdone = false;
   add_q_tail(&mt->mt_exn->mv_read, me);
@@ -1979,9 +2038,9 @@ throwto(struct mthread *mt, NODEPTR exn)
    * runnable, or thread_intr has just put it at the tail) it would otherwise
    * take the exception only after every thread ahead of it has had a slice,
    * so killing n runnable threads cost n passes over the run queue. */
-  if (mt->mt_state == ts_runnable && find_and_unlink(&runq, mt))
-    add_runq_head(mt);
-  resched(me, ts_wait_mvar);     /* never returns */
+  if (mt->mt_state == ts_runnable && find_and_unlink(&eng->runq, mt))
+    add_runq_head(eng, mt);
+  resched(eng, me, ts_wait_mvar);     /* never returns */
 }
 
 /* mt is interrupted while it waits in throwTo.  As in GHC, an interrupted throwTo
@@ -1989,7 +2048,7 @@ throwto(struct mthread *mt, NODEPTR exn)
  * (It is the one in the target's exception MVar, since mt waits on its read queue
  * until the target takes it.)  The next thrower waiting to put one may then go on. */
 void
-revoke_throwto(struct mthread *mt)
+revoke_throwto(struct engine *eng, struct mthread *mt)
 {
   struct mthread *target = mt->mt_throwto;
   if (target && !mt->mt_throwdone) {
@@ -1999,27 +2058,27 @@ revoke_throwto(struct mthread *mt)
 #endif  /* THREAD_DEBUG */
     /* Take our exception back; a thread waiting to throw to target may then put its own.
      * The MVar holds our exception, so this does not block. */
-    (void)take_exn(target->mt_exn);
+    (void)take_exn(eng, target->mt_exn);
   }
   mt->mt_throwto = 0;
   mt->mt_throwdone = false;
 }
 
 void
-check_thrown(bool intr)
+check_thrown(struct engine *eng, bool intr)
 {
-  struct mthread *me = runq.mq_head;
+  struct mthread *me = eng->runq.mq_head;
   if (me->mt_mask == mask_uninterruptible ||
       (!intr && me->mt_mask == mask_interruptible)) {
     /* interrupts are masked, so don't throw */
     return;
   }
-  NODEPTR exn = take_exn(me->mt_exn); /* get the exception */
+  NODEPTR exn = take_exn(eng, me->mt_exn); /* get the exception */
   if (is_NIL(exn))
     return;            /* no thrown exception */
   /* the current thread has an async exception */
-  wake_throwto(me);    /* the throwTo that sent it may now return */
-  revoke_throwto(me);  /* we are unwinding; drop any throwTo of our own */
+  wake_throwto(eng, me);    /* the throwTo that sent it may now return */
+  revoke_throwto(eng, me);  /* we are unwinding; drop any throwTo of our own */
   /* Clear any pending resume state so a caught exception cannot leak it. */
   me->mt_mval = NIL_NODEPTR;
   me->mt_mvdone = false;
@@ -2034,23 +2093,23 @@ check_thrown(bool intr)
     printf("check_thrown: exn for %d\n", (int)me->mt_id);
 #endif  /* THREAD_DEBUG */
 
-  raise_exn(exn);
+  raise_exn(eng, exn);
 }
 
 void
-check_sigint(void)
+check_sigint(struct engine *eng)
 {
 #if WANT_SIGINT
   if (has_sigint) {
     /* We have a signal, so send an async exception to the main thread */
     has_sigint = false;
-    for(struct mthread *mt = all_threads; mt; mt = mt->mt_next) {
+    for(struct mthread *mt = eng->all_threads; mt; mt = mt->mt_next) {
       if (mt->mt_id == MAIN_THREAD) {
 #if THREAD_DEBUG
         if (thread_trace)
           printf("sending signal to main\n");
 #endif  /* THREAD_DEBUG */
-        async_throwto(mt, mkInt(exn_userinterrupt));
+        async_throwto(eng, mt, mkInt(eng, exn_userinterrupt));
         break;
       }
     }
@@ -2058,61 +2117,59 @@ check_sigint(void)
 #endif
 }
 
-/* Used to detect calls to error while we are already in a call to error. */
-bool in_raise = false;
 
 /* Inlining makes very little difference */
 /*static INLINE*/ void
-yield(void)
+yield(struct engine *eng)
 {
-  if (in_raise)                 /* don't context switch when we are dying */
+  if (eng->in_raise)                 /* don't context switch when we are dying */
     return;
-  COUNT(num_yield);
-  runq.mq_head->mt_num_slices++;
+  COUNT(eng->num_yield);
+  eng->runq.mq_head->mt_num_slices++;
   // XXX should check mt_thrown here
 
   YIELD_EXTRA;                  /* platform specific extra stuff */
 
-  if (timeq.mq_head)
-    check_timeq();
-  check_thrown(false);
-  check_sigint();
+  if (eng->timeq.mq_head)
+    check_timeq(eng);
+  check_thrown(eng, false);
+  check_sigint(eng);
 
-  if (pollq.mq_head) {
+  if (eng->pollq.mq_head) {
     /* Check if any threads blocked on IO can be scheduled. Since we pass in a delay of 0, checking
      * for the events will not block. */
-    check_pollq(0);
+    check_pollq(eng, 0);
   }
 
 // printf("yield %p %d\n", runq, (int)stack_ptr);
   /* if there is nothing after in the runq then there is no need to reschedule */
-  if (!runq.mq_head->mt_queue) {
+  if (!eng->runq.mq_head->mt_queue) {
 #if THREAD_DEBUG
     if (thread_trace) {
-      printf("yield: %d no other threads\n", (int)runq.mq_head->mt_id);
-      dump_q("runq", runq);
+      printf("yield: %d no other threads\n", (int)eng->runq.mq_head->mt_id);
+      dump_q("runq", eng->runq);
     }
 #endif  /* THREAD_DEBUG */
-    glob_slice = slice;
-    num_reductions += glob_slice-1;
+    eng->glob_slice = slice;
+    eng->num_reductions += eng->glob_slice-1;
     return;
   }
 
   /* Unlink from runq */
-  struct mthread *mt = remove_q_head(&runq);
+  struct mthread *mt = remove_q_head(&eng->runq);
   /* link into back of runq */
-  add_runq_tail(mt);
+  add_runq_tail(eng, mt);
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("yield: resched %d\n", (int)mt->mt_id);
-    dump_q("runq", runq);
+    dump_q("runq", eng->runq);
   }
 #endif  /* THREAD_DEBUG */
-  resched(mt, ts_runnable);
+  resched(eng, mt, ts_runnable);
 }
 
 struct mthread*
-new_thread(NODEPTR root)
+new_thread(struct engine *eng, NODEPTR root)
 {
   struct mthread *mt = mmalloc(sizeof(struct mthread));
 
@@ -2123,7 +2180,7 @@ new_thread(NODEPTR root)
 #endif  /* THREAD_DEBUG */
   mt->mt_mask = mask_unmasked;
   mt->mt_root = root;
-  mt->mt_exn = new_mvar();
+  mt->mt_exn = new_mvar(eng);
   mt->mt_throwto = 0;
   mt->mt_throwdone = false;
   mt->mt_mval = NIL_NODEPTR;
@@ -2131,7 +2188,7 @@ new_thread(NODEPTR root)
   mt->mt_slice = 0;
   mt->mt_mark = false;
   mt->mt_num_slices = 0;
-  mt->mt_id = num_thread_create++;
+  mt->mt_id = eng->num_thread_create++;
 #if WANT_IO_POLL
   mt->mt_fd = IO_POLL_WAITING_FOR_NONE;
   mt->mt_events = 0;
@@ -2141,24 +2198,24 @@ new_thread(NODEPTR root)
 #endif
 
   /* add to all_threads */
-  mt->mt_next = all_threads;
-  all_threads = mt;
+  mt->mt_next = eng->all_threads;
+  eng->all_threads = mt;
 
   /* add to tail of runq */
-  add_runq_tail(mt);            /* sets runnable */
+  add_runq_tail(eng, mt);            /* sets runnable */
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("new_thread: add %d to runq tail\n", (int)mt->mt_id);
-    dump_q("runq", runq);
+    dump_q("runq", eng->runq);
   }
 #endif  /* THREAD_DEBUG */
   return mt;
 }
 
 struct mvar*
-new_mvar(void)
+new_mvar(struct engine *eng)
 {
-  COUNT(num_mvar_alloc);
+  COUNT(eng->num_mvar_alloc);
   struct mvar *mv = mmalloc(sizeof(struct mvar));
 
   mv->mv_data = NIL_NODEPTR;
@@ -2170,9 +2227,9 @@ new_mvar(void)
   mv->mv_read.mq_tail = 0;
 
   /* add to all_mvars */
-  mv->mv_next = all_mvars;
+  mv->mv_next = eng->all_mvars;
   mv->mv_mark = false;
-  all_mvars = mv;
+  eng->all_mvars = mv;
 
 #if THREAD_DEBUG
   if (thread_trace)
@@ -2182,7 +2239,7 @@ new_mvar(void)
 }
 
 NODEPTR
-take_mvar(bool try, struct mvar *mv)
+take_mvar(struct engine *eng, bool try, struct mvar *mv)
 {
 #if THREAD_DEBUG
   if (thread_trace) {
@@ -2213,10 +2270,10 @@ take_mvar(bool try, struct mvar *mv)
       mv->mv_data = mt->mt_mval;
       mt->mt_mval = NIL_NODEPTR;
       mt->mt_mvdone = true;
-      add_runq_tail(mt);
+      add_runq_tail(eng, mt);
 #if THREAD_DEBUG
       if (thread_trace) {
-        dump_q("runq", runq);
+        dump_q("runq", eng->runq);
       }
 #endif  /* THREAD_DEBUG */
     } else {
@@ -2236,24 +2293,24 @@ take_mvar(bool try, struct mvar *mv)
 #endif  /* THREAD_DEBUG */
     if (try)
       return NIL_NODEPTR;
-    check_thrown(true);         /* blocking takeMVar is interruptible */
-    struct mthread *mt = remove_q_head(&runq);
+    check_thrown(eng, true);         /* blocking takeMVar is interruptible */
+    struct mthread *mt = remove_q_head(&eng->runq);
     add_q_tail(&mv->mv_take, mt);
 #if THREAD_DEBUG
     if (thread_trace) {
       printf("take_mvar: end mvar=%p suspend %d\n", mv, (int)mt->mt_id);
-      dump_q("runq", runq);
+      dump_q("runq", eng->runq);
       dump_q("take", mv->mv_take);
     }
 #endif  /* THREAD_DEBUG */
     /* Unlink from runq */
-    resched(mt, ts_wait_mvar);    /* never returns */
+    resched(eng, mt, ts_wait_mvar);    /* never returns */
     NOTREACHED;
   }
 }
 
 NODEPTR
-read_mvar(bool try, struct mvar *mv)
+read_mvar(struct engine *eng, bool try, struct mvar *mv)
 {
   NODEPTR n;
   if (!is_NIL(n = mv->mv_data)) {
@@ -2263,22 +2320,22 @@ read_mvar(bool try, struct mvar *mv)
     /* mvar is empty */
     if (try)
       return NIL_NODEPTR;
-    check_thrown(true);         /* blocking readMVar is interruptible */
+    check_thrown(eng, true);         /* blocking readMVar is interruptible */
 #if THREAD_DEBUG
     if (thread_trace) {
-      printf("read_mvar: suspend %d\n", (int)runq.mq_head->mt_id);
-      dump_q("runq", runq);
+      printf("read_mvar: suspend %d\n", (int)eng->runq.mq_head->mt_id);
+      dump_q("runq", eng->runq);
     }
 #endif  /* THREAD_DEBUG */
-    struct mthread *mt = remove_q_head(&runq);
+    struct mthread *mt = remove_q_head(&eng->runq);
     add_q_tail(&mv->mv_read, mt);
-    resched(mt, ts_wait_mvar);                /* never returns */
+    resched(eng, mt, ts_wait_mvar);                /* never returns */
     NOTREACHED;
   }
 }
 
 int
-put_mvar(bool try, struct mvar *mv, NODEPTR v)
+put_mvar(struct engine *eng, bool try, struct mvar *mv, NODEPTR v)
 {
 #if THREAD_DEBUG
   if (thread_trace) {
@@ -2296,8 +2353,8 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
 #endif  /* THREAD_DEBUG */
     if (try)
       return 0;
-    check_thrown(true);         /* blocking putMVar is interruptible */
-    struct mthread *mt = remove_q_head(&runq);
+    check_thrown(eng, true);         /* blocking putMVar is interruptible */
+    struct mthread *mt = remove_q_head(&eng->runq);
     if (!is_NIL(mt->mt_mval))
       ERR("put_mvar: mt_mval != NIL");
     mt->mt_mval = v;            /* stash value for direct handoff in take_mvar */
@@ -2305,11 +2362,11 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
 #if THREAD_DEBUG
     if (thread_trace) {
       printf("put_mvar: suspend %d\n", (int)mt->mt_id);
-      dump_q("runq", runq);
+      dump_q("runq", eng->runq);
       dump_q("put", mv->mv_put);
     }
 #endif  /* THREAD_DEBUG */
-    resched(mt, ts_wait_mvar);                  /* never returns */
+    resched(eng, mt, ts_wait_mvar);                  /* never returns */
   } else {
     /* The mvar is empty. */
 #if THREAD_DEBUG
@@ -2326,7 +2383,7 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
       if (!is_NIL(mt->mt_mval))
         ERR("put_mvar: read mt_mval != NIL");
       mt->mt_mval = v;                 /* value for restarted read */
-      add_runq_tail(mt);               /* and schedule for execution later */
+      add_runq_tail(eng, mt);               /* and schedule for execution later */
     }
     /* If a taker is waiting, hand the value directly to it and leave the mvar empty;
      * otherwise store the value in the mvar. */
@@ -2338,7 +2395,7 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
       if (!is_NIL(mt->mt_mval))
         ERR("put_mvar: take mt_mval != NIL");
       mt->mt_mval = v;                 /* value for restarted take */
-      add_runq_tail(mt);               /* and schedule for execution later */
+      add_runq_tail(eng, mt);               /* and schedule for execution later */
     } else {
 #if THREAD_DEBUG
       if (thread_trace) {
@@ -2350,7 +2407,7 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
 #if THREAD_DEBUG
     if (thread_trace) {
       printf("put_mvar: end\n");
-      dump_q("runq", runq);
+      dump_q("runq", eng->runq);
     }
 #endif  /* THREAD_DEBUG */
   }
@@ -2358,13 +2415,13 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
 }
 
 NORETURN void
-thread_delay(uvalue_t usecs)
+thread_delay(struct engine *eng, uvalue_t usecs)
 {
 #if !defined(CLOCK_INIT)
   ERR("thread_delay: no clock");
 #else
   /* XXX should check if there is already a throw exn */
-  struct mthread *mt = remove_q_head(&runq);
+  struct mthread *mt = remove_q_head(&eng->runq);
   mt->mt_at = CLOCK_GET() + usecs; /* wakeup time */
 #if THREAD_DEBUG
   if (thread_trace)
@@ -2372,15 +2429,15 @@ thread_delay(uvalue_t usecs)
 #endif  /* THREAD_DEBUG */
   /* insert in delayq which is kept sorted in time order */
   struct mthread **tq;
-  for (tq = &timeq.mq_head; *tq; tq = &(*tq)->mt_queue) {
+  for (tq = &eng->timeq.mq_head; *tq; tq = &(*tq)->mt_queue) {
     if (mt->mt_at <= (*tq)->mt_at)
       break;
   }
   mt->mt_queue = *tq;           /* forward link */
   *tq = mt;                     /* and put mt in place */
   if (!mt->mt_queue)            /* no forward link */
-    timeq.mq_tail = mt;
-  resched(mt, ts_wait_time);
+    eng->timeq.mq_tail = mt;
+  resched(eng, mt, ts_wait_time);
 #endif
 }
 
@@ -2388,15 +2445,15 @@ thread_delay(uvalue_t usecs)
  * Send BlockedIndefinitelyOnMVar to all interruptible threads blocked on an MVar
  * so they can catch it (e.g. fixIO) or terminate cleanly via die_exn. */
 static bool
-wake_deadlocked(void)
+wake_deadlocked(struct engine *eng)
 {
   bool woke = false;
-  for (struct mthread *mt = all_threads; mt; mt = mt->mt_next) {
+  for (struct mthread *mt = eng->all_threads; mt; mt = mt->mt_next) {
     if (mt->mt_state == ts_wait_mvar &&
         mt->mt_mask != mask_uninterruptible &&
         is_NIL(mt->mt_exn->mv_data) &&
         !mt->mt_throwto) {
-      async_throwto(mt, mkInt(exn_blockedmvar));
+      async_throwto(eng, mt, mkInt(eng, exn_blockedmvar));
       woke = true;
     }
   }
@@ -2405,7 +2462,7 @@ wake_deadlocked(void)
 
 /* Pause execution if something might still happen */
 void
-pause_exec(void)
+pause_exec(struct engine *eng)
 {
 /*
  * We end up here if the run queue is empty. If there is no thread waiting for
@@ -2416,23 +2473,23 @@ pause_exec(void)
  */
 #if WANT_IO_POLL
   /* Check for deadlock situation */
-  if (!pollq.mq_head
+  if (!eng->pollq.mq_head
 #if defined(CLOCK_INIT)
-     && !timeq.mq_head
+     && !eng->timeq.mq_head
 #endif
     ) {
-    if (wake_deadlocked())
+    if (wake_deadlocked(eng))
       return;
     ERR("deadlock");
   }
 
   /* Loop until at least one thread is runnable.*/
-  while (!runq.mq_head) {
+  while (!eng->runq.mq_head) {
     int timeout_ms = -1; /* block indefinitely if only io_waiters */
 #if defined(CLOCK_INIT)
     /* If there are threads blocked on delays, compute the timeout_ms to account for that. */
-    if (timeq.mq_head) {
-      CLOCK_T dly = timeq.mq_head->mt_at - CLOCK_GET();
+    if (eng->timeq.mq_head) {
+      CLOCK_T dly = eng->timeq.mq_head->mt_at - CLOCK_GET();
       if (dly > 0) {
         /* poll() can be unreliable, so sleep shorter than the delay */
         dly /= 1100;            /* 1.1=sleep shorter, 1000=convert us to ms */
@@ -2441,20 +2498,20 @@ pause_exec(void)
         timeout_ms = 0;         /* delay has already expired */
       }
     }
-    check_timeq();
-    if (runq.mq_head)
+    check_timeq(eng);
+    if (eng->runq.mq_head)
       break;
 #endif  /* defined(CLOCK_INIT) */
-    check_pollq(timeout_ms);
-    check_sigint();		/* if there is a SIGINT, this will put a thread on the runq */
+    check_pollq(eng, timeout_ms);
+    check_sigint(eng);		/* if there is a SIGINT, this will put a thread on the runq */
   }
 
 #else /* !WANT_IO_POLL */
 
 #if defined(CLOCK_INIT)
-  if (timeq.mq_head) {
+  if (eng->timeq.mq_head) {
     struct mthread *mt;
-    while (!runq.mq_head && (mt = timeq.mq_head)) {
+    while (!eng->runq.mq_head && (mt = eng->timeq.mq_head)) {
       /* We are waiting for a delay to expire, so sleep a while */
       CLOCK_T dly = mt->mt_at - CLOCK_GET();
       if (dly > 0) {
@@ -2463,25 +2520,25 @@ pause_exec(void)
         if (dly < 50) dly = 50;
         CLOCK_SLEEP((useconds_t)dly);
       }
-      check_timeq();
-      check_sigint();
+      check_timeq(eng);
+      check_sigint(eng);
     }
   } else {
-    if (wake_deadlocked())
+    if (wake_deadlocked(eng))
       return;
 #if THREAD_DEBUG
     if (0) {
-      dump_q("runq", runq);
-      dump_q("timeq", timeq);
+      dump_q("runq", eng->runq);
+      dump_q("timeq", eng->timeq);
       if (0) {
-        for(struct mvar *mv = all_mvars; mv; mv = mv->mv_next) {
+        for(struct mvar *mv = eng->all_mvars; mv; mv = mv->mv_next) {
           printf("mvar %p, data=%p\n", mv, mv->mv_data.node_ptr);
           dump_q("take", mv->mv_take);
           dump_q("put", mv->mv_put);
           dump_q("read", mv->mv_read);
         }
       }
-      for(struct mthread *mt = all_threads; mt; mt = mt->mt_next) {
+      for(struct mthread *mt = eng->all_threads; mt; mt = mt->mt_next) {
         if (!is_NIL(mt->mt_exn->mv_data)) {
           printf("### bad thread ThreadId#%d mask=%d state=%d\n", (int)mt->mt_id, mt->mt_mask, mt->mt_state);
         }
@@ -2498,7 +2555,7 @@ pause_exec(void)
 
 /* Interrupt a sleeping thread in a throwTo/threadDelay */
 void
-thread_intr(struct mthread *mt)
+thread_intr(struct engine *eng, struct mthread *mt)
 {
 #if THREAD_DEBUG
   if (thread_trace)
@@ -2512,7 +2569,7 @@ thread_intr(struct mthread *mt)
       break;
     /* we don't know which mvar we are waiting on, so look at all of them */
     /* XXX should add a pointer in mthread to the mvar */
-    for (struct mvar *mv = all_mvars; mv; mv = mv->mv_next) {
+    for (struct mvar *mv = eng->all_mvars; mv; mv = mv->mv_next) {
       if (find_and_unlink(&mv->mv_take, mt))
           goto found;
       if (find_and_unlink(&mv->mv_put, mt))
@@ -2524,7 +2581,7 @@ thread_intr(struct mthread *mt)
   found:
     mt->mt_mval = NIL_NODEPTR;          /* no longer waiting on the mvar */
     mt->mt_mvdone = false;
-    add_runq_tail(mt);
+    add_runq_tail(eng, mt);
     break;
   case ts_wait_time:
 #if THREAD_DEBUG
@@ -2535,10 +2592,10 @@ thread_intr(struct mthread *mt)
     if (mt->mt_mask == mask_uninterruptible) /* uninterruptible */
       break;
     /* find thread in timeq */
-    if (!find_and_unlink(&timeq, mt))
+    if (!find_and_unlink(&eng->timeq, mt))
       ERR("thread_intr: timeq");
     /* XXX should adjust mq_tail */
-    add_runq_tail(mt);
+    add_runq_tail(eng, mt);
     break;
   case ts_wait_io:
 #if THREAD_DEBUG
@@ -2549,12 +2606,12 @@ thread_intr(struct mthread *mt)
     if (mt->mt_mask == mask_uninterruptible) /* uninterruptible */
       break;
     /* find thread in pollq */
-    if (!find_and_unlink(&pollq, mt))
+    if (!find_and_unlink(&eng->pollq, mt))
       ERR("thread_intr: pollq");
 #if WANT_IO_POLL
     mt->mt_fd = IO_POLL_WAITING_FOR_NONE;
 #endif
-    add_runq_tail(mt);
+    add_runq_tail(eng, mt);
     break;
   case ts_finished:
   case ts_died:
@@ -2570,61 +2627,61 @@ thread_intr(struct mthread *mt)
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("thread_intr: done\n");
-    dump_q("runq", runq);
+    dump_q("runq", eng->runq);
   }
 #endif  /* THREAD_DEBUG */
 }
 
 NORETURN void
-raise_exn(NODEPTR exn)
+raise_exn(struct engine *eng, NODEPTR exn)
 {
-  if (doing_rnf)
-    longjmp(rnf_skip, 1);
+  if (eng->doing_rnf)
+    longjmp(eng->rnf_skip, 1);
   /* Free bitmaps of any rnf() calls we are unwinding past. */
-  while (cur_rnf && cur_rnf->rs_hdl == cur_handler) {
-    FREE(cur_rnf->rs_done);
-    cur_rnf = cur_rnf->rs_old;
+  while (eng->cur_rnf && eng->cur_rnf->rs_hdl == eng->cur_handler) {
+    FREE(eng->cur_rnf->rs_done);
+    eng->cur_rnf = eng->cur_rnf->rs_old;
   }
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("raise_exn: %p\n", exn.node_ptr);
-    dump_q("runq", runq);
+    dump_q("runq", eng->runq);
   }
 #endif  /* THREAD_DEBUG */
 
-  if (cur_handler) {
+  if (eng->cur_handler) {
     /* Pass the exception to the handler */
-    cur_handler->hdl_exn = exn;
-    longjmp(cur_handler->hdl_buf, 1);
+    eng->cur_handler->hdl_exn = exn;
+    longjmp(eng->cur_handler->hdl_buf, 1);
   } else {
     /* No exception handler, jump to the scheduler */
-    the_exn = exn;
-    longjmp(sched, mt_raise);
+    eng->the_exn = exn;
+    longjmp(eng->sched, mt_raise);
   }
 }
 
 /* Raise a RTS exception identified by a number rather than an exception value */
 NORETURN void
-raise_rts(enum rts_exn exn) {
-  raise_exn(mkInt(exn));
+raise_rts(struct engine *eng, enum rts_exn exn) {
+  raise_exn(eng, mkInt(eng, exn));
 }
 
 /***************** GC ******************/
 
 /* Test if FREE bit is 0 */
-static INLINE int is_marked_used(NODEPTR n)
+static INLINE int is_marked_used(struct engine *eng, NODEPTR n)
 {
   struct node *p = get_node_ptr(n);
   if (!p)
     return 1;
-  heapoffs_t i = p - cells;
-  if (i < heap_start)
+  heapoffs_t i = p - eng->cells;
+  if (i < eng->heap_start)
     return 1;
 #if SANITY
-  if (i >= free_map_nwords * BITS_PER_WORD)
+  if (i >= eng->free_map_nwords * BITS_PER_WORD)
     ERR("is_marked_used");
 #endif
-  return (free_map[i / BITS_PER_WORD] & (1ULL << (i % BITS_PER_WORD))) == 0;
+  return (eng->free_map[i / BITS_PER_WORD] & (1ULL << (i % BITS_PER_WORD))) == 0;
 }
 
 /*
@@ -2646,30 +2703,25 @@ static INLINE int is_marked_used(NODEPTR n)
  * abandons (mark_all_free).  The map overstates "used" by that tail, which is
  * harmless because the map is only read by the GC, and gc() rebuilds it from
  * scratch.
- * bump_ptr/bump_end are globals, never cached in evali locals: longjmp
- * (T_CATCHR, resched) and nested GCs would otherwise see stale values.
+ * bump_ptr/bump_end are engine fields.  evali keeps them in locals, and writes
+ * them back (EV_SAVE) before anything that can GC or longjmp (T_CATCHR, resched).
  */
-#if !defined(BUMP_ALLOC)
-#define BUMP_ALLOC 1
-#endif
-
 #if BUMP_ALLOC
-static struct node *bump_ptr, *bump_end; /* current run: [bump_ptr, bump_end) */
-#define NUM_ALLOC (num_alloc - (counter_t)(bump_end - bump_ptr)) /* cells allocated */
+#define NUM_ALLOC (eng->num_alloc - (counter_t)(REG(bump_end) - REG(bump_ptr))) /* cells allocated */
 #else
-#define NUM_ALLOC num_alloc
+#define NUM_ALLOC eng->num_alloc
 #endif
 
-static INLINE void mark_all_free(void)
+static INLINE void mark_all_free(struct engine *eng)
 {
-  memset(free_map, ~0, free_map_nwords * sizeof(bits_t));
-  next_scan_index = heap_start;
+  memset(eng->free_map, ~0, eng->free_map_nwords * sizeof(bits_t));
+  eng->next_scan_index = eng->heap_start;
 #if BUMP_ALLOC
   /* The map is about to be rebuilt by the marker (or is fresh at init), so a
    * run claimed from the old map is stale: its cells may now be live.
    * The unused tail of the run was never allocated. */
-  num_alloc -= (counter_t)(bump_end - bump_ptr);
-  bump_ptr = bump_end = 0;
+  eng->num_alloc -= (counter_t)(eng->bump_end - eng->bump_ptr);
+  eng->bump_ptr = eng->bump_end = 0;
 #endif
 }
 
@@ -2679,13 +2731,13 @@ static INLINE void mark_all_free(void)
 #endif
 /* Claim the next run of free cells into bump_ptr..bump_end. */
 static ALWAYS_INLINE void
-bump_refill_body(void)
+bump_refill_body(struct engine *eng)
 {
-  counter_t nf = num_free;
-  heapoffs_t i = next_scan_index / BITS_PER_WORD;
-  heapoffs_t nwords = free_map_nwords;
-  heapoffs_t h_size = heap_size;
-  bits_t *fmap = free_map;
+  counter_t nf = eng->num_free;
+  heapoffs_t i = eng->next_scan_index / BITS_PER_WORD;
+  heapoffs_t nwords = eng->free_map_nwords;
+  heapoffs_t h_size = eng->heap_size;
+  bits_t *fmap = eng->free_map;
   heapoffs_t pos;
   bits_t word, inv, mask;
   int k, run;
@@ -2738,50 +2790,50 @@ bump_refill_body(void)
       }
     }
   }
-  num_free = nf - run;
-  num_alloc += run;
-  next_scan_index = pos + run;
-  bump_ptr = HEAPREF(pos);
-  bump_end = bump_ptr + run;
+  eng->num_free = nf - run;
+  eng->num_alloc += run;
+  eng->next_scan_index = pos + run;
+  eng->bump_ptr = HEAPREF(pos);
+  eng->bump_end = eng->bump_ptr + run;
 }
 
 static NOINLINE void
-bump_refill(void)
+bump_refill(struct engine *eng)
 {
-  bump_refill_body();
+  bump_refill_body(eng);
 }
 #endif  /* BUMP_ALLOC */
 
 /* Allocate a new node */
 static INLINE struct node*
-alloc_node_ptr(void)
+alloc_node_ptr(struct engine *eng)
 {
   struct node *n;
 
 #if BUMP_ALLOC
-  if (bump_ptr == bump_end)
-    bump_refill();
-  n = bump_ptr++;
+  if (eng->bump_ptr == eng->bump_end)
+    bump_refill(eng);
+  n = eng->bump_ptr++;
 #else  /* BUMP_ALLOC */
   /* This can happen if we run out of memory when parsing. */
-  if (num_free <= 0)
+  if (eng->num_free <= 0)
     ERR("alloc_node");
 
-  heapoffs_t i = next_scan_index / BITS_PER_WORD;
+  heapoffs_t i = eng->next_scan_index / BITS_PER_WORD;
   int k;                        /* will contain bit pos + 1 */
   heapoffs_t pos;
   heapoffs_t word;
 
   for(;;) {
-    word = free_map[i];
+    word = eng->free_map[i];
     if (word)
       break;
     i++;
 #if SANITY
-    if (i >= free_map_nwords) {
+    if (i >= eng->free_map_nwords) {
 #if 0
       fprintf(stderr, "wordsize=%u, num_free=%u next_scan_index=%u i=%u free_map_nwords=%u\n", (uint)BITS_PER_WORD,
-              (uint)num_free, (uint)next_scan_index, (uint)i, (uint)free_map_nwords);
+              (uint)eng->num_free, (uint)eng->next_scan_index, (uint)i, (uint)eng->free_map_nwords);
 #endif
       ERR("alloc_node: free_map");
     }
@@ -2791,10 +2843,10 @@ alloc_node_ptr(void)
   pos = i * BITS_PER_WORD + k - 1; /* first free node */
   n = HEAPREF(pos);
   // mark_used(n); // equivalent to:
-  free_map[i] = word & (word-1);
-  next_scan_index = pos;
-  COUNT(num_alloc);
-  num_free--;
+  eng->free_map[i] = word & (word-1);
+  eng->next_scan_index = pos;
+  COUNT(eng->num_alloc);
+  eng->num_free--;
 #endif  /* BUMP_ALLOC */
 
   return n;
@@ -2802,13 +2854,13 @@ alloc_node_ptr(void)
 
 /* Create a NODEPTR from a tag.  Either a real node or an inline tag */
 static INLINE NODEPTR
-alloc_node(enum node_tag t)
+alloc_node(struct engine *eng, enum node_tag t)
 {
   XASSERT(t < V_CONSTR || t > T_FIRST_REAL_TAG); /* V_ tags need extra info, use mk_CON/mk_CASE */
   if (t > T_FIRST_REAL_TAG)
     return mk_TAG(t);
   else {
-    struct node *p = alloc_node_ptr();
+    struct node *p = alloc_node_ptr(eng);
     NODEPTR n;
     n.node_ptr = p;
     FUN(n) = mk_DATA_TAG(t);
@@ -2819,9 +2871,9 @@ alloc_node(enum node_tag t)
 
 /* Create a new application node */
 static INLINE NODEPTR
-new_ap(NODEPTR f, NODEPTR a)
+new_ap(struct engine *eng, NODEPTR f, NODEPTR a)
 {
-  struct node *p = alloc_node_ptr();
+  struct node *p = alloc_node_ptr(eng);
   NODEPTR n;
   n.node_ptr = p;
   FUN(n) = f;
@@ -2829,38 +2881,36 @@ new_ap(NODEPTR f, NODEPTR a)
   return n;
 }
 
-NODEPTR evali(NODEPTR n);
+NODEPTR evali(struct engine *eng, NODEPTR n);
 
-/* If this is non-0 it means that the threading system is active. */
-struct mthread *main_thread = 0;
 
 void
-start_exec(NODEPTR root)
+start_exec(struct engine *eng, NODEPTR root)
 {
   struct mthread *mt;
 
-  mt = new_thread(new_ap(root, combWorld)); /* main thread */
+  mt = new_thread(eng, new_ap(eng, root, eng->combWorld)); /* main thread */
   mt->mt_id = MAIN_THREAD;                  /* make it the main thread in case this is foreign export calling */
-  main_thread = mt;
+  eng->main_thread = mt;
 
-  switch(setjmp(sched)) {
+  switch(setjmp(eng->sched)) {
   case mt_main:
     break;
   case mt_resched:
-    COUNT(num_resched);
+    COUNT(eng->num_resched);
     break;
   case mt_raise:
     /* We have an uncaught exception.
      * If it's the main thread, this kills the program.
      * Otherwise, it just kills the thread.
      */
-    if (in_raise) {
+    if (eng->in_raise) {
       ERR("FATAL: exception while trying to die");
       EXIT(1);
     }
-    mt = remove_q_head(&runq);
+    mt = remove_q_head(&eng->runq);
     if (mt->mt_id == MAIN_THREAD) {
-      die_exn(the_exn);
+      die_exn(eng, eng->the_exn);
     } else {
 #if THREAD_DEBUG
       if (thread_trace) {
@@ -2871,17 +2921,17 @@ start_exec(NODEPTR root)
       mt->mt_root = NIL_NODEPTR;
       mt->mt_mval = NIL_NODEPTR;
       mt->mt_mvdone = false;
-      release_throwto(mt);      /* release anyone blocked in throwTo to it */
+      release_throwto(eng, mt);      /* release anyone blocked in throwTo to it */
       /* Child threads from forkIO wrap actions in childHandler, so only
        * unguarded RTS-spawned threads (e.g. weak finalizers) reach here. */
-      if (!(get_XTAG(the_exn) == D_INT &&
-            (GETVALUE(the_exn) == exn_threadkilled ||
-             GETVALUE(the_exn) == exn_blockedmvar ||
-             GETVALUE(the_exn) == exn_blockedstm))) {
-        bool saved_in_raise = in_raise;
-        in_raise = true;
-        const char *msg = exn_msg(the_exn);
-        in_raise = saved_in_raise;
+      if (!(get_XTAG(eng->the_exn) == D_INT &&
+            (GETVALUE(eng->the_exn) == exn_threadkilled ||
+             GETVALUE(eng->the_exn) == exn_blockedmvar ||
+             GETVALUE(eng->the_exn) == exn_blockedstm))) {
+        bool saved_in_raise = eng->in_raise;
+        eng->in_raise = true;
+        const char *msg = exn_msg(eng, eng->the_exn);
+        eng->in_raise = saved_in_raise;
 #if WANT_STDIO
         fprintf(stderr, "Uncaught child exception: %s\n", msg);
 #else
@@ -2893,26 +2943,26 @@ start_exec(NODEPTR root)
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("start_exec:\n");
-    dump_q("runq", runq);
+    dump_q("runq", eng->runq);
   }
 #endif  /* THREAD_DEBUG */
   for(;;) {
-    if (!runq.mq_head)
-      pause_exec();
-    mt = runq.mq_head;          /* front thread */
+    if (!eng->runq.mq_head)
+      pause_exec(eng);
+    mt = eng->runq.mq_head;          /* front thread */
     if (!mt)                    /* this should never happen */
       ERR("no threads");
 
-    glob_slice = mt->mt_slice + slice;
+    eng->glob_slice = mt->mt_slice + slice;
 #if THREAD_DEBUG
     if (thread_trace)
-      printf("start_exec: start %d, slice=%d\n", (int)mt->mt_id, (int)glob_slice);
+      printf("start_exec: start %d, slice=%d\n", (int)mt->mt_id, (int)eng->glob_slice);
 #endif  /* THREAD_DEBUG */
-    num_reductions += glob_slice-1;
-    (void)evali(mt->mt_root);         /* run it */
-    num_reductions -= glob_slice;
+    eng->num_reductions += eng->glob_slice-1;
+    (void)evali(eng, mt->mt_root);         /* run it */
+    eng->num_reductions -= eng->glob_slice;
     /* when evali() returns the thread is done */
-    (void)remove_q_head(&runq);                      /* remove front thread */
+    (void)remove_q_head(&eng->runq);                      /* remove front thread */
 
 #if THREAD_DEBUG
     if (thread_trace) {
@@ -2923,10 +2973,10 @@ start_exec(NODEPTR root)
     mt->mt_root = NIL_NODEPTR;
     mt->mt_mval = NIL_NODEPTR;
     mt->mt_mvdone = false;
-    release_throwto(mt);        /* release anyone blocked in throwTo to it */
+    release_throwto(eng, mt);        /* release anyone blocked in throwTo to it */
 
     if (mt->mt_id == MAIN_THREAD) {
-      main_thread = 0;
+      eng->main_thread = 0;
 #if THREAD_DEBUG
       if (thread_trace) {
         printf("start_exec: main thread done\n");
@@ -3305,20 +3355,20 @@ mk_std(NODEPTR n, FILE *f)
 #endif
 
 void
-init_nodes(void)
+init_nodes(struct engine *eng)
 {
   size_t j;
   NODEPTR x;
 
-  cells = mmalloc(heap_size * sizeof(node));
-  free_map_nwords = (heap_size + BITS_PER_WORD - 1) / BITS_PER_WORD; /* bytes needed for free map */
-  free_map = mmalloc(free_map_nwords * sizeof(bits_t));
+  eng->cells = mmalloc(eng->heap_size * sizeof(node));
+  eng->free_map_nwords = (eng->heap_size + BITS_PER_WORD - 1) / BITS_PER_WORD; /* bytes needed for free map */
+  eng->free_map = mmalloc(eng->free_map_nwords * sizeof(bits_t));
 
   /* The permanent nodes are allocated from the start of the heap.
    * Afterwards heap_start is moved past them, so they are never GCed. */
-  heap_start = 0;
-  mark_all_free();
-  num_free = heap_size;
+  eng->heap_start = 0;
+  mark_all_free(eng);
+  eng->num_free = eng->heap_size;
 
   /* Initialize node name array.
    * Go backwards, so that the first name of a tag wins, e.g., I and not its aliases ord and chr. */
@@ -3335,56 +3385,52 @@ init_nodes(void)
 #if INTTABLE
   /* Allocate permanent Int nodes */
   for (int i = LOW_INT; i < HIGH_INT; i++) {
-    NODEPTR n = alloc_node(D_INT);
-    intTable[i - LOW_INT] = n;
+    NODEPTR n = alloc_node(eng, D_INT);
+    eng->intTable[i - LOW_INT] = n;
     SETVALUE(n, i);
   }
 #endif
 
 #if WANT_STDIO
-  comb_stdin  = alloc_node(D_FORPTR); mk_std(comb_stdin,  stdin);
-  comb_stdout = alloc_node(D_FORPTR); mk_std(comb_stdout, stdout);
-  comb_stderr = alloc_node(D_FORPTR); mk_std(comb_stderr, stderr);
+  eng->comb_stdin  = alloc_node(eng, D_FORPTR); mk_std(eng->comb_stdin,  stdin);
+  eng->comb_stdout = alloc_node(eng, D_FORPTR); mk_std(eng->comb_stdout, stdout);
+  eng->comb_stderr = alloc_node(eng, D_FORPTR); mk_std(eng->comb_stderr, stderr);
 #endif
 
   /* The displaySomeException compiles to (D_2 (U (K2 A))) */
-  x = new_ap(combK2, combA);                 /* (K2 A) */
-  x = new_ap(combU, x);                      /* (U (K2 A)) */
+  x = new_ap(eng, combK2, combA);                 /* (K2 A) */
+  x = new_ap(eng, combU, x);                      /* (U (K2 A)) */
   {
     uint8_t arities[1] = { 2 };              /* SomeException has a dictionary and a value */
-    combShowExn = new_ap(mk_CASE(V_CASED, find_case_arity(1, 0, arities)), x); /* (D_2 (U (K2 A))) */
+    eng->combShowExn = new_ap(eng, mk_CASE(V_CASED, find_case_arity(1, 0, arities)), x); /* (D_2 (U (K2 A))) */
   }
 
   /* The IO monad uses pairs implemented with Scott encoding, i.e., with P */
-  combPUnit = new_ap(combP, combUnit);
-  combPFst  = new_ap(combU, combK); /* fst for pairs constructed with P */
-  combPSnd  = new_ap(combU, combA); /* snd for pairs constructed with P */
-  combWorld = mkInt(99999);
+  eng->combPUnit = new_ap(eng, combP, combUnit);
+  eng->combPFst  = new_ap(eng, combU, combK); /* fst for pairs constructed with P */
+  eng->combPSnd  = new_ap(eng, combU, combA); /* snd for pairs constructed with P */
+  eng->combWorld = mkInt(eng, 99999);
 
-  spare_node = alloc_node(D_INT);
+  eng->spare_node = alloc_node(eng, D_INT);
 
   /* The permanent nodes occupy [0 .. next_scan_index].
    * Round up heap_start to the next bitword boundary to avoid the permanent nodes. */
-  heap_start = (next_scan_index + 1 + BITS_PER_WORD - 1) / BITS_PER_WORD * BITS_PER_WORD;
-  if (heap_start >= heap_size)
+  eng->heap_start = (eng->next_scan_index + 1 + BITS_PER_WORD - 1) / BITS_PER_WORD * BITS_PER_WORD;
+  if (eng->heap_start >= eng->heap_size)
     ERR("heap too small");
-  mark_all_free();              /* also sets next_scan_index = heap_start */
+  mark_all_free(eng);              /* also sets next_scan_index = heap_start */
 
-  num_free = heap_size - heap_start;
+  eng->num_free = eng->heap_size - eng->heap_start;
 }
 
-#if GCRED
-counter_t red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp;
-#endif
-counter_t red_bb, red_k4, red_k3, red_k2, red_ccb, red_z, red_r;
 
 //counter_t mark_depth;
 //counter_t max_mark_depth = 0;
 
-void mark(NODEPTR *np);
-void mark_mvar(struct mvar *mv);
-void mark_thread(struct mthread *mt);
-void mark_parse(void);
+void mark(struct engine *eng, NODEPTR *np);
+void mark_mvar(struct engine *eng, struct mvar *mv);
+void mark_thread(struct engine *eng, struct mthread *mt);
+void mark_parse(struct engine *eng);
 
 /* Follow indirections */
 static INLINE NODEPTR
@@ -3411,29 +3457,28 @@ struct weak_ptr {
   NODEPTR value;                /* associated value */
   NODEPTR finalize;             /* maybe finalizer */
 };
-struct weak_ptr *allweaks;      /* head of all weak pointers */
 
 /* After GC mark phase, deal with weak pointers */
 void
-sweep_weaks(void)
+sweep_weaks(struct engine *eng)
 {
   /* Fixed-point mark: while any live weak pointer has a marked key,
    * mark its value and finalizer, which may in turn mark other keys. */
   bool changed;
   do {
     changed = false;
-    for (struct weak_ptr *wp = allweaks; wp; wp = wp->next) {
+    for (struct weak_ptr *wp = eng->allweaks; wp; wp = wp->next) {
       if (is_NIL(wp->value))
         continue;                 /* the weak pointer is already dead */
       (void)indir(&wp->key);
-      if (is_marked_used(wp->key)) {
+      if (is_marked_used(eng, wp->key)) {
         /* The key is used, so mark the other parts */
-        if (!is_marked_used(wp->value) ||
-            (!is_NIL(wp->finalize) && !is_marked_used(wp->finalize))) {
+        if (!is_marked_used(eng, wp->value) ||
+            (!is_NIL(wp->finalize) && !is_marked_used(eng, wp->finalize))) {
           /* Not already marked */
-          mark(&wp->value);
+          mark(eng, &wp->value);
           if (!is_NIL(wp->finalize))
-            mark(&wp->finalize);
+            mark(eng, &wp->finalize);
           /* This marking might have marked other keys, so scan again */
           changed = true;
         }
@@ -3443,18 +3488,18 @@ sweep_weaks(void)
 
   /* Kill all weak pointers whose keys remained unmarked.
    * Done before marking finalizers so finalizers cannot resurrect keys. */
-  for (struct weak_ptr *wp = allweaks; wp; wp = wp->next) {
-    if (!is_NIL(wp->value) && !is_marked_used(wp->key)) {
+  for (struct weak_ptr *wp = eng->allweaks; wp; wp = wp->next) {
+    if (!is_NIL(wp->value) && !is_marked_used(eng, wp->key)) {
       wp->value = NIL_NODEPTR;
       wp->key = NIL_NODEPTR;            /* not needed, but for sanity */
     }
   }
 
   /* Create finalizers for all weak pointers that just died */
-  for (struct weak_ptr *wp = allweaks; wp; wp = wp->next) {
+  for (struct weak_ptr *wp = eng->allweaks; wp; wp = wp->next) {
     if (is_NIL(wp->value) && !is_NIL(wp->finalize)) {
-      struct mthread *mt = new_thread(wp->finalize);
-      mark_thread(mt);        /* mark it, since overall thread marking has already run */
+      struct mthread *mt = new_thread(eng, wp->finalize);
+      mark_thread(eng, mt);        /* mark it, since overall thread marking has already run */
       wp->finalize = NIL_NODEPTR;
       /* Marking the finalizer does not resurrect keys */
     }
@@ -3462,12 +3507,12 @@ sweep_weaks(void)
 
   /* If a weak pointer object is unreferenced and it has been finalized,
    * then it can be garbage collected. */
-  for (struct weak_ptr **wpp = &allweaks; *wpp; ) {
+  for (struct weak_ptr **wpp = &eng->allweaks; *wpp; ) {
     struct weak_ptr *wp = *wpp;
     if (!wp->marked && is_NIL(wp->value)) {
       /* not marked, so unlink and free */
       *wpp = wp->next;
-      COUNT(num_gc_weak);
+      COUNT(eng->num_gc_weak);
       FREE(wp);
     } else {
       wp->marked = 0;           /* reset for next GC */
@@ -3478,36 +3523,36 @@ sweep_weaks(void)
 }
 
 NODEPTR
-new_weak_ptr(NODEPTR key, NODEPTR value, NODEPTR finalize)
+new_weak_ptr(struct engine *eng, NODEPTR key, NODEPTR value, NODEPTR finalize)
 {
   struct weak_ptr *wp = mmalloc(sizeof(struct weak_ptr));
-  wp->next = allweaks;
-  allweaks = wp;
+  wp->next = eng->allweaks;
+  eng->allweaks = wp;
   wp->marked = 0;
   wp->key = key;
   wp->value = value;
   if (!is_NIL(finalize)) {
-    wp->finalize = new_ap(finalize, combWorld);
+    wp->finalize = new_ap(eng, finalize, eng->combWorld);
   } else {
     wp->finalize = NIL_NODEPTR;
   }
 
-  COUNT(num_new_weak);
-  NODEPTR n = alloc_node(D_WEAK);
+  COUNT(eng->num_new_weak);
+  NODEPTR n = alloc_node(eng, D_WEAK);
   WEAK(n) = wp;
   return n;
 }
 
 NODEPTR
-deref_weak_ptr(struct weak_ptr *wp)
+deref_weak_ptr(struct engine *eng, struct weak_ptr *wp)
 {
   if (is_NIL(wp->value))
     return combNothing;
-  return new_ap(combJust, wp->value);
+  return new_ap(eng, combJust, wp->value);
 }
 
 void
-finalize_weak_ptr(struct weak_ptr *wp)
+finalize_weak_ptr(struct engine *eng, struct weak_ptr *wp)
 {
   NODEPTR final = wp->finalize;
   wp->value = NIL_NODEPTR;
@@ -3516,7 +3561,7 @@ finalize_weak_ptr(struct weak_ptr *wp)
     return;
   wp->finalize = NIL_NODEPTR;
   PUSH(final);
-  (void)evali(TOP(0));
+  (void)evali(eng, TOP(0));
   POP(1);
 }
 
@@ -3529,50 +3574,47 @@ finalize_weak_ptr(struct weak_ptr *wp)
  * only job it is to throw the exception.
  */
 void
-async_throwto(struct mthread *mt, NODEPTR exn)
+async_throwto(struct engine *eng, struct mthread *mt, NODEPTR exn)
 {
   GCCHECKSAVE(exn, 4);
-  NODEPTR thid = alloc_node(D_THID);
+  NODEPTR thid = alloc_node(eng, D_THID);
   THR(thid) = mt;		/* thread ID for mt */
-  NODEPTR root = new_ap(new_ap(new_ap(combTHROWTO, thid), exn), combWorld); /* root = throwTo thid exn */
-  (void)new_thread(root);       /* spawn and put on runq, i.e., forkIO root */
+  NODEPTR root = new_ap(eng, new_ap(eng, new_ap(eng, combTHROWTO, thid), exn), eng->combWorld); /* root = throwTo thid exn */
+  (void)new_thread(eng, root);       /* spawn and put on runq, i.e., forkIO root */
 }
 
 void
-mark_thread(struct mthread *mt)
+mark_thread(struct engine *eng, struct mthread *mt)
 {
   if (mt->mt_mark)
     return;                     /* already marked */
   mt->mt_mark = true;
   if (!is_NIL(mt->mt_root))
-    mark(&mt->mt_root);
-  mark_mvar(mt->mt_exn);
+    mark(eng, &mt->mt_root);
+  mark_mvar(eng, mt->mt_exn);
   if (mt->mt_throwto)
-    mark_thread(mt->mt_throwto);
+    mark_thread(eng, mt->mt_throwto);
   if (!is_NIL(mt->mt_mval))
-    mark(&mt->mt_mval);
+    mark(eng, &mt->mt_mval);
 }
 
 void
-mark_mvar(struct mvar *mv)
+mark_mvar(struct engine *eng, struct mvar *mv)
 {
   if (mv->mv_mark)
     return;
   mv->mv_mark = true;
   if (!is_NIL(mv->mv_data))
-    mark(&mv->mv_data);
+    mark(eng, &mv->mv_data);
   for (struct mthread *mt = mv->mv_take.mq_head; mt; mt = mt->mt_queue)
-    mark_thread(mt);
+    mark_thread(eng, mt);
   for (struct mthread *mt = mv->mv_put.mq_head; mt; mt = mt->mt_queue)
-    mark_thread(mt);
+    mark_thread(eng, mt);
   for (struct mthread *mt = mv->mv_read.mq_head; mt; mt = mt->mt_queue)
-    mark_thread(mt);
+    mark_thread(eng, mt);
 }
 
 #if GCRED
-/* The evaluation stack pointer when the GC started.
- * The mark phase pushes on the same stack, so stack_ptr cannot be used by gc_red_ok(). */
-NODEPTR *gc_eval_stack_ptr;
 
 /*
  * Only allow GC reductions when the node is not near the top of the stack.
@@ -3581,9 +3623,9 @@ NODEPTR *gc_eval_stack_ptr;
  * If a GC reduction removes this combinator, then bad things happen.
  */
 static int
-gc_red_ok(NODEPTR n)
+gc_red_ok(struct engine *eng, NODEPTR n)
 {
-  for (NODEPTR *s = gc_eval_stack_ptr; s < stack_bot && s - gc_eval_stack_ptr <= 5; s++)
+  for (NODEPTR *s = eng->gc_eval_stack_ptr; s < eng->stack_bot && s - eng->gc_eval_stack_ptr <= 5; s++)
     if (n.node_ptr == s->node_ptr)
       return 0;
   return 1;
@@ -3596,7 +3638,7 @@ gc_red_ok(NODEPTR n)
  * All reductions just select an existing node or a combinator, so nothing is allocated.
  */
 static NOINLINE NODEPTR
-gc_reduce(NODEPTR n)
+gc_reduce(struct engine *eng, NODEPTR n)
 {
   NODEPTR fun = indir(&FUN(n));
   NODEPTR arg = indir(&ARG(n));
@@ -3610,18 +3652,18 @@ gc_reduce(NODEPTR n)
   case T_A:
     /* A x y --> y.  This is really only fruitful just after parsing. */
     r = arg;
-    COUNT(red_a);
+    COUNT(eng->red_a);
     goto red;
   case T_K:
     /* K x y --> x */
     r = indir(&ARG(fun));
-    COUNT(red_k);
+    COUNT(eng->red_k);
     goto red;
   case T_B:
     if (argt == T_I) {
       /* B x I --> x */
       r = indir(&ARG(fun));
-      COUNT(red_bxi);
+      COUNT(eng->red_bxi);
       goto red;
     }
     break;
@@ -3629,7 +3671,7 @@ gc_reduce(NODEPTR n)
     if (argt == T_I) {
       /* C'B x I --> x */
       r = indir(&ARG(fun));
-      COUNT(red_ccbi);
+      COUNT(eng->red_ccbi);
       goto red;
     }
     break;
@@ -3641,13 +3683,13 @@ gc_reduce(NODEPTR n)
   case T_I:
     /* I x --> x */
     r = arg;
-    COUNT(red_i);
+    COUNT(eng->red_i);
     goto red;
   case T_CC:
     if (argt == T_I) {
       /* C' I --> C */
       r = combC;
-      COUNT(red_cci);
+      COUNT(eng->red_cci);
       goto red;
     }
     break;
@@ -3659,7 +3701,7 @@ gc_reduce(NODEPTR n)
           get_XTAG(indir(&ARG(funarg))) == T_C) {
         /* C'B ((B C) P) --> C */
         r = combC;
-        COUNT(red_ccbbcp);
+        COUNT(eng->red_ccbbcp);
         goto red;
       }
     }
@@ -3668,7 +3710,7 @@ gc_reduce(NODEPTR n)
     if (argt == T_I) {
       /* B I --> I */
       r = combI;
-      COUNT(red_bi);
+      COUNT(eng->red_bi);
       goto red;
     }
     break;
@@ -3676,13 +3718,13 @@ gc_reduce(NODEPTR n)
     if (funargt == T_C) {
       /* C (C x) --> x */
       r = indir(&ARG(arg));
-      COUNT(red_cc);
+      COUNT(eng->red_cc);
       goto red;
     }
     if (flip_ops[argt] != D_NONE) {
       /* C op --> flipped op */
       r = mk_TAG(flip_ops[argt]);
-      COUNT(red_flip);
+      COUNT(eng->red_flip);
       goto red;
     }
     break;
@@ -3693,7 +3735,7 @@ gc_reduce(NODEPTR n)
 
  red:
   /* Don't create an indirection loop, e.g., for x = I x */
-  if (r.node_bits == n.node_bits || !gc_red_ok(n))
+  if (r.node_bits == n.node_bits || !gc_red_ok(eng, n))
     return NIL_NODEPTR;
   set_IND(n, r);
   return r;
@@ -3736,7 +3778,7 @@ gc_reduce(NODEPTR n)
  * which bounds the extra stack to this limit plus the structure's depth.
  * The self-compile peaks around 20K slots, well below the default.
  */
-#define MARK_PFQ_MAXDEPTH ((stackptr_t)(stack_size / 8))
+#define MARK_PFQ_MAXDEPTH ((stackptr_t)(eng->stack_size / 8))
 #endif
 
 static INLINE int
@@ -3759,7 +3801,7 @@ is_marked_used_fast(NODEPTR n, struct node *h_cells, struct node *h_end, heapoff
 
 /* Push a pointer to a NODEPTR slot on the stack, for the mark phase. */
 #if MAXSTACKDEPTH
-#define MARK_MAXSTACK if (STACK_INDEX(sp) > max_stack_depth) max_stack_depth = STACK_INDEX(sp)
+#define MARK_MAXSTACK if (STACK_INDEX(sp) > eng->max_stack_depth) eng->max_stack_depth = STACK_INDEX(sp)
 #else
 #define MARK_MAXSTACK
 #endif
@@ -3771,17 +3813,17 @@ is_marked_used_fast(NODEPTR n, struct node *h_cells, struct node *h_end, heapoff
 
 /* Mark all used nodes reachable from *np, updating *np. */
 void
-mark(NODEPTR *np)
+mark(struct engine *eng, NODEPTR *np)
 {
-  NODEPTR * const stk = stack_ptr;
+  NODEPTR * const stk = eng->stack_ptr;
   NODEPTR *sp = stk;
 #if STACKOVL
-  NODEPTR * const sp_limit = stack_limit;
+  NODEPTR * const sp_limit = eng->stack_limit;
 #endif
-  struct node * const h_cells = cells;
-  struct node * const h_end = h_cells + heap_size;
-  const heapoffs_t h_start = heap_start;
-  bits_t * const h_fmap = free_map;
+  struct node * const h_cells = eng->cells;
+  struct node * const h_end = h_cells + eng->heap_size;
+  const heapoffs_t h_start = eng->heap_start;
+  bits_t * const h_fmap = eng->free_map;
 #if GCRED
   const int h_gc_red = want_gc_red;
 #endif
@@ -3795,7 +3837,7 @@ mark(NODEPTR *np)
    * thread/mvar side structures is unaffected. */
   NODEPTR *pfq[MARK_PFQ];
   unsigned pfq_head = 0, pfq_tail = 0, pfq_n = 0;
-  NODEPTR * const pfq_floor = stk - stack_limit > MARK_PFQ_MAXDEPTH ? stk - MARK_PFQ_MAXDEPTH : stack_limit;
+  NODEPTR * const pfq_floor = stk - eng->stack_limit > MARK_PFQ_MAXDEPTH ? stk - MARK_PFQ_MAXDEPTH : eng->stack_limit;
 #endif
 
   //  mark_depth++;
@@ -3825,7 +3867,7 @@ mark(NODEPTR *np)
   if (is_AP(f)) {
 #if GCRED
     if (h_gc_red) {
-      NODEPTR r = gc_reduce(n);
+      NODEPTR r = gc_reduce(eng, n);
       if (!is_NIL(r)) {
         /* n is now an indirection to r.  Redirect this reference and mark r;
          * other references to n will be redirected when they are marked. */
@@ -3858,9 +3900,9 @@ mark(NODEPTR *np)
      * node (behind an indirection) for every character read from a handle.
      */
     if (get_XTAG(indir(&ARG(n))) == D_INT) {
-      stack_ptr = sp;
-      mark(&ARG(n));
-      sp = stack_ptr;
+      eng->stack_ptr = sp;
+      mark(eng, &ARG(n));
+      sp = eng->stack_ptr;
     } else if (!is_marked_used_fast(ARG(n), h_cells, h_end, h_start, h_fmap)) {
       /* The probe keeps already-marked (shared) nodes off the work stack. */
       PREFETCH_READ(ARG(n).node_ptr);   /* won't be popped and dereferenced until later */
@@ -3878,10 +3920,10 @@ mark(NODEPTR *np)
       /* Replace a small INT by the shared permanent node */
       value_t val = GETVALUE(n);
       if (LOW_INT <= val && val < HIGH_INT) {
-        NODEPTR i = intTable[val - LOW_INT];
+        NODEPTR i = eng->intTable[val - LOW_INT];
         set_IND(n, i);          /* other references will be redirected later */
         *np = i;                /* redirect this reference */
-        COUNT(red_int);
+        COUNT(eng->red_int);
       }
       goto fin;
     }
@@ -3913,15 +3955,15 @@ mark(NODEPTR *np)
     goto fin;
 
   case D_THID:
-    stack_ptr = sp;
-    mark_thread(THR(n));
-    sp = stack_ptr;
+    eng->stack_ptr = sp;
+    mark_thread(eng, THR(n));
+    sp = eng->stack_ptr;
     goto fin;
 
   case D_MVAR:
-    stack_ptr = sp;
-    mark_mvar(MVAR(n));
-    sp = stack_ptr;
+    eng->stack_ptr = sp;
+    mark_mvar(eng, MVAR(n));
+    sp = eng->stack_ptr;
     goto fin;
 
   case D_WEAK:
@@ -3952,8 +3994,8 @@ mark(NODEPTR *np)
       goto top;
     }
     /* Ring empty here means the loop above found the stack empty. */
-    stack_ptr = sp;
-    num_marked += marked;
+    eng->stack_ptr = sp;
+    eng->num_marked += marked;
     return;
   }
   /* Too deep (see MARK_PFQ_MAXDEPTH): plain depth-first pops until the
@@ -3964,8 +4006,8 @@ mark(NODEPTR *np)
     np = (*sp++).node_pptr;
     goto top;
   }
-  stack_ptr = sp;
-  num_marked += marked;
+  eng->stack_ptr = sp;
+  eng->num_marked += marked;
 }
 
 /* Perform a garbage collection:
@@ -3978,7 +4020,7 @@ mark(NODEPTR *np)
    - Scan and free mvars
 */
 void
-gc(void)
+gc(struct engine *eng)
 {
   stackptr_t i;
   NODEPTR *sp;
@@ -3986,80 +4028,80 @@ gc(void)
 
   // gc_tot += stack_ptr+1;
 
-  num_gc++;
-  num_marked = 0;
+  eng->num_gc++;
+  eng->num_marked = 0;
 #if WANT_STDIO
   if (verbose > 1)
     PRINT("gc mark\n");
 #endif
-  gc_mark_time -= GETTIMEMILLI();
-  mark_all_free();
+  eng->gc_mark_time -= GETTIMEMILLI();
+  mark_all_free(eng);
 #if GCRED
-  gc_eval_stack_ptr = stack_ptr;
+  eng->gc_eval_stack_ptr = eng->stack_ptr;
 #endif
   /* Mark everything reachable from the stack */
-  for (sp = stack_bot; sp > stack_ptr; )
-    mark(--sp);
+  for (sp = eng->stack_bot; sp > eng->stack_ptr; )
+    mark(eng, --sp);
 
   /* Mark the labelled nodes of a parse in progress */
-  mark_parse();
+  mark_parse(eng);
 
   /* Mark everything reachable from permanent array nodes */
-  for (struct ioarray *arr = array_root; arr; arr = arr->next) {
+  for (struct ioarray *arr = eng->array_root; arr; arr = arr->next) {
     if (arr->permanent) {
       for (i = 0; i < arr->size; i++)
-        mark(&arr->array[i]);
+        mark(eng, &arr->array[i]);
     }
   }
 
   /* Mark all FFI exports */
   if (xffe_table) {
     for(struct ffe_entry *f = xffe_table; f->ffe_name; f++) {
-      mark((NODEPTR*)&f->ffe_value);
+      mark(eng, (NODEPTR*)&f->ffe_value);
     }
   }
 
   /* Mark used stable pointers */
-  for (size_t i = 0; i < sp_capacity; i++) {
-    if (!is_NIL(sp_table[i]))
-      mark(&sp_table[i]);
+  for (size_t i = 0; i < eng->sp_capacity; i++) {
+    if (!is_NIL(eng->sp_table[i]))
+      mark(eng, &eng->sp_table[i]);
   }
 
   /* Mark everything reachable from the threads.
    * Note, zombie threads have no root so they are not marked.
    */
-  for (struct mthread *mt = all_threads; mt; mt = mt->mt_next) {
+  for (struct mthread *mt = eng->all_threads; mt; mt = mt->mt_next) {
     if (!is_NIL(mt->mt_root))
-      mark_thread(mt);
+      mark_thread(eng, mt);
   }
 
   /* check for unmarked weak pointers */
-  sweep_weaks();
+  sweep_weaks(eng);
 
-  gc_mark_time += GETTIMEMILLI();
+  eng->gc_mark_time += GETTIMEMILLI();
 
-  if (num_marked > max_num_marked)
-    max_num_marked = num_marked;
-  num_free = heap_size - heap_start - num_marked;
-  if (num_free < heap_size / 50)
+  if (eng->num_marked > eng->max_num_marked)
+    eng->max_num_marked = eng->num_marked;
+  eng->num_free = eng->heap_size - eng->heap_start - eng->num_marked;
+  if (eng->num_free < eng->heap_size / 50)
     ERR("heap exhausted");
 
-  gc_scan_time -= GETTIMEMILLI();
+  eng->gc_scan_time -= GETTIMEMILLI();
   /* Free unused arrays */
-  for (struct ioarray **arrp = &array_root; *arrp; ) {
+  for (struct ioarray **arrp = &eng->array_root; *arrp; ) {
     struct ioarray *arr = *arrp;
     if (arr->marked || arr->permanent) {
       arr->marked = 0;
       arrp = &arr->next;
     } else {
       *arrp = arr->next;        /* unlink */
-      num_arr_free++;
+      eng->num_arr_free++;
       FREE(arr);                /* and FREE */
     }
   }
 
   /* Run finalizers on unused foreign pointers. */
-  for (struct final **finp = &final_root; *finp; ) {
+  for (struct final **finp = &eng->final_root; *finp; ) {
     struct final *fin = *finp;
     if (fin->marked) {
       fin->marked = 0;
@@ -4067,12 +4109,12 @@ gc(void)
     } else {
       /* Unused, run finalizer and free all associated memory */
       if (fin->size == NOSIZE) {
-        num_fin_free++;
+        eng->num_fin_free++;
       } else {
-        num_bs_free++;
-        num_bs_inuse -= fin->size;
-        if (num_bs_alloc - num_bs_free > num_bs_alloc_max)
-          num_bs_alloc_max = num_bs_alloc - num_bs_free;
+        eng->num_bs_free++;
+        eng->num_bs_inuse -= fin->size;
+        if (eng->num_bs_alloc - eng->num_bs_free > eng->num_bs_alloc_max)
+          eng->num_bs_alloc_max = eng->num_bs_alloc - eng->num_bs_free;
       }
       void (*f)(void *) = (void (*)(void *))fin->final;
       //printf("forptr free fin=%p, f=%p", fin, f);
@@ -4099,10 +4141,10 @@ gc(void)
   }
 
   /* Remove unreferenced zombie threads */
-  for (struct mthread **mtp = &all_threads; *mtp; ) {
+  for (struct mthread **mtp = &eng->all_threads; *mtp; ) {
     struct mthread *mt = *mtp;
     if ((mt->mt_state == ts_died || mt->mt_state == ts_finished) && !mt->mt_mark) {
-      COUNT(num_thread_reap);
+      COUNT(eng->num_thread_reap);
       *mtp = mt->mt_next;
       FREE(mt);
     } else {
@@ -4112,10 +4154,10 @@ gc(void)
   }
 
   /* Remove unreferences mvars */
-  for (struct mvar **mvp = &all_mvars; *mvp; ) {
+  for (struct mvar **mvp = &eng->all_mvars; *mvp; ) {
     struct mvar *mv = *mvp;
     if (!mv->mv_mark) {
-      COUNT(num_mvar_free);
+      COUNT(eng->num_mvar_free);
       *mvp = mv->mv_next;
       FREE(mv);
     } else {
@@ -4124,11 +4166,11 @@ gc(void)
     }
   }
 
-  gc_scan_time += GETTIMEMILLI();
+  eng->gc_scan_time += GETTIMEMILLI();
 
 #if WANT_STDIO
   if (verbose > 1) {
-    PRINT("gc done, %"PRIcounter" free\n", num_free);
+    PRINT("gc done, %"PRIcounter" free\n", eng->num_free);
     /*PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter" flip=%"PRIcounter"\n",
       red_a, red_k, red_i, red_int, red_flip);*/
   }
@@ -4140,10 +4182,10 @@ gc(void)
 
 #if 0
   /* For debugging only: mark all free cells */
-  for(int n = 0; n < heap_size; n++) {
+  for(int n = 0; n < eng->heap_size; n++) {
     NODEPTR p;
     p.node_ptr = HEAPREF(n);
-    if (!is_marked_used(p)) {
+    if (!is_marked_used(eng, p)) {
       set_DATA_TAG(p, D_NONE);
     }
   }
@@ -4151,7 +4193,7 @@ gc(void)
 #if 0
   {
     BFILE *err = add_fd(2);
-    putsb("GC ", err); putdecb(num_free, err); putsb(" free\r\n", err);
+    putsb("GC ", err); putdecb(eng->num_free, err); putsb(" free\r\n", err);
     closeb(err);
   }
 #endif
@@ -4520,7 +4562,7 @@ lookupFFIname(const char *name)
 }
 
 NODEPTR
-ffiNode(const char *buf)
+ffiNode(struct engine *eng, const char *buf)
 {
   NODEPTR r;
   value_t i = lookupFFIname(buf);
@@ -4528,12 +4570,12 @@ ffiNode(const char *buf)
 
   if (i < 0) {
     /* lookup failed, generate a node that will dynamically generate an error */
-    r = alloc_node(D_BADDYN);
+    r = alloc_node(eng, D_BADDYN);
     fun = mmalloc(strlen(buf) + 1);
     strcpy(fun, buf);
     CSTR(r) = fun;
   } else {
-    r = alloc_node(D_IO_CCALL);
+    r = alloc_node(eng, D_IO_CCALL);
     SETVALUE(r, i);
   }
   return r;
@@ -4603,24 +4645,24 @@ parse_int64(BFILE *f)
 }
 #endif  /* WANT_INT64 */
 
-struct forptr *mkForPtr(struct bytestring bs);
-NODEPTR mkFunPtr(HsFunPtr p);
+struct forptr *mkForPtr(struct engine *eng, struct bytestring bs);
+NODEPTR mkFunPtr(struct engine *eng, HsFunPtr p);
 
 /* Create a forptr that has a free() finalizer. */
 struct forptr *
-mkForPtrFree(struct bytestring str)
+mkForPtrFree(struct engine *eng, struct bytestring str)
 {
-  struct forptr *fp = mkForPtr(str);         /* Create a foreign pointer */
+  struct forptr *fp = mkForPtr(eng, str);         /* Create a foreign pointer */
   fp->finalizer->final = (HsFunPtr)FREE;     /* and set the finalizer to just free it */
   return fp;
 }
 
 /* Create a ByteString node.  It's a foreign pointer tagged with FP_BSTR. */
 NODEPTR
-mkStrNode(struct bytestring str)
+mkStrNode(struct engine *eng, struct bytestring str)
 {
-  NODEPTR n = alloc_node(D_FORPTR);
-  struct forptr *fp = mkForPtrFree(str);
+  NODEPTR n = alloc_node(eng, D_FORPTR);
+  struct forptr *fp = mkForPtrFree(eng, str);
   FORPTR(n) = fp;
   fp->finalizer->fptype = FP_BSTR;
   //printf("mkForPtr n=%p fp=%p %d %s payload.string=%p\n", n, fp, (int)FORPTR(n)->payload.size, (char*)FORPTR(n)->payload.string, FORPTR(n)->payload.string);
@@ -4698,7 +4740,7 @@ parse_string(BFILE *f)
   return mk_ro_bytestring(i, buffer);
 }
 
-struct forptr *new_mpz(void);
+struct forptr *new_mpz(struct engine *eng);
 
 struct parse_ctx {
   struct shared_entry *shared_table;
@@ -4706,9 +4748,6 @@ struct parse_ctx {
   jmp_buf deser_err;
   const char *message;
 };
-
-/* The parse in progress, if any. */
-struct parse_ctx *cur_parse_ctx = 0;
 
 /* The labelled nodes are GC roots while parsing.
  * They are usually reachable from the stack as well, but the GC can
@@ -4719,14 +4758,14 @@ struct parse_ctx *cur_parse_ctx = 0;
  * stops there, so the entry stays and can be filled in later.
  */
 void
-mark_parse(void)
+mark_parse(struct engine *eng)
 {
-  struct parse_ctx *pc = cur_parse_ctx;
+  struct parse_ctx *pc = eng->cur_parse_ctx;
   if (!pc)
     return;
   for (heapoffs_t i = 0; i < pc->shared_table_size; i++) {
     if (!is_NIL(pc->shared_table[i].node))
-      mark(&pc->shared_table[i].node);
+      mark(eng, &pc->shared_table[i].node);
   }
 }
 
@@ -4774,9 +4813,9 @@ parse_token(struct parse_ctx *pc, BFILE *f, char *buf, size_t j, size_t size)
 }
 
 NODEPTR
-parse(struct parse_ctx *pc, BFILE *f)
+parse(struct engine *eng, struct parse_ctx *pc, BFILE *f)
 {
-  NODEPTR *stk = stack_ptr;
+  NODEPTR *stk = eng->stack_ptr;
   NODEPTR r, x, y;
   NODEPTR *nodep;
   heapoffs_t l;
@@ -4792,7 +4831,7 @@ parse(struct parse_ctx *pc, BFILE *f)
       continue;
     }
     GCCHECK(1);                 /* each step allocates at most one node */
-    if (num_free <= 1)
+    if (eng->num_free <= 1)
       DESER_ERR("out of heap reading code");
     switch(c) {
     case '@':
@@ -4801,7 +4840,7 @@ parse(struct parse_ctx *pc, BFILE *f)
       x = TOP(0);
       y = TOP(1);
       POP(2);
-      PUSH(new_ap(y, x));
+      PUSH(new_ap(eng, y, x));
       break;
     case '}':
       if (STACK_ABOVE(stk) != 1)
@@ -4813,11 +4852,11 @@ parse(struct parse_ctx *pc, BFILE *f)
     case '%':
       {
         struct bytestring bs = parse_string(f); /* get all the digits, terminated by " */
-        struct forptr *fp = new_mpz();          /* a new mpz */
+        struct forptr *fp = new_mpz(eng);          /* a new mpz */
         mpz_ptr op = fp->payload.bs_array;      /* get actual pointer */
         mpz_set_str(op, bs.bs_array, 10);       /* convert to an mpz */
         FREE(bs.bs_array);
-        r = alloc_node(D_FORPTR);
+        r = alloc_node(eng, D_FORPTR);
         FORPTR(r) = fp;
         PUSH(r);
         break;
@@ -4829,16 +4868,16 @@ parse(struct parse_ctx *pc, BFILE *f)
         parse_token(pc, f, buf, 0, sizeof buf);
         if (is32) {
 #if WANT_FLOAT32
-          r = mkFlt32(strtof(buf, NULL));
+          r = mkFlt32(eng, strtof(buf, NULL));
 #else
-          r = alloc_node(D_FLT32);
+          r = alloc_node(eng, D_FLT32);
           SETVALUE(r, 0);
 #endif
         } else {
 #if WANT_FLOAT64
-          r = mkFlt64(strtod(buf, NULL));
+          r = mkFlt64(eng, strtod(buf, NULL));
 #else
-          r = alloc_node(D_DBL);
+          r = alloc_node(eng, D_DBL);
           SETVALUE(r, 0);
 #endif
         }
@@ -4848,12 +4887,12 @@ parse(struct parse_ctx *pc, BFILE *f)
     case '#':
       if (gobble(f, '#')) {
 #if WANT_INT64
-        r = mkInt64(parse_int64(f));
+        r = mkInt64(eng, parse_int64(f));
 #else
         DESER_ERR("no Int64");
 #endif /* WANT_INT64 */
       } else {
-        r = mkInt(parse_int(f));
+        r = mkInt(eng, parse_int(f));
       }
       PUSH(r);
       break;
@@ -4869,11 +4908,11 @@ parse(struct parse_ctx *pc, BFILE *f)
         if (vsz < 0 || vsz > STACK_ABOVE(stk))
           DESER_ERR("parse: stack");
         sz = (size_t)vsz;
-        arr = arr_alloc(sz, NIL_NODEPTR);
+        arr = arr_alloc(eng, sz, NIL_NODEPTR);
         for (i = 0; i < sz; i++) {
           arr->array[i] = TOP(sz - i - 1);
         }
-        r = alloc_node(D_ARR);
+        r = alloc_node(eng, D_ARR);
         ARR(r) = arr;
         POP(sz);
         PUSH(r);
@@ -4885,7 +4924,7 @@ parse(struct parse_ctx *pc, BFILE *f)
       nodep = find_label(pc, l);
       if (is_NIL(*nodep)) {
         /* Not yet defined, so make it an indirection */
-        *nodep = alloc_node(D_NONE);
+        *nodep = alloc_node(eng, D_NONE);
         set_IND(*nodep, NIL_NODEPTR);
       }
       PUSH(*nodep);
@@ -4916,7 +4955,7 @@ parse(struct parse_ctx *pc, BFILE *f)
       /* Everything up to the next " is a string.
        * Special characters are encoded as \NNN&,
        * where NNN is the decimal value of the character */
-      PUSH(mkStrNode(parse_string(f)));
+      PUSH(mkStrNode(eng, parse_string(f)));
       break;
     case '$':
       {
@@ -4926,7 +4965,7 @@ parse(struct parse_ctx *pc, BFILE *f)
         for(size_t i = 0; i < bs.bs_size; i++) {
           ((uint8_t*)bs.bs_array)[i] = getb(f);
         }
-        PUSH(mkStrNode(bs));
+        PUSH(mkStrNode(eng, bs));
         break;
       }
 
@@ -4934,24 +4973,24 @@ parse(struct parse_ctx *pc, BFILE *f)
     case '!':
       if (!gobble(f, '"'))
         DESER_ERR("parse !");
-      r = alloc_node(D_TICK);
-      SETVALUE(r, (value_t)add_tick_table(parse_string(f)));
+      r = alloc_node(eng, D_TICK);
+      SETVALUE(r, (value_t)add_tick_table(eng, parse_string(f)));
       PUSH(r);
       break;
 #endif
     case '^':
       /* An FFI name */
       parse_token(pc, f, buf, 0, sizeof buf);
-      r = ffiNode(buf);
+      r = ffiNode(eng, buf);
       PUSH(r);
       break;
     case ';':
       /* <name is a C function pointer to name */
       parse_token(pc, f, buf, 0, sizeof buf);
       if (strcmp(buf, "0") == 0) {
-        PUSH(mkFunPtr((HsFunPtr)0));
+        PUSH(mkFunPtr(eng, (HsFunPtr)0));
       } else if (strcmp(buf, "closeb") == 0) {
-        PUSH(mkFunPtr((HsFunPtr)closeb));
+        PUSH(mkFunPtr(eng, (HsFunPtr)closeb));
       } else {
         DESER_ERR("unknown funptr");
       }
@@ -5036,11 +5075,11 @@ parse(struct parse_ctx *pc, BFILE *f)
         switch (t) {
 #if WANT_STDIO
         /* The standard handles are real (permanent) FORPTR nodes */
-        case T_IO_STDIN:  r = comb_stdin;  break;
-        case T_IO_STDOUT: r = comb_stdout; break;
-        case T_IO_STDERR: r = comb_stderr; break;
+        case T_IO_STDIN:  r = eng->comb_stdin;  break;
+        case T_IO_STDOUT: r = eng->comb_stdout; break;
+        case T_IO_STDERR: r = eng->comb_stderr; break;
 #endif  /* WANT_STDIO */
-        default:          r = alloc_node(t); break;
+        default:          r = alloc_node(eng, t); break;
         }
       }
       PUSH(r);
@@ -5065,18 +5104,18 @@ checkversion(struct parse_ctx *pc, BFILE *f)
 /* Parse a file */
 /* XXX We should not be using the ordinary stack here. */
 NODEPTR
-parse_top(BFILE *f, struct ffe_entry *ffe)
+parse_top(struct engine *eng, BFILE *f, struct ffe_entry *ffe)
 {
   heapoffs_t numLabels, i;
   NODEPTR n;
-  NODEPTR *ostack = stack_ptr;
+  NODEPTR *ostack = eng->stack_ptr;
   struct parse_ctx spc, *pc = &spc;
 
   pc->shared_table = 0;
   if (setjmp(pc->deser_err)) {
     /* exception */
-    stack_ptr = ostack;
-    cur_parse_ctx = 0;
+    eng->stack_ptr = ostack;
+    eng->cur_parse_ctx = 0;
     if (pc->shared_table)
       FREE(pc->shared_table);
     return NIL_NODEPTR;
@@ -5090,15 +5129,15 @@ parse_top(BFILE *f, struct ffe_entry *ffe)
     pc->shared_table = mmalloc(pc->shared_table_size * sizeof(struct shared_entry));
     for(i = 0; i < pc->shared_table_size; i++)
       pc->shared_table[i].node = NIL_NODEPTR;
-    cur_parse_ctx = pc;           /* the labels are GC roots */
-    n = parse(pc, f);
+    eng->cur_parse_ctx = pc;           /* the labels are GC roots */
+    n = parse(eng, pc, f);
     if (ffe) {
       for(struct ffe_entry *f = ffe; f->ffe_name; f++) {
         heapoffs_t l = atoi(f->ffe_name+1); /* the name must be numerical */
         f->ffe_value = find_label(pc, l)->node_ptr;
       }
     }
-    cur_parse_ctx = 0;
+    eng->cur_parse_ctx = 0;
     FREE(pc->shared_table);
     return n;
   }
@@ -5117,7 +5156,7 @@ struct print_bits {
   const char *message;
 };
 /* Virtual NODEPTRs are never shared, so they have no bits. */
-static INLINE void set_bit(bits_t *bits, NODEPTR n)
+static INLINE void set_bit(struct engine *eng, bits_t *bits, NODEPTR n)
 {
   if (is_VIRT(n))
     return;
@@ -5125,7 +5164,7 @@ static INLINE void set_bit(bits_t *bits, NODEPTR n)
   bits[i / BITS_PER_WORD] |= (1ULL << (i % BITS_PER_WORD));
 }
 #if WANT_STDIO
-static INLINE void clear_bit(bits_t *bits, NODEPTR n)
+static INLINE void clear_bit(struct engine *eng, bits_t *bits, NODEPTR n)
 {
   if (is_VIRT(n))
     return;
@@ -5133,7 +5172,7 @@ static INLINE void clear_bit(bits_t *bits, NODEPTR n)
   bits[i / BITS_PER_WORD] &= ~(1ULL << (i % BITS_PER_WORD));
 }
 #endif
-static INLINE int test_bit(bits_t *bits, NODEPTR n)
+static INLINE int test_bit(struct engine *eng, bits_t *bits, NODEPTR n)
 {
   if (is_VIRT(n))
     return 0;
@@ -5142,7 +5181,7 @@ static INLINE int test_bit(bits_t *bits, NODEPTR n)
 }
 
 size_t strNodes(size_t len);
-NODEPTR mkStringC(char *str);
+NODEPTR mkStringC(struct engine *eng, char *str);
 
 #if WANT_STDIO
 void
@@ -5168,11 +5207,11 @@ putdblb(flt64_t x, BFILE *p)
   putsb(str, p);
 }
 
-void printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix);
+void printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix);
 
 /* Mark all reachable nodes, when a marked node is reached, mark it as shared. */
 void
-find_sharing(counter_t *num_sharedp, struct print_bits *pb, NODEPTR n)
+find_sharing(struct engine *eng, counter_t *num_sharedp, struct print_bits *pb, NODEPTR n)
 {
  top:
   { NODEPTR np = n;
@@ -5181,32 +5220,32 @@ find_sharing(counter_t *num_sharedp, struct print_bits *pb, NODEPTR n)
   struct node *p = get_node_ptr(n);
   if (!p)
     return;
-  if (p < cells || p >= cells + heap_size) abort();
+  if (p < eng->cells || p >= eng->cells + eng->heap_size) abort();
 
   //PRINT("find_sharing %p %llu ", n, LABEL(n));
   tag_t tag = get_XTAG(n);
   if (tag == X_AP || tag == D_ARR || tag == D_FORPTR) {
-    if (test_bit(pb->shared_bits, n)) {
+    if (test_bit(eng, pb->shared_bits, n)) {
       /* Alread marked as shared */
       //PRINT("shared\n");
       ;
-    } else if (test_bit(pb->marked_bits, n)) {
+    } else if (test_bit(eng, pb->marked_bits, n)) {
       /* Already marked, so now mark as shared */
       //PRINT("marked\n");
-      set_bit(pb->shared_bits, n);
+      set_bit(eng, pb->shared_bits, n);
       (*num_sharedp)++;
     } else {
       /* Mark as visited, and recurse */
       //PRINT("unmarked\n");
-      set_bit(pb->marked_bits, n);
+      set_bit(eng, pb->marked_bits, n);
       switch(tag) {
       case X_AP:
-        find_sharing(num_sharedp, pb, FUN(n));
+        find_sharing(eng, num_sharedp, pb, FUN(n));
         n = ARG(n);
         goto top;
       case D_ARR:
         for(size_t i = 0; i < ARR(n)->size; i++) {
-          find_sharing(num_sharedp, pb, ARR(n)->array[i]);
+          find_sharing(eng, num_sharedp, pb, ARR(n)->array[i]);
         }
         break;
       default:
@@ -5265,7 +5304,7 @@ print_string(BFILE *f, struct bytestring bs)
  * The prefix flag is used to get a readable dump.
  */
 void
-printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
+printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
 {
   NODEPTR n1;
   int share = 0;
@@ -5280,9 +5319,9 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
     n = n1;
   }
 
-  if (test_bit(pb->shared_bits, n)) {
+  if (test_bit(eng, pb->shared_bits, n)) {
     /* The node is shared */
-    if (test_bit(pb->marked_bits, n)) {
+    if (test_bit(eng, pb->marked_bits, n)) {
       /* Not yet printed, so emit a label */
       if (prefix) {
         putb(':', f);
@@ -5291,7 +5330,7 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
       } else {
         share = 1;
       }
-      clear_bit(pb->marked_bits, n);  /* mark as printed */
+      clear_bit(eng, pb->marked_bits, n);  /* mark as printed */
     } else {
       /* This node has already been printed, so just use a reference. */
       putb('_', f);
@@ -5308,13 +5347,13 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
   case X_AP:
     if (prefix) {
       putb('(', f);
-      printrec(f, pb, FUN(n), prefix);
+      printrec(eng, f, pb, FUN(n), prefix);
       putb(' ', f);
-      printrec(f, pb, ARG(n), prefix);
+      printrec(eng, f, pb, ARG(n), prefix);
       putb(')', f);
     } else {
-      printrec(f, pb, FUN(n), prefix);
-      printrec(f, pb, ARG(n), prefix);
+      printrec(eng, f, pb, FUN(n), prefix);
+      printrec(eng, f, pb, ARG(n), prefix);
       putb('@', f);
     }
     break;
@@ -5337,12 +5376,12 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
       putb(']', f);
       for(size_t i = 0; i < ARR(n)->size; i++) {
         putb(' ', f);
-        printrec(f, pb, ARR(n)->array[i], prefix);
+        printrec(eng, f, pb, ARR(n)->array[i], prefix);
       }
     } else {
       /* Arrays serialize as 'e_1 ... e_sz [sz]' */
       for(size_t i = 0; i < ARR(n)->size; i++) {
-        printrec(f, pb, ARR(n)->array[i], prefix);
+        printrec(eng, f, pb, ARR(n)->array[i], prefix);
       }
       putb('[', f);
       putdecb((value_t)ARR(n)->size, f);
@@ -5362,15 +5401,15 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
     } else
 #if WANT_STDIO
     /* The pointer can be a forptr comb_std* that has been dereferenced */
-    if (PTR(n) == FORPTR(comb_stdin)->payload.bs_array) {
-      mk_AP(spare_node, combFP2P, comb_stdin);
-      printrec(f, pb, spare_node, prefix);
-    } else if (PTR(n) == FORPTR(comb_stdout)->payload.bs_array) {
-      mk_AP(spare_node, combFP2P, comb_stdout);
-      printrec(f, pb, spare_node, prefix);
-    } else if (PTR(n) == FORPTR(comb_stderr)->payload.bs_array) {
-      mk_AP(spare_node, combFP2P, comb_stderr);
-      printrec(f, pb, spare_node, prefix);
+    if (PTR(n) == FORPTR(eng->comb_stdin)->payload.bs_array) {
+      mk_AP(eng->spare_node, combFP2P, eng->comb_stdin);
+      printrec(eng, f, pb, eng->spare_node, prefix);
+    } else if (PTR(n) == FORPTR(eng->comb_stdout)->payload.bs_array) {
+      mk_AP(eng->spare_node, combFP2P, eng->comb_stdout);
+      printrec(eng, f, pb, eng->spare_node, prefix);
+    } else if (PTR(n) == FORPTR(eng->comb_stderr)->payload.bs_array) {
+      mk_AP(eng->spare_node, combFP2P, eng->comb_stderr);
+      printrec(eng, f, pb, eng->spare_node, prefix);
     } else
 #endif  /* WANT_STDIO */
     if (prefix) {
@@ -5406,11 +5445,11 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
     break;
   case D_FORPTR:
 #if WANT_STDIO
-    if (eq_NODEPTR(n, comb_stdin))
+    if (eq_NODEPTR(n, eng->comb_stdin))
       putsb("IO.stdin", f);
-    else if (eq_NODEPTR(n, comb_stdout))
+    else if (eq_NODEPTR(n, eng->comb_stdout))
       putsb("IO.stdout", f);
-    else if (eq_NODEPTR(n, comb_stderr))
+    else if (eq_NODEPTR(n, eng->comb_stderr))
       putsb("IO.stderr", f);
     else
 #endif  /* WANT_STDIO */
@@ -5450,7 +5489,7 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
 #if WANT_TICK
   case D_TICK:
     putb('!', f);
-    print_string(f, tick_table[GETVALUE(n)].tick_name);
+    print_string(f, eng->tick_table[GETVALUE(n)].tick_name);
     break;
 #endif
   case V_CASED:
@@ -5517,14 +5556,14 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
 
 /* Serialize a graph to file. */
 void
-printb(BFILE *f, NODEPTR n, bool header)
+printb(struct engine *eng, BFILE *f, NODEPTR n, bool header)
 {
   struct print_bits pb;
   counter_t num_shared = 0;
 
-  pb.marked_bits = mcalloc(free_map_nwords, sizeof(bits_t));
-  pb.shared_bits = mcalloc(free_map_nwords, sizeof(bits_t));
-  find_sharing(&num_shared, &pb, n);
+  pb.marked_bits = mcalloc(eng->free_map_nwords, sizeof(bits_t));
+  pb.shared_bits = mcalloc(eng->free_map_nwords, sizeof(bits_t));
+  find_sharing(eng, &num_shared, &pb, n);
   if (header) {
     putsb(VERSION, f);
     putdecb(num_shared, f);
@@ -5534,9 +5573,9 @@ printb(BFILE *f, NODEPTR n, bool header)
     /* exception */
     FREE(pb.marked_bits);
     FREE(pb.shared_bits);
-    raise_rts(exn_serialize);
+    raise_rts(eng, exn_serialize);
   } else {
-    printrec(f, &pb, n, !header);
+    printrec(eng, f, &pb, n, !header);
     if (header) {
       putb('}', f);
     }
@@ -5547,16 +5586,16 @@ printb(BFILE *f, NODEPTR n, bool header)
 
 /* Show a graph. */
 void
-pps(NODEPTR n)
+pps(struct engine *eng, NODEPTR n)
 {
-  pp(stdout, n);
+  pp(eng, stdout, n);
 }
 
 void
-pp(FILE *f, NODEPTR n)
+pp(struct engine *eng, FILE *f, NODEPTR n)
 {
   BFILE *bf = add_FILE(f);
-  printb(bf, n, false);
+  printb(eng, bf, n, false);
   putb('\n', bf);
   freeb_file(bf);
 }
@@ -5565,45 +5604,45 @@ pp(FILE *f, NODEPTR n)
 NODEPTR *topnode;
 
 void
-ppmsg(const char *msg, NODEPTR n)
+ppmsg(struct engine *eng, const char *msg, NODEPTR n)
 {
   printf("%s", msg);
-  pp(stdout, n);
+  pp(eng, stdout, n);
   printf("\n");
 }
 
 void
-dump(const char *msg, NODEPTR at)
+dump(struct engine *eng, const char *msg, NODEPTR at)
 {
-  atptr = at;
+  eng->atptr = at;
   printf("dump: %s\n", msg);
-  pp(stdout, *topnode);
+  pp(eng, stdout, *topnode);
 }
 #endif
 
 #endif  /* WANT_STDIO */
 
 NODEPTR
-mkInt(value_t i)
+mkInt(struct engine *eng, value_t i)
 {
 #if INTTABLE
   if (LOW_INT <= i && i < HIGH_INT) {
-    return intTable[i - LOW_INT];
+    return eng->intTable[i - LOW_INT];
   }
 #endif
 
   NODEPTR n;
-  n = alloc_node(D_INT);
+  n = alloc_node(eng, D_INT);
   SETVALUE(n, i);
   return n;
 }
 
 #if WANT_INT64
 NODEPTR
-mkInt64(int64_t i)
+mkInt64(struct engine *eng, int64_t i)
 {
   NODEPTR n;
-  n = alloc_node(D_INT64);
+  n = alloc_node(eng, D_INT64);
   SETINT64VALUE(n, i);
   return n;
 }
@@ -5611,10 +5650,10 @@ mkInt64(int64_t i)
 
 #if WANT_FLOAT32
 NODEPTR
-mkFlt32(flt32_t d)
+mkFlt32(struct engine *eng, flt32_t d)
 {
   NODEPTR n;
-  n = alloc_node(D_FLT32);
+  n = alloc_node(eng, D_FLT32);
   SETFLTVALUE(n, d);
   return n;
 }
@@ -5622,50 +5661,50 @@ mkFlt32(flt32_t d)
 
 #if WANT_FLOAT64
 NODEPTR
-mkFlt64(flt64_t d)
+mkFlt64(struct engine *eng, flt64_t d)
 {
   NODEPTR n;
-  n = alloc_node(D_DBL);
+  n = alloc_node(eng, D_DBL);
   SETDBLVALUE(n, d);
   return n;
 }
 #endif  /* WANT_FLOAT64 */
 
 NODEPTR
-mkPtr(void* p)
+mkPtr(struct engine *eng, void* p)
 {
   NODEPTR n;
-  n = alloc_node(D_PTR);
+  n = alloc_node(eng, D_PTR);
   PTR(n) = p;
   return n;
 }
 
 NODEPTR
-mkFunPtr(void (*p)(void))
+mkFunPtr(struct engine *eng, void (*p)(void))
 {
   NODEPTR n;
-  n = alloc_node(D_FUNPTR);
+  n = alloc_node(eng, D_FUNPTR);
   FUNPTR(n) = p;
   return n;
 }
 
 struct forptr*
-mkForPtr(struct bytestring bs)
+mkForPtr(struct engine *eng, struct bytestring bs)
 {
   struct final *fin = mcalloc(1, sizeof(struct final));
   struct forptr *fp = mcalloc(1, sizeof(struct forptr));
   if (bs.bs_size == NOSIZE) {
-    num_fin_alloc++;
+    eng->num_fin_alloc++;
   } else {
-    num_bs_alloc++;
-    num_bs_inuse += bs.bs_size;
-    num_bs_bytes += bs.bs_size;
-    if (num_bs_inuse > num_bs_inuse_max)
-      num_bs_inuse_max = num_bs_inuse;
+    eng->num_bs_alloc++;
+    eng->num_bs_inuse += bs.bs_size;
+    eng->num_bs_bytes += bs.bs_size;
+    if (eng->num_bs_inuse > eng->num_bs_inuse_max)
+      eng->num_bs_inuse_max = eng->num_bs_inuse;
   }
   //printf("mkForPtr p=%p fin=%p fp=%p\n", p, fin, fp);
-  fin->next = final_root;
-  final_root = fin;
+  fin->next = eng->final_root;
+  eng->final_root = fin;
   fin->final = 0;
   fin->arg = bs.bs_array;
   fin->size = bs.bs_size;          /* The size is not really needed */
@@ -5679,13 +5718,13 @@ mkForPtr(struct bytestring bs)
 }
 
 struct forptr*
-mkForPtrP(void *p)
+mkForPtrP(struct engine *eng, void *p)
 {
   struct bytestring bs;
   bs.bs_size = NOSIZE;
   bs.bs_capacity = 0;
   bs.bs_array = p;
-  return mkForPtr(bs);
+  return mkForPtr(eng, bs);
 }
 
 struct forptr*
@@ -5751,9 +5790,9 @@ mkNil(void)
 }
 
 static INLINE NODEPTR
-mkCons(NODEPTR x, NODEPTR xs)
+mkCons(struct engine *eng, NODEPTR x, NODEPTR xs)
 {
-  return new_ap(new_ap(combCons, x), xs);
+  return new_ap(eng, new_ap(eng, combCons, x), xs);
 }
 
 size_t
@@ -5770,7 +5809,7 @@ strNodes(size_t len)
  * Does NOT do UTF decoding.
  */
 NODEPTR
-mkString(struct bytestring bs)
+mkString(struct engine *eng, struct bytestring bs)
 {
   NODEPTR n, nc;
   size_t i;
@@ -5778,20 +5817,20 @@ mkString(struct bytestring bs)
 
   n = mkNil();
   for(i = bs.bs_size; i > 0; i--) {
-    nc = mkInt(str[i-1]);
-    n = mkCons(nc, n);
+    nc = mkInt(eng, str[i-1]);
+    n = mkCons(eng, nc, n);
   }
   return n;
 }
 
 NODEPTR
-mkStringC(char *str)
+mkStringC(struct engine *eng, char *str)
 {
-  return mkString(mk_ro_bytestring(strlen(str), str));
+  return mkString(eng, mk_ro_bytestring(strlen(str), str));
 }
 
 NODEPTR
-mkStringU(struct bytestring bs)
+mkStringU(struct engine *eng, struct bytestring bs)
 {
   BFILE *ubuf = add_utf8(openb_rd_mem(bs.bs_array, bs.bs_size));
   NODEPTR n, *np, nc;
@@ -5804,8 +5843,8 @@ mkStringU(struct bytestring bs)
     int c = getb(ubuf);
     if (c < 0)
       break;
-    nc = mkInt(c);
-    *np = mkCons(nc, *np);
+    nc = mkInt(eng, c);
+    *np = mkCons(eng, nc, *np);
     np = &ARG(*np);
   }
   closeb(ubuf);
@@ -5813,7 +5852,7 @@ mkStringU(struct bytestring bs)
 }
 
 NODEPTR
-bsunpack(struct bytestring bs)
+bsunpack(struct engine *eng, struct bytestring bs)
 {
   NODEPTR n, *np, nc;
   size_t i;
@@ -5821,8 +5860,8 @@ bsunpack(struct bytestring bs)
   n = mkNil();
   np = &n;
   for(i = 0; i < bs.bs_size; i++) {
-    nc = mkInt(((uint8_t *)bs.bs_array)[i]);
-    *np = mkCons(nc, *np);
+    nc = mkInt(eng, ((uint8_t *)bs.bs_array)[i]);
+    *np = mkCons(eng, nc, *np);
     np = &ARG(*np);
   }
   return n;
@@ -6128,16 +6167,16 @@ bsasciicase(struct bytestring bs, value_t upper)
 
 /* Evaluate to a Bool */
 static INLINE value_t
-evalbool(NODEPTR n)
+evalbool(struct engine *eng, NODEPTR n)
 {
-  return eq_NODEPTR(evali(n), combTrue);
+  return eq_NODEPTR(evali(eng, n), combTrue);
 }
 
 /* Evaluate to an INT */
 static INLINE value_t
-evalint(NODEPTR n)
+evalint(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_INT) {
     ERR1("evalint, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6149,9 +6188,9 @@ evalint(NODEPTR n)
 #if WANT_INT64
 /* Evaluate to an INT64 */
 static INLINE int64_t
-evalint64(NODEPTR n)
+evalint64(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_INT64) {
     ERR1("evalint64, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6164,9 +6203,9 @@ evalint64(NODEPTR n)
 #if WANT_FLOAT64
 /* Evaluate to a flt64_t */
 static INLINE flt64_t
-evaldbl(NODEPTR n)
+evaldbl(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_DBL) {
     ERR1("evaldbl, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6179,9 +6218,9 @@ evaldbl(NODEPTR n)
 #if WANT_FLOAT32
 /* Evaluate to a flt32_t */
 static INLINE flt32_t
-evalflt(NODEPTR n)
+evalflt(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_FLT32) {
     ERR1("evalflt, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6193,9 +6232,9 @@ evalflt(NODEPTR n)
 
 /* Evaluate to a T_PTR */
 void *
-evalptr(NODEPTR n)
+evalptr(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_PTR) {
     ERR1("evalptr, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6206,9 +6245,9 @@ evalptr(NODEPTR n)
 
 /* Evaluate to a T_FUNPTR */
 HsFunPtr
-evalfunptr(NODEPTR n)
+evalfunptr(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_FUNPTR) {
     ERR1("evalfunptr, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6219,9 +6258,9 @@ evalfunptr(NODEPTR n)
 
 /* Evaluate to a T_FORPTR */
 struct forptr *
-evalforptr(NODEPTR n)
+evalforptr(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_FORPTR) {
     ERR1("evalforptr, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6232,9 +6271,9 @@ evalforptr(NODEPTR n)
 
 /* Evaluate to a bytestring */
 struct forptr *
-evalbstr(NODEPTR n)
+evalbstr(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_FORPTR || FORPTR(n)->finalizer->fptype != FP_BSTR) {
     ERR1("evalbstr, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6245,9 +6284,9 @@ evalbstr(NODEPTR n)
 
 /* Evaluate to a T_THID */
 struct mthread *
-evalthid(NODEPTR n)
+evalthid(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_THID) {
     ERR1("evalthid, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6258,9 +6297,9 @@ evalthid(NODEPTR n)
 
 /* Evaluate to a T_MVAR */
 struct mvar *
-evalmvar(NODEPTR n)
+evalmvar(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_MVAR) {
     ERR1("evalmvar, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6271,9 +6310,9 @@ evalmvar(NODEPTR n)
 
 /* Evaluate to a T_WEAK */
 void *
-evalweak(NODEPTR n)
+evalweak(struct engine *eng, NODEPTR n)
 {
-  n = evali(n);
+  n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_WEAK) {
     ERR1("evalweak, bad tag %s", TAGNAME(get_XTAG(n)));
@@ -6291,7 +6330,7 @@ evalweak(NODEPTR n)
  * XXX Should remove from DYNSYM
  */
 struct bytestring
-evalstring(NODEPTR n)
+evalstring(struct engine *eng, NODEPTR n)
 {
   size_t sz = 100;
   char *buf = mmalloc(sz);
@@ -6305,13 +6344,13 @@ evalstring(NODEPTR n)
       buf = mrealloc(buf, sz);
     }
     PUSH(n);                    /* protect the list from GC */
-    n = evali(n);
+    n = evali(eng, n);
     POP(1);
     if (eq_NODEPTR(n, combNil))
       break;
     else if (get_XTAG(n) == X_AP && get_XTAG(x = indir(&FUN(n))) == X_AP && eq_NODEPTR(indir(&FUN(x)), combCons)) { /* Cons */
       PUSH(n);                  /* protect from GC */
-      c = evalint(ARG(x));
+      c = evalint(eng, ARG(x));
       n = POPTOP();
       if ((c & 0x1ff800) == 0xd800) {
         // c is a surrogate
@@ -6454,52 +6493,52 @@ bsequal(struct bytestring bsp, struct bytestring bsq)
 }
 
 void
-rnf_rec(bits_t *done, NODEPTR n)
+rnf_rec(struct engine *eng, bits_t *done, NODEPTR n)
 {
  top:
-  if (test_bit(done, n))
+  if (test_bit(eng, done, n))
     return;
-  set_bit(done, n);
-  if (doing_rnf) {
+  set_bit(eng, done, n);
+  if (eng->doing_rnf) {
     /* If evaluating n raises an exception or does IO, leave n unevaluated.
      * Returning a partly evaluated node instead (as before) would pass
      * a value of the wrong type to a primitive. */
-    NODEPTR *stk = stack_ptr;
-    struct handler *ohdl = cur_handler;
-    if (setjmp(rnf_skip)) {
-      stack_ptr = stk;
-      while (cur_handler != ohdl) {
-        struct handler *h = cur_handler;
-        cur_handler = h->hdl_old;
+    NODEPTR *stk = eng->stack_ptr;
+    struct handler *ohdl = eng->cur_handler;
+    if (setjmp(eng->rnf_skip)) {
+      eng->stack_ptr = stk;
+      while (eng->cur_handler != ohdl) {
+        struct handler *h = eng->cur_handler;
+        eng->cur_handler = h->hdl_old;
         FREE(h);
       }
       return;
     }
   }
-  n = evali(n);
+  n = evali(eng, n);
   if (get_XTAG(n) == X_AP) {
     PUSH(ARG(n));               /* protect from GC */
-    rnf_rec(done, FUN(n));
+    rnf_rec(eng, done, FUN(n));
     n = POPTOP();
     goto top;
   }
 }
 
 void
-rnf(value_t noerr, NODEPTR n)
+rnf(struct engine *eng, value_t noerr, NODEPTR n)
 {
-  if (doing_rnf)
+  if (eng->doing_rnf)
     ERR("recursive rnf()");
   /* Mark visited nodes to avoid getting stuck in loops. */
   struct rnf_state rs;
-  rs.rs_done = mcalloc(free_map_nwords, sizeof(bits_t));
-  rs.rs_hdl = cur_handler;
-  rs.rs_old = cur_rnf;
-  cur_rnf = &rs;
-  doing_rnf = (bool)noerr;
-  rnf_rec(rs.rs_done, n);
-  doing_rnf = false;
-  cur_rnf = rs.rs_old;
+  rs.rs_done = mcalloc(eng->free_map_nwords, sizeof(bits_t));
+  rs.rs_hdl = eng->cur_handler;
+  rs.rs_old = eng->cur_rnf;
+  eng->cur_rnf = &rs;
+  eng->doing_rnf = (bool)noerr;
+  rnf_rec(eng, rs.rs_done, n);
+  eng->doing_rnf = false;
+  eng->cur_rnf = rs.rs_old;
   FREE(rs.rs_done);
 }
 
@@ -6639,8 +6678,8 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 #define SETFUNPTR(n,r) do { set_DATA_TAG((n), D_FUNPTR); FUNPTR(n) = (r); } while(0)
 #define SETFORPTR(n,r) do { set_DATA_TAG((n), D_FORPTR); FORPTR(n) = (r); } while(0)
 #define SETBSTR(n,r)   do { set_DATA_TAG((n), D_FORPTR); FORPTR(n) = (r); FORPTR(n)->finalizer->fptype = FP_BSTR; } while(0)
-#define OPINT1(e)      do { CHECK(1); xi = evalint(ARG(TOP(0)));                            e; POP(1); n = TOP(-1); } while(0);
-#define OPPTR2(e)      do { CHECK(2); xp = evalptr(ARG(TOP(0))); yp = evalptr(ARG(TOP(1))); e; POP(2); n = TOP(-1); } while(0);
+#define OPINT1(e)      do { CHECK(1); xi = evalint(eng, ARG(TOP(0)));                            e; POP(1); n = TOP(-1); } while(0);
+#define OPPTR2(e)      do { CHECK(2); xp = evalptr(eng, ARG(TOP(0))); yp = evalptr(eng, ARG(TOP(1))); e; POP(2); n = TOP(-1); } while(0);
 #define CMPP(op)       do { OPPTR2(r = xp op yp); GOIND(r ? combTrue : combFalse); } while(0)
 
 
@@ -6649,14 +6688,14 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 #define GOTOP(x) do { return (struct prim_res){ (x), PRIM_TOP }; } while(0)
 #define GOIND(x) do { NODEPTR _x = (x); SETIND(n, _x); GOTOP(_x); } while(0)
 #define GOAP(f,a) do { FUN(n) = (f); ARG(n) = (a); GOTOP(n); } while(0)
-#define GOAP2(f,a,b) do { FUN(n) = new_ap((f), (a)); ARG(n) = (b); GOTOP(n); } while(0)
-#define GOPAIR(a) do { FUN(n) = new_ap(combP, (a)); GOTOP(n); } while(0)
-#define GOPAIRUNIT do { FUN(n) = combPUnit; GOTOP(n); } while(0)
+#define GOAP2(f,a,b) do { FUN(n) = new_ap(eng, (f), (a)); ARG(n) = (b); GOTOP(n); } while(0)
+#define GOPAIR(a) do { FUN(n) = new_ap(eng, combP, (a)); GOTOP(n); } while(0)
+#define GOPAIRUNIT do { FUN(n) = eng->combPUnit; GOTOP(n); } while(0)
 
 /* Reduce the primitive tag, which is at the head of the spine (n).
  * stk is the stack base of the calling evali. */
 static NOINLINE struct prim_res
-evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
+evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 {
   NODEPTR x, y, z, w;
   value_t xi, yi;
@@ -6694,7 +6733,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
 #if WANT_INT64
     CHECK(1);
-    flt32_t rf = (flt32_t)evalint64(ARG(TOP(0)));
+    flt32_t rf = (flt32_t)evalint64(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETFLT(n, rf);
@@ -6707,7 +6746,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ITOF:
     {
     CHECK(1);
-    flt32_t rf = (flt32_t)evalint(ARG(TOP(0)));
+    flt32_t rf = (flt32_t)evalint(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETFLT(n, rf);
@@ -6717,7 +6756,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_UTOF:
     {
     CHECK(1);
-    flt32_t rf = (flt32_t)(uvalue_t)evalint(ARG(TOP(0)));
+    flt32_t rf = (flt32_t)(uvalue_t)evalint(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETFLT(n, rf);
@@ -6727,7 +6766,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_FTOI:
     {
     CHECK(1);
-    value_t i = (value_t)evalflt(ARG(TOP(0)));
+    value_t i = (value_t)evalflt(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETINT(n, i);
@@ -6740,7 +6779,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_DTOF:
     {
     CHECK(1);
-    float xf = (float)evaldbl(ARG(TOP(0)));
+    float xf = (float)evaldbl(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETFLT(n, xf);
@@ -6749,7 +6788,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_FTOD:
     {
     CHECK(1);
-    double xd = (double)evalflt(ARG(TOP(0)));
+    double xd = (double)evalflt(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETDBL(n, xd);
@@ -6782,7 +6821,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_I64TOD:
     {
     CHECK(1);
-    flt64_t rd = (flt64_t)evalint64(ARG(TOP(0)));
+    flt64_t rd = (flt64_t)evalint64(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETDBL(n, rd);
@@ -6793,7 +6832,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ITOD:
     {
     CHECK(1);
-    flt64_t rd = (flt64_t)evalint(ARG(TOP(0)));
+    flt64_t rd = (flt64_t)evalint(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETDBL(n, rd);
@@ -6803,7 +6842,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_UTOD:
     {
     CHECK(1);
-    flt64_t rd = (flt64_t)(uvalue_t)evalint(ARG(TOP(0)));
+    flt64_t rd = (flt64_t)(uvalue_t)evalint(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETDBL(n, rd);
@@ -6813,7 +6852,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_DTOI:
     {
     CHECK(1);
-    value_t i = (value_t)evaldbl(ARG(TOP(0)));
+    value_t i = (value_t)evaldbl(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETINT(n, i);
@@ -6824,7 +6863,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_ISINT:
     CHECK(1);
-    x = evali(ARG(TOP(0)));
+    x = evali(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETINT(n, get_XTAG(x) == D_INT ? GETVALUE(x) : -1);
@@ -6913,7 +6952,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
 
     /* Convert between different types. */
-#define CONV(t, set, get) do { CHECK(1); x = evali(ARG(TOP(0))); n = POPTOP(); set_DATA_TAG(n, t); set(n, get(x)); RET; } while(0)
+#define CONV(t, set, get) do { CHECK(1); x = evali(eng, ARG(TOP(0))); n = POPTOP(); set_DATA_TAG(n, t); set(n, get(x)); RET; } while(0)
 #if WANT_INT64
   case T_TODBL:    CONV(D_DBL,    SETINT64VALUE, GETINT64VALUE); /* raw int64_t -> double */
   case T_FROMDBL:  CONV(D_INT64,  SETINT64VALUE, GETINT64VALUE); /* raw double -> int64_t */
@@ -6931,10 +6970,10 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_TOFUNPTR: CONV(D_FUNPTR, SETVALUE,      GETVALUE);
 #undef CONV
 
-  case T_FPADD: CHECK(2); xfp = evalforptr(ARG(TOP(0))); yi = evalint(ARG(TOP(1))); POP(2); n = TOP(-1); SETFORPTR(n, addForPtr(xfp, yi)); RET;
+  case T_FPADD: CHECK(2); xfp = evalforptr(eng, ARG(TOP(0))); yi = evalint(eng, ARG(TOP(1))); POP(2); n = TOP(-1); SETFORPTR(n, addForPtr(xfp, yi)); RET;
   case T_FP2P:
     CHECK(1);
-    xfp = evalforptr(ARG(TOP(0)));
+    xfp = evalforptr(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETPTR(n, xfp->payload.bs_array);
@@ -6942,8 +6981,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_FP2BS:
     CHECK(2);
-    xfp = evalforptr(ARG(TOP(0)));
-    xi = evalint(ARG(TOP(1)));
+    xfp = evalforptr(eng, ARG(TOP(0)));
+    xi = evalint(eng, ARG(TOP(1)));
     POP(2);
     n = TOP(-1);
     xfp->payload.bs_size = xi;
@@ -6952,7 +6991,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_BS2FP:
     CHECK(1);
-    xfp = evalbstr(ARG(TOP(0)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETFORPTR(n, xfp);
@@ -6961,9 +7000,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ARR_EQ:
     {
       CHECK(2);
-      x = evali(ARG(TOP(0)));
+      x = evali(eng, ARG(TOP(0)));
       arr = ARR(x);
-      y = evali(ARG(TOP(1)));
+      y = evali(eng, ARG(TOP(1)));
       POP(2);
       n = TOP(-1);
       GOBOOL(arr == ARR(y));
@@ -6971,7 +7010,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_BSHEADUTF8:
     CHECK(1);
-    xfp = evalbstr(ARG(TOP(0)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETINT(n, headutf8(xfp->payload, (void**)0));
@@ -6979,7 +7018,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_BSTAILUTF8:
     CHECK(1);
-    xfp = evalbstr(ARG(TOP(0)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     { void *out;
@@ -6996,14 +7035,14 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_UTF8REVERSE:
   case T_BSISASCII:
     CHECK(1);
-    xfp = evalbstr(ARG(TOP(0)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     switch (tag) {
     case T_UTF8LENGTH:       SETINT(n, utf8length(xfp->payload)); break;
     case T_UTF8TRIMSPACEEND: SETINT(n, utf8trimspaceend(xfp->payload)); break;
     case T_BSISASCII:        SETINT(n, bsisascii(xfp->payload)); break;
-    default:                 SETBSTR(n, mkForPtrFree(utf8reverse(xfp->payload))); break;
+    default:                 SETBSTR(n, mkForPtrFree(eng, utf8reverse(xfp->payload))); break;
     }
     RET;
 
@@ -7016,8 +7055,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_UTF8SKIPNONSPACE:
   case T_BSASCIICASE:
     CHECK(2);
-    xfp = evalbstr(ARG(TOP(0)));
-    xi = evalint(ARG(TOP(1)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
+    xi = evalint(eng, ARG(TOP(1)));
     POP(2);
     n = TOP(-1);
     switch (tag) {
@@ -7027,7 +7066,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     case T_UTF8DECODEEND:    SETINT(n, utf8decodeend(xfp->payload, xi)); break;
     case T_UTF8SKIPSPACE:    SETINT(n, utf8skip(xfp->payload, xi, 0)); break;
     case T_UTF8SKIPNONSPACE: SETINT(n, utf8skip(xfp->payload, xi, 1)); break;
-    default:                 SETBSTR(n, mkForPtrFree(bsasciicase(xfp->payload, xi))); break;
+    default:                 SETBSTR(n, mkForPtrFree(eng, bsasciicase(xfp->payload, xi))); break;
     }
     RET;
 
@@ -7036,9 +7075,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     CHECK(3);
     {
       value_t xk;
-      xfp = evalbstr(ARG(TOP(0)));
-      xi = evalint(ARG(TOP(1)));
-      xk = evalint(ARG(TOP(2)));
+      xfp = evalbstr(eng, ARG(TOP(0)));
+      xi = evalint(eng, ARG(TOP(1)));
+      xk = evalint(eng, ARG(TOP(2)));
       POP(3);
       n = TOP(-1);
       if (tag == T_UTF8OFFSETFROM)
@@ -7051,9 +7090,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_BSFIND:
     CHECK(3);
     {
-      struct forptr *pfp = evalbstr(ARG(TOP(0)));
-      struct forptr *sfp = evalbstr(ARG(TOP(1)));
-      xi = evalint(ARG(TOP(2)));
+      struct forptr *pfp = evalbstr(eng, ARG(TOP(0)));
+      struct forptr *sfp = evalbstr(eng, ARG(TOP(1)));
+      xi = evalint(eng, ARG(TOP(2)));
       POP(3);
       n = TOP(-1);
       SETINT(n, bsfind(pfp->payload, sfp->payload, xi));
@@ -7066,15 +7105,15 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       struct bytestring rb = bsconcat(ARG(TOP(0)));   /* evaluates nothing */
       POP(1);
       n = TOP(-1);
-      SETBSTR(n, mkForPtrFree(rb));
+      SETBSTR(n, mkForPtrFree(eng, rb));
     }
     RET;
 
   case T_BSRFIND:
     CHECK(2);
     {
-      struct forptr *pfp = evalbstr(ARG(TOP(0)));
-      struct forptr *sfp = evalbstr(ARG(TOP(1)));
+      struct forptr *pfp = evalbstr(eng, ARG(TOP(0)));
+      struct forptr *sfp = evalbstr(eng, ARG(TOP(1)));
       POP(2);
       n = TOP(-1);
       SETINT(n, bsrfind(pfp->payload, sfp->payload));
@@ -7082,37 +7121,37 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     RET;
 
   case T_BSFROMUTF8:
-    if (doing_rnf) longjmp(rnf_skip, 1);
+    if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);
     CHECK(1);
 
-    xfp = evalbstr(ARG(TOP(0)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
     GCCHECK(strNodes(xfp->payload.bs_size));
     POP(1);
     n = TOP(-1);
     //printf("T_FROMUTF8 x = %p fp=%p payload.string=%p\n", x, x->uarg.uuforptr, x->uarg.uuforptr->payload.string);
-    GOIND(mkStringU(xfp->payload));
+    GOIND(mkStringU(eng, xfp->payload));
 
   case T_BSUNPACK:
-    if (doing_rnf) longjmp(rnf_skip, 1);
+    if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);
     CHECK(1);
-    struct forptr *xfp = evalbstr(ARG(TOP(0)));
+    struct forptr *xfp = evalbstr(eng, ARG(TOP(0)));
     GCCHECK(strNodes(xfp->payload.bs_size));
     POP(1);
     n = TOP(-1);
-    GOIND(bsunpack(xfp->payload));
+    GOIND(bsunpack(eng, xfp->payload));
 
   case T_BSREPLICATE:
     CHECK(2);
-    xi = evalint(ARG(TOP(0)));
-    yi = evalint(ARG(TOP(1)));
+    xi = evalint(eng, ARG(TOP(0)));
+    yi = evalint(eng, ARG(TOP(1)));
     POP(2);
     n = TOP(-1);
-    SETBSTR(n, mkForPtrFree(bsreplicate(xi, yi)));
+    SETBSTR(n, mkForPtrFree(eng, bsreplicate(xi, yi)));
     RET;
 
   case T_BSLENGTH:
     CHECK(1);
-    xfp = evalbstr(ARG(TOP(0)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETINT(n, xfp->payload.bs_size);
@@ -7120,9 +7159,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_BSSUBSTR:
     CHECK(3);
-    xfp = evalbstr(ARG(TOP(0)));
-    xi = evalint(ARG(TOP(1)));
-    yi = evalint(ARG(TOP(2)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
+    xi = evalint(eng, ARG(TOP(1)));
+    yi = evalint(eng, ARG(TOP(2)));
     POP(3);
     n = TOP(-1);
     SETBSTR(n, bssubstr(xfp, xi, yi));
@@ -7130,8 +7169,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_BSINDEX:
     CHECK(2);
-    xfp = evalbstr(ARG(TOP(0)));
-    xi = evalint(ARG(TOP(1)));
+    xfp = evalbstr(eng, ARG(TOP(0)));
+    xi = evalint(eng, ARG(TOP(1)));
     POP(2);
     n = TOP(-1);
     SETINT(n, ((uint8_t *)xfp->payload.bs_array)[xi]);
@@ -7141,8 +7180,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
     CHECK(3);
     struct bytestring bs;
-    value_t sz = evalint(STKARG(0));
-    value_t cap = evalint(STKARG(1));
+    value_t sz = evalint(eng, STKARG(0));
+    value_t cap = evalint(eng, STKARG(1));
     if (sz < 0 || cap < sz)
       ERR("BSNEW");
     bs.bs_size = (size_t)sz;
@@ -7151,13 +7190,13 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     bs.bs_array = mmalloc(bs.bs_capacity);
     memset(bs.bs_array, 0, bs.bs_size);
     POPN(3);
-    GOPAIR(mkStrNode(bs));
+    GOPAIR(mkStrNode(eng, bs));
     }
 
   case T_BSFREEZE:
     {
     CHECK(2);
-    xfp = evalbstr(STKARG(0));
+    xfp = evalbstr(eng, STKARG(0));
     GCCHECK(1);                 /* PAIR */
     struct bytestring *bsp = &xfp->payload;
     if (bsp->bs_size != bsp->bs_capacity) {
@@ -7172,8 +7211,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_BSAPPBYTE:
     CHECK(3);
-    xfp = evalbstr(STKARG(0));
-    xi = evalint(STKARG(1));
+    xfp = evalbstr(eng, STKARG(0));
+    xi = evalint(eng, STKARG(1));
     bsappbyte(xfp, xi);
     POPN(3);
     GOPAIRUNIT;
@@ -7181,8 +7220,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_BSAPPCHAR:
     {
     CHECK(3);
-    xfp = evalbstr(STKARG(0));
-    uvalue_t c = (uvalue_t)evalint(STKARG(1));
+    xfp = evalbstr(eng, STKARG(0));
+    uvalue_t c = (uvalue_t)evalint(eng, STKARG(1));
     if (0xdc80 <= c && c <= 0xdcff) {
       /* Using dc80-dcff to roundtrip bad bytes */
       bsappbyte(xfp, c & 0xff);
@@ -7216,92 +7255,92 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_BSREAD:
     CHECK(3);
-    xfp = evalbstr(STKARG(0));
-    xi = evalint(STKARG(1));
+    xfp = evalbstr(eng, STKARG(0));
+    xi = evalint(eng, STKARG(1));
     GCCHECK(2);                 /* PAIR + Int */
     POPN(3);
     yi = ((uint8_t *)xfp->payload.bs_array)[xi];
-    GOPAIR(mkInt(yi));
+    GOPAIR(mkInt(eng, yi));
 
   case T_BSWRITE:
     CHECK(4);
-    xfp = evalbstr(STKARG(0));
-    xi = evalint(STKARG(1));
-    yi = evalint(STKARG(2));
+    xfp = evalbstr(eng, STKARG(0));
+    xi = evalint(eng, STKARG(1));
+    yi = evalint(eng, STKARG(2));
     POPN(4);
     ((uint8_t *)xfp->payload.bs_array)[xi] = (uint8_t)yi;
     GOPAIRUNIT;
 
   case T_RAISE:
     CHKARG1;
-    raise_exn(x);               /* never returns */
+    raise_exn(eng, x);               /* never returns */
 
   case T_SPNEW:
     GCCHECK(2);                 /* PAIR + Int */
     CHKARG2;
-    xi = new_stableptr(x);
-    GOPAIR(mkInt(xi));
+    xi = new_stableptr(eng, x);
+    GOPAIR(mkInt(eng, xi));
   case T_SPDEREF:
     CHECK(2);
-    xi = evalint(STKARG(0));
+    xi = evalint(eng, STKARG(0));
     GCCHECK(1);                 /* PAIR */
     POPN(2);
-    GOPAIR(deref_stableptr(xi));
+    GOPAIR(deref_stableptr(eng, xi));
   case T_SPFREE:
     CHECK(2);
-    xi = evalint(STKARG(0));
-    free_stableptr(xi);
+    xi = evalint(eng, STKARG(0));
+    free_stableptr(eng, xi);
     POPN(2);
     GOPAIRUNIT;
 
   case T_WKNEW:
     GCCHECK(2);                 /* PAIR + weak */
     CHKARG3;
-    GOPAIR(new_weak_ptr(x, y, NIL_NODEPTR));
+    GOPAIR(new_weak_ptr(eng, x, y, NIL_NODEPTR));
   case T_WKNEWFIN:
     GCCHECK(3);                 /* PAIR + weak + finalizer */
     CHKARG4;
-    GOPAIR(new_weak_ptr(x, y, z));
+    GOPAIR(new_weak_ptr(eng, x, y, z));
   case T_WKDEREF:
     CHECK(2);
     {
-      struct weak_ptr *wp = evalweak(STKARG(0));
+      struct weak_ptr *wp = evalweak(eng, STKARG(0));
       GCCHECK(2);               /* Just + PAIR */
-      x = deref_weak_ptr(wp);
+      x = deref_weak_ptr(eng, wp);
       POPN(2);
       GOPAIR(x);
     }
   case T_WKFINAL:
     CHECK(2);
-    finalize_weak_ptr(evalweak(STKARG(0)));
+    finalize_weak_ptr(eng, evalweak(eng, STKARG(0)));
     POPN(2);
     GOPAIRUNIT;
 
 
   case T_RNF:
-    if (doing_rnf) longjmp(rnf_skip, 1);
+    if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);
     CHECK(2);
-    xi = evalint(STKARG(0));
-    rnf(xi, STKARG(1)); POPN(2); GOIND(combUnit);
+    xi = evalint(eng, STKARG(0));
+    rnf(eng, xi, STKARG(1)); POPN(2); GOIND(combUnit);
 
   case T_IO_PERFORMIO:
     GCCHECK(2);
-    if (doing_rnf) longjmp(rnf_skip, 1);
+    if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);
     CHKARG1;
     /* Conjure up a new world and evaluate the io with that world, finally selecting the result */
     /* PERFORMIO io  -->  io World K */
 #if 1
-    GOAP2(x, combWorld, combK);
+    GOAP2(x, eng->combWorld, combK);
 #else
     {
       /* Don't count performio reductions. */
       /* Useful when Debug.Trace.trace should have zero cost */
-      NODEPTR p1 = new_ap(x, combWorld);
-      NODEPTR p2 = new_ap(p1, combK);
-      counter_t s = glob_slice;
-      glob_slice = 1000000000;
-      NODEPTR p3 = evali(p2);
-      glob_slice = s;
+      NODEPTR p1 = new_ap(eng, x, eng->combWorld);
+      NODEPTR p2 = new_ap(eng, p1, combK);
+      counter_t s = eng->glob_slice;
+      eng->glob_slice = 1000000000;
+      NODEPTR p3 = evali(eng, p2);
+      eng->glob_slice = s;
       GOIND(p3);
     }
 #endif
@@ -7313,12 +7352,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
       CHECK(2);                      /* arg0=action, arg1=world */
       GCCHECK(2);
-      NODEPTR p1 = new_ap(STKARG(0), STKARG(1));
-      NODEPTR p2 = new_ap(p1, combK);
-      glob_slice += slice * 10;      /* give the current thread 10 extra slices
+      NODEPTR p1 = new_ap(eng, STKARG(0), STKARG(1));
+      NODEPTR p2 = new_ap(eng, p1, combK);
+      eng->glob_slice += slice * 10;      /* give the current thread 10 extra slices
                                       * (Note: not undone if evali raises a caught exception) */
-      NODEPTR p3 = evali(p2);        /* this evaluation is guaranteed at least 10 uninterrupted slices */
-      glob_slice -= slice * 10;      /* and take them away again */
+      NODEPTR p3 = evali(eng, p2);        /* this evaluation is guaranteed at least 10 uninterrupted slices */
+      eng->glob_slice -= slice * 10;      /* and take them away again */
       GCCHECKSAVE(p3, 2);
       POPN(2);
       GOPAIR(p3);
@@ -7331,8 +7370,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
      */
     GCCHECK(4);
     CHKARG3;
-    w = new_ap(x, z);
-    GOAP2(y, new_ap(combPFst, w), new_ap(combPSnd, w));
+    w = new_ap(eng, x, z);
+    GOAP2(y, new_ap(eng, eng->combPFst, w), new_ap(eng, eng->combPSnd, w));
   case T_IO_LAZYBIND:
     /* Lazy bind, used for unsafeInterleaveIO.
      *   (x `lazyBind` y) z = let w = x z in y (fst w) (snd w)
@@ -7341,14 +7380,14 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
      */
     GCCHECK(4);
     CHKARG3;
-    w = new_ap(x, z);
-    GOAP2(y, new_ap(combPFst, w), z);
+    w = new_ap(eng, x, z);
+    GOAP2(y, new_ap(eng, eng->combPFst, w), z);
   case T_IO_STRICT:
     /* Force the world argument before executing the IO.
      * IO.strict io World = seq World (io World)
      */
     CHECK(2);
-    (void)evali(STKARG(1));     /* evaluate the world */
+    (void)evali(eng, STKARG(1));     /* evaluate the world */
     x = STKARG(0);
     y = STKARG(1);
     POPN(2);
@@ -7356,7 +7395,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #if WANT_STDIO
   case T_IO_PP:
     CHKARG2;
-    pp(stderr, x);
+    pp(eng, stderr, x);
     GOPAIRUNIT;
 
   case T_NODEADDR:
@@ -7370,7 +7409,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_RTSINFO:
     GCCHECK(2);
     CHKARG1;                    /* x = ST */
-    GOPAIR(mkPtr(&rts_info));
+    GOPAIR(mkPtr(eng, &rts_info));
   case T_IO_PRINT:
     hdr = false;
     goto ser;
@@ -7378,20 +7417,20 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     hdr = true;
   ser:
 #if 0
-    gc();                     /* DUBIOUS: do a GC to get possible GC reductions */
+    gc(eng);                     /* DUBIOUS: do a GC to get possible GC reductions */
 #endif
     CHECK(3);
-    bfile = (struct BFILE*)evalptr(STKARG(0));
-    printb(bfile, evali(STKARG(1)), hdr);
+    bfile = (struct BFILE*)evalptr(eng, STKARG(0));
+    printb(eng, bfile, evali(eng, STKARG(1)), hdr);
     putb('\n', bfile);
     POPN(3);
     GOPAIRUNIT;
   case T_IO_DESERIALIZE:
     CHECK(2);
-    bfile = (struct BFILE*)evalptr(STKARG(0));
-    x = parse_top(bfile, 0);
+    bfile = (struct BFILE*)evalptr(eng, STKARG(0));
+    x = parse_top(eng, bfile, 0);
     if (is_NIL(x))
-      raise_rts(exn_deserialize);
+      raise_rts(eng, exn_deserialize);
     GCCHECKSAVE(x, 1);        /* PAIR */
     POPN(2);
     GOPAIR(x);
@@ -7400,8 +7439,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_GETARGREF:
     GCCHECK(2);
     CHKARG1;
-    x = alloc_node(D_ARR);
-    ARR(x) = argarray;
+    x = alloc_node(eng, D_ARR);
+    ARR(x) = eng->argarray;
     GOPAIR(x);
 #endif
   case D_IO_CCALL:
@@ -7410,10 +7449,11 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       //printf("  %s\n", FFI_IX(a).ffi_name);
       int arity = FFI_IX(a).ffi_arity;
       CHECK(arity + 1);           /* arity C arguments plus the World token */
-      if (doing_rnf) longjmp(rnf_skip, 1);   /* do not call C from rnf() without errors */
+      if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);   /* do not call C from rnf() without errors */
       GCCHECK(1);                 /* room for placeholder */
       funptr_t f = FFI_IX(a).ffi_fun;
-      PUSH(mkPtr(0));             /* placeholder for result, protected from GC */
+      PUSH(mkPtr(eng, 0));             /* placeholder for result, protected from GC */
+      cur_engine = eng;           /* the FFI functions find the engine here */
       int k = f((int)STACK_INDEX(stk)); /* call FFI function, return number of arguments */
       if (k != arity) {
 #if WANT_STDIO
@@ -7424,7 +7464,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GCCHECK(1);                 /* room for pair */
       x = POPTOP();               /* pop actual result */
       POP(arity);                 /* pop the pushed arguments */
-      if (stack_ptr >= stack_bot)
+      if (eng->stack_ptr >= eng->stack_bot)
         ERR("CCALL POP");
       n = POPTOP();               /* node to update */
       GOPAIR(x);                  /* and this is the result */
@@ -7433,44 +7473,44 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_PACKCSTRING:
     {
       CHECK(2);
-      char *cstr = evalptr(STKARG(0));
+      char *cstr = evalptr(eng, STKARG(0));
       GCCHECK(2);                 /* StrNode + PAIR */
       struct bytestring bs = mk_ro_bytestring(strlen(cstr), NULL);
       memcpy(bs.bs_array, cstr, bs.bs_size);
-      NODEPTR res = mkStrNode(bs);
+      NODEPTR res = mkStrNode(eng, bs);
       POPN(2);
       GOPAIR(res);
     }
   case T_PACKCSTRINGLEN:
     {
       CHECK(3);
-      char *cstr = evalptr(STKARG(0));
-      size_t len = evalint(STKARG(1));
+      char *cstr = evalptr(eng, STKARG(0));
+      size_t len = evalint(eng, STKARG(1));
       GCCHECK(2);                 /* StrNode + PAIR */
       struct bytestring bs = mk_ro_bytestring(len, NULL);
       memcpy(bs.bs_array, cstr, bs.bs_size);
-      NODEPTR res = mkStrNode(bs);
+      NODEPTR res = mkStrNode(eng, bs);
       POPN(3);
       GOPAIR(res);
     }
   case T_BSGRAB:
     {
       CHECK(2);
-      char *p = evalptr(STKARG(0));
+      char *p = evalptr(eng, STKARG(0));
       GCCHECK(2);                 /* StrNode + PAIR */
       struct bytestring bs = mk_ro_bytestring(strlen(p), p);
-      NODEPTR res = mkStrNode(bs);
+      NODEPTR res = mkStrNode(eng, bs);
       POPN(2);
       GOPAIR(res);
     }
   case T_BSGRABLEN:
     {
       CHECK(3);
-      char *p = evalptr(STKARG(0));
-      size_t len = evalint(STKARG(1));
+      char *p = evalptr(eng, STKARG(0));
+      size_t len = evalint(eng, STKARG(1));
       GCCHECK(2);                 /* StrNode + PAIR */
       struct bytestring bs = mk_ro_bytestring(len, p);
-      NODEPTR res = mkStrNode(bs);
+      NODEPTR res = mkStrNode(eng, bs);
       POPN(3);
       GOPAIR(res);
     }
@@ -7478,12 +7518,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ARR_ALLOC:
     {
       CHECK(3);
-      value_t sz = evalint(STKARG(0));
+      value_t sz = evalint(eng, STKARG(0));
       if (sz < 0)
         ERR("ARR_ALLOC");
       GCCHECK(2);               /* before arr_alloc, a GC would free the unreferenced array */
-      struct ioarray *arr = arr_alloc((size_t)sz, STKARG(1));
-      NODEPTR res = alloc_node(D_ARR);
+      struct ioarray *arr = arr_alloc(eng, (size_t)sz, STKARG(1));
+      NODEPTR res = alloc_node(eng, D_ARR);
       ARR(res) = arr;
       POPN(3);
       GOPAIR(res);
@@ -7491,12 +7531,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ARR_COPY:
     {
       CHECK(2);
-      NODEPTR a = evali(STKARG(0));
+      NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("T_ARR_COPY tag");
       GCCHECK(2);               /* before arr_copy, a GC would free the unreferenced array */
-      struct ioarray *arr = arr_copy(ARR(a));
-      NODEPTR res = alloc_node(D_ARR);
+      struct ioarray *arr = arr_copy(eng, ARR(a));
+      NODEPTR res = alloc_node(eng, D_ARR);
       ARR(res) = arr;
       POPN(2);
       GOPAIR(res);
@@ -7504,20 +7544,20 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ARR_SIZE:
     {
       CHECK(2);
-      NODEPTR a = evali(STKARG(0));
+      NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
       size_t sz = ARR(a)->size;
       GCCHECK(2);
-      NODEPTR res = mkInt(sz);
+      NODEPTR res = mkInt(eng, sz);
       POPN(2);
       GOPAIR(res);
     }
   case T_ARR_READ:
     {
       CHECK(3);
-      size_t i = evalint(STKARG(1));
-      NODEPTR a = evali(STKARG(0));
+      size_t i = evalint(eng, STKARG(1));
+      NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
       if (i >= ARR(a)->size)
@@ -7530,8 +7570,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ARR_WRITE:
     {
       CHECK(4);
-      size_t i = evalint(STKARG(1));
-      NODEPTR a = evali(STKARG(0));
+      size_t i = evalint(eng, STKARG(1));
+      NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
       if (i >= ARR(a)->size) {
@@ -7545,8 +7585,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ARR_TRUNC:
     {
       CHECK(3);
-      size_t i = evalint(STKARG(1));
-      NODEPTR a = evali(STKARG(0));
+      size_t i = evalint(eng, STKARG(1));
+      NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
       if (i > ARR(a)->size) {
@@ -7561,11 +7601,11 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
       CHECK(2);
       //printf("T_FPNEW\n");
-      void *xp = evalptr(STKARG(0));
+      void *xp = evalptr(eng, STKARG(0));
       //printf("T_FPNEW xp=%p\n", xp);
       GCCHECK(2);
-      NODEPTR res = alloc_node(D_FORPTR);
-      SETFORPTR(res, mkForPtrP(xp));
+      NODEPTR res = alloc_node(eng, D_FORPTR);
+      SETFORPTR(res, mkForPtrP(eng, xp));
       POPN(2);
       GOPAIR(res);
     }
@@ -7573,9 +7613,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
       CHECK(3);
       //printf("T_FPFIN\n");
-      struct forptr *xfp = evalforptr(STKARG(1));
+      struct forptr *xfp = evalforptr(eng, STKARG(1));
       //printf("T_FPFIN xfp=%p\n", xfp);
-      HsFunPtr xp = evalfunptr(STKARG(0));
+      HsFunPtr xp = evalfunptr(eng, STKARG(0));
       //printf("T_FPFIN yp=%p\n", yp);
       xfp->finalizer->final = xp;
       POPN(3);
@@ -7585,10 +7625,10 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     //printf("gc()\n");
     CHECK(2);
     {
-      int red = evalint(STKARG(0));
+      int red = evalint(eng, STKARG(0));
       int oldred = want_gc_red;
       want_gc_red = red;
-      gc();
+      gc(eng);
       want_gc_red = oldred;
     }
     POPN(2);
@@ -7598,7 +7638,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
     GCCHECK(5);
     CHKARG1;
-    NODEPTR res = new_ap(new_ap(combPair, mkInt((uvalue_t)NUM_ALLOC)), mkInt((uvalue_t)(num_reductions - glob_slice)));
+    NODEPTR res = new_ap(eng, new_ap(eng, combPair, mkInt(eng, (uvalue_t)NUM_ALLOC)), mkInt(eng, (uvalue_t)(eng->num_reductions - eng->glob_slice)));
     GOPAIR(res);
     }
 
@@ -7606,9 +7646,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
       GCCHECK(3);
       CHKARG2;                /* set x=io, y=ST, n */
-      struct mthread *mt = new_thread(new_ap(x, y)); /* copy the world */
-      mt->mt_mask = runq.mq_head->mt_mask; /* inherit masking state */
-      NODEPTR res = alloc_node(D_THID);
+      struct mthread *mt = new_thread(eng, new_ap(eng, x, y)); /* copy the world */
+      mt->mt_mask = eng->runq.mq_head->mt_mask; /* inherit masking state */
+      NODEPTR res = alloc_node(eng, D_THID);
       THR(res) = mt;
       GOPAIR(res);
     }
@@ -7617,23 +7657,23 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
       GCCHECK(2);
       CHKARG1;
-      NODEPTR res = alloc_node(D_THID);
-      THR(res) = runq.mq_head;            /* head of the run queue is the current thread */
+      NODEPTR res = alloc_node(eng, D_THID);
+      THR(res) = eng->runq.mq_head;            /* head of the run queue is the current thread */
       GOPAIR(res);
     }
   case T_IO_THROWTO:
     {
       CHECK(3);                 /* arg0=thid, arg1=exn, arg2=ST */
-      check_thrown(true);       /* check if we have a thrown exception */
-      struct mthread *mt = evalthid(STKARG(0));
-      throwto(mt, STKARG(1));
+      check_thrown(eng, true);       /* check if we have a thrown exception */
+      struct mthread *mt = evalthid(eng, STKARG(0));
+      throwto(eng, mt, STKARG(1));
       POPN(3);
       GOPAIRUNIT;
     }
   case T_IO_YIELD:
     CHECK(1);
-    FUN(TOP(0)) = combPUnit;    /* update before yield() in case it reschedules */
-    yield();
+    FUN(TOP(0)) = eng->combPUnit;    /* update before yield() in case it reschedules */
+    yield(eng);
     POPN(1);
     GOTOP(n);
 
@@ -7641,23 +7681,23 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
       GCCHECK(2);
       CHKARG1;
-      struct mvar *mv = new_mvar();
-      NODEPTR res = alloc_node(D_MVAR);
+      struct mvar *mv = new_mvar(eng);
+      NODEPTR res = alloc_node(eng, D_MVAR);
       MVAR(res) = mv;
       GOPAIR(res);
     }
   case T_IO_TAKEMVAR:
     {
       CHECK(2);              /* arg0=mvar, arg1=ST */
-      struct mthread *me = runq.mq_head;
+      struct mthread *me = eng->runq.mq_head;
       NODEPTR res;
       if (!is_NIL(res = me->mt_mval)) {
         /* Already completed via direct handoff from put_mvar. */
         me->mt_mval = NIL_NODEPTR;
-        check_thrown(false); /* deliver async exception only if unmasked */
+        check_thrown(eng, false); /* deliver async exception only if unmasked */
       } else {
-        check_thrown(false); /* blocking path checks check_thrown(true) */
-        res = take_mvar(false, evalmvar(STKARG(0))); /* never returns if it blocks */
+        check_thrown(eng, false); /* blocking path checks check_thrown(true) */
+        res = take_mvar(eng, false, evalmvar(eng, STKARG(0))); /* never returns if it blocks */
       }
       GCCHECKSAVE(res, 1);
       POPN(2);
@@ -7666,15 +7706,15 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_READMVAR:
     {
       CHECK(2);
-      struct mthread *me = runq.mq_head;
+      struct mthread *me = eng->runq.mq_head;
       NODEPTR res;
       if (!is_NIL(res = me->mt_mval)) {
         /* Already completed via direct handoff from put_mvar. */
         me->mt_mval = NIL_NODEPTR;
-        check_thrown(false); /* deliver async exception only if unmasked */
+        check_thrown(eng, false); /* deliver async exception only if unmasked */
       } else {
-        check_thrown(false); /* blocking path checks check_thrown(true) */
-        res = read_mvar(false, evalmvar(STKARG(0))); /* never returns if it blocks */
+        check_thrown(eng, false); /* blocking path checks check_thrown(true) */
+        res = read_mvar(eng, false, evalmvar(eng, STKARG(0))); /* never returns if it blocks */
       }
       GCCHECKSAVE(res, 1);
       POPN(2);
@@ -7683,15 +7723,15 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_PUTMVAR:
     {
       CHECK(3);              /* arg0=mvar, arg1=value, arg2=ST */
-      struct mthread *me = runq.mq_head;
+      struct mthread *me = eng->runq.mq_head;
       if (me->mt_mvdone) {
         /* Already completed via direct handoff in take_mvar. */
         me->mt_mvdone = false;
-        check_thrown(false); /* deliver async exception only if unmasked */
+        check_thrown(eng, false); /* deliver async exception only if unmasked */
       } else {
-        check_thrown(false); /* blocking path checks check_thrown(true) */
-        struct mvar *mv = evalmvar(STKARG(0));
-        (void)put_mvar(false, mv, STKARG(1)); /* never returns if it blocks */
+        check_thrown(eng, false); /* blocking path checks check_thrown(true) */
+        struct mvar *mv = evalmvar(eng, STKARG(0));
+        (void)put_mvar(eng, false, mv, STKARG(1)); /* never returns if it blocks */
       }
       POPN(3);
       GOPAIRUNIT;
@@ -7699,10 +7739,10 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_TRYTAKEMVAR:
     {
       CHECK(2);
-      NODEPTR res = take_mvar(true, evalmvar(STKARG(0)));
+      NODEPTR res = take_mvar(eng, true, evalmvar(eng, STKARG(0)));
       GCCHECKSAVE(res, 2);
       if (!is_NIL(res))
-        res = new_ap(combJust, res);
+        res = new_ap(eng, combJust, res);
       else
         res = combNothing;
       POPN(2);
@@ -7711,10 +7751,10 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_TRYREADMVAR:
     {
       CHECK(2);
-      NODEPTR res = read_mvar(true, evalmvar(STKARG(0)));
+      NODEPTR res = read_mvar(eng, true, evalmvar(eng, STKARG(0)));
       GCCHECKSAVE(res, 2);
       if (!is_NIL(res))
-        res = new_ap(combJust, res);
+        res = new_ap(eng, combJust, res);
       else
         res = combNothing;
       POPN(2);
@@ -7723,8 +7763,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_TRYPUTMVAR:
     {
       CHECK(3);
-      struct mvar *mv = evalmvar(STKARG(0));
-      NODEPTR res = put_mvar(true, mv, STKARG(1)) ? combTrue : combFalse;
+      struct mvar *mv = evalmvar(eng, STKARG(0));
+      NODEPTR res = put_mvar(eng, true, mv, STKARG(1)) ? combTrue : combFalse;
       GCCHECK(1);
       POPN(3);
       GOPAIR(res);
@@ -7733,19 +7773,19 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
       CHECK(2);
 #if defined(CLOCK_INIT)
-      check_thrown(true);      /* check if we have a thrown exception */
-      if (runq.mq_head->mt_at == -1) {
+      check_thrown(eng, true);      /* check if we have a thrown exception */
+      if (eng->runq.mq_head->mt_at == -1) {
         /* delay has already expired, so just return */
-        runq.mq_head->mt_at = 0;
+        eng->runq.mq_head->mt_at = 0;
         POPN(2);
         GOPAIRUNIT;
       } else {
-        value_t dly = evalint(STKARG(0));
+        value_t dly = evalint(eng, STKARG(0));
         if (dly <= 0) {
           POPN(2);
           GOPAIRUNIT;
         }
-        thread_delay((uvalue_t)dly); /* never returns */
+        thread_delay(eng, (uvalue_t)dly); /* never returns */
       }
 #else
       ERR("threadDelay: no clock");
@@ -7754,10 +7794,10 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_THREADSTATUS:
     {
       CHECK(2);
-      struct mthread *mt = evalthid(STKARG(0));
+      struct mthread *mt = evalthid(eng, STKARG(0));
       GCCHECK(2);
       POPN(2);
-      GOPAIR(mkInt(mt->mt_state));
+      GOPAIR(mkInt(eng, mt->mt_state));
     }
   case T_IO_WAITRDFD:
   case T_IO_WAITWRFD: {
@@ -7770,24 +7810,24 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
      * check_pollq() sets mt_fd=IO_POLL_EVENT_HAS_HAPPENED when waking the thread.
      * If we did not do this check we would just sleep again.
      */
-    if (runq.mq_head->mt_fd == IO_POLL_EVENT_HAS_HAPPENED) {
-      runq.mq_head->mt_fd = IO_POLL_WAITING_FOR_NONE;
+    if (eng->runq.mq_head->mt_fd == IO_POLL_EVENT_HAS_HAPPENED) {
+      eng->runq.mq_head->mt_fd = IO_POLL_WAITING_FOR_NONE;
       POPN(2);
-      GOPAIR(mkInt(0));
+      GOPAIR(mkInt(eng, 0));
     }
 
-    check_thrown(true);      /* check if we have a thrown exception */
+    check_thrown(eng, true);      /* check if we have a thrown exception */
 
-    int fd = evalint(STKARG(0));
+    int fd = evalint(eng, STKARG(0));
     int events = tag == T_IO_WAITRDFD ? POLLIN : POLLOUT;
 
     /* Set up the waiting thread's state, preparing it to leave the run queue
      * until an event is ready for it.
      */
-    struct mthread *mt = remove_q_head(&runq);
+    struct mthread *mt = remove_q_head(&eng->runq);
     mt->mt_fd     = fd;
     mt->mt_events = events;
-    add_q_tail(&pollq, mt);     /* put it on the q of I/O waiters */
+    add_q_tail(&eng->pollq, mt);     /* put it on the q of I/O waiters */
 #if THREAD_DEBUG
       if (thread_trace) {
         printf("T_IO_WAITxxFD: wait for FD=%d, events=%x, thread=%d\n", fd, events, (int)mt->mt_id);
@@ -7795,7 +7835,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #endif  /* THREAD_DEBUG */
 
     POP(2);
-    resched(mt, ts_wait_io);    /* set the thread state and reschedule */
+    resched(eng, mt, ts_wait_io);    /* set the thread state and reschedule */
 #else /* WANT_IO_POLL */
     CHECK(2);
 #if WANT_ERRNO
@@ -7803,20 +7843,20 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #endif
     GCCHECK(2);
     POPN(2);
-    GOPAIR(mkInt(-1));          /* cannot poll */
+    GOPAIR(mkInt(eng, -1));          /* cannot poll */
 #endif /* WANT_IO_POLL */
   }
   case T_IO_GETMASKINGSTATE:
     GCCHECK(2);
     CHKARG1;                    /* x = ST */
-    GOPAIR(mkInt(runq.mq_head->mt_mask));
+    GOPAIR(mkInt(eng, eng->runq.mq_head->mt_mask));
 
   case T_IO_SETMASKINGSTATE:
     CHECK(2);                   /* arg0 = level, arg1 = ST */
-    runq.mq_head->mt_mask = evalint(STKARG(0));
+    eng->runq.mq_head->mt_mask = evalint(eng, STKARG(0));
     POPN(2);
-    FUN(n) = combPUnit;         /* complete redex before check_thrown may unwind */
-    check_thrown(false);
+    FUN(n) = eng->combPUnit;         /* complete redex before check_thrown may unwind */
+    check_thrown(eng, false);
     GOTOP(n);
 
   case T_CATCH:
@@ -7827,23 +7867,23 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
      * maybe with another masking state, e.g., inside a mask in the io. */
     GCCHECK(5);
     CHKARG3;                    /* x=io, y=hdl, z=ST */
-    GOAP(new_ap(new_ap(new_ap(combCATCHR, mkInt(runq.mq_head->mt_mask)), new_ap(x, z)), y), z);
+    GOAP(new_ap(eng, new_ap(eng, new_ap(eng, combCATCHR, mkInt(eng, eng->runq.mq_head->mt_mask)), new_ap(eng, x, z)), y), z);
   case T_CATCHR:
     {
       CHECK(4);                 /* arg0 = mask, arg1 = (io st), arg2 = hdl, arg3 = st */
       struct handler *h = mmalloc(sizeof *h);
-      h->hdl_old = cur_handler;
-      cur_handler = h;
-      NODEPTR *ostack = stack_ptr;      /* old stack pointer */
+      h->hdl_old = eng->cur_handler;
+      eng->cur_handler = h;
+      NODEPTR *ostack = eng->stack_ptr;      /* old stack pointer */
       if (setjmp(h->hdl_buf)) {
         /* An exception occurred: */
-        stack_ptr = ostack;
+        eng->stack_ptr = ostack;
         NODEPTR exn = h->hdl_exn;       /* exception value */
-        cur_handler = h->hdl_old;       /* reset handler */
+        eng->cur_handler = h->hdl_old;       /* reset handler */
         FREE(h);
         GCCHECKSAVE(exn, 7);
         x = STKARG(0);
-        runq.mq_head->mt_mask =
+        eng->runq.mq_head->mt_mask =
           GETVALUE(x) == mask_uninterruptible ? mask_uninterruptible : mask_interruptible;
         z = STKARG(2);
         w = STKARG(3);
@@ -7856,14 +7896,14 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
          * i.e.,
          *  primBind (hdl exn) (B' primThen (primSetMaskingState m) primReturn)
          */
-        NODEPTR p = new_ap(combIOBIND, new_ap(z, exn));
-        NODEPTR q = new_ap(new_ap(new_ap(combBB, combIOTHEN), new_ap(combSETMASKINGSTATE, x)), combIORETURN);
+        NODEPTR p = new_ap(eng, combIOBIND, new_ap(eng, z, exn));
+        NODEPTR q = new_ap(eng, new_ap(eng, new_ap(eng, combBB, combIOTHEN), new_ap(eng, combSETMASKINGSTATE, x)), combIORETURN);
         GOAP2(p, q, w);
       } else {
         /* Normal execution: */
-        y = evali(STKARG(1));     /* execute the io */
+        y = evali(eng, STKARG(1));     /* execute the io */
         /* No exception occurred */
-        cur_handler = h->hdl_old; /* restore old handler */
+        eng->cur_handler = h->hdl_old; /* restore old handler */
         FREE(h);
         POPN(4);
         GOIND(y);
@@ -7873,7 +7913,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_THNUM:
     {
     CHECK(1);
-    struct mthread *mt = evalthid(ARG(TOP(0)));
+    struct mthread *mt = evalthid(eng, ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
     SETINT(n, (uvalue_t)mt->mt_id);
@@ -7885,7 +7925,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     xi = GETVALUE(n);
     CHKARG1;
     // fprintf(stderr, "tick=%s\n", (char*)tick_table[xi].tick_name.string); fflush(stderr);
-    dotick(xi);
+    dotick(eng, xi);
     GOIND(x);
 #endif
 
@@ -7897,7 +7937,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
 /* n has been evaluated, and the marker tag is on top of the stack. */
 static NOINLINE struct prim_res
-evalprimret(NODEPTR n, enum node_tag tag)
+evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
 {
   uvalue_t yu, ru;
 #if WANT_INT64
@@ -7952,14 +7992,14 @@ evalprimret(NODEPTR n, enum node_tag tag)
       case T_MUL64: MUL_OVERFLOW(int64_t, r64u, x64u, y64u, raise_rts); break;
       case T_SUBR64:SUB_OVERFLOW(int64_t, r64u, y64u, x64u, raise_rts); break;
       case T_QUOT64:if (y64u == 0)
-                      raise_rts(exn_dividebyzero);
+                      raise_rts(eng, exn_dividebyzero);
                     else if ((int64_t)x64u == INT64_MIN && (int64_t)y64u == -1)
-                      raise_rts(exn_overflow);
+                      raise_rts(eng, exn_overflow);
                     else
                       r64u = (uint64_t)((int64_t)x64u / (int64_t)y64u);
                     break;
       case T_REM64: if (y64u == 0)
-                      raise_rts(exn_dividebyzero);
+                      raise_rts(eng, exn_dividebyzero);
                     else if ((int64_t)y64u == -1) /* MIN % -1 traps on x86 */
                       r64u = 0;
                     else
@@ -7970,12 +8010,12 @@ evalprimret(NODEPTR n, enum node_tag tag)
       case T_UMUL64:r64u = x64u * y64u; break;
       case T_USUBR64:r64u = y64u - x64u; break;
       case T_UQUOT64:if (y64u == 0)
-                      raise_rts(exn_dividebyzero);
+                      raise_rts(eng, exn_dividebyzero);
                     else
                       r64u = x64u / y64u;
                     break;
       case T_UREM64:if (y64u == 0)
-                      raise_rts(exn_dividebyzero);
+                      raise_rts(eng, exn_dividebyzero);
                     else
                       r64u = x64u % y64u;
                     break;
@@ -8021,7 +8061,7 @@ evalprimret(NODEPTR n, enum node_tag tag)
       case D_IND:        p = get_IND(p); goto unint64;
       case T_NEG64:
 #if WANT_OVERFLOW
-                       if ((int64_t)x64u == INT64_MIN) raise_rts(exn_overflow);
+                       if ((int64_t)x64u == INT64_MIN) raise_rts(eng, exn_overflow);
 #endif
                        r64u = -x64u; break;
       case T_UNEG64:     r64u = -x64u; break;
@@ -8217,7 +8257,7 @@ evalprimret(NODEPTR n, enum node_tag tag)
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
         ERR("BINBS");
       }
-      SETBSTR(n, mkForPtrFree(rbs));
+      SETBSTR(n, mkForPtrFree(eng, rbs));
       RET;
 
   default:
@@ -8234,26 +8274,18 @@ evalprimret(NODEPTR n, enum node_tag tag)
 #undef GOPAIRUNIT
 
 /*
- * evali keeps the hot globals in locals of the same name, so the C compiler
+ * evali keeps the hot engine fields in locals of the same name, so the C compiler
  * can keep them in registers: stack_ptr, glob_slice, bump_ptr, and bump_end,
- * and stack_limit (read-only).  Inside evali the names refer to the locals,
- * so PUSH, TOP, CHKARGn, etc. use them; the functions below reach the globals.
- * EV_SAVE writes the locals back, and EV_LOAD reads them again.
- * The globals must be current whenever other code runs, so evali does EV_SAVE
+ * and stack_limit (read-only).  Inside evali REG(f) is the local f,
+ * so PUSH, TOP, CHKARGn, etc. use them.
+ * EV_SAVE writes the locals back to the engine, and EV_LOAD reads them again.
+ * The engine must be current whenever other code runs, so evali does EV_SAVE
  * before every call that can look at them, allocate, GC, or longjmp (an
  * exception or a thread switch), and EV_LOAD after the calls that return.
  * With BUMP_ALLOC, a single check on (bump_end - bump_ptr) guards both GC and
  * bump refill: whenever k cells remain in the current run they are already
  * claimed and free, so num_free is not needed in evali at all.
  */
-static INLINE NODEPTR *ev_get_stack_ptr(void) { return stack_ptr; }
-static INLINE void ev_set_stack_ptr(NODEPTR *s) { stack_ptr = s; }
-#if STACKOVL
-static INLINE NODEPTR *ev_get_stack_limit(void) { return stack_limit; }
-#endif  /* STACKOVL */
-static INLINE int ev_get_glob_slice(void) { return glob_slice; }
-static INLINE void ev_set_glob_slice(int s) { glob_slice = s; }
-
 static ALWAYS_INLINE NODEPTR
 mk_ap_node(struct node *p, NODEPTR f, NODEPTR a)
 {
@@ -8265,11 +8297,8 @@ mk_ap_node(struct node *p, NODEPTR f, NODEPTR a)
 }
 
 #if BUMP_ALLOC
-static INLINE struct node *ev_get_bump_ptr(void) { return bump_ptr; }
-static INLINE struct node *ev_get_bump_end(void) { return bump_end; }
-static INLINE void ev_set_bump(struct node *p, struct node *e) { bump_ptr = p; bump_end = e; }
-#define EV_SAVE_BUMP() ev_set_bump(bump_ptr, bump_end)
-#define EV_LOAD_BUMP() do { bump_ptr = ev_get_bump_ptr(); bump_end = ev_get_bump_end(); } while(0)
+#define EV_SAVE_BUMP() do { eng->bump_ptr = REG(bump_ptr); eng->bump_end = REG(bump_end); } while(0)
+#define EV_LOAD_BUMP() do { REG(bump_ptr) = eng->bump_ptr; REG(bump_end) = eng->bump_end; } while(0)
 
 struct node2 { struct node *p0, *p1; };
 struct node3 { struct node *p0, *p1, *p2; };
@@ -8279,103 +8308,103 @@ struct node3 { struct node *p0, *p1, *p2; };
  * (handling fragmented runs cleanly without wasting the tail of the current run).
  * Neither modifies stack_ptr or glob_slice on return, so evali only reloads bump_ptr/bump_end. */
 static NOINLINE struct node *
-ev_alloc1(NODEPTR *sp)
+ev_alloc1(struct engine *eng, NODEPTR *sp)
 {
-  if (UNLIKELY(num_free <= 1)) {
-    stack_ptr = sp;
-    bump_ptr = bump_end = 0;
-    gc_for(1);
+  if (UNLIKELY(eng->num_free <= 1)) {
+    eng->stack_ptr = sp;
+    eng->bump_ptr = eng->bump_end = 0;
+    gc_for(eng, 1);
   }
-  bump_refill_body();
-  return bump_ptr++;
+  bump_refill_body(eng);
+  return eng->bump_ptr++;
 }
 
 static NOINLINE struct node2
-ev_alloc2(NODEPTR *sp, struct node *bp, struct node *be)
+ev_alloc2(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *be)
 {
   struct node2 r;
-  if (UNLIKELY(2 >= num_free + (counter_t)(be - bp))) {
-    stack_ptr = sp;
-    bump_ptr = bp;
-    bump_end = be;
-    gc_for(2);
+  if (UNLIKELY(2 >= eng->num_free + (counter_t)(be - bp))) {
+    eng->stack_ptr = sp;
+    eng->bump_ptr = bp;
+    eng->bump_end = be;
+    gc_for(eng, 2);
     bp = be = 0;
   }
   if (bp < be) {
     r.p0 = bp++;
   } else {
-    bump_refill_body();
-    bp = bump_ptr;
-    be = bump_end;
+    bump_refill_body(eng);
+    bp = eng->bump_ptr;
+    be = eng->bump_end;
     r.p0 = bp++;
   }
   if (bp < be) {
     r.p1 = bp++;
   } else {
-    bump_refill_body();
-    bp = bump_ptr;
-    be = bump_end;
+    bump_refill_body(eng);
+    bp = eng->bump_ptr;
+    be = eng->bump_end;
     r.p1 = bp++;
   }
-  bump_ptr = bp;
-  bump_end = be;
+  eng->bump_ptr = bp;
+  eng->bump_end = be;
   return r;
 }
 
 static NOINLINE struct node3
-ev_alloc3(NODEPTR *sp, struct node *bp, struct node *be)
+ev_alloc3(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *be)
 {
   struct node3 r;
-  if (UNLIKELY(3 >= num_free + (counter_t)(be - bp))) {
-    stack_ptr = sp;
-    bump_ptr = bp;
-    bump_end = be;
-    gc_for(3);
+  if (UNLIKELY(3 >= eng->num_free + (counter_t)(be - bp))) {
+    eng->stack_ptr = sp;
+    eng->bump_ptr = bp;
+    eng->bump_end = be;
+    gc_for(eng, 3);
     bp = be = 0;
   }
-  bump_ptr = bp;
-  bump_end = be;
-  r.p0 = alloc_node_ptr();
-  r.p1 = alloc_node_ptr();
-  r.p2 = alloc_node_ptr();
+  eng->bump_ptr = bp;
+  eng->bump_end = be;
+  r.p0 = alloc_node_ptr(eng);
+  r.p1 = alloc_node_ptr(eng);
+  r.p2 = alloc_node_ptr(eng);
   return r;
 }
 
 static NOINLINE NODEPTR
-ev_constr_alloc(NODEPTR *sp, struct node *bp, struct node *be, int fidx, int nn)
+ev_constr_alloc(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *be, int fidx, int nn)
 {
-  if (UNLIKELY((size_t)(nn - 1) >= num_free + (counter_t)(be - bp))) {
-    stack_ptr = sp;
-    bump_ptr = bp;
-    bump_end = be;
-    gc_for(nn - 1);
+  if (UNLIKELY((size_t)(nn - 1) >= eng->num_free + (counter_t)(be - bp))) {
+    eng->stack_ptr = sp;
+    eng->bump_ptr = bp;
+    eng->bump_end = be;
+    gc_for(eng, nn - 1);
     bp = be = 0;
   }
-  bump_ptr = bp;
-  bump_end = be;
+  eng->bump_ptr = bp;
+  eng->bump_end = be;
   NODEPTR fk = ARG(sp[fidx]);
   for (int i = 0; i < nn - 1; i++)
-    fk = mk_ap_node(alloc_node_ptr(), fk, ARG(sp[i]));
+    fk = mk_ap_node(alloc_node_ptr(eng), fk, ARG(sp[i]));
   return fk;
 }
 #else  /* BUMP_ALLOC */
 #define EV_SAVE_BUMP() do { } while(0)
 #define EV_LOAD_BUMP() do { } while(0)
 #endif  /* BUMP_ALLOC */
-#define EV_SAVE() do { ev_set_stack_ptr(stack_ptr); ev_set_glob_slice(glob_slice); EV_SAVE_BUMP(); } while(0)
-#define EV_LOAD() do { stack_ptr = ev_get_stack_ptr(); glob_slice = ev_get_glob_slice(); EV_LOAD_BUMP(); } while(0)
+#define EV_SAVE() do { eng->stack_ptr = REG(stack_ptr); eng->glob_slice = REG(glob_slice); EV_SAVE_BUMP(); } while(0)
+#define EV_LOAD() do { REG(stack_ptr) = eng->stack_ptr; REG(glob_slice) = eng->glob_slice; EV_LOAD_BUMP(); } while(0)
 
 #undef GCCHECK
-#define GCCHECK(k) do { if (!((k) < num_free)) { EV_SAVE(); gc_for((k)); EV_LOAD(); } } while(0)
-#define EV_RAISE(e) do { EV_SAVE(); raise_rts(e); } while(0)
+#define GCCHECK(k) do { if (!((k) < eng->num_free)) { EV_SAVE(); gc_for(eng, (k)); EV_LOAD(); } } while(0)
+#define EV_RAISE(e) do { EV_SAVE(); raise_rts(eng, e); } while(0)
 
 #if defined(__EMSCRIPTEN__)
 /* With -sWASM=0 (JavaScript only) binaryen inlines evalprimop and evalprimret,
  * which have a single caller each, into evali in spite of NOINLINE.  V8 does not
  * optimize the result ("Function is too big to be optimized"), so all of evali
  * runs slowly.  A call through a volatile pointer cannot be inlined. */
-static struct prim_res (* volatile evalprimop_p)(NODEPTR, enum node_tag, NODEPTR *) = evalprimop;
-static struct prim_res (* volatile evalprimret_p)(NODEPTR, enum node_tag) = evalprimret;
+static struct prim_res (* volatile evalprimop_p)(struct engine *, NODEPTR, enum node_tag, NODEPTR *) = evalprimop;
+static struct prim_res (* volatile evalprimret_p)(struct engine *, NODEPTR, enum node_tag) = evalprimret;
 #define EVALPRIMOP evalprimop_p
 #define EVALPRIMRET evalprimret_p
 #else
@@ -8383,19 +8412,23 @@ static struct prim_res (* volatile evalprimret_p)(NODEPTR, enum node_tag) = eval
 #define EVALPRIMRET evalprimret
 #endif
 
+/* Inside evali the cached fields are locals */
+#undef REG
+#define REG(f) f
+
 /* Evaluate a node, returns when the node is in WHNF. */
 NODEPTR
-evali(NODEPTR an)
+evali(struct engine *eng, NODEPTR an)
 {
-  /* The cached globals, see above. */
-  NODEPTR *stack_ptr = ev_get_stack_ptr();
-  int glob_slice = ev_get_glob_slice();
+  /* The cached engine fields, see above. */
+  NODEPTR *stack_ptr = eng->stack_ptr;
+  int glob_slice = eng->glob_slice;
 #if STACKOVL
-  NODEPTR * const stack_limit = ev_get_stack_limit();
+  NODEPTR * const stack_limit = eng->stack_limit;
 #endif  /* STACKOVL */
 #if BUMP_ALLOC
-  struct node *bump_ptr = ev_get_bump_ptr();
-  struct node *bump_end = ev_get_bump_end();
+  struct node *bump_ptr = eng->bump_ptr;
+  struct node *bump_end = eng->bump_end;
 #endif  /* BUMP_ALLOC */
   NODEPTR n = an;
   NODEPTR *stk = stack_ptr;
@@ -8405,9 +8438,9 @@ evali(NODEPTR an)
   //fprintf(stderr, "evali enter stk=%d\n", (int)stk);
 
 #if MAXSTACKDEPTH
-  counter_t old_cur_c_stack = cur_c_stack;
-  if (++cur_c_stack > max_c_stack)
-    max_c_stack = cur_c_stack;
+  counter_t old_cur_c_stack = eng->cur_c_stack;
+  if (++eng->cur_c_stack > eng->max_c_stack)
+    eng->max_c_stack = eng->cur_c_stack;
 #endif
 
 /* Control macros for evali.
@@ -8420,7 +8453,7 @@ evali(NODEPTR an)
 #define GOAP(f,a) do { \
     NODEPTR _f = (f), _a = (a); \
     FUN(n) = _f; ARG(n) = _a; \
-    --stack_ptr; \
+    --REG(stack_ptr); \
     XASSERT(STACK_ABOVE(stk) >= 1 && eq_NODEPTR(TOP(0), n)); \
     n = _f; \
     goto top; \
@@ -8429,7 +8462,7 @@ evali(NODEPTR an)
     NODEPTR _f = (f), _a = (a), _b = (b); \
     NODEPTR _m = mk_ap_node((p), _f, _a); \
     FUN(n) = _m; ARG(n) = _b; \
-    stack_ptr -= 2; \
+    REG(stack_ptr) -= 2; \
     XASSERT(STACK_ABOVE(stk) >= 2 && eq_NODEPTR(TOP(1), n)); \
     TOP(0) = _m; \
     n = _f; \
@@ -8437,28 +8470,28 @@ evali(NODEPTR an)
   } while(0)
 #if BUMP_ALLOC
 #define ALLOC1(p0) do { \
-    if (UNLIKELY(bump_ptr == bump_end)) { (p0) = ev_alloc1(stack_ptr); EV_LOAD_BUMP(); } \
-    else { (p0) = bump_ptr++; } \
+    if (UNLIKELY(REG(bump_ptr) == REG(bump_end))) { (p0) = ev_alloc1(eng, REG(stack_ptr)); EV_LOAD_BUMP(); } \
+    else { (p0) = REG(bump_ptr)++; } \
   } while(0)
 #define ALLOC2(p0, p1) do { \
-    if (UNLIKELY(bump_end - bump_ptr < 2)) { struct node2 _r = ev_alloc2(stack_ptr, bump_ptr, bump_end); EV_LOAD_BUMP(); (p0) = _r.p0; (p1) = _r.p1; } \
-    else { (p0) = bump_ptr; (p1) = bump_ptr + 1; bump_ptr += 2; } \
+    if (UNLIKELY(REG(bump_end) - REG(bump_ptr) < 2)) { struct node2 _r = ev_alloc2(eng, REG(stack_ptr), REG(bump_ptr), REG(bump_end)); EV_LOAD_BUMP(); (p0) = _r.p0; (p1) = _r.p1; } \
+    else { (p0) = REG(bump_ptr); (p1) = REG(bump_ptr) + 1; REG(bump_ptr) += 2; } \
   } while(0)
 #define ALLOC3(p0, p1, p2) do { \
-    if (UNLIKELY(bump_end - bump_ptr < 3)) { struct node3 _r = ev_alloc3(stack_ptr, bump_ptr, bump_end); EV_LOAD_BUMP(); (p0) = _r.p0; (p1) = _r.p1; (p2) = _r.p2; } \
-    else { (p0) = bump_ptr; (p1) = bump_ptr + 1; (p2) = bump_ptr + 2; bump_ptr += 3; } \
+    if (UNLIKELY(REG(bump_end) - REG(bump_ptr) < 3)) { struct node3 _r = ev_alloc3(eng, REG(stack_ptr), REG(bump_ptr), REG(bump_end)); EV_LOAD_BUMP(); (p0) = _r.p0; (p1) = _r.p1; (p2) = _r.p2; } \
+    else { (p0) = REG(bump_ptr); (p1) = REG(bump_ptr) + 1; (p2) = REG(bump_ptr) + 2; REG(bump_ptr) += 3; } \
   } while(0)
 #else
-#define ALLOC1(p0)         do { GCCHECK(1); (p0) = alloc_node_ptr(); } while(0)
-#define ALLOC2(p0, p1)     do { GCCHECK(2); (p0) = alloc_node_ptr(); (p1) = alloc_node_ptr(); } while(0)
-#define ALLOC3(p0, p1, p2) do { GCCHECK(3); (p0) = alloc_node_ptr(); (p1) = alloc_node_ptr(); (p2) = alloc_node_ptr(); } while(0)
+#define ALLOC1(p0)         do { GCCHECK(1); (p0) = alloc_node_ptr(eng); } while(0)
+#define ALLOC2(p0, p1)     do { GCCHECK(2); (p0) = alloc_node_ptr(eng); (p1) = alloc_node_ptr(eng); } while(0)
+#define ALLOC3(p0, p1, p2) do { GCCHECK(3); (p0) = alloc_node_ptr(eng); (p1) = alloc_node_ptr(eng); (p2) = alloc_node_ptr(eng); } while(0)
 #endif
 
  top:
   /*pp(stdout, an);*/
   if (--glob_slice <= 0) {
     EV_SAVE();
-    yield();
+    yield(eng);
     EV_LOAD();
   }
   for(;;) {
@@ -8523,12 +8556,12 @@ evali(NODEPTR an)
   case T_Y:                CHKARG1; GOAP(x, n);                                           /* n@(Y x) = x n */
   case T_B:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP(x, mk_ap_node(p0, y, z)); }                              /* B x y z = x (y z) */
   case T_BB:   if (!HASNARGS(4)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(red_bb); GOAP(combB, mk_ap_node(p0, x, y));             /* B' x y = B (x y) */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(eng->red_bb); GOAP(combB, mk_ap_node(p0, x, y));             /* B' x y = B (x y) */
                } else {
                  struct node *p0, *p1; ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, y, mk_ap_node(p1, z, w));                       /* B' x y z w = x y (z w) */
                }
   case T_Z:    if (!HASNARGS(3)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(red_z); GOAP(combK, mk_ap_node(p0, x, y));              /* Z x y = K (x y) */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(eng->red_z); GOAP(combK, mk_ap_node(p0, x, y));              /* Z x y = K (x y) */
                } else {
                  CHKARG3; GOAP(x, y);                                                                                           /* Z x y z = x y */
                }
@@ -8538,22 +8571,22 @@ evali(NODEPTR an)
   t_p:
   case T_P:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP2_P(p0, z, x, y); }                                       /* P x y z = z x y */
   case T_R:    if(!HASNARGS(3)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(red_r); GOAP2_P(p0, combC, y, x);                       /* R x y = C y x */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(eng->red_r); GOAP2_P(p0, combC, y, x);                       /* R x y = C y x */
                } else {
                  struct node *p0; ALLOC1(p0); POPARG3; GOAP2_P(p0, y, z, x);                                                   /* R x y z = y z x */
                }
   case T_O:    { struct node *p0; CHECK(4); ALLOC1(p0); POPARG4; GOAP2_P(p0, w, x, y); }                                       /* O x y z w = w x y */
   case T_K2:   if (!HASNARGS(3)) {
-                           CHKARG2; COUNT(red_k2); GOAP(combK, x); } else {               /* K2 x y = K x */
+                           CHKARG2; COUNT(eng->red_k2); GOAP(combK, x); } else {               /* K2 x y = K x */
                            CHKARG3; GOIND(x); }                                           /* K2 x y z = *x */
   case T_K3:   if (!HASNARGS(4)) {
-                           CHKARG2; COUNT(red_k3); GOAP(combK2, x); } else {              /* K3 x y = K2 x */
+                           CHKARG2; COUNT(eng->red_k3); GOAP(combK2, x); } else {              /* K3 x y = K2 x */
                            CHKARG4; GOIND(x); }                                           /* K3 x y z w = *x */
   case T_K4:   if (!HASNARGS(5)) {
-                           CHKARG2; COUNT(red_k4); GOAP(combK3, x); } else {              /* K4 x y = K3 x */
+                           CHKARG2; COUNT(eng->red_k4); GOAP(combK3, x); } else {              /* K4 x y = K3 x */
                            CHKARG5; GOIND(x); }                                           /* K4 x y z w v = *x */
   case T_CCB:  if (!HASNARGS(4)) {
-                 struct node *p0, *p1; CHECK(3); ALLOC2(p0, p1); POPARG3; COUNT(red_ccb); GOAP2_P(p0, combB, mk_ap_node(p1, x, z), y); /* C'B x y z = B (x z) y */
+                 struct node *p0, *p1; CHECK(3); ALLOC2(p0, p1); POPARG3; COUNT(eng->red_ccb); GOAP2_P(p0, combB, mk_ap_node(p1, x, z), y); /* C'B x y z = B (x z) y */
                } else {
                  struct node *p0, *p1; ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, z, mk_ap_node(p1, y, w));                       /* C'B x y z w = x z (y w) */
                }
@@ -8684,7 +8717,7 @@ evali(NODEPTR an)
     PUSH(combUNINT1);
     goto top;
 
-  case T_SEQ:  CHECK(2); EV_SAVE(); evali(ARG(TOP(0))); EV_LOAD(); POP(2); n = TOP(-1); y = ARG(n); GOIND(y); /* seq x y = eval(x); y */
+  case T_SEQ:  CHECK(2); EV_SAVE(); evali(eng, ARG(TOP(0))); EV_LOAD(); POP(2); n = TOP(-1); y = ARG(n); GOIND(y); /* seq x y = eval(x); y */
 
   case T_IO_BIND:
     goto t_c;
@@ -8809,7 +8842,7 @@ evali(NODEPTR an)
        * This allocates n-1 nodes, and needs no indirection. */
 #if BUMP_ALLOC
       if (UNLIKELY(bump_end - bump_ptr < nn - 1)) {
-        fk = ev_constr_alloc(stack_ptr, bump_ptr, bump_end, fidx, nn);
+        fk = ev_constr_alloc(eng, stack_ptr, bump_ptr, bump_end, fidx, nn);
         EV_LOAD_BUMP();
       } else {
         fk = ARG(TOP(fidx));
@@ -8820,7 +8853,7 @@ evali(NODEPTR an)
       GCCHECK(nn - 1);
       fk = ARG(TOP(fidx));
       for (int i = 0; i < nn - 1; i++)
-        fk = new_ap(fk, ARG(TOP(i)));
+        fk = new_ap(eng, fk, ARG(TOP(i)));
 #endif
       NODEPTR en = ARG(TOP(nn - 1));
       POP(npop);
@@ -8832,7 +8865,7 @@ evali(NODEPTR an)
     {
       /* Every other primitive */
       EV_SAVE();
-      struct prim_res pr = EVALPRIMOP(n, tag, stk);
+      struct prim_res pr = EVALPRIMOP(eng, n, tag, stk);
       EV_LOAD();
       n = pr.n;
       if (pr.next == PRIM_TOP)
@@ -8994,7 +9027,7 @@ evali(NODEPTR an)
     case T_BINBS1:
       {
         EV_SAVE();
-        struct prim_res pr = EVALPRIMRET(n, tag);
+        struct prim_res pr = EVALPRIMRET(eng, n, tag);
         EV_LOAD();
         n = pr.n;
         if (pr.next == PRIM_TOP)
@@ -9009,7 +9042,7 @@ evali(NODEPTR an)
     }
   }
 #if MAXSTACKDEPTH
-  cur_c_stack = old_cur_c_stack; /* reset rather than counting down, in case of longjump */
+  eng->cur_c_stack = old_cur_c_stack; /* reset rather than counting down, in case of longjump */
 #endif
   //fprintf(stderr, "evali exit stack_ptr=%d\n", (int)stack_ptr);
 #if EXTRASANITY
@@ -9020,14 +9053,16 @@ evali(NODEPTR an)
   return n;
 }
 
-/* Back to the global version */
+/* Back to the normal versions */
+#undef REG
+#define REG(f) (eng->f)
 #undef GCCHECK
-#define GCCHECK(n) gc_check((n))
+#define GCCHECK(n) eng_gc_check(eng, (n))
 
 static char *progname = "?";
 
 static const char *
-exn_msg(NODEPTR exn)
+exn_msg(struct engine *eng, NODEPTR exn)
 {
   if (get_XTAG(exn) == D_INT) {
     /* This is the special hack for RTS generated exception, represented by a D_INT */
@@ -9052,23 +9087,23 @@ exn_msg(NODEPTR exn)
   /* just overwrite the top stack element, we don't need it */
   CLEARSTK();
   GCCHECKSAVE(exn, 1);
-  PUSH(new_ap(combShowExn, exn));    /* TOP(0) = (combShowExn exn) */
-  NODEPTR x = evali(TOP(0));         /* evaluate it */
-  const char *msg = evalstring(x).bs_array; /* and convert to a C string */
+  PUSH(new_ap(eng, eng->combShowExn, exn));    /* TOP(0) = (combShowExn exn) */
+  NODEPTR x = evali(eng, TOP(0));         /* evaluate it */
+  const char *msg = evalstring(eng, x).bs_array; /* and convert to a C string */
   POP(1);
   return msg;
 }
 
 NORETURN void
-die_exn(NODEPTR exn)
+die_exn(struct engine *eng, NODEPTR exn)
 {
   /* No handler:
    * First convert the exception to a string by calling displaySomeException.
    * The display function compiles to combShowExn, so we need to build
    * (combShowExn exn) and evaluate it.
    */
-  in_raise = true;
-  const char *msg = exn_msg(exn);
+  eng->in_raise = true;
+  const char *msg = exn_msg(eng, exn);
 #if WANT_STDIO
   /* A horrible hack until we get proper exceptions */
   if (strcmp(msg, "ExitSuccess") == 0) {
@@ -9112,20 +9147,20 @@ int dump_ticks = 0;
 
 #if WANT_ARGS
   #if WANT_STDIO
-  #define MHS_INIT_ARGS(a,b,c,d) mhs_init_args(a,b,c,d)
+  #define MHS_INIT_ARGS(eng, a,b,c,d) mhs_init_args(eng,a,b,c,d)
   #else
-  #define MHS_INIT_ARGS(a,b,c,d) mhs_init_args(a,b)
+  #define MHS_INIT_ARGS(eng, a,b,c,d) mhs_init_args(eng,a,b)
   #endif
 #else  /* WANT_ARGS */
   #if WANT_STDIO
-  #define MHS_INIT_ARGS(a,b,c,d) mhs_init_args(c,d)
+  #define MHS_INIT_ARGS(eng, a,b,c,d) mhs_init_args(eng,c,d)
   #else
-  #define MHS_INIT_ARGS(a,b,c,d) mhs_init_args()
+  #define MHS_INIT_ARGS(eng, a,b,c,d) mhs_init_args(eng)
   #endif
 #endif  /* WANT_ARGS */
 
 NODEPTR
-MHS_INIT_ARGS(
+MHS_INIT_ARGS(struct engine *eng, 
               int argc, char **argv,
               char **outnamep,
               size_t *file_sizep
@@ -9164,8 +9199,8 @@ MHS_INIT_ARGS(
   }
 #endif
 
-  heap_size = HEAP_CELLS;       /* number of heap cells */
-  stack_size = STACK_SIZE;      /* number of stack slots */
+  eng->heap_size = HEAP_CELLS;       /* number of heap cells */
+  eng->stack_size = STACK_SIZE;      /* number of stack slots */
 
 #if WANT_ARGS
   progname = argv[0];
@@ -9184,9 +9219,9 @@ MHS_INIT_ARGS(
           dump_ticks = 1;
 #endif
         else if (strncmp(p, "-H", 2) == 0)
-          heap_size = memsize(&p[2]);
+          eng->heap_size = memsize(&p[2]);
         else if (strncmp(p, "-K", 2) == 0)
-          stack_size = memsize(&p[2]);
+          eng->stack_size = memsize(&p[2]);
         else if (strncmp(p, "-r", 2) == 0)
           inname = &p[2];
 #if WANT_STDIO
@@ -9212,14 +9247,14 @@ MHS_INIT_ARGS(
     inname = "out.comb";
 #endif
 
-  init_nodes();
-  NODEPTR *stack_area = mmalloc(sizeof(NODEPTR) * stack_size);
-  stack_bot = stack_area + stack_size;   /* the stack grows down from here */
-  stack_limit = stack_area + 1;
+  init_nodes(eng);
+  NODEPTR *stack_area = mmalloc(sizeof(NODEPTR) * eng->stack_size);
+  eng->stack_bot = stack_area + eng->stack_size;   /* the stack grows down from here */
+  eng->stack_limit = stack_area + 1;
   CLEARSTK();
-  init_stableptr();
+  init_stableptr(eng);
 
-  num_reductions = 0;
+  eng->num_reductions = 0;
 
 #if WANT_ARGS
   /* Initialize an IORef (i.e., single element IOArray
@@ -9232,11 +9267,11 @@ MHS_INIT_ARGS(
     /* No GC checks, the heap is empty. */
     n = mkNil();
     for(int i = gargc-1; i >= 0; i--) {
-      n = mkCons(mkStringC(gargv[i]), n);
+      n = mkCons(eng, mkStringC(eng, gargv[i]), n);
     }
-    n = mkCons(mkStringC(progname), n);
-    argarray = arr_alloc(1, n);      /* An IORef contains a single element array */
-    argarray->permanent = true;         /* never GC the arguments, because a T_IO_GETARGREF can reach argarray */
+    n = mkCons(eng, mkStringC(eng, progname), n);
+    eng->argarray = arr_alloc(eng, 1, n);      /* An IORef contains a single element array */
+    eng->argarray->permanent = true;         /* never GC the arguments, because a T_IO_GETARGREF can reach argarray */
   }
 #endif  /* WANT_ARGS */
 
@@ -9285,7 +9320,7 @@ MHS_INIT_ARGS(
       /* put it back, we need it */
       ungetb(c, bf);
     }
-    prog = parse_top(bf, xffe_table);
+    prog = parse_top(eng, bf, xffe_table);
     if (is_NIL(prog))
       ERR("deser failed");
     closeb(bf);
@@ -9294,8 +9329,8 @@ MHS_INIT_ARGS(
   /* GC unused stuff, nice for -o */
   PUSH(prog);
   want_gc_red = 1;
-  gc();
-  gc();                         /* this finds some more GC reductions */
+  gc(eng);
+  gc(eng);                         /* this finds some more GC reductions */
   want_gc_red = 0;              /* can be enabled, but it is rarely a win */
   prog = POPTOP();
   return prog;
@@ -9304,42 +9339,44 @@ MHS_INIT_ARGS(
 void
 mhs_init(void)
 {
+  struct engine *eng = new_engine();
   char *args[2] = { "<mhs_init>", 0 };
   char *outname;
   size_t file_size;
-  (void)MHS_INIT_ARGS(1, args, &outname, &file_size);
+  (void)MHS_INIT_ARGS(eng, 1, args, &outname, &file_size);
 }
 
 int
 mhs_main(int argc, char **argv)
 {
+  struct engine *eng = new_engine();
   NODEPTR prog;
   char *outname = 0;
   size_t file_size = 0;
 #if WANT_KPERF
   counter_t instrs;
 #endif  /* WANT_KPERF */
-  boot_time = GETTIMEMICRO();
+  eng->boot_time = GETTIMEMICRO();
 
-  prog = MHS_INIT_ARGS(argc, argv, &outname, &file_size);
+  prog = MHS_INIT_ARGS(eng, argc, argv, &outname, &file_size);
 
 #if WANT_STDIO
-  heapoffs_t start_size = num_marked;
+  heapoffs_t start_size = eng->num_marked;
   if (outname) {
     /* Save GCed file (smaller), and exit. */
     FILE *out = fopen(outname, "wb");
     if (!out)
       ERR1("cannot open output file %s", outname);
     struct BFILE *bf = add_FILE(out);
-    printb(bf, prog, true);
+    printb(eng, bf, prog, true);
     closeb(bf);
     EXIT(0);
   }
   if (verbose > 2) {
-    pp(stdout, prog);
+    pp(eng, stdout, prog);
   }
 #endif
-  run_time -= GETTIMEMILLI();
+  eng->run_time -= GETTIMEMILLI();
 
 #if 0
   topnode = &prog;
@@ -9352,45 +9389,45 @@ mhs_main(int argc, char **argv)
 #endif
   }
 #endif  /* WANT_KPERF */
-  start_exec(prog);
+  start_exec(eng, prog);
 #if WANT_STDIO
   /* Flush standard handles in case there is some BFILE buffering */
-  flushb((BFILE*)FORPTR(comb_stdout)->payload.bs_array);
-  flushb((BFILE*)FORPTR(comb_stderr)->payload.bs_array);
+  flushb((BFILE*)FORPTR(eng->comb_stdout)->payload.bs_array);
+  flushb((BFILE*)FORPTR(eng->comb_stderr)->payload.bs_array);
 #endif  /* WANT_STDIO */
-  gc();                      /* Run finalizers */
+  gc(eng);                      /* Run finalizers */
 #if WANT_KPERF
   instrs = end_kperf();
 #endif  /* WANT_KPERF */
-  run_time += GETTIMEMILLI();
+  eng->run_time += GETTIMEMILLI();
 
 #if WANT_STDIO
   if (verbose) {
     if (verbose > 1) {
-      PRINT("node size=%"PRIheap", heap size bytes=%"PRIheap"\n", (heapoffs_t)NODE_SIZE, heap_size * NODE_SIZE);
+      PRINT("node size=%"PRIheap", heap size bytes=%"PRIheap"\n", (heapoffs_t)NODE_SIZE, eng->heap_size * NODE_SIZE);
     }
     setlocale(LC_NUMERIC, "en_US");  /* Make %' work on platforms that support it */
     PRINT("%"PCOMMA"15"PRIheap" combinator file size\n", (heapoffs_t)file_size);
     PRINT("%"PCOMMA"15"PRIheap" cells at start\n", start_size);
-    PRINT("%"PCOMMA"15"PRIheap" cells heap size (%"PCOMMA""PRIheap" bytes)\n", heap_size, heap_size * NODE_SIZE);
-    PRINT("%"PCOMMA"15"PRIcounter" cells allocated (%"PCOMMA".1f Mbyte/s)\n", NUM_ALLOC, NUM_ALLOC * NODE_SIZE / ((double)run_time / 1000) / 1000000);
-    PRINT("%"PCOMMA"15"PRIcounter" GCs\n", num_gc);
-    PRINT("%"PCOMMA"15"PRIcounter" max cells used\n", max_num_marked);
-    PRINT("%"PCOMMA"15"PRIcounter" reductions (%"PCOMMA".1f Mred/s)\n", num_reductions, num_reductions / ((double)run_time / 1000) / 1000000);
-    PRINT("%"PCOMMA"15"PRIcounter" yields (%"PCOMMA""PRIcounter" resched)\n", num_yield, num_resched);
-    PRINT("%"PCOMMA"15"PRIcounter" array alloc\n", num_arr_alloc);
-    PRINT("%"PCOMMA"15"PRIcounter" array free\n", num_arr_free);
-    PRINT("%"PCOMMA"15"PRIcounter" foreign alloc\n", num_fin_alloc);
-    PRINT("%"PCOMMA"15"PRIcounter" foreign free\n", num_fin_free);
-    PRINT("%"PCOMMA"15"PRIcounter" bytestring alloc (max %"PCOMMA""PRIcounter")\n", num_bs_alloc, num_bs_alloc_max);
-    PRINT("%"PCOMMA"15"PRIcounter" bytestring alloc bytes (max %"PCOMMA""PRIcounter")\n", num_bs_bytes, num_bs_inuse_max);
-    PRINT("%"PCOMMA"15"PRIcounter" bytestring free\n", num_bs_free);
-    PRINT("%"PCOMMA"15"PRIcounter" thread create\n", num_thread_create-1);
-    PRINT("%"PCOMMA"15"PRIcounter" thread reap\n", num_thread_reap);
-    PRINT("%"PCOMMA"15"PRIcounter" stableptr alloc\n", num_stable_alloc);
-    PRINT("%"PCOMMA"15"PRIcounter" stableptr free\n", num_stable_free);
-    PRINT("%"PCOMMA"15"PRIcounter" weakptr alloc\n", num_new_weak);
-    PRINT("%"PCOMMA"15"PRIcounter" weakptr free\n", num_gc_weak);
+    PRINT("%"PCOMMA"15"PRIheap" cells heap size (%"PCOMMA""PRIheap" bytes)\n", eng->heap_size, eng->heap_size * NODE_SIZE);
+    PRINT("%"PCOMMA"15"PRIcounter" cells allocated (%"PCOMMA".1f Mbyte/s)\n", NUM_ALLOC, NUM_ALLOC * NODE_SIZE / ((double)eng->run_time / 1000) / 1000000);
+    PRINT("%"PCOMMA"15"PRIcounter" GCs\n", eng->num_gc);
+    PRINT("%"PCOMMA"15"PRIcounter" max cells used\n", eng->max_num_marked);
+    PRINT("%"PCOMMA"15"PRIcounter" reductions (%"PCOMMA".1f Mred/s)\n", eng->num_reductions, eng->num_reductions / ((double)eng->run_time / 1000) / 1000000);
+    PRINT("%"PCOMMA"15"PRIcounter" yields (%"PCOMMA""PRIcounter" resched)\n", eng->num_yield, eng->num_resched);
+    PRINT("%"PCOMMA"15"PRIcounter" array alloc\n", eng->num_arr_alloc);
+    PRINT("%"PCOMMA"15"PRIcounter" array free\n", eng->num_arr_free);
+    PRINT("%"PCOMMA"15"PRIcounter" foreign alloc\n", eng->num_fin_alloc);
+    PRINT("%"PCOMMA"15"PRIcounter" foreign free\n", eng->num_fin_free);
+    PRINT("%"PCOMMA"15"PRIcounter" bytestring alloc (max %"PCOMMA""PRIcounter")\n", eng->num_bs_alloc, eng->num_bs_alloc_max);
+    PRINT("%"PCOMMA"15"PRIcounter" bytestring alloc bytes (max %"PCOMMA""PRIcounter")\n", eng->num_bs_bytes, eng->num_bs_inuse_max);
+    PRINT("%"PCOMMA"15"PRIcounter" bytestring free\n", eng->num_bs_free);
+    PRINT("%"PCOMMA"15"PRIcounter" thread create\n", eng->num_thread_create-1);
+    PRINT("%"PCOMMA"15"PRIcounter" thread reap\n", eng->num_thread_reap);
+    PRINT("%"PCOMMA"15"PRIcounter" stableptr alloc\n", eng->num_stable_alloc);
+    PRINT("%"PCOMMA"15"PRIcounter" stableptr free\n", eng->num_stable_free);
+    PRINT("%"PCOMMA"15"PRIcounter" weakptr alloc\n", eng->num_new_weak);
+    PRINT("%"PCOMMA"15"PRIcounter" weakptr free\n", eng->num_gc_weak);
     {
       /* XXX temporary */
       size_t bytes = max_case_arities * sizeof(struct case_arity);
@@ -9399,35 +9436,35 @@ mhs_main(int argc, char **argv)
       PRINT("%"PCOMMA"15d case arity entries (%"PCOMMA"d bytes)\n", (int)num_case_arities, (int)bytes);
     }
 #if MAXSTACKDEPTH
-    PRINT("%"PCOMMA"15d max stack depth\n", (int)max_stack_depth);
-    PRINT("%"PCOMMA"15d max C stack depth\n", (int)max_c_stack);
+    PRINT("%"PCOMMA"15d max stack depth\n", (int)eng->max_stack_depth);
+    PRINT("%"PCOMMA"15d max C stack depth\n", (int)eng->max_c_stack);
 #endif
     // PRINT("%"PCOMMA"15d avg gc stack depth\n", (int)(gc_tot / num_gc));
     // PRINT("%"PCOMMA"15"PRIcounter" max mark depth\n", max_mark_depth);
-    PRINT("%15.2fs total expired time\n", (double)run_time / 1000);
+    PRINT("%15.2fs total expired time\n", (double)eng->run_time / 1000);
     PRINT("%15.2fs gc expired time = %3.1f%% (%.2fs mark + %.2fs scan)\n",
-          (double)(gc_mark_time + gc_scan_time) / 1000,
-          (double)(gc_mark_time + gc_scan_time) / (double)run_time * 100,
-          (double)gc_mark_time / 1000,
-          (double)gc_scan_time / 1000);
+          (double)(eng->gc_mark_time + eng->gc_scan_time) / 1000,
+          (double)(eng->gc_mark_time + eng->gc_scan_time) / (double)eng->run_time * 100,
+          (double)eng->gc_mark_time / 1000,
+          (double)eng->gc_scan_time / 1000);
 #if WANT_KPERF
     if (instrs > 0) {
-      PRINT("%"PCOMMA"15"PRIcounter" instructions (%.1f instr/red)\n", instrs, (double)instrs / (double)num_reductions);
+      PRINT("%"PCOMMA"15"PRIcounter" instructions (%.1f instr/red)\n", instrs, (double)instrs / (double)eng->num_reductions);
     }
 #endif  /* WANT_KPERF */
 #if GCRED
     PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter", flip=%"PRIcounter","
           " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter"\n",
-          red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp);
+          eng->red_a, eng->red_k, eng->red_i, eng->red_int, eng->red_flip, eng->red_bi, eng->red_bxi, eng->red_ccbi, eng->red_cc, eng->red_cci, eng->red_ccbbcp);
     PRINT(" special reductions B'=%"PRIcounter" K4=%"PRIcounter" K3=%"PRIcounter" K2=%"PRIcounter" C'B=%"PRIcounter", Z=%"PRIcounter", R=%"PRIcounter"\n",
-          red_bb, red_k4, red_k3, red_k2, red_ccb, red_z, red_r);
+          eng->red_bb, eng->red_k4, eng->red_k3, eng->red_k2, eng->red_ccb, eng->red_z, eng->red_r);
 #endif
   }
 #endif  /* WANT_STDIO */
 
 #if WANT_TICK
   if (dump_ticks) {
-    dump_tick_table(stdout);
+    dump_tick_table(eng, stdout);
   }
 #endif
 
@@ -9453,6 +9490,7 @@ mhs_main(int argc, char **argv)
 void
 ffe_push(struct node *p)
 {
+  struct engine *eng = cur_engine;
   NODEPTR n;
   n.node_ptr = p;
   PUSH(n);
@@ -9461,6 +9499,7 @@ ffe_push(struct node *p)
 void
 ffe_pop(void)
 {
+  struct engine *eng = cur_engine;
   POP(1);
 }
 
@@ -9468,16 +9507,18 @@ ffe_pop(void)
 stackptr_t
 ffe_alloc(void)
 {
-  PUSH(alloc_node(D_DBL));
-  return STACK_INDEX(stack_ptr);
+  struct engine *eng = cur_engine;
+  PUSH(alloc_node(eng, D_DBL));
+  return STACK_INDEX(eng->stack_ptr);
 }
 
 void
 ffe_apply(void)
 {
+  struct engine *eng = cur_engine;
   NODEPTR arg = POPTOP();
   NODEPTR fun = POPTOP();
-  PUSH(new_ap(fun, arg));
+  PUSH(new_ap(eng, fun, arg));
 }
 
 /* For stand-alone exported functions this is called with the threading inactive.
@@ -9488,9 +9529,10 @@ ffe_apply(void)
 stackptr_t
 ffe_eval(void)
 {
-  if (main_thread) {
+  struct engine *eng = cur_engine;
+  if (eng->main_thread) {
     /* threading active, run on current stack */
-    (void)evali(TOP(0));
+    (void)evali(eng, TOP(0));
   } else {
     /* Start up the threading to evaluate the node.
      * start_exec() runs an IO action, i.e., it applies its argument to World.
@@ -9499,21 +9541,22 @@ ffe_eval(void)
      * extra argument, which a constructor cannot take.
      */
     GCCHECK(2);                 /* K node, and the World application in start_exec */
-    start_exec(new_ap(combK, TOP(0)));
+    start_exec(eng, new_ap(eng, combK, TOP(0)));
   }
   /* The mhs_to_xxx functions bizarrely return the ARG(TOP(n+1)) value.
    * The wrapper will call with n=-1, so we need to put the result at ARG(TOP(0))
    */
   GCCHECK(1);
-  TOP(0) = new_ap(combI, TOP(0));
-  return STACK_INDEX(stack_ptr);
+  TOP(0) = new_ap(eng, combI, TOP(0));
+  return STACK_INDEX(eng->stack_ptr);
 }
 
 stackptr_t
 ffe_exec(void)
 {
+  struct engine *eng = cur_engine;
   NODEPTR n = POPTOP();
-  PUSH(new_ap(combPERFORMIO, n));
+  PUSH(new_ap(eng, combPERFORMIO, n));
   return ffe_eval();
 }
 
@@ -9521,12 +9564,13 @@ ffe_exec(void)
 void *
 apply_sp(uvalue_t sp, void *arg)
 {
+  struct engine *eng = cur_engine;
   GCCHECK(3);
-  NODEPTR f = deref_stableptr(sp);
-  NODEPTR a = alloc_node(D_PTR);
+  NODEPTR f = deref_stableptr(eng, sp);
+  NODEPTR a = alloc_node(eng, D_PTR);
   PTR(a) = arg;
-  PUSH(new_ap(combPERFORMIO, new_ap(f, a)));
-  void *r = evalptr(TOP(0));
+  PUSH(new_ap(eng, combPERFORMIO, new_ap(eng, f, a)));
+  void *r = evalptr(eng, TOP(0));
   POP(1);
   return r;
 }
@@ -9538,6 +9582,7 @@ apply_sp(uvalue_t sp, void *arg)
 from_t \
 name(stackptr_t stk, int n, type x) \
 { \
+  struct engine *eng = cur_engine; \
   NODEPTR r = TOP(0);           /* The pre-allocated cell for the result, */ \
   set(r, x);                    /* Put result in pre-allocated cell. */ \
   return n;                     /* return arity */ \
@@ -9590,6 +9635,7 @@ MHS_FROM(mhs_from_CUIntPtr, SETINT, uintptr_t);
 from_t
 mhs_from_Unit(stackptr_t stk, int n)
 {
+  struct engine *eng = cur_engine;
   POP(1);                       /* return value cell */
   PUSH(combUnit);               /* push unit instead */
   return n;
@@ -9598,7 +9644,8 @@ mhs_from_Unit(stackptr_t stk, int n)
 #define MHS_TO(name, eval, type) \
 type name(stackptr_t stk, int n) \
 { \
-  return eval(ARG(TOP(n+1)));                /* The stack has a reserved cell on top of the arguments */ \
+  struct engine *eng = cur_engine; \
+  return eval(eng, ARG(TOP(n+1)));                /* The stack has a reserved cell on top of the arguments */ \
 }
 #if WANT_FLOAT32
 MHS_TO(mhs_to_Float, evalflt, flt32_t);
@@ -9646,7 +9693,8 @@ MHS_TO(mhs_to_CUIntPtr, evalint, uintptr_t);
 /* The rest of this file was generated by the compiler, with some minor edits with #if. */
 from_t mhs_GETRAW(int s) { return  mhs_from_Int(s, 0, GETRAW()); }
 from_t mhs_GETTIMEMICRO(int s) { return  mhs_from_Int(s, 0, GETTIMEMICRO()); }
-from_t mhs_GETBOOTTIMEMICRO(int s) { return  mhs_from_Int(s, 0, boot_time); }
+from_t mhs_GETBOOTTIMEMICRO(int s) {
+  struct engine *eng = cur_engine; return  mhs_from_Int(s, 0, eng->boot_time); }
 #if WANT_MATH
 #if WANT_FLOAT64
 from_t mhs_acos(int s) { return mhs_from_Double(s, 1, acos(mhs_to_Double(s, 0))); }
@@ -9865,7 +9913,7 @@ free_mpz(void *p)
 
 /* Allocate an initialize a GMP integer */
 struct forptr *
-new_mpz(void)
+new_mpz(struct engine *eng)
 {
 #if 0
   {
@@ -9878,7 +9926,7 @@ new_mpz(void)
 #endif
   mpz_ptr p = mmalloc(sizeof(*p));
   mpz_init(p);
-  struct forptr *fp = mkForPtrP(p);
+  struct forptr *fp = mkForPtrP(eng, p);
   fp->finalizer->final = (HsFunPtr)free_mpz;
   fp->finalizer->fptype = FP_MPZ;
   /*  printf("new_mpz %p %p\n", p, fp); */
@@ -9944,7 +9992,8 @@ mpz_get_si64(mpz_t op)
 #define mpz_get_si64 mpz_get_si_
 #endif
 
-from_t mhs_new_mpz(int s) { return mhs_from_ForPtr(s, 0, new_mpz()); }
+from_t mhs_new_mpz(int s) {
+  struct engine *eng = cur_engine; return mhs_from_ForPtr(s, 0, new_mpz(eng)); }
 
 /* Stubs for GMP functions */
 from_t mhs_mpz_abs(int s) { mpz_abs(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1)); return mhs_from_Unit(s, 2); }
@@ -10426,13 +10475,15 @@ hs_set_argv(int argc, char *argv[])
 void
 hs_perform_gc(void)
 {
-  gc();
+  struct engine *eng = cur_engine;
+  gc(eng);
 }
 
 void
 hs_free_stable_ptr(void *sp)
 {
-  free_stableptr((uvalue_t)sp);
+  struct engine *eng = cur_engine;
+  free_stableptr(eng, (uvalue_t)sp);
 }
 
 void
