@@ -6336,11 +6336,11 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 #define CHKARG3 do { CHECK(3); POP(3); n = TOP(-1); z = ARG(n); y = ARG(TOP(-2)); x = ARG(TOP(-3)); } while(0)
 #define CHKARG4 do { CHECK(4); POP(4); n = TOP(-1); w = ARG(n); z = ARG(TOP(-2)); y = ARG(TOP(-3)); x = ARG(TOP(-4)); } while(0)
 #define CHKARG5 do { CHECK(5); POP(5); n = TOP(-1); /*v = ARG(n);*/ w = ARG(TOP(-2)); z = ARG(TOP(-3)); y = ARG(TOP(-4)); x = ARG(TOP(-5)); } while(0)
-/* Non-popping versions */
-#define CHKARG1NP do { CHECK(1); n = TOP(0);                                               x = ARG(n);      } while(0)
-#define CHKARG2NP do { CHECK(2); n = TOP(1);                              y = ARG(n);      x = ARG(TOP(0)); } while(0)
-#define CHKARG3NP do { CHECK(3); n = TOP(2);             z = ARG(n);      y = ARG(TOP(1)); x = ARG(TOP(0)); } while(0)
-#define CHKARG4NP do { CHECK(4); n = TOP(3); w = ARG(n); z = ARG(TOP(2)); y = ARG(TOP(1)); x = ARG(TOP(0)); } while(0)
+/* Read argument i (0-based) from the unpopped stack, and pop k entries setting n.
+ * Use these instead of pre-loading arguments into locals across eval*() or GCCHECK(),
+ * because GC may bypass and free a D_IND cell referenced by a stale local NODEPTR. */
+#define STKARG(i) ARG(TOP(i))
+#define POPN(k)   do { POP(k); n = TOP(-1); } while(0)
 
 /* Alloc a possible GC action, e, between setting x and popping */
 #define CHKARGEV1(e)   do { CHECK(1); x = ARG(TOP(0)); e; POP(1); n = TOP(-1); } while(0)
@@ -6854,44 +6854,45 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_BSNEW:
     {
-    CHKARG3NP;
+    CHECK(3);
     struct bytestring bs;
-    bs.bs_size = evalint(x);
-    bs.bs_capacity = evalint(y);
+    bs.bs_size = evalint(STKARG(0));
+    bs.bs_capacity = evalint(STKARG(1));
     GCCHECK(2);                 /* PAIR + StrNode */
     bs.bs_array = mmalloc(bs.bs_capacity);
     memset(bs.bs_array, 0, bs.bs_size);
-    POP(3);
+    POPN(3);
     GOPAIR(mkStrNode(bs));
     }
 
   case T_BSFREEZE:
     {
-    CHKARG2NP;
-    xfp = evalbstr(x);
+    CHECK(2);
+    xfp = evalbstr(STKARG(0));
     GCCHECK(1);                 /* PAIR */
     struct bytestring *bsp = &xfp->payload;
     if (bsp->bs_size != bsp->bs_capacity) {
       bsp->bs_array = mrealloc(bsp->bs_array, bsp->bs_size);
       adjforptr(xfp);           /* in case bs_array moved */
     }
-    bsp->bs_capacity = 0;        /* mark a immutable */
-    POP(2);
+    bsp->bs_capacity = 0;        /* mark as immutable */
+    x = STKARG(0);
+    POPN(2);
     GOPAIR(x);
     }
 
   case T_BSAPPBYTE:
-    CHKARG3NP;
-    xfp = evalbstr(x);
-    xi = evalint(y);
+    CHECK(3);
+    xfp = evalbstr(STKARG(0));
+    xi = evalint(STKARG(1));
     bsappbyte(xfp, xi);
-    POP(3);
+    POPN(3);
     GOPAIRUNIT;
     
   case T_BSAPPCHAR:
-    CHKARG3NP;
-    xfp = evalbstr(x);
-    xi = evalint(y);
+    CHECK(3);
+    xfp = evalbstr(STKARG(0));
+    xi = evalint(STKARG(1));
     if (0xdc80 <= xi && xi <= 0xdcff) {
       /* Using dc80-dcff to roundtrip bad bytes */
       bsappbyte(xfp, xi & 0xff);
@@ -6919,24 +6920,24 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       ERR("invalid char");
     }
     }
-    POP(3);
+    POPN(3);
     GOPAIRUNIT;
 
   case T_BSREAD:
-    CHKARG3NP;
-    xfp = evalbstr(x);
-    xi = evalint(y);
+    CHECK(3);
+    xfp = evalbstr(STKARG(0));
+    xi = evalint(STKARG(1));
     GCCHECK(2);                 /* PAIR + Int */
-    POP(3);
+    POPN(3);
     yi = ((uint8_t *)xfp->payload.bs_array)[xi];
     GOPAIR(mkInt(yi));
 
   case T_BSWRITE:
-    CHKARG4NP;
-    xfp = evalbstr(x);
-    xi = evalint(y);
-    yi = evalint(z);
-    POP(4);
+    CHECK(4);
+    xfp = evalbstr(STKARG(0));
+    xi = evalint(STKARG(1));
+    yi = evalint(STKARG(2));
+    POPN(4);
     ((uint8_t *)xfp->payload.bs_array)[xi] = (uint8_t)yi;
     GOPAIRUNIT;
 
@@ -6950,16 +6951,16 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     xi = new_stableptr(x);
     GOPAIR(mkInt(xi));
   case T_SPDEREF:
-    CHKARG2NP;
-    xi = evalint(x);
+    CHECK(2);
+    xi = evalint(STKARG(0));
     GCCHECK(1);                 /* PAIR */
-    POP(2);
+    POPN(2);
     GOPAIR(deref_stableptr(xi));
   case T_SPFREE:
-    CHKARG2NP;
-    xi = evalint(x);
+    CHECK(2);
+    xi = evalint(STKARG(0));
     free_stableptr(xi);
-    POP(2);
+    POPN(2);
     GOPAIRUNIT;
 
   case T_WKNEW:
@@ -6971,23 +6972,26 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     CHKARG4;
     GOPAIR(new_weak_ptr(x, y, z));
   case T_WKDEREF:
-    CHKARG2NP;
-    x = deref_weak_ptr(evalweak(x));
-    GCCHECK(1);                 /* PAIR */
-    POP(2);
-    GOPAIR(x);
+    CHECK(2);
+    {
+      struct weak_ptr *wp = evalweak(STKARG(0));
+      GCCHECK(2);               /* Just + PAIR */
+      x = deref_weak_ptr(wp);
+      POPN(2);
+      GOPAIR(x);
+    }
   case T_WKFINAL:
-    CHKARG2NP;
-    finalize_weak_ptr(evalweak(x));
-    POP(2);
+    CHECK(2);
+    finalize_weak_ptr(evalweak(STKARG(0)));
+    POPN(2);
     GOPAIRUNIT;
 
 
   case T_RNF:
     if (doing_rnf) longjmp(rnf_skip, 1);
     CHECK(2);
-    xi = evalint(ARG(TOP(0)));
-    rnf(xi, ARG(TOP(1))); POP(2); n = TOP(-1); GOIND(combUnit);
+    xi = evalint(STKARG(0));
+    rnf(xi, STKARG(1)); POPN(2); GOIND(combUnit);
 
   case T_IO_PERFORMIO:
     GCCHECK(2);
@@ -7016,15 +7020,15 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
      * It's not really atomic, but 10 uninterrupted slices.
      * This is good enough for atomicModifyIORef. */
     {
+      CHECK(2);                      /* arg0=action, arg1=world */
       GCCHECK(2);
-      CHKARG2NP;                     /* set x=action, y=world, n */
-      NODEPTR p1 = new_ap(x, y);
+      NODEPTR p1 = new_ap(STKARG(0), STKARG(1));
       NODEPTR p2 = new_ap(p1, combK);
       glob_slice += slice * 10;      /* give the current thread 10 extra slices */
       NODEPTR p3 = evali(p2);        /* this evaluation is guarenteed at least 10 uninterrupted slices */
       glob_slice -= slice * 10;      /* and take them away again */
       GCCHECKSAVE(p3, 2);
-      POP(2);
+      POPN(2);
       GOPAIR(p3);
     }
     break;
@@ -7048,11 +7052,14 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     w = new_ap(x, z);
     GOAP2(y, new_ap(combPFst, w), z);
   case T_IO_STRICT:
-    CHKARG2;
     /* Force the world argument before executing the IO.
      * IO.strict io World = seq World (io World)
      */
-    (void)evali(y);             /* evaluate the world */
+    CHECK(2);
+    (void)evali(STKARG(1));     /* evaluate the world */
+    x = STKARG(0);
+    y = STKARG(1);
+    POPN(2);
     GOAP(x, y);                 /* and run IO computation */
 #if WANT_STDIO
   case T_IO_PP:
@@ -7081,20 +7088,20 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #if 0
     gc();                     /* DUBIOUS: do a GC to get possible GC reductions */
 #endif
-    CHKARG3NP;
-    bfile = (struct BFILE*)evalptr(x);
-    printb(bfile, evali(y), hdr);
+    CHECK(3);
+    bfile = (struct BFILE*)evalptr(STKARG(0));
+    printb(bfile, evali(STKARG(1)), hdr);
     putb('\n', bfile);
-    POP(3);
+    POPN(3);
     GOPAIRUNIT;
   case T_IO_DESERIALIZE:
-    CHKARG2NP;
-    bfile = (struct BFILE*)evalptr(x);
+    CHECK(2);
+    bfile = (struct BFILE*)evalptr(STKARG(0));
     x = parse_top(bfile, 0);
     if (is_NIL(x))
       raise_rts(exn_deserialize);
     GCCHECKSAVE(x, 1);        /* PAIR */
-    POP(2);
+    POPN(2);
     GOPAIR(x);
 #endif
 #if WANT_ARGS
@@ -7133,172 +7140,164 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_PACKCSTRING:
     {
-      CHKARG2NP;                  /* sets x, y, n */
-      {
-      char *cstr = evalptr(x);
+      CHECK(2);
+      char *cstr = evalptr(STKARG(0));
+      GCCHECK(2);                 /* StrNode + PAIR */
       struct bytestring bs = mk_ro_bytestring(strlen(cstr), NULL);
       memcpy(bs.bs_array, cstr, bs.bs_size);
       NODEPTR res = mkStrNode(bs);
-      GCCHECKSAVE(res, 2);
-      POP(2);
+      POPN(2);
       GOPAIR(res);
-      }
     }
   case T_PACKCSTRINGLEN:
     {
-      CHKARG3NP;                /* sets x,y,z,n */
-      {
-      char *cstr = evalptr(x);
-      struct bytestring bs = mk_ro_bytestring(evalint(y), NULL);
+      CHECK(3);
+      char *cstr = evalptr(STKARG(0));
+      size_t len = evalint(STKARG(1));
+      GCCHECK(2);                 /* StrNode + PAIR */
+      struct bytestring bs = mk_ro_bytestring(len, NULL);
       memcpy(bs.bs_array, cstr, bs.bs_size);
       NODEPTR res = mkStrNode(bs);
-      POP(3);
-      GCCHECKSAVE(res, 2);
+      POPN(3);
       GOPAIR(res);
-      }
     }
   case T_BSGRAB:
     {
-      CHKARG2NP;                  /* sets x, y, n */
-      {
-      char *p = evalptr(x);
+      CHECK(2);
+      char *p = evalptr(STKARG(0));
+      GCCHECK(2);                 /* StrNode + PAIR */
       struct bytestring bs = mk_ro_bytestring(strlen(p), p);
       NODEPTR res = mkStrNode(bs);
-      GCCHECKSAVE(res, 2);
-      POP(2);
+      POPN(2);
       GOPAIR(res);
-      }
     }
   case T_BSGRABLEN:
     {
-      CHKARG3NP;                  /* sets x, y, z, n */
-      {
-      struct bytestring bs = mk_ro_bytestring(evalint(y), evalptr(x));
+      CHECK(3);
+      char *p = evalptr(STKARG(0));
+      size_t len = evalint(STKARG(1));
+      GCCHECK(2);                 /* StrNode + PAIR */
+      struct bytestring bs = mk_ro_bytestring(len, p);
       NODEPTR res = mkStrNode(bs);
-      GCCHECKSAVE(res, 2);
-      POP(3);
+      POPN(3);
       GOPAIR(res);
-      }
     }
 
   case T_ARR_ALLOC:
     {
-      CHKARG3NP;                /* sets x,y,z,n */
-      {
-      size_t size = evalint(x);
+      CHECK(3);
+      size_t size = evalint(STKARG(0));
       GCCHECK(2);               /* before arr_alloc, a GC would free the unreferenced array */
-      struct ioarray *arr = arr_alloc(size, y);
+      struct ioarray *arr = arr_alloc(size, STKARG(1));
       NODEPTR res = alloc_node(D_ARR);
       ARR(res) = arr;
-      POP(3);
+      POPN(3);
       GOPAIR(res);
-      }
     }
   case T_ARR_COPY:
     {
-      CHKARG2NP;
-      {
-      NODEPTR a = evali(x);
+      CHECK(2);
+      NODEPTR a = evali(STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("T_ARR_COPY tag");
       GCCHECK(2);               /* before arr_copy, a GC would free the unreferenced array */
       struct ioarray *arr = arr_copy(ARR(a));
       NODEPTR res = alloc_node(D_ARR);
       ARR(res) = arr;
-      POP(2);
+      POPN(2);
       GOPAIR(res);
-      }
     }
   case T_ARR_SIZE:
     {
-      CHKARG2NP;
-      NODEPTR a = evali(x);
+      CHECK(2);
+      NODEPTR a = evali(STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
+      size_t sz = ARR(a)->size;
       GCCHECK(2);
-      NODEPTR res = mkInt(ARR(a)->size);
-      POP(2);
+      NODEPTR res = mkInt(sz);
+      POPN(2);
       GOPAIR(res);
     }
   case T_ARR_READ:
     {
-      CHKARG3NP;                /* sets x,y,n */
-      size_t i = evalint(y);
-      NODEPTR a = evali(x);
+      CHECK(3);
+      size_t i = evalint(STKARG(1));
+      NODEPTR a = evali(STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
       if (i >= ARR(a)->size)
         ERR("ARR_READ");
       GCCHECK(1);
       NODEPTR res = ARR(a)->array[i];
-      POP(3);
+      POPN(3);
       GOPAIR(res);
     }
   case T_ARR_WRITE:
     {
-      CHKARG4NP;                /* sets x,y,z,n */
-      size_t i = evalint(y);
-      NODEPTR a = evali(x);
+      CHECK(4);
+      size_t i = evalint(STKARG(1));
+      NODEPTR a = evali(STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
       if (i >= ARR(a)->size) {
         ERR("ARR_WRITE");
       }
-      ARR(a)->array[i] = z;
-      POP(4);
+      ARR(a)->array[i] = STKARG(2);
+      POPN(4);
       GOPAIRUNIT;
-      }
+    }
 
   case T_ARR_TRUNC:
     {
-      CHKARG3NP;                /* sets x,y,n */
-      size_t i = evalint(y);
-      NODEPTR a = evali(x);
+      CHECK(3);
+      size_t i = evalint(STKARG(1));
+      NODEPTR a = evali(STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
       if (i >= ARR(a)->size) {
         ERR("ARR_TRUNC");
       }
       ARR(a)->size = i;
-      POP(3);
+      POPN(3);
       GOPAIRUNIT;
-      }
+    }
 
   case T_FPNEW:
     {
-      CHKARG2NP;
+      CHECK(2);
       //printf("T_FPNEW\n");
-      void *xp = evalptr(x);
+      void *xp = evalptr(STKARG(0));
       //printf("T_FPNEW xp=%p\n", xp);
       GCCHECK(2);
       NODEPTR res = alloc_node(D_FORPTR);
       SETFORPTR(res, mkForPtrP(xp));
-      POP(2);
+      POPN(2);
       GOPAIR(res);
     }
   case T_FPFIN:
     {
-      CHKARG3NP;
+      CHECK(3);
       //printf("T_FPFIN\n");
-      struct forptr *xfp = evalforptr(y);
+      struct forptr *xfp = evalforptr(STKARG(1));
       //printf("T_FPFIN xfp=%p\n", xfp);
-      HsFunPtr xp = evalfunptr(x);
+      HsFunPtr xp = evalfunptr(STKARG(0));
       //printf("T_FPFIN yp=%p\n", yp);
       xfp->finalizer->final = xp;
-      POP(3);
+      POPN(3);
       GOPAIRUNIT;
     }
   case T_IO_GC:
     //printf("gc()\n");
-    CHKARG2NP;
+    CHECK(2);
     {
-      int red = evalint(x);
+      int red = evalint(STKARG(0));
       int oldred = want_gc_red;
       want_gc_red = red;
       gc();
       want_gc_red = oldred;
     }
-    POP(2);
+    POPN(2);
     GOPAIRUNIT;
 
   case T_IO_STATS:
@@ -7330,11 +7329,11 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     }
   case T_IO_THROWTO:
     {
-      CHKARG3NP;                /* x=this, y=exn, z=ST */
+      CHECK(3);                 /* arg0=thid, arg1=exn, arg2=ST */
       check_thrown(true);       /* check if we have a thrown exception */
-      struct mthread *mt = evalthid(x);
-      throwto(mt, y);
-      POP(3);
+      struct mthread *mt = evalthid(STKARG(0));
+      throwto(mt, STKARG(1));
+      POPN(3);
       GOPAIRUNIT;
     }
   case T_IO_YIELD:
@@ -7353,75 +7352,76 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     }
   case T_IO_TAKEMVAR:
     {
-      CHKARG2NP;             /* set x=mvar, y=ST */
+      CHECK(2);              /* arg0=mvar, arg1=ST */
       check_thrown(true);    /* check if we have a thrown exception */
-      NODEPTR res = take_mvar(false, evalmvar(x));         /* never returns if it blocks */
+      NODEPTR res = take_mvar(false, evalmvar(STKARG(0))); /* never returns if it blocks */
       GCCHECKSAVE(res, 1);
-      POP(2);
+      POPN(2);
       GOPAIR(res);
     }
   case T_IO_READMVAR:
     {
-      CHKARG2NP;
+      CHECK(2);
       check_thrown(true);    /* check if we have a thrown exception */
-      NODEPTR res = read_mvar(false, evalmvar(x));         /* never returns if it blocks */
+      NODEPTR res = read_mvar(false, evalmvar(STKARG(0))); /* never returns if it blocks */
       GCCHECKSAVE(res, 1);
-      POP(2);
+      POPN(2);
       GOPAIR(res);
     }
   case T_IO_PUTMVAR:
     {
-      CHKARG3NP;             /* set x=mvar, y=value, z=ST */
+      CHECK(3);              /* arg0=mvar, arg1=value, arg2=ST */
       check_thrown(true);    /* check if we have a thrown exception */
-      (void)put_mvar(false, evalmvar(x), y); /* never returns if it blocks */
-      POP(3);
+      struct mvar *mv = evalmvar(STKARG(0));
+      (void)put_mvar(false, mv, STKARG(1)); /* never returns if it blocks */
+      POPN(3);
       GOPAIRUNIT;
     }
   case T_IO_TRYTAKEMVAR:
     {
-      CHKARG2NP;
-      NODEPTR res = take_mvar(true, evalmvar(x));
+      CHECK(2);
+      NODEPTR res = take_mvar(true, evalmvar(STKARG(0)));
       GCCHECKSAVE(res, 2);
       if (!is_NIL(res))
         res = new_ap(combJust, res);
       else
         res = combNothing;
-      POP(2);
+      POPN(2);
       GOPAIR(res);
     }
   case T_IO_TRYREADMVAR:
     {
-      CHKARG2NP;
-      NODEPTR res = read_mvar(true, evalmvar(x));
-      if (!is_NIL(res)) {
-        GCCHECKSAVE(res, 2);
+      CHECK(2);
+      NODEPTR res = read_mvar(true, evalmvar(STKARG(0)));
+      GCCHECKSAVE(res, 2);
+      if (!is_NIL(res))
         res = new_ap(combJust, res);
-      } else {
+      else
         res = combNothing;
-      }
-      POP(2);
+      POPN(2);
       GOPAIR(res);
     }
   case T_IO_TRYPUTMVAR:
     {
-      CHKARG3NP;
-      NODEPTR res = put_mvar(true, evalmvar(x), y) ? combTrue : combFalse;
-      GCCHECKSAVE(res, 1);
-      POP(3);
+      CHECK(3);
+      struct mvar *mv = evalmvar(STKARG(0));
+      NODEPTR res = put_mvar(true, mv, STKARG(1)) ? combTrue : combFalse;
+      GCCHECK(1);
+      POPN(3);
       GOPAIR(res);
     }
   case T_IO_THREADDELAY:
     {
-      CHKARG2NP;
+      CHECK(2);
 #if defined(CLOCK_INIT)
       check_thrown(true);      /* check if we have a thrown exception */
       if (runq.mq_head->mt_at == -1) {
         /* delay has already expired, so just return */
         runq.mq_head->mt_at = 0;
-        POP(2);
+        POPN(2);
         GOPAIRUNIT;
       } else {
-        thread_delay(evalint(x)); /* never returns */
+        thread_delay(evalint(STKARG(0))); /* never returns */
       }
 #else
       ERR("threadDelay: no clock");
@@ -7429,16 +7429,16 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     }
   case T_IO_THREADSTATUS:
     {
-      CHKARG2NP;
-      struct mthread *mt = evalthid(x);
+      CHECK(2);
+      struct mthread *mt = evalthid(STKARG(0));
       GCCHECK(2);
-      POP(2);
+      POPN(2);
       GOPAIR(mkInt(mt->mt_state));
     }
   case T_IO_WAITRDFD:
   case T_IO_WAITWRFD: {
 #if WANT_IO_POLL
-    CHKARG2NP; /* x = filedescriptor, y = RealWorld; no pop yet */
+    CHECK(2); /* arg0 = filedescriptor, arg1 = RealWorld; no pop yet */
     GCCHECK(2);
 
     /*
@@ -7448,13 +7448,13 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
      */
     if (runq.mq_head->mt_fd == IO_POLL_EVENT_HAS_HAPPENED) {
       runq.mq_head->mt_fd = IO_POLL_WAITING_FOR_NONE;
-      POP(2);
+      POPN(2);
       GOPAIR(mkInt(0));
     }
 
     check_thrown(true);      /* check if we have a thrown exception */
 
-    int fd = evalint(x);
+    int fd = evalint(STKARG(0));
     int events = tag == T_IO_WAITRDFD ? POLLIN : POLLOUT;
 
     /* Set up the waiting thread's state, preparing it to leave the run queue
@@ -7473,11 +7473,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     POP(2);
     resched(mt, ts_wait_io);    /* set the thread state and reschedule */
 #else /* WANT_IO_POLL */
-    CHKARG2;
+    CHECK(2);
 #if WANT_ERRNO
     errno = EINVAL;
 #endif
     GCCHECK(2);
+    POPN(2);
     GOPAIR(mkInt(-1));          /* cannot poll */
 #endif /* WANT_IO_POLL */
   }
@@ -7487,8 +7488,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GOPAIR(mkInt(runq.mq_head->mt_mask));
 
   case T_IO_SETMASKINGSTATE:
-    CHKARG2;                    /* x = level, y = ST */
-    runq.mq_head->mt_mask = evalint(x);
+    CHECK(2);                   /* arg0 = level, arg1 = ST */
+    runq.mq_head->mt_mask = evalint(STKARG(0));
+    POPN(2);
     GOPAIRUNIT;
 
   case T_CATCH:
@@ -7502,7 +7504,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GOAP(new_ap(new_ap(new_ap(combCATCHR, mkInt(runq.mq_head->mt_mask)), new_ap(x, z)), y), z);
   case T_CATCHR:
     {
-      CHKARG4NP;                /* x = mask, y = (io st), z = hdl, w = st, n = CATCHR m (io st) h st */
+      CHECK(4);                 /* arg0 = mask, arg1 = (io st), arg2 = hdl, arg3 = st */
       struct handler *h = mmalloc(sizeof *h);
       h->hdl_old = cur_handler;
       cur_handler = h;
@@ -7514,8 +7516,11 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
         NODEPTR exn = h->hdl_exn;       /* exception value */
         cur_handler = h->hdl_old;       /* reset handler */
         FREE(h);
-        GCCHECK(7);
-        POP(4);
+        GCCHECKSAVE(exn, 7);
+        x = STKARG(0);
+        z = STKARG(2);
+        w = STKARG(3);
+        POPN(4);
         /*
          * Run:
          *  hdl exn `primBind` \ r ->
@@ -7529,11 +7534,11 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
         GOAP2(p, q, w);
       } else {
         /* Normal execution: */
-        y = evali(y);             /* execute the io */
+        y = evali(STKARG(1));     /* execute the io */
         /* No exception occurred */
         cur_handler = h->hdl_old; /* restore old handler */
         FREE(h);
-        POP(4);
+        POPN(4);
         GOIND(y);
       }
     }
