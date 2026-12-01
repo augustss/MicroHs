@@ -3226,26 +3226,36 @@ struct weak_ptr *allweaks;      /* head of all weak pointers */
 void
 sweep_weaks(void)
 {
- restart:
-  /* all weak pointer records are alive, marked or not */
-  for (struct weak_ptr *wp = allweaks; wp; wp = wp->next) {
-    if (is_NIL(wp->value))
-      continue;                 /* the weak pointer is already dead */
-    (void)indir(&wp->key);
-    if (is_marked_used(wp->key)) {
-      /* The key is used, so mark the other parts */
-      if (!is_marked_used(wp->value) ||
-          (!is_NIL(wp->finalize) && !is_marked_used(wp->finalize))) {
-        /* Not already marked */
-        mark(&wp->value);
-        if (!is_NIL(wp->finalize))
-          mark(&wp->finalize);
-        /* This marking might have marked other keys, so restart the scan */
-        goto restart;
+  /* Fixed-point mark: while any live weak pointer has a marked key,
+   * mark its value and finalizer, which may in turn mark other keys. */
+  bool changed;
+  do {
+    changed = false;
+    for (struct weak_ptr *wp = allweaks; wp; wp = wp->next) {
+      if (is_NIL(wp->value))
+        continue;                 /* the weak pointer is already dead */
+      (void)indir(&wp->key);
+      if (is_marked_used(wp->key)) {
+        /* The key is used, so mark the other parts */
+        if (!is_marked_used(wp->value) ||
+            (!is_NIL(wp->finalize) && !is_marked_used(wp->finalize))) {
+          /* Not already marked */
+          mark(&wp->value);
+          if (!is_NIL(wp->finalize))
+            mark(&wp->finalize);
+          /* This marking might have marked other keys, so scan again */
+          changed = true;
+        }
       }
-    } else {
-      /* The key is not marked, so the weak reference is dead */
+    }
+  } while (changed);
+
+  /* Kill all weak pointers whose keys remained unmarked.
+   * Done before marking finalizers so finalizers cannot resurrect keys. */
+  for (struct weak_ptr *wp = allweaks; wp; wp = wp->next) {
+    if (!is_NIL(wp->value) && !is_marked_used(wp->key)) {
       wp->value = NIL_NODEPTR;
+      wp->key = NIL_NODEPTR;            /* not needed, but for sanity */
     }
   }
 
@@ -3255,7 +3265,6 @@ sweep_weaks(void)
       struct mthread *mt = new_thread(wp->finalize);
       mark_thread(mt);        /* mark it, since overall thread marking has already run */
       wp->finalize = NIL_NODEPTR;
-      wp->key = NIL_NODEPTR;            /* not needed, but for sanity */
       /* Marking the finalizer does not resurrect keys */
     }
   }
@@ -3270,6 +3279,7 @@ sweep_weaks(void)
       COUNT(num_gc_weak);
       FREE(wp);
     } else {
+      wp->marked = 0;           /* reset for next GC */
       /* point to the next weak_ptr */
       wpp = &wp->next;
     }
@@ -3309,10 +3319,14 @@ void
 finalize_weak_ptr(struct weak_ptr *wp)
 {
   NODEPTR final = wp->finalize;
+  wp->value = NIL_NODEPTR;
+  wp->key = NIL_NODEPTR;
   if (is_NIL(final))
     return;
   wp->finalize = NIL_NODEPTR;
-  (void)evali(final);
+  PUSH(final);
+  (void)evali(TOP(0));
+  POP(1);
 }
 
 /**********************************************************/
