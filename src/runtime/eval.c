@@ -1088,7 +1088,7 @@ struct final {
   HsFunPtr       final;     /* function to call to release resource */
   void          *arg;       /* argument to final when called */
   size_t         size;      /* size of memory, if known, otherwise NOSIZE */
-#define NOSIZE ~0           /* used as the size in payload for actual foreign pointers */
+#define NOSIZE (~(size_t)0) /* used as the size in payload for actual foreign pointers */
   struct forptr *back;      /* back pointer to the first forptr */
   short          marked;    /* mark bit for GC */
   enum fptype    fptype;    /* what kind of foreign pointer */
@@ -5411,7 +5411,7 @@ mkForPtrP(void *p)
 }
 
 struct forptr*
-addForPtr(struct forptr *ofp, int s)
+addForPtr(struct forptr *ofp, value_t s)
 {
   struct forptr *fp = mcalloc(1, sizeof(struct forptr));
   struct final *fin = ofp->finalizer;
@@ -5421,10 +5421,12 @@ addForPtr(struct forptr *ofp, int s)
     ERR("addForPtr");
   }
 
-  fp->next = ofp;
+  fp->next = fin->back;
   fin->back = fp;
   if (ofp->payload.bs_size != NOSIZE)
     fp->payload.bs_size = ofp->payload.bs_size - s;
+  else
+    fp->payload.bs_size = NOSIZE;
   fp->payload.bs_array = (uint8_t*)ofp->payload.bs_array + s;
   fp->finalizer = fin;
   return fp;
