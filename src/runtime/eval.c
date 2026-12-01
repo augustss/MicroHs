@@ -1564,13 +1564,22 @@ handle_sigint(int s)
 }
 #endif
 
+/* Run GC and verify at least k nodes are free afterward. */
+static NOINLINE void
+gc_for(size_t k)
+{
+  gc();
+  if (k >= num_free)
+    ERR("heap exhausted");
+}
+
 /* Check that there are k nodes available, if not then GC. */
 INLINE void
 gc_check(size_t k)
 {
   if (k < num_free)
     return;
-  gc();
+  gc_for(k);
 }
 
 /* Add the thread to the tail of runq */
@@ -3340,7 +3349,7 @@ finalize_weak_ptr(struct weak_ptr *wp)
 void
 async_throwto(struct mthread *mt, NODEPTR exn)
 {
-  GCCHECK(4);
+  GCCHECKSAVE(exn, 4);
   NODEPTR thid = alloc_node(D_THID);
   THR(thid) = mt;		/* thread ID for mt */
   NODEPTR root = new_ap(new_ap(new_ap(combTHROWTO, thid), exn), combWorld); /* root = throwTo thid exn */
@@ -7959,7 +7968,7 @@ ev_new_ap(NODEPTR f, NODEPTR a, struct node **bpp, struct node **bep, counter_t 
 #define new_ap(f, a) ev_new_ap((f), (a), &bump_ptr, &bump_end, &num_free)
 #endif  /* BUMP_ALLOC */
 #undef GCCHECK
-#define GCCHECK(k) do { if (!((k) < num_free)) { EV_SAVE(); gc(); EV_LOAD(); } } while(0)
+#define GCCHECK(k) do { if (!((k) < num_free)) { EV_SAVE(); gc_for((k)); EV_LOAD(); } } while(0)
 #define EV_RAISE(e) do { EV_SAVE(); raise_rts(e); } while(0)
 
 #if defined(__EMSCRIPTEN__)
@@ -8572,7 +8581,7 @@ die_exn(NODEPTR exn)
   } else {
     /* just overwrite the top stack element, we don't need it */
     CLEARSTK();
-    GCCHECK(1);
+    GCCHECKSAVE(exn, 1);
     PUSH(new_ap(combShowExn, exn));  /* TOP(0) = (combShowExn exn) */
     x = evali(TOP(0));               /* evaluate it */
     msg = evalstring(x).bs_array;    /* and convert to a C string */
@@ -9009,6 +9018,7 @@ ffe_eval(void)
   /* The mhs_to_xxx functions bizarrely return the ARG(TOP(n+1)) value.
    * The wrapper will call with n=-1, so we need to put the result at ARG(TOP(0))
    */
+  GCCHECK(1);
   TOP(0) = new_ap(combI, TOP(0));
   return STACK_INDEX(stack_ptr);
 }
