@@ -326,28 +326,28 @@ FFS(bits_t x)
 #define BUILTIN_POPCOUNT64 __builtin_popcountll
 #endif
 
-/* If there are compiler intrinsics to detect over flow, do so */
+/* If there are compiler intrinsics to detect overflow, do so */
 #if __has_builtin(__builtin_add_overflow) && WANT_OVERFLOW
-#define ADD_OVERFLOW(T, r, a, b) do { T vr; if (__builtin_add_overflow((T)(a), (T)(b), &(vr))) raise_rts(exn_overflow); (r) = vr; } while(0)
+#define ADD_OVERFLOW(T, r, a, b, ovf) do { T vr; if (__builtin_add_overflow((T)(a), (T)(b), &(vr))) ovf(exn_overflow); (r) = vr; } while(0)
 #endif
 #if __has_builtin(__builtin_sub_overflow) && WANT_OVERFLOW
-#define SUB_OVERFLOW(T, r, a, b) do { T vr; if (__builtin_sub_overflow((T)(a), (T)(b), &(vr))) raise_rts(exn_overflow); (r) = vr; } while(0)
+#define SUB_OVERFLOW(T, r, a, b, ovf) do { T vr; if (__builtin_sub_overflow((T)(a), (T)(b), &(vr))) ovf(exn_overflow); (r) = vr; } while(0)
 #endif
 #if __has_builtin(__builtin_mul_overflow) && WANT_OVERFLOW
-#define MUL_OVERFLOW(T, r, a, b) do { T vr; if (__builtin_mul_overflow((T)(a), (T)(b), &(vr))) raise_rts(exn_overflow); (r) = vr; } while(0)
+#define MUL_OVERFLOW(T, r, a, b, ovf) do { T vr; if (__builtin_mul_overflow((T)(a), (T)(b), &(vr))) ovf(exn_overflow); (r) = vr; } while(0)
 #endif
 
 #endif
 
 /* If we can't detect overflow, just ignore it. */
 #if !defined(ADD_OVERFLOW)
-#define ADD_OVERFLOW(T, r, a, b) ((r) = (a) + (b))
+#define ADD_OVERFLOW(T, r, a, b, ovf) ((r) = (a) + (b))
 #endif
 #if !defined(SUB_OVERFLOW)
-#define SUB_OVERFLOW(T, r, a, b) ((r) = (a) - (b))
+#define SUB_OVERFLOW(T, r, a, b, ovf) ((r) = (a) - (b))
 #endif
 #if !defined(MUL_OVERFLOW)
-#define MUL_OVERFLOW(T, r, a, b) ((r) = (a) * (b))
+#define MUL_OVERFLOW(T, r, a, b, ovf) ((r) = (a) * (b))
 #endif
 
 
@@ -7672,10 +7672,10 @@ evalprimret(NODEPTR n, enum node_tag tag)
     binint64:
       switch (get_XTAG(p)) {
       case D_IND:   p = get_IND(p); goto binint64;
-      case T_ADD64: ADD_OVERFLOW(int64_t, r64u, x64u, y64u); break;
-      case T_SUB64: SUB_OVERFLOW(int64_t, r64u, x64u, y64u); break;
-      case T_MUL64: MUL_OVERFLOW(int64_t, r64u, x64u, y64u); break;
-      case T_SUBR64:SUB_OVERFLOW(int64_t, r64u, y64u, x64u); break;
+      case T_ADD64: ADD_OVERFLOW(int64_t, r64u, x64u, y64u, raise_rts); break;
+      case T_SUB64: SUB_OVERFLOW(int64_t, r64u, x64u, y64u, raise_rts); break;
+      case T_MUL64: MUL_OVERFLOW(int64_t, r64u, x64u, y64u, raise_rts); break;
+      case T_SUBR64:SUB_OVERFLOW(int64_t, r64u, y64u, x64u, raise_rts); break;
       case T_QUOT64:if (y64u == 0)
                       raise_rts(exn_dividebyzero);
                     else if ((int64_t)x64u == INT64_MIN && (int64_t)y64u == -1)
@@ -8449,10 +8449,10 @@ evali(NODEPTR an)
     binint:
       switch (get_XTAG(p)) {
       case D_IND:   p = get_IND(p); goto binint;
-      case T_ADD:   ADD_OVERFLOW(value_t, ru, xu, yu); break;
-      case T_SUB:   SUB_OVERFLOW(value_t, ru, xu, yu); break;
-      case T_MUL:   MUL_OVERFLOW(value_t, ru, xu, yu); break;
-      case T_SUBR:  SUB_OVERFLOW(value_t, ru, yu, xu); break;
+      case T_ADD:   ADD_OVERFLOW(value_t, ru, xu, yu, EV_RAISE); break;
+      case T_SUB:   SUB_OVERFLOW(value_t, ru, xu, yu, EV_RAISE); break;
+      case T_MUL:   MUL_OVERFLOW(value_t, ru, xu, yu, EV_RAISE); break;
+      case T_SUBR:  SUB_OVERFLOW(value_t, ru, yu, xu, EV_RAISE); break;
       case T_QUOT:  if (yu == 0)
                       EV_RAISE(exn_dividebyzero);
                     else if ((value_t)xu == VALUE_MIN && (value_t)yu == -1)
