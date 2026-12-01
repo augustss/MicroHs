@@ -56,7 +56,7 @@ module MicroHs.Expr(
   getAppM, getApp,
   TyVar, freeTyVars,
   getImplies,
-  dropForallContext,
+  dropForallContext, dropForall,
   ) where
 import qualified Prelude(); import MHSPrelude
 import Data.ByteString(ByteString)
@@ -1335,3 +1335,9 @@ dropForallContext :: EType -> EType
 dropForallContext (EForall _ _ t) = dropForallContext t
 dropForallContext t | Just (_, t') <- getImplies t = dropForallContext t'
                     | otherwise = t
+
+-- Drop leading explicit foralls (as GHC allows on foreign imports).
+-- Constraints are kept: FFI cannot take dictionaries.
+dropForall :: EType -> EType
+dropForall (EForall _ _ u) = dropForall u
+dropForall u = u

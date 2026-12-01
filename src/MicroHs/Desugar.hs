@@ -123,9 +123,7 @@ dsDef flags mn ffiNo adef =
     Fcn f eqns -> [(f, wrapTick (useTicks flags) f $ dsEqns (getSLoc f) eqns)]
     ForImp cc sf ie i at ->
       -- An explicit forall (as GHC allows) does not change the C type.
-      let dropForalls (EForall _ _ ty) = dropForalls ty
-          dropForalls ty = ty
-          t = dropForalls at
+      let t = dropForall at
           imp = Lit $ mkForImp mn ffiNo cc sf ie i t
       in  case cc of
             Cjavascript | jsAsync sf (fromMaybe "" ie) -> [(i, jsAwait t imp)]

@@ -150,3 +150,4 @@ StaticPtrMore
 StaticPtrShare
 TestSharing
 ByteStringStrict
+PolyFFI
