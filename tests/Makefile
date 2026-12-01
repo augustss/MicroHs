@@ -8,7 +8,6 @@ TESTER=../bin/tester
 .PHONY: testpreprocessorpaths testcpphost testcacheinstance
 
 alltest: info cache test errtest testforimp testfordynamic testforimpforall testffiname testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
-# interactivetest
 
 cache:
 	rm -f .mhscache
@@ -22,10 +21,6 @@ test:	cache
 
 errtest: cache
 	MHSDIR=.. $(TESTER) err.tests
-
-interactivetest:
-	$(TMHS) --stdin < itest.in | sed -e '1,/^mhs>/d' > itest.out && diff itest.ref itest.out
-
 
 testpreprocessorpaths:
 	sh preprocessor-paths.sh $(TMHS)
