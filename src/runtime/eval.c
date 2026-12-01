@@ -1762,7 +1762,7 @@ check_pollq(int timeout)
   struct mthread *next;
   for(struct mthread *mt = pollq.mq_head; mt; mt = next) {
     next = mt->mt_queue;
-    if (fds[nfds].revents & (mt->mt_events | POLLHUP)) {
+    if (fds[nfds].revents & (mt->mt_events | POLLHUP | POLLERR | POLLNVAL)) {
       /* Some event has happened, move the thread back to the runq. */
       find_and_unlink(&pollq, mt); /* remove from I/O queue */
       add_runq_tail(mt);
@@ -1902,20 +1902,29 @@ revoke_throwto(struct mthread *mt)
 void
 check_thrown(bool intr)
 {
-  if (runq.mq_head->mt_mask == mask_uninterruptible ||
-      (!intr && runq.mq_head->mt_mask == mask_interruptible)) {
+  struct mthread *me = runq.mq_head;
+  if (me->mt_mask == mask_uninterruptible ||
+      (!intr && me->mt_mask == mask_interruptible)) {
     /* interrupts are masked, so don't throw */
     return;
   }
-  NODEPTR exn = take_mvar(true, runq.mq_head->mt_exn); /* get the exception */
+  NODEPTR exn = take_mvar(true, me->mt_exn); /* get the exception */
   if (is_NIL(exn))
     return;            /* no thrown exception */
   /* the current thread has an async exception */
-  wake_throwto(runq.mq_head);    /* the throwTo that sent it may now return */
-  revoke_throwto(runq.mq_head);  /* we are unwinding; drop any throwTo of our own */
+  wake_throwto(me);    /* the throwTo that sent it may now return */
+  revoke_throwto(me);  /* we are unwinding; drop any throwTo of our own */
+  /* Clear any pending resume state so a caught exception cannot leak it. */
+  me->mt_mval = NIL_NODEPTR;
+#if defined(CLOCK_INIT)
+  me->mt_at = 0;
+#endif
+#if WANT_IO_POLL
+  me->mt_fd = IO_POLL_WAITING_FOR_NONE;
+#endif
 #if THREAD_DEBUG
   if (thread_trace)
-    printf("check_thrown: exn for %d\n", (int)runq.mq_head->mt_id);
+    printf("check_thrown: exn for %d\n", (int)me->mt_id);
 #endif  /* THREAD_DEBUG */
 
   raise_exn(exn);
@@ -2299,6 +2308,8 @@ pause_exec(void)
       }
     }
     check_timeq();
+    if (runq.mq_head)
+      break;
 #endif  /* defined(CLOCK_INIT) */
     check_pollq(timeout_ms);
     check_sigint();		/* if there is a SIGINT, this will put a thread on the runq */
@@ -2319,6 +2330,7 @@ pause_exec(void)
         CLOCK_SLEEP((useconds_t)dly);
       }
       check_timeq();
+      check_sigint();
     }
   } else {
 #if THREAD_DEBUG
@@ -2370,9 +2382,6 @@ thread_intr(struct mthread *mt)
     }
     ERR("thread_intr: mvar");
   found:
-#if defined(CLOCK_INIT)
-    mt->mt_at = -1;             /* don't wait again */
-#endif
     mt->mt_mval = NIL_NODEPTR;          /* no longer waiting on the mvar */
     add_runq_tail(mt);
     break;
@@ -2398,10 +2407,12 @@ thread_intr(struct mthread *mt)
 #endif  /* THREAD_DEBUG */
     if (mt->mt_mask == mask_uninterruptible) /* uninterruptible */
       break;
-    /* find thread in timeq */
+    /* find thread in pollq */
     if (!find_and_unlink(&pollq, mt))
       ERR("thread_intr: pollq");
-    /* XXX should adjust mq_tail */
+#if WANT_IO_POLL
+    mt->mt_fd = IO_POLL_WAITING_FOR_NONE;
+#endif
     add_runq_tail(mt);
     break;
   case ts_finished:
@@ -7033,8 +7044,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GCCHECK(2);
       NODEPTR p1 = new_ap(STKARG(0), STKARG(1));
       NODEPTR p2 = new_ap(p1, combK);
-      glob_slice += slice * 10;      /* give the current thread 10 extra slices */
-      NODEPTR p3 = evali(p2);        /* this evaluation is guarenteed at least 10 uninterrupted slices */
+      glob_slice += slice * 10;      /* give the current thread 10 extra slices
+                                      * (Note: not undone if evali raises a caught exception) */
+      NODEPTR p3 = evali(p2);        /* this evaluation is guaranteed at least 10 uninterrupted slices */
       glob_slice -= slice * 10;      /* and take them away again */
       GCCHECKSAVE(p3, 2);
       POPN(2);
@@ -7346,9 +7358,11 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GOPAIRUNIT;
     }
   case T_IO_YIELD:
-    CHKARG1;
+    CHECK(1);
+    FUN(TOP(0)) = combPUnit;    /* update before yield() in case it reschedules */
     yield();
-    GOPAIRUNIT;
+    POPN(1);
+    GOTOP(n);
 
   case T_IO_NEWMVAR:
     {
@@ -7430,7 +7444,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
         POPN(2);
         GOPAIRUNIT;
       } else {
-        thread_delay(evalint(STKARG(0))); /* never returns */
+        value_t dly = evalint(STKARG(0));
+        if (dly <= 0) {
+          POPN(2);
+          GOPAIRUNIT;
+        }
+        thread_delay((uvalue_t)dly); /* never returns */
       }
 #else
       ERR("threadDelay: no clock");
