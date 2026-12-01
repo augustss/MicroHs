@@ -5915,8 +5915,8 @@ evalint(NODEPTR n)
 }
 
 #if WANT_INT64
-/* Evaluate to an INT */
-static INLINE uint64_t
+/* Evaluate to an INT64 */
+static INLINE int64_t
 evalint64(NODEPTR n)
 {
   n = evali(n);
@@ -6677,12 +6677,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_TODBL:    CONV(D_DBL,    SETINT64VALUE, GETINT64VALUE); /* raw int64_t -> double */
   case T_FROMDBL:  CONV(D_INT64,  SETINT64VALUE, GETINT64VALUE); /* raw double -> int64_t */
   case T_ITOI64:   CONV(D_INT64,  SETINT64VALUE, GETVALUE);
-  case T_UTOU64:   CONV(D_INT64,  SETINT64VALUE, (uint64_t)GETVALUE);
+  case T_UTOU64:   CONV(D_INT64,  SETINT64VALUE, (uint64_t)(uvalue_t)GETVALUE);
   case T_I64TOI:   CONV(D_INT,    SETVALUE,      GETINT64VALUE);
   case T_U64TOU:   CONV(D_INT,    SETVALUE,      GETINT64VALUE);
 #endif  /* WANT_INT64 */
 #if WANT_FLOAT32
-  case T_TOFLT:    CONV(D_FLT32,  SETINT32VALUE, GETINT32VALUE);
+  case T_TOFLT:    CONV(D_FLT32,  SETINT32VALUE, (uint32_t)GETVALUE);
   case T_FROMFLT:  CONV(D_INT,    SETVALUE,      GETINT32VALUE);
 #endif  /* WANT_FLOAT32 */
   case T_TOINT:    CONV(D_INT,    SETVALUE,      GETVALUE);
@@ -7744,7 +7744,11 @@ evalprimret(NODEPTR n, enum node_tag tag)
     unint64:
       switch (get_XTAG(p)) {
       case D_IND:        p = get_IND(p); goto unint64;
-      case T_NEG64:      if ((int64_t)x64u == INT64_MIN) raise_rts(exn_overflow); r64u = -x64u; break;
+      case T_NEG64:
+#if WANT_OVERFLOW
+                       if ((int64_t)x64u == INT64_MIN) raise_rts(exn_overflow);
+#endif
+                       r64u = -x64u; break;
       case T_UNEG64:     r64u = -x64u; break;
       case T_INV64:      r64u = ~x64u; break;
       case T_POPCOUNT64: ru = POPCOUNT64(x64u); SETINT(n, (value_t)ru); RET;
