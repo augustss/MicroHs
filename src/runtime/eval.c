@@ -1664,6 +1664,11 @@ find_and_unlink(struct mqueue *mq, struct mthread *mt)
 /* This is a yucky hack */
 bool doing_rnf = false;              /* REMOVE */
 jmp_buf rnf_skip;                    /* rnf() without errors: give up evaluating a node */
+struct rnf_state {
+  bits_t           *rs_done;         /* visited-node bitmap to free on unwind */
+  struct handler   *rs_hdl;          /* cur_handler active when rnf() started */
+  struct rnf_state *rs_old;
+} *cur_rnf = 0;
 #if THREAD_DEBUG
 const bool thread_trace = false;
 #endif  /* THREAD_DEBUG */
@@ -1684,6 +1689,9 @@ cleanup(struct mthread *mt, enum th_state ts)
   mt->mt_state = ts;
   CLEARSTK();                 /* reset stack */
   doing_rnf = false;
+  for (struct rnf_state *rs = cur_rnf; rs; rs = rs->rs_old)
+    FREE(rs->rs_done);
+  cur_rnf = 0;
   /* free all error handlers */
   for (struct handler *h = cur_handler; h; ) {
     struct handler *n = h;
@@ -2439,6 +2447,11 @@ raise_exn(NODEPTR exn)
 {
   if (doing_rnf)
     longjmp(rnf_skip, 1);
+  /* Free bitmaps of any rnf() calls we are unwinding past. */
+  while (cur_rnf && cur_rnf->rs_hdl == cur_handler) {
+    FREE(cur_rnf->rs_done);
+    cur_rnf = cur_rnf->rs_old;
+  }
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("raise_exn: %p\n", exn.node_ptr);
@@ -6210,8 +6223,14 @@ rnf_rec(bits_t *done, NODEPTR n)
      * Returning a partly evaluated node instead (as before) would pass
      * a value of the wrong type to a primitive. */
     NODEPTR *stk = stack_ptr;
+    struct handler *ohdl = cur_handler;
     if (setjmp(rnf_skip)) {
       stack_ptr = stk;
+      while (cur_handler != ohdl) {
+        struct handler *h = cur_handler;
+        cur_handler = h->hdl_old;
+        FREE(h);
+      }
       return;
     }
   }
@@ -6227,14 +6246,19 @@ rnf_rec(bits_t *done, NODEPTR n)
 void
 rnf(value_t noerr, NODEPTR n)
 {
-  /* Mark visited nodes to avoid getting stuck in loops. */
-  bits_t *done = mcalloc(free_map_nwords, sizeof(bits_t));
   if (doing_rnf)
     ERR("recursive rnf()");
+  /* Mark visited nodes to avoid getting stuck in loops. */
+  struct rnf_state rs;
+  rs.rs_done = mcalloc(free_map_nwords, sizeof(bits_t));
+  rs.rs_hdl = cur_handler;
+  rs.rs_old = cur_rnf;
+  cur_rnf = &rs;
   doing_rnf = (bool)noerr;
-  rnf_rec(done, n);
+  rnf_rec(rs.rs_done, n);
   doing_rnf = false;
-  FREE(done);
+  cur_rnf = rs.rs_old;
+  FREE(rs.rs_done);
 }
 
 #if !defined(EXTRASANITY)
