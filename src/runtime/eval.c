@@ -6274,7 +6274,7 @@ is_whnf(NODEPTR n)
     }
     switch (get_DATA_TAG(f)) {
     case D_IND:      n = ARG(n); continue;
-    case D_IO_CCALL: return d < FFI_IX(GETVALUE(n)).ffi_arity;
+    case D_IO_CCALL: return d < FFI_IX(GETVALUE(n)).ffi_arity + 1;
     case D_TICK:     return d < 1;
     case D_BADDYN:   return false; /* evaluating it is an error */
     default:         return true;  /* a value */
@@ -7123,12 +7123,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #endif
   case D_IO_CCALL:
     {
-      GCCHECK(1);                 /* room for placeholder */
       int a = (int)GETVALUE(n);   /* function number */
       //printf("  %s\n", FFI_IX(a).ffi_name);
       int arity = FFI_IX(a).ffi_arity;
-      CHECK(arity);
+      CHECK(arity + 1);           /* arity C arguments plus the World token */
       if (doing_rnf) longjmp(rnf_skip, 1);   /* do not call C from rnf() without errors */
+      GCCHECK(1);                 /* room for placeholder */
       funptr_t f = FFI_IX(a).ffi_fun;
       PUSH(mkPtr(0));             /* placeholder for result, protected from GC */
       int k = f((int)STACK_INDEX(stk)); /* call FFI function, return number of arguments */
