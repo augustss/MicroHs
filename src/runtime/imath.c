@@ -1694,9 +1694,8 @@ static bool s_pad(mp_int z, mp_size min) {
   return true;
 }
 
-/* Note: This will not work correctly when value == MP_SMALL_MIN */
 static void s_fake(mp_int z, mp_small value, mp_digit vbuf[]) {
-  mp_usmall uv = (mp_usmall)(value < 0) ? -value : value;
+  mp_usmall uv = (value < 0) ? -(mp_usmall)value : (mp_usmall)value;
   s_ufake(z, uv, vbuf);
   if (value < 0) z->sign = MP_NEG;
 }

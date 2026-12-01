@@ -9468,11 +9468,11 @@ new_mpz(void)
 intptr_t
 mpz_get_si_(mpz_t op)
 {
-  intptr_t r = mpz_get_ui(op);
+  uintptr_t r = mpz_get_ui(op);
   if (mpz_sgn(op) < 0) {
     r = -r;
   }
-  return r;
+  return (intptr_t)r;
 }
 
 #if 0
@@ -9496,9 +9496,9 @@ void
 mpz_init_set_si64(mpz_t rop, int64_t op)
 {
   if (op >= 0) {
-    mpz_init_set_ui64(rop, op);
+    mpz_init_set_ui64(rop, (uint64_t)op);
   } else {
-    mpz_init_set_ui64(rop, -op);
+    mpz_init_set_ui64(rop, -(uint64_t)op);
     mpz_neg(rop, rop);
   }
 }
