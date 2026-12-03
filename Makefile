@@ -25,7 +25,7 @@ CCOPTS= -O3
 # CCOPTS+=  -march=native     # useful on x86, but breaks on some platforms
 CCLIBS= $(MHSGMPCCLIBS) -lm
 CCSANITIZE= -fsanitize=undefined -fsanitize=address -fsanitize=pointer-compare -fsanitize=pointer-subtract
-CCEVAL= $(CC) $(CCWARNS) $(CCOPTS) $(MHSGMPCCFLAGS) $(RTSINC) $(MAINC) $(RTS)/eval.c
+CCEVAL= $(CC) $(CCWARNS) $(CCOPTS) $(MHSGMPCCFLAGS) $(RTSINC) $(MAINC) $(RTS)/eval.c $(RTS)/eval_asm.S
 #
 GHC= ghc
 GHCINCS= -ighc -isrc -ilib/libmhs
@@ -62,7 +62,7 @@ all:	bin/mhs bin/cpphs bin/mcabal
 
 newmhs:	ghcgen mhs.conf
 	$(CCEVAL) generated/mhs.c $(CCLIBS) -o bin/mhs
-	$(CC) $(CCWARNS) $(MHSGMPCCFLAGS) -g $(RTSINC) $(RTS)/eval.c $(MAINC) generated/mhs.c $(CCLIBS) -o bin/mhsgdb
+	$(CC) $(CCWARNS) $(MHSGMPCCFLAGS) -g $(RTSINC) $(RTS)/eval.c $(RTS)/eval_asm.S $(MAINC) generated/mhs.c $(CCLIBS) -o bin/mhsgdb
 
 newmhsz:	newmhs
 	@rm -f generated/mhs.c
@@ -73,41 +73,41 @@ sanitizemhs:	ghcgen mhs.conf
 	$(CCEVAL) $(CCSANITIZE) generated/mhs.c $(CCLIBS) -o bin/mhssane
 
 # Compile mhs from distribution, with C compiler
-bin/mhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h mhs.conf #generated/mhs.c
+bin/mhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h mhs.conf #generated/mhs.c
 	@mkdir -p bin
 	$(CCEVAL) generated/mhs.c $(CCLIBS) -o bin/mhs
 
 # Compile cpphs from distribution, with C compiler
-bin/cpphs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/cpphs.c
+bin/cpphs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h #generated/cpphs.c
 	@mkdir -p bin
 	$(CCEVAL) generated/cpphs.c $(CCLIBS) -o bin/cpphs
 
 # Compile mcabal from distribution, with C compiler
-bin/mcabal:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/mcabal.c
+bin/mcabal:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h #generated/mcabal.c
 	@mkdir -p bin
 	$(CCEVAL) generated/mcabal.c $(CCLIBS) -o bin/mcabal
 
 # Compile install from distribution, with C compiler
-bin/install:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/install.c
+bin/install:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h #generated/install.c
 	@mkdir -p bin
 	$(CCEVAL) generated/install.c $(CCLIBS) -o bin/install
 
 # Compile tester from distribution, with C compiler
-bin/tester:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/tester.c
+bin/tester:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h #generated/tester.c
 	@mkdir -p bin
 	$(CCEVAL) generated/tester.c $(CCLIBS) -o bin/tester
 
 # Compile combinator evaluator
-bin/mhseval:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h
+bin/mhseval:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h
 	@mkdir -p bin
 	$(CCEVAL) $(RTS)/comb.c $(CCLIBS) -o bin/mhseval
 	size bin/mhseval
 
-bin/mhsevalgdb:	$(RTS)/*.c $(RTS)/*/*.h
+bin/mhsevalgdb:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h
 	@mkdir -p bin
-	$(CC) $(CCWARNS) $(MHSGMPCCFLAGS) $(RTSINC) -g $(RTS)/eval.c $(RTS)/comb.c $(MAINC) $(CCLIBS) -o bin/mhsevalgdb
+	$(CC) $(CCWARNS) $(MHSGMPCCFLAGS) $(RTSINC) -g $(RTS)/eval.c $(RTS)/eval_asm.S $(RTS)/comb.c $(MAINC) $(CCLIBS) -o bin/mhsevalgdb
 
-bin/mhsevalsane:	$(RTS)/*.c $(RTS)/*/*.h
+bin/mhsevalsane:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h
 	@mkdir -p bin
 	$(CCEVAL) $(CCSANITIZE) $(RTSINC) $(RTS)/comb.c $(CCLIBS) -o bin/mhsevalsane
 

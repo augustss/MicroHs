@@ -49,16 +49,9 @@
 #define BUMP_ALLOC 1
 #endif
 
-/* Assembly evaluator (eval_arm64.S, etc.): enabled only for the standard build
- * configuration so the assembly stays free of feature conditionals. */
-#if !defined(ASM_EVAL)
-#define ASM_EVAL 0
-#endif
-#if ASM_EVAL && !(BUMP_ALLOC && STACKOVL && !WANT_OVERFLOW && !EXTRASANITY && defined(__aarch64__))
-#undef ASM_EVAL
-#define ASM_EVAL 0
-#endif
-#if ASM_EVAL
+/* Assembly evaluator (eval_asm.S): resolves HAS_ASM from WANT_ASM and build config. */
+#include "eval_asm_defs.h"
+#if HAS_ASM
 #define ASM_EXTERN
 #else
 #define ASM_EXTERN static
@@ -340,7 +333,7 @@ mhs_err1(const char *fmt, ...)
   va_end(ap);
   EXIT(1);
 }
-#if ASM_EVAL
+#if HAS_ASM
 NORETURN NOINLINE void
 mhs_err_baddyn(const char *s)
 {
@@ -6590,7 +6583,7 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 
 /* Reduce the primitive tag, which is at the head of the spine (n).
  * stk is the stack base of the calling evali. */
-#if ASM_EVAL
+#if HAS_ASM
 static NOINLINE struct prim_res evalprimret(NODEPTR n, enum node_tag tag);
 #endif
 
@@ -6619,7 +6612,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_FLE:
   case T_FGT:
   case T_FGE:
-#if ASM_EVAL
+#if HAS_ASM
     CHECK(2);
     y = ARG(TOP(1));
     if (!is_DATA_NODE(y, D_FLT32)) evali(y);
@@ -6634,7 +6627,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GOTOP(n);
 #endif
   case T_FNEG:
-#if ASM_EVAL
+#if HAS_ASM
     CHECK(1);
     x = ARG(TOP(0));
     if (!is_DATA_NODE(x, D_FLT32)) x = evali(x);
@@ -6725,7 +6718,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_DLE:
   case T_DGT:
   case T_DGE:
-#if ASM_EVAL
+#if HAS_ASM
     CHECK(2);
     y = ARG(TOP(1));
     if (!is_DATA_NODE(y, D_DBL)) evali(y);
@@ -6740,7 +6733,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GOTOP(n);
 #endif
   case T_DNEG:
-#if ASM_EVAL
+#if HAS_ASM
     CHECK(1);
     x = ARG(TOP(0));
     if (!is_DATA_NODE(x, D_DBL)) x = evali(x);
@@ -6814,7 +6807,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_BSGT:
   case T_BSGE:
   case T_BSCMP:
-#if ASM_EVAL
+#if HAS_ASM
     CHECK(2);
     y = ARG(TOP(1));
     if (!is_DATA_NODE(y, D_FORPTR)) evali(y);
@@ -6860,7 +6853,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_UGT64:
   case T_UGE64:
   case T_UCMP64:
-#if ASM_EVAL
+#if HAS_ASM
     CHECK(2);
     y = ARG(TOP(1));
     if (!is_DATA_NODE(y, D_INT64) && !is_DATA_NODE(y, D_INT)) evali(y);
@@ -6900,7 +6893,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_POPCOUNT64:
   case T_CLZ64:
   case T_CTZ64:
-#if ASM_EVAL
+#if HAS_ASM
     CHECK(1);
     x = ARG(TOP(0));
     if (!is_DATA_NODE(x, D_INT64)) x = evali(x);
@@ -8253,8 +8246,7 @@ ev_constr_alloc(NODEPTR *sp, struct node *bp, struct node *be, int fidx, int nn)
 }
 #endif  /* BUMP_ALLOC */
 
-#if ASM_EVAL
-#include "eval_asm_defs.h"
+#if HAS_ASM
 /* Verify assembly constants stay strictly in sync with C definitions. */
 _Static_assert(PTR_TAG_BITS == ASM_PTR_TAG_BITS, "PTR_TAG_BITS");
 _Static_assert(PTR_TAG_TAG == ASM_PTR_TAG_TAG, "PTR_TAG_TAG");
@@ -8278,7 +8270,7 @@ _Static_assert(BUMP_MAX_WORDS == ASM_BUMP_MAX_WORDS && BITS_PER_WORD == ASM_BITS
 _Static_assert(sizeof(heapoffs_t) == 8 && sizeof(counter_t) == 8 && sizeof(bits_t) == 8 && sizeof(int) == 4, "64-bit widths");
 
 extern NODEPTR evali(NODEPTR an);
-#else  /* !ASM_EVAL */
+#else  /* !HAS_ASM */
 
 static INLINE NODEPTR *ev_get_stack_ptr(void) { return stack_ptr; }
 static INLINE void ev_set_stack_ptr(NODEPTR *s) { stack_ptr = s; }
@@ -9029,7 +9021,7 @@ evali(NODEPTR an)
 /* Back to the global version */
 #undef GCCHECK
 #define GCCHECK(n) gc_check((n))
-#endif  /* !ASM_EVAL */
+#endif  /* !HAS_ASM */
 
 static char *progname = "?";
 
@@ -9857,9 +9849,10 @@ from_t mhs_unsetenv(int s) { return mhs_from_Int(s, 1, unsetenv(mhs_to_Ptr(s, 0)
 from_t mhs_setenv(int s) { return mhs_from_Int(s, 3, setenv(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1), mhs_to_Int(s, 2))); }
 #endif  /* WANT_ENV */
 
-/* Use this to detect if we have (and want) GMP/imath or not. */
+/* Use this to detect if we have (and want) GMP/imath or assembly evaluator. */
 from_t mhs_want_gmp(int s) { return mhs_from_Int(s, 0, WANT_GMP); }
 from_t mhs_want_imath(int s) { return mhs_from_Int(s, 0, WANT_IMATH); }
+from_t mhs_has_asm(int s) { return mhs_from_Int(s, 0, HAS_ASM); }
 
 #if WANT_GMP || WANT_IMATH
 void
@@ -10236,6 +10229,7 @@ const struct ffi_entry ffi_table[] = {
   { "getcpu", 2, mhs_getcpu},
   { "want_gmp", 0, mhs_want_gmp},
   { "want_imath", 0, mhs_want_imath},
+  { "has_asm", 0, mhs_has_asm},
 #if WANT_GMP || WANT_IMATH
   { "new_mpz", 0, mhs_new_mpz},
   { "mpz_abs", 2, mhs_mpz_abs},

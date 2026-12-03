@@ -117,6 +117,13 @@
 #endif
 
 /*
+ * Use assembly evaluator when available (e.g., ARM64, standard build config).
+ */
+#if !defined(WANT_ASM)
+#define WANT_ASM 1
+#endif
+
+/*
  * Use CPU counters.
  * Only available on:
  *  - MacOS with M4 CPU
@@ -143,6 +150,7 @@
 #define SANITY   1              /* do some sanity checks */
 #define STACKOVL 1              /* check for stack overflow */
 
+#ifndef __ASSEMBLER__
 /******** Utility functions ********/
 
 #include <inttypes.h>
@@ -171,3 +179,4 @@
 #if defined(__linux__)
   #define ISLINUX 1
 #endif
+#endif  /* !__ASSEMBLER__ */

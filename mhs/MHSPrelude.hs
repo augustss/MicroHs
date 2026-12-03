@@ -40,7 +40,7 @@ module MHSPrelude(
   _usingMhs, _wordSize,
   _isWindows,
   appendDot,
-  wantGMP, wantImath,
+  wantGMP, wantImath, hasASM,
   compiledWithMhs,
   Int64,
   Word,
@@ -110,15 +110,19 @@ appendDot x y =
   _primitive "bs++." x y
   --x `append` pack "." `append` y
 
--- Exported by the runtime system to indicate if GMP is desired.
+-- Exported by the runtime system to indicate if GMP/imath/assembly is enabled.
 foreign import capi "want_gmp" want_gmp :: Int
 foreign import capi "want_imath" want_imath :: Int
+foreign import capi "has_asm" has_asm :: Int
 
 wantGMP :: Bool
 wantGMP = want_gmp /= 0
 
 wantImath :: Bool
 wantImath = want_imath /= 0
+
+hasASM :: Bool
+hasASM = has_asm /= 0
 
 compiledWithMhs :: Bool
 compiledWithMhs = True

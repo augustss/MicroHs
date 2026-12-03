@@ -183,16 +183,24 @@ checkPath flags = do
   unless (norm bin `elem` paths) $
     putStrLn $ "Please add " ++ bin ++ " to your PATH"
 
+foreign import capi "has_asm" has_asm :: Int
+
+hasASM :: Bool
+hasASM = has_asm /= 0
+
 buildBin :: Flags -> String -> IO ()
 buildBin flags pgm = do
   let src = "generated" </> pgm <.> ".c"
       dst = "bin" </> pgm <.> exeSuffix flags
       ccf = cconf flags
       rts = "src" </> "runtime"
+      useAsm = hasASM && get ccf "conf" /= "windows"
   time ("buildBin " ++ pgm) $
-   cc flags [xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
-             rts </> "main.c", rts </> "eval.c",
-             src, get ccf "cclibs", getD ccf "-o" "cout" ++ dst]
+   cc flags ([xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf")] ++
+             ["-DWANT_ASM=0" | not useAsm] ++
+             [rts </> "main.c", rts </> "eval.c"] ++
+             [rts </> "eval_asm.S" | useAsm] ++
+             [src, get ccf "cclibs", getD ccf "-o" "cout" ++ dst])
 
 mhsOut :: Flags -> [String] -> IO String
 mhsOut flags args = do

@@ -4,6 +4,46 @@
 #ifndef EVAL_ASM_DEFS_H
 #define EVAL_ASM_DEFS_H
 
+/* Single source of truth for enabling the assembly evaluator (eval_asm.S).
+ * Must be included after config.h in both eval.c and eval_asm.S so they agree.
+ * HAS_ASM is 1 only when WANT_ASM=1 and the standard build config holds:
+ *   BUMP_ALLOC=1, STACKOVL=1, WANT_OVERFLOW=0, EXTRASANITY=0,
+ *   no sanitizers, and a supported architecture (currently __aarch64__).
+ */
+#if !defined(WANT_ASM)
+#define WANT_ASM 0
+#endif
+#if !defined(BUMP_ALLOC)
+#define BUMP_ALLOC 1
+#endif
+#if !defined(STACKOVL)
+#define STACKOVL 0
+#endif
+#if !defined(WANT_OVERFLOW)
+#define WANT_OVERFLOW 0
+#endif
+#if !defined(EXTRASANITY)
+#define EXTRASANITY 0
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define ASM_HAVE_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+#define ASM_HAVE_SANITIZER 1
+#endif
+#endif
+#if !defined(ASM_HAVE_SANITIZER)
+#define ASM_HAVE_SANITIZER 0
+#endif
+
+#if WANT_ASM && BUMP_ALLOC && STACKOVL && !WANT_OVERFLOW && !EXTRASANITY && \
+    !ASM_HAVE_SANITIZER && !defined(__EMSCRIPTEN__) && !defined(__TCC__) && \
+    !defined(_MSC_VER) && defined(__aarch64__)
+#define HAS_ASM 1
+#else
+#define HAS_ASM 0
+#endif
+
 /* Node tag encoding */
 #define ASM_PTR_TAG_BITS       2
 #define ASM_PTR_TAG_TAG        2

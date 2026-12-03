@@ -91,6 +91,7 @@
 #define HEAP_CELLS 4000
 #define STACK_SIZE 500
 
+#ifndef __ASSEMBLER__
 #include "stm32f4xx.h"
 
 #define INITIALIZATION
@@ -154,3 +155,4 @@ ffs(uintptr_t x)
 #define FFI_EXTRA \
   { "set_led",   (funptr_t)set_led,   FFI_IIV }, \
   { "busy_wait", (funptr_t)busy_wait, FFI_IV },
+#endif  /* !__ASSEMBLER__ */

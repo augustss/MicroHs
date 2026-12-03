@@ -359,6 +359,7 @@ runtimeFFI = [
   "mpz_log2",
   "want_gmp",
   "want_imath",
+  "has_asm",
   "gettimeofday",
   "E2BIG", "EACCES", "EADDRINUSE", "EADDRNOTAVAIL", "EADV", "EAFNOSUPPORT", "EAGAIN",
   "EALREADY", "EBADF", "EBADMSG", "EBADRPC", "EBUSY", "ECHILD", "ECOMM", "ECONNABORTED",

@@ -8,6 +8,7 @@ import System.Info as I
 
 foreign import capi "want_gmp"   want_gmp   :: Int
 foreign import capi "want_imath" want_imath :: Int
+foreign import capi "has_asm"    has_asm    :: Int
 
 main :: IO ()
 main = do
@@ -28,3 +29,5 @@ main = do
 
   putStrLn $ "Integer implemented with " ++
     if want_gmp /= 0 then "GMP" else if want_imath /= 0 then "imath" else "Haskell"
+  putStrLn $ "Evaluator: " ++
+    if has_asm /= 0 then "assembly" else "C"

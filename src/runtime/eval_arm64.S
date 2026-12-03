@@ -6,13 +6,12 @@
  *   BUMP_ALLOC=1, STACKOVL=1, WANT_OVERFLOW=0, EXTRASANITY=0, MAXSTACKDEPTH=0.
  * See AsmEval.md for the calling convention and design.
  */
-#if defined(ASM_EVAL) && ASM_EVAL && defined(__aarch64__) && \
-    (!defined(BUMP_ALLOC) || BUMP_ALLOC) && \
-    (!defined(STACKOVL) || STACKOVL) && \
-    (!defined(WANT_OVERFLOW) || !WANT_OVERFLOW) && \
-    (!defined(EXTRASANITY) || !EXTRASANITY)
-
+#ifndef EVAL_ASM_DEFS_H
+#include "config.h"
 #include "eval_asm_defs.h"
+#endif
+
+#if HAS_ASM && defined(__aarch64__)
 
 /* Platform-specific symbol & address-loading macros (Mach-O vs ELF) */
 #if defined(__APPLE__)
@@ -1589,4 +1588,4 @@ RODATA_SECTION
 .Lstr_alloc_node:  .asciz "alloc_node"
 .Lstr_refill_map:  .asciz "bump_refill: free_map"
 
-#endif /* ASM_EVAL && __aarch64__ */
+#endif /* HAS_ASM && __aarch64__ */

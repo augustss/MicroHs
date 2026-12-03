@@ -462,21 +462,24 @@ mainCompileC flags pkgs infile = do
       vcclibs  = getSectionKey sect "cclibs"  ""
       vconf    = getSectionKey sect "conf"    "unix"
       vcout    = getSectionKey sect "cout"    "-o"
+      useAsm   = hasASM && vconf /= "windows"
       cmd = unwords $ [vcc,
                        vccflags,
                        "-I" ++ rtdir,
                        "-I" ++ rtdir </> vconf,
                        incs,
-                       defs,
-                       cpps] ++
+                       defs] ++
+                       [ "-DWANT_ASM=0" | not useAsm ] ++
+                       [cpps] ++
                        cArgs flags ++
                        lArgs flags ++
                        optls ++
                        jsOpts ++
                        map (++ "/*.c") cDirs' ++
                       [ rtdir </> "main.c" | not (noLink flags) ] ++
-                      [ rtdir </> "eval.c",
-                        infile,
+                      [ rtdir </> "eval.c" ] ++
+                      [ rtdir </> "eval_asm.S" | useAsm ] ++
+                      [ infile,
                         vcclibs,
                         vcout ++ outFile
                       ]

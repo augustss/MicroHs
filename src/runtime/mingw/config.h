@@ -52,6 +52,7 @@
 
 #define POPCOUNT __builtin_popcountll
 
+#ifndef __ASSEMBLER__
 #include <inttypes.h>
 
 static INLINE uint64_t clz(uint64_t x) {
@@ -65,6 +66,7 @@ static INLINE uint64_t ctz(uint64_t x) {
   return __builtin_ctzll(x);
 }
 #define CTZ ctz
+#endif  /* !__ASSEMBLER__ */
 
 /*
  * This is the character used for comma-separation in printf.
