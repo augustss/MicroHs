@@ -2499,36 +2499,6 @@ raise_rts(enum rts_exn exn) {
 
 /***************** GC ******************/
 
-/* Set FREE bit to 0 */
-static INLINE void mark_used(NODEPTR n)
-{
-  struct node *p = get_node_ptr(n);
-  if (!p)
-    return;
-  heapoffs_t i = p - cells;
-  if (i < heap_start)
-    return;
-#if SANITY
-  if (i >= free_map_nwords * BITS_PER_WORD) ERR("mark_used");
-#endif
-  free_map[i / BITS_PER_WORD] &= ~(1ULL << (i % BITS_PER_WORD));
-}
-
-/* Set FREE bit to 1, used to undo marking in GC */
-static INLINE void mark_unused(NODEPTR n)
-{
-  struct node *p = get_node_ptr(n);
-  if (!p)
-    return;
-  heapoffs_t i = p - cells;
-#if SANITY
-  if (i < heap_start)
-    ERR("Unmarking invalid heap address.");
-  if (i >= free_map_nwords * BITS_PER_WORD) ERR("mark_used");
-#endif
-  free_map[i / BITS_PER_WORD] |= 1ULL << (i % BITS_PER_WORD);
-}
-
 /* Test if FREE bit is 0 */
 static INLINE int is_marked_used(NODEPTR n)
 {
@@ -3459,7 +3429,7 @@ gc_red_ok(NODEPTR n)
  * Otherwise NIL is returned.
  * All reductions just select an existing node or a combinator, so nothing is allocated.
  */
-static NODEPTR
+static NOINLINE NODEPTR
 gc_reduce(NODEPTR n)
 {
   NODEPTR fun = indir(&FUN(n));
@@ -3603,14 +3573,53 @@ gc_reduce(NODEPTR n)
 #define MARK_PFQ_MAXDEPTH ((stackptr_t)(stack_size / 8))
 #endif
 
+static INLINE int
+is_marked_used_fast(NODEPTR n, struct node *h_cells, struct node *h_end, heapoffs_t h_start, bits_t *h_fmap)
+{
+  struct node *p = get_node_ptr(n);
+  if (!p)
+    return 1;
+#if SANITY
+  if (p < h_cells || p >= h_end)
+    ERR("is_marked_used");
+#else
+  (void)h_end;
+#endif
+  heapoffs_t i = (heapoffs_t)(p - h_cells);
+  if (i < h_start)
+    return 1;
+  return (h_fmap[i / BITS_PER_WORD] & ((bits_t)1 << (i % BITS_PER_WORD))) == 0;
+}
+
 /* Push a pointer to a NODEPTR slot on the stack, for the mark phase. */
-#define PUSH_SLOT(s) do { NODEPTR _q; _q.node_pptr = (s); PUSH(_q); } while(0)
+#if MAXSTACKDEPTH
+#define MARK_MAXSTACK if (STACK_INDEX(sp) > max_stack_depth) max_stack_depth = STACK_INDEX(sp)
+#else
+#define MARK_MAXSTACK
+#endif
+#if STACKOVL
+#define MARK_PUSH_SLOT(s) do { if (sp <= sp_limit) stackerr(); (*--sp).node_pptr = (s); MARK_MAXSTACK; } while(0)
+#else
+#define MARK_PUSH_SLOT(s) do { (*--sp).node_pptr = (s); MARK_MAXSTACK; } while(0)
+#endif
 
 /* Mark all used nodes reachable from *np, updating *np. */
 void
 mark(NODEPTR *np)
 {
-  NODEPTR *stk = stack_ptr;
+  NODEPTR * const stk = stack_ptr;
+  NODEPTR *sp = stk;
+#if STACKOVL
+  NODEPTR * const sp_limit = stack_limit;
+#endif
+  struct node * const h_cells = cells;
+  struct node * const h_end = h_cells + heap_size;
+  const heapoffs_t h_start = heap_start;
+  bits_t * const h_fmap = free_map;
+#if GCRED
+  const int h_gc_red = want_gc_red;
+#endif
+  counter_t marked = 0;
   NODEPTR n;
   struct node *p;
 #if MARK_PFQ > 0
@@ -3620,6 +3629,7 @@ mark(NODEPTR *np)
    * thread/mvar side structures is unaffected. */
   NODEPTR *pfq[MARK_PFQ];
   unsigned pfq_head = 0, pfq_tail = 0, pfq_n = 0;
+  NODEPTR * const pfq_floor = stk - stack_limit > MARK_PFQ_MAXDEPTH ? stk - MARK_PFQ_MAXDEPTH : stack_limit;
 #endif
 
   //  mark_depth++;
@@ -3632,16 +3642,23 @@ mark(NODEPTR *np)
     goto fin;                   /* not a real pointer, but there may be more pending work */
 
   /* n/p points to a real node */
-  if (p < cells || p >= cells + heap_size)
+  if (p < h_cells || p >= h_end)
     ERR("bad n");
-  if (is_marked_used(n)) {
+  heapoffs_t idx = (heapoffs_t)(p - h_cells);
+  if (idx < h_start)
     goto fin;
-  }
-  num_marked++;
-  mark_used(n);
-  if (is_AP(FUN(n))) {
+  bits_t *fp = &h_fmap[idx / BITS_PER_WORD];
+  bits_t mask = (bits_t)1 << (idx % BITS_PER_WORD);
+  bits_t word = *fp;
+  if ((word & mask) == 0)
+    goto fin;
+  *fp = word & ~mask;
+  marked++;
+
+  NODEPTR f = FUN(n);
+  if (is_AP(f)) {
 #if GCRED
-    if (want_gc_red) {
+    if (h_gc_red) {
       NODEPTR r = gc_reduce(n);
       if (!is_NIL(r)) {
         /* n is now an indirection to r.  Redirect this reference and mark r;
@@ -3649,21 +3666,23 @@ mark(NODEPTR *np)
         *np = r;
         goto top;
       }
+      f = FUN(n);               /* gc_reduce may have redirected FUN(n) */
     }
 #endif  /* GCRED */
 #if MARK_PFQ > 0
-    if (STACK_ABOVE(stk) <= MARK_PFQ_MAXDEPTH) {
+    if (sp >= pfq_floor) {
       /* The probe keeps already-marked (shared) nodes, and virtual pointers,
        * off the work stack; it only touches the bitmap, not the cell.
        * The cell itself is not read until the ring has prefetched it, which is
        * why the mark-integer-leaves shortcut of the plain step below (it needs
        * the cell's tag) is not used. */
-      if (!is_marked_used(ARG(n)))
-        PUSH_SLOT(&ARG(n));
+      NODEPTR a = ARG(n);
+      if (!is_marked_used_fast(a, h_cells, h_end, h_start, h_fmap))
+        MARK_PUSH_SLOT(&ARG(n));
       /* FUN becomes a work item too, so the ring can prefetch it.
        * It is pushed last so that the spine is still walked first. */
-      if (!is_marked_used(FUN(n)))
-        PUSH_SLOT(&FUN(n));
+      if (!is_marked_used_fast(f, h_cells, h_end, h_start, h_fmap))
+        MARK_PUSH_SLOT(&FUN(n));
       goto fin;
     }
     /* Stack has grown too much (see MARK_PFQ_MAXDEPTH): plain step. */
@@ -3673,18 +3692,20 @@ mark(NODEPTR *np)
      * node (behind an indirection) for every character read from a handle.
      */
     if (get_XTAG(indir(&ARG(n))) == D_INT) {
+      stack_ptr = sp;
       mark(&ARG(n));
-    } else if (!is_marked_used(ARG(n))) {
+      sp = stack_ptr;
+    } else if (!is_marked_used_fast(ARG(n), h_cells, h_end, h_start, h_fmap)) {
       /* The probe keeps already-marked (shared) nodes off the work stack. */
       PREFETCH_READ(ARG(n).node_ptr);   /* won't be popped and dereferenced until later */
-      PUSH_SLOT(&ARG(n));
+      MARK_PUSH_SLOT(&ARG(n));
     }
     /* Iterate straight down the spine; keeps the work stack shallow. */
     np = &FUN(n);
     goto top;
   }
 
-  switch (get_DATA_TAG(FUN(n))) {
+  switch (get_DATA_TAG(f)) {
 #if GCRED && INTTABLE
   case D_INT:
     {
@@ -3712,11 +3733,11 @@ mark(NODEPTR *np)
       }
       // We unmark the array as a whole and push it as long
       // as there's more entries to scan.
-      mark_unused(n);
-      num_marked--;
-      PUSH_SLOT(np);
-      if (!is_marked_used(arr->array[arr->marked]))
-        PUSH_SLOT(&arr->array[arr->marked]);
+      *fp |= mask;
+      marked--;
+      MARK_PUSH_SLOT(np);
+      if (!is_marked_used_fast(arr->array[arr->marked], h_cells, h_end, h_start, h_fmap))
+        MARK_PUSH_SLOT(&arr->array[arr->marked]);
       arr->marked++;
       goto fin;
     }
@@ -3726,11 +3747,15 @@ mark(NODEPTR *np)
     goto fin;
 
   case D_THID:
+    stack_ptr = sp;
     mark_thread(THR(n));
+    sp = stack_ptr;
     goto fin;
 
   case D_MVAR:
+    stack_ptr = sp;
     mark_mvar(MVAR(n));
+    sp = stack_ptr;
     goto fin;
 
   case D_WEAK:
@@ -3743,12 +3768,12 @@ mark(NODEPTR *np)
 
  fin:
 #if MARK_PFQ > 0
-  if (STACK_ABOVE(stk) <= MARK_PFQ_MAXDEPTH) {
+  if (sp >= pfq_floor) {
     /* Top up the ring from the work stack, issuing a prefetch for each
      * pending cell, then process the oldest entry: by now its cell has had
      * MARK_PFQ-1 other visits worth of time to arrive in cache. */
-    while (pfq_n < MARK_PFQ && STACK_ABOVE(stk) > 0) {
-      NODEPTR *slot = POPTOP().node_pptr;
+    while (pfq_n < MARK_PFQ && sp < stk) {
+      NODEPTR *slot = (*sp++).node_pptr;
       MARK_PREFETCH(slot->node_ptr);
       pfq[pfq_tail] = slot;
       pfq_tail = (pfq_tail + 1) % MARK_PFQ;
@@ -3761,16 +3786,20 @@ mark(NODEPTR *np)
       goto top;
     }
     /* Ring empty here means the loop above found the stack empty. */
+    stack_ptr = sp;
+    num_marked += marked;
     return;
   }
   /* Too deep (see MARK_PFQ_MAXDEPTH): plain depth-first pops until the
    * stack has drained; the ring's pending entries wait, they are picked up
    * again when the ring is resumed. */
 #endif  /* MARK_PFQ */
-  if (STACK_ABOVE(stk) > 0) {
-    np = POPTOP().node_pptr;
+  if (sp < stk) {
+    np = (*sp++).node_pptr;
     goto top;
   }
+  stack_ptr = sp;
+  num_marked += marked;
 }
 
 /* Perform a garbage collection:
