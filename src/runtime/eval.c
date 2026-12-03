@@ -8297,11 +8297,31 @@ evali(NODEPTR an)
     max_c_stack = cur_c_stack;
 #endif
 
-/* Control macros for evali */
+/* Control macros for evali.
+ * GOAP and GOAP2_P run right after popping k >= 1 (or k >= 2) spine entries
+ * with n = TOP(-1), so n is already in place on the stack and net stack growth
+ * is <= 0 (no STACKOVL check, no rewriting n, no reloading FUN(n)/FUN(m)).
+ */
 #define RET do { goto ret; } while(0)
 #define GOIND(x) do { NODEPTR _x = (x); SETIND(n, _x); n = _x; goto top; } while(0)
-#define GOAP(f,a) do { FUN(n) = (f); ARG(n) = (a); goto ap; } while(0)
-#define GOAP2_P(p,f,a,b) do { FUN(n) = mk_ap_node((p), (f), (a)); ARG(n) = (b); goto ap2; } while(0)
+#define GOAP(f,a) do { \
+    NODEPTR _f = (f), _a = (a); \
+    FUN(n) = _f; ARG(n) = _a; \
+    --stack_ptr; \
+    XASSERT(STACK_ABOVE(stk) >= 1 && eq_NODEPTR(TOP(0), n)); \
+    n = _f; \
+    goto top; \
+  } while(0)
+#define GOAP2_P(p,f,a,b) do { \
+    NODEPTR _f = (f), _a = (a), _b = (b); \
+    NODEPTR _m = mk_ap_node((p), _f, _a); \
+    FUN(n) = _m; ARG(n) = _b; \
+    stack_ptr -= 2; \
+    XASSERT(STACK_ABOVE(stk) >= 2 && eq_NODEPTR(TOP(1), n)); \
+    TOP(0) = _m; \
+    n = _f; \
+    goto top; \
+  } while(0)
 #if BUMP_ALLOC
 #define ALLOC1(p0) do { \
     if (UNLIKELY(bump_ptr == bump_end)) { (p0) = ev_alloc1(stack_ptr); EV_LOAD_BUMP(); } \
@@ -8359,8 +8379,6 @@ evali(NODEPTR an)
   //if (stack_ptr < -1)
   //  ERR("stack_ptr");
   switch (tag) {
-  ap2:         PUSH(n); n = FUN(n);
-  ap:
   case X_AP:   PUSH(n);
     n = FUN(n); goto top;
 
