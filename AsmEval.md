@@ -7,8 +7,9 @@
 3. **Predictable Register Allocation:** Hot RTS state (`stack_ptr`, `bump_ptr`, `bump_end`, etc.) can be permanently pinned to registers across recursive `evala` calls and assembly helpers, rather than relying on the C compiler not to spill or evict them.
 
 ### Scope & Targets
-- **Architectures:** ARM64 and x86-64 only.
-- **Portable Fallback:** The C `evali()` in `src/runtime/eval.c` remains as the portable implementation (for other targets, WASM, ASan/UBSan, `EXTRASANITY`) and as the differential-testing reference oracle.
+- **Architectures:** ARM64 and x86-64 only (Clang/GCC toolchains on macOS, Linux, BSD, and MinGW).
+- **Standard Configuration Only:** `evala` is only enabled for the standard runtime build (`BUMP_ALLOC=1`, `STACKOVL=1`, `WANT_OVERFLOW=0`, `EXTRASANITY=0`, `MAXSTACKDEPTH=0`), avoiding feature `#if` clutter in the assembly.
+- **Portable Fallback:** The C `evali()` in `src/runtime/eval.c` remains as the portable implementation (for other targets, MSVC, WASM, ASan/UBSan, and any non-standard configuration) and as the differential-testing reference oracle.
 
 ---
 
@@ -160,5 +161,8 @@ For reference, below is the measured ARM64 instruction breakdown of the current 
 
 ## 9. Maintainability & Verification
 
+- **Source format (`.S` with `cpp` + `.macro`):** Write the assembly in uppercase `.S` files so `cc` runs `cpp` automatically:
+  - Use `cpp` for `#include`ing shared constants/offsets, register aliases (`#define rn x0`, …), and the small Mach-O (`__APPLE__`) vs. ELF symbol/section wrapper at the top of the file.
+  - Use the assembler's `.macro`/`.endm` (portable across Clang's integrated assembler and GNU `as`) for zero-cost multi-line abstractions (`CHECK`, `ALLOC1`/`ALLOC2`, `GOIND`, `GOAP`, `GOAP2`, `DISPATCH`, `CALL_C`).
 - **C/Assembly layout sync:** Generate an assembly include file (or build-time `static_assert`/check program) from C for `enum node_tag` values, `MK_*` tag bitmasks, and `struct node` / RTS offsets so C and assembly cannot drift silently.
 - **Differential testing:** Gate `evala` behind a compile-time switch (e.g. `-DASM_EVAL=1`), run the full test suite against both C `evali()` and `evala`, and verify bit-for-bit identical `.comb` output on compiler self-compilation.

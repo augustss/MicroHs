@@ -45,6 +45,25 @@
 #define WANT_SOCKET 0
 #endif /* defined(WANT_SOCKET) */
 
+#if !defined(BUMP_ALLOC)
+#define BUMP_ALLOC 1
+#endif
+
+/* Assembly evaluator (eval_arm64.S, etc.): enabled only for the standard build
+ * configuration so the assembly stays free of feature conditionals. */
+#if !defined(ASM_EVAL)
+#define ASM_EVAL 0
+#endif
+#if ASM_EVAL && !(BUMP_ALLOC && STACKOVL && !WANT_OVERFLOW && !EXTRASANITY && defined(__aarch64__))
+#undef ASM_EVAL
+#define ASM_EVAL 0
+#endif
+#if ASM_EVAL
+#define ASM_EXTERN
+#else
+#define ASM_EXTERN static
+#endif
+
 #if WANT_STDIO
 #include <stdio.h>
 #include <stdarg.h>
@@ -303,7 +322,7 @@ mcalloc(size_t n, size_t s)
 
 #if !defined(ERR)
 #if WANT_STDIO
-static NORETURN NOINLINE void
+ASM_EXTERN NORETURN NOINLINE void
 mhs_err(const char *s)
 {
   fprintf(stderr, "ERR: %s\n", s);
@@ -321,6 +340,13 @@ mhs_err1(const char *fmt, ...)
   va_end(ap);
   EXIT(1);
 }
+#if ASM_EVAL
+NORETURN NOINLINE void
+mhs_err_baddyn(const char *s)
+{
+  mhs_err1("ERR: FFI unknown %s\n", s);
+}
+#endif
 #define ERR(s)    mhs_err(s)
 #define ERR1(s,a) mhs_err1("ERR: " s "\n", (a))
 #else  /* WANT_STDIO */
@@ -985,7 +1011,7 @@ struct case_arity {
   uint8_t *arities;             /* arities[j] is the number of fields of the constructor of arm j */
   uint16_t *tags;               /* sparse: tags[j] is the constructor number of arm j; dense: NULL */
 };
-static struct case_arity *case_arities;  /* the table */
+ASM_EXTERN struct case_arity *case_arities;  /* the table */
 static uint32_t num_case_arities;        /* number of entries in use */
 static uint32_t max_case_arities;        /* number of entries allocated */
 
@@ -1632,7 +1658,7 @@ handle_sigint(int s)
 #endif
 
 /* Run GC and verify at least k nodes are free afterward. */
-static NOINLINE void
+ASM_EXTERN NOINLINE void
 gc_for(size_t k)
 {
   gc();
@@ -2583,12 +2609,8 @@ static INLINE int is_marked_used(NODEPTR n)
  * bump_ptr/bump_end are globals, never cached in evali locals: longjmp
  * (T_CATCHR, resched) and nested GCs would otherwise see stale values.
  */
-#if !defined(BUMP_ALLOC)
-#define BUMP_ALLOC 1
-#endif
-
 #if BUMP_ALLOC
-static struct node *bump_ptr, *bump_end; /* current run: [bump_ptr, bump_end) */
+ASM_EXTERN struct node *bump_ptr, *bump_end; /* current run: [bump_ptr, bump_end) */
 #define NUM_ALLOC (num_alloc - (counter_t)(bump_end - bump_ptr)) /* cells allocated */
 #else
 #define NUM_ALLOC num_alloc
@@ -6568,7 +6590,11 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 
 /* Reduce the primitive tag, which is at the head of the spine (n).
  * stk is the stack base of the calling evali. */
-static NOINLINE struct prim_res
+#if ASM_EVAL
+static NOINLINE struct prim_res evalprimret(NODEPTR n, enum node_tag tag);
+#endif
+
+ASM_EXTERN NOINLINE struct prim_res
 evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 {
   NODEPTR x, y, z, w;
@@ -6593,15 +6619,33 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_FLE:
   case T_FGT:
   case T_FGE:
+#if ASM_EVAL
+    CHECK(2);
+    y = ARG(TOP(1));
+    if (!is_DATA_NODE(y, D_FLT32)) evali(y);
+    x = ARG(TOP(0));
+    if (!is_DATA_NODE(x, D_FLT32)) x = evali(x);
+    PUSH(combBINFLT1);
+    return evalprimret(x, T_BINFLT1);
+#else
     CHECK(2);
     n = ARG(TOP(1));
     PUSH(combBINFLT2);
     GOTOP(n);
+#endif
   case T_FNEG:
+#if ASM_EVAL
+    CHECK(1);
+    x = ARG(TOP(0));
+    if (!is_DATA_NODE(x, D_FLT32)) x = evali(x);
+    PUSH(combUNFLT1);
+    return evalprimret(x, T_UNFLT1);
+#else
     CHECK(1);
     n = ARG(TOP(0));
     PUSH(combUNFLT1);
     GOTOP(n);
+#endif
 
   case T_I64TOF:
     {
@@ -6681,15 +6725,33 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_DLE:
   case T_DGT:
   case T_DGE:
+#if ASM_EVAL
+    CHECK(2);
+    y = ARG(TOP(1));
+    if (!is_DATA_NODE(y, D_DBL)) evali(y);
+    x = ARG(TOP(0));
+    if (!is_DATA_NODE(x, D_DBL)) x = evali(x);
+    PUSH(combBINDBL1);
+    return evalprimret(x, T_BINDBL1);
+#else
     CHECK(2);
     n = ARG(TOP(1));
     PUSH(combBINDBL2);
     GOTOP(n);
+#endif
   case T_DNEG:
+#if ASM_EVAL
+    CHECK(1);
+    x = ARG(TOP(0));
+    if (!is_DATA_NODE(x, D_DBL)) x = evali(x);
+    PUSH(combUNDBL1);
+    return evalprimret(x, T_UNDBL1);
+#else
     CHECK(1);
     n = ARG(TOP(0));
     PUSH(combUNDBL1);
     GOTOP(n);
+#endif
 
 #if WANT_INT64
   case T_I64TOD:
@@ -6752,10 +6814,20 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_BSGT:
   case T_BSGE:
   case T_BSCMP:
+#if ASM_EVAL
+    CHECK(2);
+    y = ARG(TOP(1));
+    if (!is_DATA_NODE(y, D_FORPTR)) evali(y);
+    x = ARG(TOP(0));
+    if (!is_DATA_NODE(x, D_FORPTR)) x = evali(x);
+    PUSH(combBINBS1);
+    return evalprimret(x, T_BINBS1);
+#else
     CHECK(2);
     n = ARG(TOP(1));
     PUSH(combBINBS2);
     GOTOP(n);
+#endif
 
 #if WANT_INT64
   case T_ADD64:
@@ -6788,6 +6860,15 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_UGT64:
   case T_UGE64:
   case T_UCMP64:
+#if ASM_EVAL
+    CHECK(2);
+    y = ARG(TOP(1));
+    if (!is_DATA_NODE(y, D_INT64) && !is_DATA_NODE(y, D_INT)) evali(y);
+    x = ARG(TOP(0));
+    if (!is_DATA_NODE(x, D_INT64)) x = evali(x);
+    PUSH(combBININT64_1);
+    return evalprimret(x, T_BININT64_1);
+#else
     CHECK(2);
     /*
     fprintf(stderr, "bin64 op=%s\n", TAGNAME(tag)); fflush(stderr);
@@ -6812,16 +6893,25 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       PUSH(combBININT64_2);
     }
     GOTOP(n);
+#endif
   case T_NEG64:
   case T_UNEG64:
   case T_INV64:
   case T_POPCOUNT64:
   case T_CLZ64:
   case T_CTZ64:
+#if ASM_EVAL
+    CHECK(1);
+    x = ARG(TOP(0));
+    if (!is_DATA_NODE(x, D_INT64)) x = evali(x);
+    PUSH(combUNINT64_1);
+    return evalprimret(x, T_UNINT64_1);
+#else
     CHECK(1);
     n = ARG(TOP(0));
     PUSH(combUNINT64_1);
     GOTOP(n);
+#endif
 #endif  /* WANT_INT64 */
 
 
@@ -8133,14 +8223,6 @@ evalprimret(NODEPTR n, enum node_tag tag)
  * bump refill: whenever k cells remain in the current run they are already
  * claimed and free, so num_free is not needed in evali at all.
  */
-static INLINE NODEPTR *ev_get_stack_ptr(void) { return stack_ptr; }
-static INLINE void ev_set_stack_ptr(NODEPTR *s) { stack_ptr = s; }
-#if STACKOVL
-static INLINE NODEPTR *ev_get_stack_limit(void) { return stack_limit; }
-#endif  /* STACKOVL */
-static INLINE int ev_get_glob_slice(void) { return glob_slice; }
-static INLINE void ev_set_glob_slice(int s) { glob_slice = s; }
-
 static ALWAYS_INLINE NODEPTR
 mk_ap_node(struct node *p, NODEPTR f, NODEPTR a)
 {
@@ -8150,6 +8232,61 @@ mk_ap_node(struct node *p, NODEPTR f, NODEPTR a)
   ARG(n) = a;
   return n;
 }
+
+#if BUMP_ALLOC
+ASM_EXTERN NOINLINE NODEPTR
+ev_constr_alloc(NODEPTR *sp, struct node *bp, struct node *be, int fidx, int nn)
+{
+  if (UNLIKELY((size_t)(nn - 1) >= num_free + (counter_t)(be - bp))) {
+    stack_ptr = sp;
+    bump_ptr = bp;
+    bump_end = be;
+    gc_for(nn - 1);
+    bp = be = 0;
+  }
+  bump_ptr = bp;
+  bump_end = be;
+  NODEPTR fk = ARG(sp[fidx]);
+  for (int i = 0; i < nn - 1; i++)
+    fk = mk_ap_node(alloc_node_ptr(), fk, ARG(sp[i]));
+  return fk;
+}
+#endif  /* BUMP_ALLOC */
+
+#if ASM_EVAL
+#include "eval_asm_defs.h"
+/* Verify assembly constants stay strictly in sync with C definitions. */
+_Static_assert(PTR_TAG_BITS == ASM_PTR_TAG_BITS, "PTR_TAG_BITS");
+_Static_assert(PTR_TAG_TAG == ASM_PTR_TAG_TAG, "PTR_TAG_TAG");
+_Static_assert(PTR_TAG_DATA == ASM_PTR_TAG_DATA, "PTR_TAG_DATA");
+_Static_assert(PTR_TAG_TAG_BITS == ASM_PTR_TAG_TAG_BITS, "PTR_TAG_TAG_BITS");
+_Static_assert(PTR_TAG_NCON_BITS == ASM_PTR_TAG_NCON_BITS, "PTR_TAG_NCON_BITS");
+_Static_assert(PTR_TAG_NARG_BITS == ASM_PTR_TAG_NARG_BITS, "PTR_TAG_NARG_BITS");
+_Static_assert(D_NONE == TAG_D_NONE && X_AP == TAG_X_AP && D_IND == TAG_D_IND && D_INT == TAG_D_INT, "D_ tags");
+_Static_assert(D_WEAK == TAG_D_WEAK && D_BADDYN == TAG_D_BADDYN, "D_BADDYN");
+_Static_assert(V_CONSTR == TAG_V_CONSTR && V_CASED == TAG_V_CASED && V_CASES == TAG_V_CASES, "V_ tags");
+_Static_assert(T_S == TAG_T_S && T_CCB == TAG_T_CCB && T_ADD == TAG_T_ADD && T_UCMP == TAG_T_UCMP, "T_ tags 1");
+_Static_assert(T_NEG == TAG_T_NEG && T_CTZ == TAG_T_CTZ && T_SEQ == TAG_T_SEQ && T_IO_RETURN == TAG_T_IO_RETURN, "T_ tags 2");
+_Static_assert(sizeof(struct node) == ASM_NODE_SIZE, "NODE_SIZE");
+_Static_assert(offsetof(struct node, ufun) == ASM_NODE_FUN && offsetof(struct node, uarg) == ASM_NODE_ARG, "NODE offsets");
+_Static_assert(sizeof(struct case_arity) == ASM_CASE_ARITY_SIZE, "CASE_ARITY_SIZE");
+_Static_assert(offsetof(struct case_arity, m) == ASM_CASE_ARITY_M && offsetof(struct case_arity, tags) == ASM_CASE_ARITY_TAGS, "CASE_ARITY offsets");
+_Static_assert(sizeof(struct prim_res) == 16 && offsetof(struct prim_res, next) == 8, "prim_res layout");
+_Static_assert(exn_dividebyzero == ASM_EXN_DIVIDEBYZERO && exn_overflow == ASM_EXN_OVERFLOW, "rts_exn");
+_Static_assert(PRIM_TOP == ASM_PRIM_TOP && PRIM_RET == ASM_PRIM_RET, "prim_next");
+_Static_assert(BUMP_MAX_WORDS == ASM_BUMP_MAX_WORDS && BITS_PER_WORD == ASM_BITS_PER_WORD, "bump constants");
+_Static_assert(sizeof(heapoffs_t) == 8 && sizeof(counter_t) == 8 && sizeof(bits_t) == 8 && sizeof(int) == 4, "64-bit widths");
+
+extern NODEPTR evali(NODEPTR an);
+#else  /* !ASM_EVAL */
+
+static INLINE NODEPTR *ev_get_stack_ptr(void) { return stack_ptr; }
+static INLINE void ev_set_stack_ptr(NODEPTR *s) { stack_ptr = s; }
+#if STACKOVL
+static INLINE NODEPTR *ev_get_stack_limit(void) { return stack_limit; }
+#endif  /* STACKOVL */
+static INLINE int ev_get_glob_slice(void) { return glob_slice; }
+static INLINE void ev_set_glob_slice(int s) { glob_slice = s; }
 
 #if BUMP_ALLOC
 static INLINE struct node *ev_get_bump_ptr(void) { return bump_ptr; }
@@ -8226,24 +8363,6 @@ ev_alloc3(NODEPTR *sp, struct node *bp, struct node *be)
   r.p1 = alloc_node_ptr();
   r.p2 = alloc_node_ptr();
   return r;
-}
-
-static NOINLINE NODEPTR
-ev_constr_alloc(NODEPTR *sp, struct node *bp, struct node *be, int fidx, int nn)
-{
-  if (UNLIKELY((size_t)(nn - 1) >= num_free + (counter_t)(be - bp))) {
-    stack_ptr = sp;
-    bump_ptr = bp;
-    bump_end = be;
-    gc_for(nn - 1);
-    bp = be = 0;
-  }
-  bump_ptr = bp;
-  bump_end = be;
-  NODEPTR fk = ARG(sp[fidx]);
-  for (int i = 0; i < nn - 1; i++)
-    fk = mk_ap_node(alloc_node_ptr(), fk, ARG(sp[i]));
-  return fk;
 }
 #else  /* BUMP_ALLOC */
 #define EV_SAVE_BUMP() do { } while(0)
@@ -8910,6 +9029,7 @@ evali(NODEPTR an)
 /* Back to the global version */
 #undef GCCHECK
 #define GCCHECK(n) gc_check((n))
+#endif  /* !ASM_EVAL */
 
 static char *progname = "?";
 

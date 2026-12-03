@@ -1,0 +1,135 @@
+/* Shared constants for assembly evaluator (eval_arm64.S, etc.).
+ * Every constant here is verified against C definitions by _Static_assert in eval.c.
+ */
+#ifndef EVAL_ASM_DEFS_H
+#define EVAL_ASM_DEFS_H
+
+/* Node tag encoding */
+#define ASM_PTR_TAG_BITS       2
+#define ASM_PTR_TAG_TAG        2
+#define ASM_PTR_TAG_DATA       3
+#define ASM_PTR_TAG_TAG_BITS   11
+#define ASM_PTR_TAG_NCON_BITS  11
+#define ASM_PTR_TAG_NARG_BITS  8
+
+#define ASM_MK_TAG(t)      (((t) << ASM_PTR_TAG_BITS) | ASM_PTR_TAG_TAG)
+#define ASM_MK_DATA_TAG(t) (((t) << ASM_PTR_TAG_BITS) | ASM_PTR_TAG_DATA)
+
+/* enum node_tag values handled inside evala (must stay contiguous 0..82) */
+#define TAG_D_NONE             0
+#define TAG_X_AP               1
+#define TAG_D_IND              2
+#define TAG_D_INT              3
+#define TAG_D_INT64            4
+#define TAG_D_DBL              5
+#define TAG_D_FLT32            6
+#define TAG_D_PTR              7
+#define TAG_D_FUNPTR           8
+#define TAG_D_FORPTR           9
+#define TAG_D_ARR              10
+#define TAG_D_THID             11
+#define TAG_D_MVAR             12
+#define TAG_D_WEAK             13
+#define TAG_D_IO_CCALL         14
+#define TAG_D_BADDYN           15
+#define TAG_D_TICK             16
+#define TAG_V_CONSTR           17
+#define TAG_V_TAG              18
+#define TAG_V_CASED            19
+#define TAG_V_LOOKD            20
+#define TAG_V_CASES            21
+#define TAG_V_LOOKS            22
+#define TAG_T_FIRST_REAL_TAG   23
+#define TAG_T_S                24
+#define TAG_T_K                25
+#define TAG_T_I                26
+#define TAG_T_B                27
+#define TAG_T_C                28
+#define TAG_T_A                29
+#define TAG_T_Y                30
+#define TAG_T_SS               31
+#define TAG_T_BB               32
+#define TAG_T_CC               33
+#define TAG_T_P                34
+#define TAG_T_R                35
+#define TAG_T_O                36
+#define TAG_T_U                37
+#define TAG_T_Z                38
+#define TAG_T_K2               39
+#define TAG_T_K3               40
+#define TAG_T_K4               41
+#define TAG_T_CCB              42
+#define TAG_T_ADD              43
+#define TAG_T_SUB              44
+#define TAG_T_MUL              45
+#define TAG_T_QUOT             46
+#define TAG_T_REM              47
+#define TAG_T_SUBR             48
+#define TAG_T_UADD             49
+#define TAG_T_USUB             50
+#define TAG_T_UMUL             51
+#define TAG_T_UQUOT            52
+#define TAG_T_UREM             53
+#define TAG_T_USUBR            54
+#define TAG_T_AND              55
+#define TAG_T_OR               56
+#define TAG_T_XOR              57
+#define TAG_T_SHL              58
+#define TAG_T_SHR              59
+#define TAG_T_ASHR             60
+#define TAG_T_EQ               61
+#define TAG_T_NE               62
+#define TAG_T_LT               63
+#define TAG_T_LE               64
+#define TAG_T_GT               65
+#define TAG_T_GE               66
+#define TAG_T_ULT              67
+#define TAG_T_ULE              68
+#define TAG_T_UGT              69
+#define TAG_T_UGE              70
+#define TAG_T_ICMP             71
+#define TAG_T_UCMP             72
+#define TAG_T_NEG              73
+#define TAG_T_UNEG             74
+#define TAG_T_INV              75
+#define TAG_T_POPCOUNT         76
+#define TAG_T_CLZ              77
+#define TAG_T_CTZ              78
+#define TAG_T_SEQ              79
+#define TAG_T_IO_BIND          80
+#define TAG_T_IO_THEN          81
+#define TAG_T_IO_RETURN        82
+#define TAG_EVALA_LAST         TAG_T_IO_RETURN
+
+/* Encoded virtual combinators / data tags */
+#define DATA_TAG_IND           ASM_MK_DATA_TAG(TAG_D_IND)
+#define DATA_TAG_INT           ASM_MK_DATA_TAG(TAG_D_INT)
+#define COMB_CONSTR0           ASM_MK_TAG(TAG_V_CONSTR)
+#define COMB_K                 ASM_MK_TAG(TAG_T_K)
+#define COMB_B                 ASM_MK_TAG(TAG_T_B)
+#define COMB_C                 ASM_MK_TAG(TAG_T_C)
+#define COMB_K2                ASM_MK_TAG(TAG_T_K2)
+#define COMB_K3                ASM_MK_TAG(TAG_T_K3)
+#define COMB_IOBIND            ASM_MK_TAG(TAG_T_IO_BIND)
+
+/* Struct layouts (64-bit) */
+#define ASM_NODE_SIZE          16
+#define ASM_NODE_FUN           0
+#define ASM_NODE_ARG           8
+#define ASM_CASE_ARITY_SIZE    24
+#define ASM_CASE_ARITY_M       0
+#define ASM_CASE_ARITY_TAGS    16
+
+/* enum rts_exn values */
+#define ASM_EXN_DIVIDEBYZERO   4
+#define ASM_EXN_OVERFLOW       7
+
+/* enum prim_next values */
+#define ASM_PRIM_TOP           0
+#define ASM_PRIM_RET           1
+
+/* Bump allocator constants */
+#define ASM_BUMP_MAX_WORDS     16
+#define ASM_BITS_PER_WORD      64
+
+#endif /* EVAL_ASM_DEFS_H */
