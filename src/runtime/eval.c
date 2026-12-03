@@ -6339,6 +6339,8 @@ bsappenddot(struct bytestring p, struct bytestring q)
 int
 bscompare(struct bytestring bsp, struct bytestring bsq)
 {
+  if (bsp.bs_array == bsq.bs_array && bsp.bs_size == bsq.bs_size)
+    return 0;
   size_t len = bsp.bs_size < bsq.bs_size ? bsp.bs_size : bsq.bs_size;
   if (len) {
     int r = memcmp(bsp.bs_array, bsq.bs_array, len);
@@ -6354,6 +6356,14 @@ bscompare(struct bytestring bsp, struct bytestring bsq)
   if (bsp.bs_size > bsq.bs_size)
     return 1;
   return 0;
+}
+
+static INLINE bool
+bsequal(struct bytestring bsp, struct bytestring bsq)
+{
+  return bsp.bs_size == bsq.bs_size &&
+    (bsp.bs_array == bsq.bs_array || bsp.bs_size == 0 ||
+     memcmp(bsp.bs_array, bsq.bs_array, bsp.bs_size) == 0);
 }
 
 void
@@ -8082,8 +8092,8 @@ evalprimret(NODEPTR n, enum node_tag tag)
 
       case T_BSAPPEND: rbs = bsappend(xbs, ybs); break;
       case T_BSAPPENDDOT: rbs = bsappenddot(xbs, ybs); break;
-      case T_BSEQ:   GOBOOL(bscompare(xbs, ybs) == 0);
-      case T_BSNE:   GOBOOL(bscompare(xbs, ybs) != 0);
+      case T_BSEQ:   GOBOOL(bsequal(xbs, ybs));
+      case T_BSNE:   GOBOOL(!bsequal(xbs, ybs));
       case T_BSLT:   GOBOOL(bscompare(xbs, ybs) <  0);
       case T_BSLE:   GOBOOL(bscompare(xbs, ybs) <= 0);
       case T_BSGT:   GOBOOL(bscompare(xbs, ybs) >  0);
