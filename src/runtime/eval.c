@@ -1079,7 +1079,7 @@ struct ioarray {
   bool permanent;               /* this array should never be GC-ed */
   size_t marked;                /* marked during GC */
   size_t size;                  /* number of elements in the array */
-  NODEPTR array[1];             /* actual size may be bigger */
+  NODEPTR array[];              /* actual size may be bigger */
 };
 struct ioarray *array_root = 0; /* root of all allocated arrays, linked by next */
 
@@ -1270,7 +1270,9 @@ stackerr(void)
 struct ioarray*
 arr_alloc(size_t sz, NODEPTR e)
 {
-  struct ioarray *arr = mmalloc(sizeof(struct ioarray) + (sz-1) * sizeof(NODEPTR));
+  if (sz > (SIZE_MAX - offsetof(struct ioarray, array)) / sizeof(NODEPTR))
+    ERR("ARR_ALLOC");
+  struct ioarray *arr = mmalloc(offsetof(struct ioarray, array) + sz * sizeof(NODEPTR));
   size_t i;
 
   arr->next = array_root;
@@ -1289,7 +1291,7 @@ struct ioarray*
 arr_copy(struct ioarray *oarr)
 {
   size_t sz = oarr->size;
-  struct ioarray *arr = mmalloc(sizeof(struct ioarray) + (sz-1) * sizeof(NODEPTR));
+  struct ioarray *arr = mmalloc(offsetof(struct ioarray, array) + sz * sizeof(NODEPTR));
 
   arr->next = array_root;
   array_root = arr;
@@ -7262,9 +7264,11 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ARR_ALLOC:
     {
       CHECK(3);
-      size_t size = evalint(STKARG(0));
+      value_t sz = evalint(STKARG(0));
+      if (sz < 0)
+        ERR("ARR_ALLOC");
       GCCHECK(2);               /* before arr_alloc, a GC would free the unreferenced array */
-      struct ioarray *arr = arr_alloc(size, STKARG(1));
+      struct ioarray *arr = arr_alloc((size_t)sz, STKARG(1));
       NODEPTR res = alloc_node(D_ARR);
       ARR(res) = arr;
       POPN(3);
