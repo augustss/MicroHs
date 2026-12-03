@@ -4347,22 +4347,9 @@ gobble(BFILE *f, int c)
   if (c == d) {
     return 1;
   } else {
-    ungetb(d, f);
+    if (d >= 0)
+      ungetb(d, f);
     return 0;
-  }
-}
-
-/* Get a non-terminating character.  ' ' and '\n' terminates a token. */
-int
-getNT(BFILE *f)
-{
-  int c;
-
-  c = getb(f);
-  if (c == ' ' || c == '\n') {
-    return 0;
-  } else {
-    return c;
   }
 }
 
@@ -4381,7 +4368,8 @@ parse_int(BFILE *f)
     i = i * 10 + (c - '0');
     c = getb(f);
     if (c < '0' || c > '9') {
-      ungetb(c, f);
+      if (c >= 0)
+        ungetb(c, f);
       break;
     }
   }
@@ -4405,7 +4393,8 @@ parse_int64(BFILE *f)
     i = i * 10 + (c - '0');
     c = getb(f);
     if (c < '0' || c > '9') {
-      ungetb(c, f);
+      if (c >= 0)
+        ungetb(c, f);
       break;
     }
   }
@@ -4548,9 +4537,9 @@ mark_parse(void)
 NODEPTR *
 find_label(struct parse_ctx *pc, heapoffs_t label)
 {
-  int i;
+  heapoffs_t i;
 
-  for(i = (int)label; ; i++) {
+  for(i = label; ; i++) {
     i %= pc->shared_table_size;
     if (is_NIL(pc->shared_table[i].node)) {
       /* The slot is empty, so claim and return it */
@@ -4564,7 +4553,25 @@ find_label(struct parse_ctx *pc, heapoffs_t label)
   }
 }
 
-#define DESER_ERR(s) do { pc->message = (s); longjmp(pc->deser_err, 1); } while(0);
+#define DESER_ERR(s) do { pc->message = (s); longjmp(pc->deser_err, 1); } while(0)
+
+/* Read a token terminated by ' ' or '\n' into buf[j..size-1], NUL-terminated. */
+static void
+parse_token(struct parse_ctx *pc, BFILE *f, char *buf, size_t j, size_t size)
+{
+  for (;;) {
+    int c = getb(f);
+    if (c < 0)
+      DESER_ERR("parse EOF");
+    if (c == ' ' || c == '\n') {
+      buf[j] = 0;
+      return;
+    }
+    if (c == 0 || j >= size - 1)
+      DESER_ERR("bad input");
+    buf[j++] = (char)c;
+  }
+}
 
 NODEPTR
 parse(struct parse_ctx *pc, BFILE *f)
@@ -4574,7 +4581,6 @@ parse(struct parse_ctx *pc, BFILE *f)
   NODEPTR *nodep;
   heapoffs_t l;
   int c;
-  size_t j;
   char buf[80];                 /* store names of primitives. */
 
   for(;;) {
@@ -4590,16 +4596,18 @@ parse(struct parse_ctx *pc, BFILE *f)
       DESER_ERR("out of heap reading code");
     switch(c) {
     case '@':
+      if (STACK_ABOVE(stk) < 2)
+        DESER_ERR("parse: stack");
       x = TOP(0);
       y = TOP(1);
       POP(2);
       PUSH(new_ap(y, x));
       break;
     case '}':
+      if (STACK_ABOVE(stk) != 1)
+        DESER_ERR("parse: stack");
       x = TOP(0);
       POP(1);
-      if (stack_ptr != stk)
-        DESER_ERR("parse: stack");
       return x;
 #if WANT_GMP || WANT_IMATH
     case '%':
@@ -4618,8 +4626,7 @@ parse(struct parse_ctx *pc, BFILE *f)
     case '&':
       {
         int is32 = gobble(f, '&');
-        for (j = 0; (buf[j] = getNT(f)); j++)
-          ;
+        parse_token(pc, f, buf, 0, sizeof buf);
         if (is32) {
 #if WANT_FLOAT32
           r = mkFlt32(strtof(buf, NULL));
@@ -4652,12 +4659,16 @@ parse(struct parse_ctx *pc, BFILE *f)
       break;
     case '[':
       {
+        value_t vsz;
         size_t sz;
         struct ioarray *arr;
         size_t i;
-        sz = (size_t)parse_int(f);
+        vsz = parse_int(f);
         if (!gobble(f, ']'))
           DESER_ERR("parse arr 1");
+        if (vsz < 0 || vsz > STACK_ABOVE(stk))
+          DESER_ERR("parse: stack");
+        sz = (size_t)vsz;
         arr = arr_alloc(sz, NIL_NODEPTR);
         for (i = 0; i < sz; i++) {
           arr->array[i] = TOP(sz - i - 1);
@@ -4684,6 +4695,8 @@ parse(struct parse_ctx *pc, BFILE *f)
       l = parse_int(f);  /* The label */
       if (!gobble(f, ' '))
         DESER_ERR("parse ' '");
+      if (STACK_ABOVE(stk) < 1)
+        DESER_ERR("parse: stack");
       nodep = find_label(pc, l);
       x = TOP(0);
       if (is_NIL(*nodep)) {
@@ -4728,15 +4741,13 @@ parse(struct parse_ctx *pc, BFILE *f)
 #endif
     case '^':
       /* An FFI name */
-      for (j = 0; (buf[j] = getNT(f)); j++)
-        ;
+      parse_token(pc, f, buf, 0, sizeof buf);
       r = ffiNode(buf);
       PUSH(r);
       break;
     case ';':
       /* <name is a C function pointer to name */
-      for (j = 0; (buf[j] = getNT(f)); j++)
-        ;
+      parse_token(pc, f, buf, 0, sizeof buf);
       if (strcmp(buf, "0") == 0) {
         PUSH(mkFunPtr((HsFunPtr)0));
       } else if (strcmp(buf, "closeb") == 0) {
@@ -4747,13 +4758,13 @@ parse(struct parse_ctx *pc, BFILE *f)
       break;
     case 'C':
       if (gobble(f, '_')) {
-        int k = parse_int(f);
+        value_t k = parse_int(f);
         if (!gobble(f, '_'))
-          ERR("parse C");
-        int n = parse_int(f);
+          DESER_ERR("parse C");
+        value_t n = parse_int(f);
         if (k < 0 || k > PTR_TAG_NCON_MASK || n < 0 || n > PTR_TAG_NARG_MASK)
-          ERR("parse C");
-        r = mk_CON(V_CONSTR, k, n);
+          DESER_ERR("parse C");
+        r = mk_CON(V_CONSTR, (int)k, (int)n);
         PUSH(r);
         break;
       } else {
@@ -4767,7 +4778,7 @@ parse(struct parse_ctx *pc, BFILE *f)
         do {
           value_t a = parse_int(f);
           if (m >= PTR_TAG_NCON_MASK || a < 0 || a > PTR_TAG_NARG_MASK)
-            ERR("parse D");
+            DESER_ERR("parse D");
           arities[m++] = (uint8_t)a;
         } while (gobble(f, '_'));
         r = mk_CASE(V_CASED, find_case_arity(m, 0, arities));
@@ -4795,11 +4806,11 @@ parse(struct parse_ctx *pc, BFILE *f)
         do {
           value_t k = parse_int(f);
           if (!gobble(f, '_'))
-            ERR("parse E");
+            DESER_ERR("parse E");
           value_t a = parse_int(f);
           if (m >= PTR_TAG_NCON_MASK || k < 0 || k > PTR_TAG_NCON_MASK || (m > 0 && k <= tags[m-1]) ||
               a < 0 || a > PTR_TAG_NARG_MASK)
-            ERR("parse E");
+            DESER_ERR("parse E");
           tags[m] = (uint16_t)k;
           arities[m++] = (uint8_t)a;
         } while (gobble(f, '_'));
@@ -4811,13 +4822,11 @@ parse(struct parse_ctx *pc, BFILE *f)
       }
     def:
     default:
-      buf[0] = c;
+      if (c == 0)
+        DESER_ERR("bad input");
+      buf[0] = (char)c;
       /* A primitive, keep getting char's until end */
-      for (j = 1; (buf[j] = getNT(f)); j++) {
-        if (j >= sizeof buf) {
-          DESER_ERR("bad input");
-        }
-      }
+      parse_token(pc, f, buf, 1, sizeof buf);
 
       /* Look up the primop (O(1) hash lookup) and make a virtual pointer for it. */
       {
@@ -4860,11 +4869,13 @@ parse_top(BFILE *f, struct ffe_entry *ffe)
 {
   heapoffs_t numLabels, i;
   NODEPTR n;
+  NODEPTR *ostack = stack_ptr;
   struct parse_ctx spc, *pc = &spc;
 
   pc->shared_table = 0;
   if (setjmp(pc->deser_err)) {
     /* exception */
+    stack_ptr = ostack;
     cur_parse_ctx = 0;
     if (pc->shared_table)
       FREE(pc->shared_table);
@@ -5187,7 +5198,8 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
     break;
   case D_THID:
     if (prefix) {
-      snprintf(prbuf, sizeof prbuf, "FUNPTR<%d>",(int)THR(n)->mt_id);
+      snprintf(prbuf, sizeof prbuf, "THID<%d>", (int)THR(n)->mt_id);
+      putsb(prbuf, f);
     } else {
       SER_ERR("cannot serialize ThreadId yet");
     }
