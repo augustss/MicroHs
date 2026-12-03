@@ -748,6 +748,7 @@ const NODEPTR NIL_NODEPTR = { 0 };
 #define PTR_TAG_NARG_MASK ((1 << PTR_TAG_NARG_BITS) - 1) /* 0xff */
 
 #define MK_TAG(t) (((tag_t)(t) << PTR_TAG_BITS) | PTR_TAG_TAG)
+#define MK_DATA_TAG(t) (((tag_t)(t) << PTR_TAG_BITS) | PTR_TAG_DATA)
 /* Encode the CASEx/LOOKx/CON/ARM as above */
 #define MK_CASE(t, m) MK_TAG(((tag_t)(m) << PTR_TAG_TAG_BITS) | (t))
 #define MK_CON(t, k, n) MK_CASE(t, ((tag_t)(n) << PTR_TAG_NCON_BITS) | (k))
@@ -759,11 +760,22 @@ is_NIL(NODEPTR n)
   return n.node_bits == 0;
 }
 
+/* Is the NODEPTR a virtual pointer, i.e., an encoded tag?
+ * Every NODEPTR has LSB=0 (...00 real pointer, ...10 virtual), so
+ * testing PTR_TAG_TAG alone is sufficient.
+ */
+static ALWAYS_INLINE bool
+is_VIRT(NODEPTR n)
+{
+  XASSERT((n.node_bits & PTR_AP_MASK) == 0);
+  return (n.node_bits & PTR_TAG_TAG) != 0;
+}
+
 /* If the NODEPTR is a real pointer, return it. */
 static INLINE struct node*
 get_node_ptr(NODEPTR n)
 {
-  if ((n.node_bits & PTR_TAG_MASK) == 0)
+  if (!is_VIRT(n))
     return n.node_ptr;
   else
     return NULL;
@@ -776,22 +788,21 @@ is_AP(NODEPTR n)
   return (n.node_bits & PTR_AP_MASK) == PTR_AP_AP;
 }
 
+#if EXTRASANITY
 /* For a FUN part of a struct node */
 static INLINE bool
 is_DATA(NODEPTR n)
 {
   return (n.node_bits & PTR_TAG_MASK) == PTR_TAG_DATA;
 }
+#endif
 
-/* For a FUN part of a struct node */
-/* Returns the data tag or D_NONE */
-static INLINE tag_t
+/* For a non-AP FUN part of a struct node (i.e., is_DATA(n) is true) */
+static ALWAYS_INLINE enum node_tag
 get_DATA_TAG(NODEPTR n)
 {
-  if (is_DATA(n))
-    return n.node_bits >> PTR_TAG_BITS;
-  else
-    return D_NONE;
+  XASSERT(is_DATA(n));
+  return (enum node_tag)(n.node_bits >> PTR_TAG_BITS);
 }
 
 static INLINE NODEPTR
@@ -806,7 +817,7 @@ static INLINE NODEPTR
 mk_DATA_TAG(enum node_tag t)
 {
   NODEPTR n;
-  n.node_bits = (t << PTR_TAG_BITS) | PTR_TAG_DATA;
+  n.node_bits = MK_DATA_TAG(t);
   return n;
 }
 
@@ -825,13 +836,6 @@ mk_CON(enum node_tag t, int constr_no, int num_arg)
   NODEPTR n;
   n.node_bits = MK_CON(t, constr_no, num_arg);
   return n;
-}
-
-/* Is the NODEPTR a virtual pointer, i.e., an encoded tag? */
-static INLINE bool
-is_VIRT(NODEPTR n)
-{
-  return (n.node_bits & PTR_TAG_MASK) == PTR_TAG_TAG;
 }
 
 /* The tag of a virtual NODEPTR (without the extra info) */
@@ -899,17 +903,21 @@ get_FUN(NODEPTR n)
 }
 #endif
 
+/* Is the non-NIL NODEPTR a data node with tag t? */
+static ALWAYS_INLINE bool
+is_DATA_NODE(NODEPTR n, enum node_tag t)
+{
+  XASSERT(!is_NIL(n));
+  return !is_VIRT(n) && n.node_ptr->ufun.node_bits == MK_DATA_TAG(t);
+}
+
 /* If the NODEPTR points to an indirection, return it */
 static INLINE NODEPTR
 get_IND(NODEPTR n)
 {
   struct node *p = get_node_ptr(n);
-  if (p) {
-    NODEPTR q = p->ufun;
-    if (get_DATA_TAG(q) == D_IND) {
-      return p->uarg.uuind;
-    }
-  }
+  if (p && p->ufun.node_bits == MK_DATA_TAG(D_IND))
+    return p->uarg.uuind;
   return NIL_NODEPTR;
 }
 
@@ -949,7 +957,7 @@ get_XTAG(NODEPTR n)
   NODEPTR f = n.node_ptr->ufun;
   if (is_AP(f))
     return X_AP;
-  return (enum node_tag)get_DATA_TAG(f);
+  return get_DATA_TAG(f);
 }
 
 /* Number of arms of a virtual V_LOOKD */
@@ -8323,13 +8331,13 @@ evali(NODEPTR an)
       n = f;
       continue;
     }
-    tag = (enum node_tag)get_DATA_TAG(f);
+    tag = get_DATA_TAG(f);
     if (tag == D_IND) {
       /* Follow and short-circuit the chain of indirections. */
       NODEPTR on = n;
       do {
         n = ARG(n);
-      } while (!is_VIRT(n) && get_DATA_TAG(FUN(n)) == D_IND);
+      } while (is_DATA_NODE(n, D_IND));
       ARG(on) = n;              /* short-circuit; on is still an IND */
       continue;                 /* n can be an AP node */
     }
@@ -8514,10 +8522,10 @@ evali(NODEPTR an)
   case T_UCMP:
     CHECK(2);
     n = ARG(TOP(1));
-    if (get_XTAG(n) == D_INT) {
+    if (is_DATA_NODE(n, D_INT)) {
       n = ARG(TOP(0));
       PUSH(combBININT1);
-      if (get_XTAG(n) == D_INT)
+      if (is_DATA_NODE(n, D_INT))
         goto binint1;
     } else {
       PUSH(combBININT2);
@@ -8678,8 +8686,11 @@ evali(NODEPTR an)
     // updated.
     uvalue_t xu, yu, ru;
     NODEPTR p;
+    NODEPTR top0 = TOP(0);
 
-    tag = get_XTAG(TOP(0));
+    if (!is_VIRT(top0))
+      goto ret_done;
+    tag = get_VIRT_TAG(top0);
     switch (tag) {
     case T_BININT2:
       n = ARG(TOP(1));
@@ -8689,26 +8700,28 @@ evali(NODEPTR an)
     case T_BININT1:
       /* First argument */
 #if SANITY
-      if (get_XTAG(n) != D_INT)
+      if (!is_DATA_NODE(n, D_INT))
         ERR("BININT 0");
 #endif  /* SANITY */
     binint1:
       xu = (uvalue_t)GETVALUE(n);
       /* Second argument */
       y = ARG(TOP(2));
-      while (get_XTAG(y) == D_IND)
-        y = get_IND(y);
+      while (is_DATA_NODE(y, D_IND))
+        y = ARG(y);
 #if SANITY
-      if (get_XTAG(y) != D_INT)
+      if (!is_DATA_NODE(y, D_INT))
         ERR("BININT 1");
 #endif  /* SANITY */
       yu = (uvalue_t)GETVALUE(y);
       p = FUN(TOP(1));
       POP(3);
       n = TOP(-1);
-    binint:
-      switch (get_XTAG(p)) {
-      case D_IND:   p = get_IND(p); goto binint;
+      while (is_DATA_NODE(p, D_IND))
+        p = ARG(p);
+      if (!is_VIRT(p))
+        ERR("BININT");
+      switch (get_VIRT_TAG(p)) {
       case T_ADD:   ADD_OVERFLOW(value_t, ru, xu, yu, EV_RAISE); break;
       case T_SUB:   SUB_OVERFLOW(value_t, ru, xu, yu, EV_RAISE); break;
       case T_MUL:   MUL_OVERFLOW(value_t, ru, xu, yu, EV_RAISE); break;
@@ -8771,16 +8784,18 @@ evali(NODEPTR an)
     case T_UNINT1:
       /* The argument */
 #if SANITY
-      if (get_XTAG(n) != D_INT)
+      if (!is_DATA_NODE(n, D_INT))
         ERR("UNINT 0");
 #endif
       xu = (uvalue_t)GETVALUE(n);
       p = FUN(TOP(1));
       POP(2);
       n = TOP(-1);
-    unint:
-      switch (get_XTAG(p)) {
-      case D_IND:      p = get_IND(p); goto unint;
+      while (is_DATA_NODE(p, D_IND))
+        p = ARG(p);
+      if (!is_VIRT(p))
+        ERR("UNINT");
+      switch (get_VIRT_TAG(p)) {
       case T_NEG:
 #if WANT_OVERFLOW
                        if ((value_t)xu == VALUE_MIN) EV_RAISE(exn_overflow);
@@ -8826,6 +8841,7 @@ evali(NODEPTR an)
       }
 
     default:
+    ret_done:
       stack_ptr = stk;
       n = TOP(-1);
     }
