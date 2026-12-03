@@ -2,6 +2,8 @@
  * See LICENSE file for full license.
  */
 
+#include <limits.h>             /* ULONG_MAX, ULLONG_MAX for the FFS selection */
+
 /*
  * Find First Set
  * This macro should be defined.
