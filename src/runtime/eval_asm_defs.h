@@ -1,5 +1,10 @@
-/* Shared constants for assembly evaluator (eval_arm64.S, etc.).
- * Every constant here is verified against C definitions by _Static_assert in eval.c.
+/* Shared constants for assembly evaluator (eval_asm.S / eval_arm64.S, etc.).
+ *
+ * WARNING: Every constant, enum tag value, bit layout, and struct offset in
+ * this file MUST be kept strictly in sync with src/runtime/eval.c!
+ * When HAS_ASM=1, _Static_assert checks in eval.c verify these values at
+ * compile time, but when editing eval.c on a non-ASM build you must update
+ * this file (and the corresponding assembly) manually.
  */
 #ifndef EVAL_ASM_DEFS_H
 #define EVAL_ASM_DEFS_H
@@ -51,6 +56,11 @@
 #define ASM_PTR_TAG_TAG_BITS   11
 #define ASM_PTR_TAG_NCON_BITS  11
 #define ASM_PTR_TAG_NARG_BITS  8
+#define ASM_CONSTR_NCON_SHIFT  (ASM_PTR_TAG_BITS + ASM_PTR_TAG_TAG_BITS)       /* 13 */
+#define ASM_CONSTR_NARG_SHIFT  (ASM_CONSTR_NCON_SHIFT + ASM_PTR_TAG_NCON_BITS) /* 24 */
+/* Keeps virtual tag (bits 0..12) and field count nn (bits 24..31),
+ * masking out constructor number k (bits 13..23). */
+#define ASM_CONSTR_MASK        0xff001fff
 
 #define ASM_MK_TAG(t)      (((t) << ASM_PTR_TAG_BITS) | ASM_PTR_TAG_TAG)
 #define ASM_MK_DATA_TAG(t) (((t) << ASM_PTR_TAG_BITS) | ASM_PTR_TAG_DATA)

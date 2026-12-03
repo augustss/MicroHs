@@ -151,6 +151,17 @@ SYM(\name):
     ret
 .endm
 
+/* Branch to \fail if \reg is not a virtual V_CONSTR with exactly \nn fields
+ * (for \nn = 0, 1, or 2; clobbers w8). */
+.macro BRANCH_IF_NOT_CONSTR reg, nn, fail
+    and  w8, \reg, #ASM_CONSTR_MASK
+.if \nn != 0
+    eor  w8, w8, #(\nn << ASM_CONSTR_NARG_SHIFT)
+.endif
+    cmp  w8, #COMB_CONSTR0
+    b.ne \fail
+.endm
+
 /* Increment a global 64-bit statistics counter (clobbers x8, x9). */
 .macro INC_COUNTER sym
     LOAD_ADDR x8, SYM(\sym)
@@ -730,13 +741,10 @@ L_op_V_CASED:
     tbnz w11, #1, .Lcased_f1_virt      /* f1 virtual -> fast path for nn == 1 */
     ldr  x12, [x11]                    /* f2 = FUN(f1) */
     tbnz w12, #0, .Lcased_eval         /* f1 is data (e.g. D_IND), not AP! */
-    and  w8, w12, #0xff001fff
-    eor  w8, w8, #0x02000000           /* V_CONSTR with nn == 2? */
-    cmp  w8, #COMB_CONSTR0
-    b.ne .Lcased_eval2
+    BRANCH_IF_NOT_CONSTR w12, 2, .Lcased_eval2
     /* Fast path nn == 2: scrut = AP(AP(V_CONSTR(k, 2), e0), e1), no bl L_evala! */
     mov  x11, rn                       /* x11 = scrut (rooted at ARG(TOP(m))) */
-    ubfx w12, w12, #13, #11            /* x12 = k */
+    ubfx w12, w12, #ASM_CONSTR_NCON_SHIFT, #ASM_PTR_TAG_NCON_BITS /* x12 = k */
     mov  w13, w9                       /* x13 = m */
     ALLOC1 CASED2                      /* x1 = p0 (L_alloc1_slow preserves x11..x13) */
     ldr  x8, [rstack_ptr, w12, uxtw #3]
@@ -747,30 +755,25 @@ L_op_V_CASED:
     add  rstack_ptr, rstack_ptr, w13, uxtw #3 /* points at TOP(m) = n */
     ldr  x8, [rstack_ptr]              /* n = case redex (stays at TOP(1)) */
     SETCELL rn, x9, x1                 /* p0 = (fk e0) */
-    SETCELL x1, x10, x8                 /* n  = (p0 e1) */
+    SETCELL x1, x10, x8                /* n  = (p0 e1) */
     str  x1, [rstack_ptr, #-8]!        /* TOP(0) = p0; total pop = (m + 1) - 2 */
     b    L_evala_top
 
 .Lcased_f1_virt:
-    and  w8, w11, #0xff001fff
-    eor  w8, w8, #0x01000000           /* V_CONSTR with nn == 1? */
-    cmp  w8, #COMB_CONSTR0
-    b.ne .Lcased_eval1
+    BRANCH_IF_NOT_CONSTR w11, 1, .Lcased_eval1
     /* Fast path nn == 1: scrut = AP(V_CONSTR(k, 1), e0), no bl L_evala! */
-    ubfx w12, w11, #13, #11            /* k */
+    ubfx w12, w11, #ASM_CONSTR_NCON_SHIFT, #ASM_PTR_TAG_NCON_BITS /* k */
     ldr  x11, [rn, #8]                 /* e0 = ARG(scrut) */
     ldr  x8, [rstack_ptr, w12, uxtw #3]
     ldr  rn, [x8, #8]                  /* fk */
     add  rstack_ptr, rstack_ptr, w9, uxtw #3 /* POP(m): TOP(0) = case redex n */
-    SETCELL rn, x11, x10                /* n = (fk e0) */
+    SETCELL rn, x11, x10               /* n = (fk e0) */
     b    L_evala_top
 
 .Lcased_virt:
-    and  w8, rn_w, #0xff001fff
-    cmp  w8, #COMB_CONSTR0             /* virtual V_CONSTR with nn == 0? */
-    b.ne .Lcased_eval
+    BRANCH_IF_NOT_CONSTR rn_w, 0, .Lcased_eval
     /* Fast path nn == 0: scrut = V_CONSTR(k, 0), no bl L_evala! */
-    lsr  w12, rn_w, #13                /* k (top 8 bits known 0) */
+    lsr  w12, rn_w, #ASM_CONSTR_NCON_SHIFT /* k (top 8 bits known 0) */
     add  w13, w9, #1                   /* npop = m + 1 */
     ldr  x8, [rstack_ptr, w12, uxtw #3]
     ldr  rn, [x8, #8]                  /* fk */
@@ -1063,23 +1066,17 @@ L_evala_gobool:
 /* =========================================================================
  * Strict Int binary & unary operations (30 binops + 6 unops)
  * ========================================================================= */
-L_op_T_ADD:
+.macro DEF_ARITH_OP name, insn
+L_op_\name:
     bl   L_eval_binint
-    add  x10, x10, x11
+    \insn x10, x10, x11
     SETCELL rdint_tag, x10, x0
     EVALA_RET
+.endm
 
-L_op_T_SUB:
-    bl   L_eval_binint
-    sub  x10, x10, x11
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
-
-L_op_T_MUL:
-    bl   L_eval_binint
-    mul  x10, x10, x11
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
+DEF_ARITH_OP T_ADD,  add
+DEF_ARITH_OP T_SUB,  sub
+DEF_ARITH_OP T_MUL,  mul
 
 L_op_T_SUBR:
     bl   L_eval_binint
@@ -1126,41 +1123,12 @@ L_op_T_UREM:
     SETCELL rdint_tag, x10, x0
     EVALA_RET
 
-L_op_T_AND:
-    bl   L_eval_binint
-    and  x10, x10, x11
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
-
-L_op_T_OR:
-    bl   L_eval_binint
-    orr  x10, x10, x11
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
-
-L_op_T_XOR:
-    bl   L_eval_binint
-    eor  x10, x10, x11
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
-
-L_op_T_SHL:
-    bl   L_eval_binint
-    lsl  x10, x10, x11
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
-
-L_op_T_SHR:
-    bl   L_eval_binint
-    lsr  x10, x10, x11
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
-
-L_op_T_ASHR:
-    bl   L_eval_binint
-    asr  x10, x10, x11
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
+DEF_ARITH_OP T_AND,  and
+DEF_ARITH_OP T_OR,   orr
+DEF_ARITH_OP T_XOR,  eor
+DEF_ARITH_OP T_SHL,  lsl
+DEF_ARITH_OP T_SHR,  lsr
+DEF_ARITH_OP T_ASHR, asr
 
 .macro DEF_CMP_OP name, cond
 L_op_\name:
@@ -1197,17 +1165,16 @@ L_op_T_UCMP:
     csel w10, wzr, w8, lo              /* 0 if <, else w8 */
     b    L_evala_gobool
 
-L_op_T_NEG:
+.macro DEF_UNINT_OP name, insn
+L_op_\name:
     bl   L_eval_unint
-    neg  x10, x10
+    \insn x10, x10
     SETCELL rdint_tag, x10, x0
     EVALA_RET
+.endm
 
-L_op_T_INV:
-    bl   L_eval_unint
-    mvn  x10, x10
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
+DEF_UNINT_OP T_NEG, neg
+DEF_UNINT_OP T_INV, mvn
 
 L_op_T_POPCOUNT:
     bl   L_eval_unint
@@ -1218,11 +1185,7 @@ L_op_T_POPCOUNT:
     SETCELL rdint_tag, x10, x0
     EVALA_RET
 
-L_op_T_CLZ:
-    bl   L_eval_unint
-    clz  x10, x10
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
+DEF_UNINT_OP T_CLZ, clz
 
 L_op_T_CTZ:
     bl   L_eval_unint

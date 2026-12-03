@@ -610,7 +610,9 @@ islinux(void)
 
 /***************************************/
 
-/* All node tags for nodes with a payload */
+/* All node tags for nodes with a payload.
+ * WARNING: Tags D_NONE..T_IO_RETURN (0..82) MUST be kept in sync with
+ * eval_asm_defs.h and eval_arm64.S (jump table order and tag values). */
 
 enum node_tag { D_NONE,
                 X_AP,           /* if we need to indicate an AP node */
@@ -750,7 +752,8 @@ const NODEPTR NIL_NODEPTR = { 0 };
 
 /* To fit in a word we should have
  * PTR_TAG_BITS + PTR_TAG_TAG_BITS + PTR_TAG_NCON_BITS + PTR_TAG_NARG_BITS <= size_in_bits(tag_t)
- * We make them add to 32
+ * We make them add to 32.
+ * WARNING: Keep pointer tag bit widths/values in sync with eval_asm_defs.h.
  */
 #define PTR_TAG_BITS 2                                   /* number of reserved tag bits in every pointer */
 #define PTR_TAG_MASK ((1 << PTR_TAG_BITS) - 1)           /* 0x3 */
@@ -880,6 +883,7 @@ struct mthread;
 struct mvar;
 struct weak_ptr;
 
+/* WARNING: Keep struct node size and ufun/uarg offsets in sync with eval_asm_defs.h. */
 typedef struct PACKED node {
   NODEPTR            ufun;
   union {
@@ -998,6 +1002,7 @@ get_CASE_size(NODEPTR n)
  * turn the graph back into code, since they cannot be read back from the arms.
  * They are kept in a table, and a V_CASED or V_CASES holds an index into it.
  * Equal entries are shared, and the entries are never freed.
+ * WARNING: Keep struct case_arity layout in sync with eval_asm_defs.h.
  */
 struct case_arity {
   uint16_t m;                   /* number of arms */
@@ -1548,7 +1553,8 @@ free_stableptr(uvalue_t sp)
   sp_table[sp] = NIL_NODEPTR;
 }
 
-/* The order of these must be kept in sync with Control.Exception.Internal.rtsExn */
+/* The order of these must be kept in sync with Control.Exception.Internal.rtsExn
+ * and eval_asm_defs.h (ASM_EXN_*). */
 enum rts_exn { exn_stackoverflow, exn_heapoverflow, exn_threadkilled, exn_userinterrupt,
                exn_dividebyzero, exn_blockedmvar, exn_blockedstm, exn_overflow,
                exn_serialize, exn_deserialize, exn_nontermination, exn_last };
@@ -2624,7 +2630,7 @@ static INLINE void mark_all_free(void)
 
 #if BUMP_ALLOC
 #if !defined(BUMP_MAX_WORDS)
-#define BUMP_MAX_WORDS 16       /* max extra bitmap words claimed per refill */
+#define BUMP_MAX_WORDS 16       /* max extra bitmap words claimed per refill; keep in sync with eval_asm_defs.h */
 #endif
 /* Claim the next run of free cells into bump_ptr..bump_end. */
 static ALWAYS_INLINE void
@@ -6518,6 +6524,7 @@ check_arity(enum node_tag tag, int k)
  * evalprimop and evalprimret return the node to continue with, and whether
  * evali should evaluate it (PRIM_TOP, i.e., goto top) or return it as a value
  * (PRIM_RET, i.e., goto ret).
+ * WARNING: Keep enum prim_next and struct prim_res layout in sync with eval_asm_defs.h.
  */
 enum prim_next { PRIM_TOP, PRIM_RET };
 struct prim_res { NODEPTR n; enum prim_next next; };
@@ -8254,6 +8261,9 @@ _Static_assert(PTR_TAG_DATA == ASM_PTR_TAG_DATA, "PTR_TAG_DATA");
 _Static_assert(PTR_TAG_TAG_BITS == ASM_PTR_TAG_TAG_BITS, "PTR_TAG_TAG_BITS");
 _Static_assert(PTR_TAG_NCON_BITS == ASM_PTR_TAG_NCON_BITS, "PTR_TAG_NCON_BITS");
 _Static_assert(PTR_TAG_NARG_BITS == ASM_PTR_TAG_NARG_BITS, "PTR_TAG_NARG_BITS");
+_Static_assert(ASM_CONSTR_NCON_SHIFT == PTR_TAG_BITS + PTR_TAG_TAG_BITS, "ASM_CONSTR_NCON_SHIFT");
+_Static_assert(ASM_CONSTR_NARG_SHIFT == PTR_TAG_BITS + PTR_TAG_TAG_BITS + PTR_TAG_NCON_BITS, "ASM_CONSTR_NARG_SHIFT");
+_Static_assert((uint32_t)ASM_CONSTR_MASK == ~(uint32_t)(PTR_TAG_NCON_MASK << (PTR_TAG_BITS + PTR_TAG_TAG_BITS)), "ASM_CONSTR_MASK");
 _Static_assert(D_NONE == TAG_D_NONE && X_AP == TAG_X_AP && D_IND == TAG_D_IND && D_INT == TAG_D_INT, "D_ tags");
 _Static_assert(D_WEAK == TAG_D_WEAK && D_BADDYN == TAG_D_BADDYN, "D_BADDYN");
 _Static_assert(V_CONSTR == TAG_V_CONSTR && V_CASED == TAG_V_CASED && V_CASES == TAG_V_CASES, "V_ tags");
