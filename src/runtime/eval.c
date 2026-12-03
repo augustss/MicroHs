@@ -3257,12 +3257,13 @@ static INLINE NODEPTR
 indir(NODEPTR *np)
 {
   NODEPTR n = *np;
-  for(;;) {
-    NODEPTR p = get_IND(n);
-    if (is_NIL(p))
-      break;
+  NODEPTR p = get_IND(n);
+  if (is_NIL(p))
+    return n;
+  do {
     n = p;
-  }
+    p = get_IND(n);
+  } while (!is_NIL(p));
   *np = n;
   return n;
 }
