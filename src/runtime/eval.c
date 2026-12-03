@@ -4,13 +4,20 @@
 #include "mhsffi.h"  /* this includes config.h */
 #include "extra.c"
 
+#if !defined(EXTRASANITY)
+#define EXTRASANITY 0           /* sanity checks that cost time, unlike SANITY */
+#endif
+
 /* Extra asserts for debugging */
+#if EXTRASANITY
 #if WANT_STDIO
 #define XASSERT(p) do { if (!(p)) { fprintf(stderr, "XASSERT line %d: %s\n", __LINE__, #p); exit(1); } } while(0)
 #else
 #define XASSERT(p) do { if (!(p)) { ERR("XASSERT"); } } while(0)
 #endif
-//#define XASSERT(p)
+#else
+#define XASSERT(p) ((void)0)
+#endif
 
 //#define ROUND_UP(x, d) ((((x) + (d) - 1) / (d)) * (d))
 
@@ -40,6 +47,7 @@
 
 #if WANT_STDIO
 #include <stdio.h>
+#include <stdarg.h>
 #include <locale.h>
 #endif
 #include <stdlib.h>
@@ -287,8 +295,26 @@ mcalloc(size_t n, size_t s)
 
 #if !defined(ERR)
 #if WANT_STDIO
-#define ERR(s)    do { fprintf(stderr,"ERR: "s"\n");   EXIT(1); } while(0)
-#define ERR1(s,a) do { fprintf(stderr,"ERR: "s"\n",a); EXIT(1); } while(0)
+static NORETURN NOINLINE void
+mhs_err(const char *s)
+{
+  fprintf(stderr, "ERR: %s\n", s);
+  EXIT(1);
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static NORETURN NOINLINE void
+mhs_err1(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  EXIT(1);
+}
+#define ERR(s)    mhs_err(s)
+#define ERR1(s,a) mhs_err1("ERR: " s "\n", (a))
 #else  /* WANT_STDIO */
 #define ERR(s) EXIT(1)
 #define ERR1(s,a) EXIT(1)
@@ -879,18 +905,22 @@ get_IND(NODEPTR n)
   return NIL_NODEPTR;
 }
 
-static INLINE void
+static ALWAYS_INLINE void
 set_IND(NODEPTR n, NODEPTR t)
 {
+#if EXTRASANITY
   struct node *p = get_node_ptr(n);
   if (!p)
     ERR("set_IND");
+#else
+  struct node *p = n.node_ptr;
+#endif
   p->ufun = mk_DATA_TAG(D_IND);
   p->uarg.uuind = t;
 }
 
 /* Set the tag of a data node, n is a real pointer */
-static INLINE void
+static ALWAYS_INLINE void
 set_DATA_TAG(NODEPTR n, enum node_tag t)
 {
   XASSERT(get_node_ptr(n) != NULL);
@@ -915,7 +945,7 @@ get_XTAG(NODEPTR n)
 }
 
 /* Number of arms of a virtual V_LOOKD */
-static INLINE int
+static ALWAYS_INLINE int
 get_CASE_size(NODEPTR n)
 {
   XASSERT(is_VIRT(n));
@@ -947,7 +977,7 @@ static uint32_t max_case_arities;        /* number of entries allocated */
 #define MAX_CASE_ARITIES ((uint32_t)1 << PTR_TAG_CASED_BITS)
 
 /* The index in the table of a virtual V_CASED, V_CASES, or V_LOOKS */
-static INLINE uint32_t
+static ALWAYS_INLINE uint32_t
 get_case_index(NODEPTR n)
 {
   XASSERT(is_VIRT(n));
@@ -956,7 +986,7 @@ get_case_index(NODEPTR n)
 }
 
 /* The case arities of a virtual V_CASED, V_CASES, or V_LOOKS */
-static INLINE struct case_arity *
+static ALWAYS_INLINE struct case_arity *
 get_case_arity(NODEPTR n)
 {
   return &case_arities[get_case_index(n)];
@@ -994,7 +1024,7 @@ find_case_arity(uint32_t m, const uint16_t *tags, const uint8_t *arities)
 }
 
 /* Constructor number and number of arguments of a virtual V_CONSTR */
-static INLINE void
+static ALWAYS_INLINE void
 get_CON_info(NODEPTR n, int *kp, int *np)
 {
   XASSERT(is_VIRT(n));
@@ -6326,10 +6356,6 @@ rnf(value_t noerr, NODEPTR n)
   cur_rnf = rs.rs_old;
   FREE(rs.rs_done);
 }
-
-#if !defined(EXTRASANITY)
-#define EXTRASANITY 0           /* sanity checks that cost time, unlike SANITY */
-#endif
 
 #if EXTRASANITY                 /* the only user so far; extracting code for a JIT will need them too */
 /* The number of arguments the virtual node h (the head of a spine: a
