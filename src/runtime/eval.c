@@ -236,6 +236,14 @@ void GETCPUTIME(long *sec, long *nsec) { *sec = 0; *nsec = 0; }
 #endif
 #endif  /* !defined(ALWAYS_INLINE) */
 
+#if !defined(UNLIKELY)
+#if defined(__GNUC__) || defined(__clang__)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define UNLIKELY(x) (x)
+#endif
+#endif  /* !defined(UNLIKELY) */
+
 #if !defined(NORETURN)
 /*#define NORETURN [[noreturn]]*/
 #define NORETURN _Noreturn
@@ -2595,10 +2603,9 @@ static INLINE void mark_all_free(void)
 #if !defined(BUMP_MAX_WORDS)
 #define BUMP_MAX_WORDS 16       /* max extra bitmap words claimed per refill */
 #endif
-/* Claim the next run of free cells.  Out of line: it runs once per run, and
- * keeping it out of alloc_node keeps the hot path to a compare and a bump. */
-static NOINLINE void
-bump_refill(void)
+/* Claim the next run of free cells into bump_ptr..bump_end. */
+static ALWAYS_INLINE void
+bump_refill_body(void)
 {
   counter_t nf = num_free;
   heapoffs_t i = next_scan_index / BITS_PER_WORD;
@@ -2611,12 +2618,12 @@ bump_refill(void)
 
   /* This can happen if we run out of memory when parsing.
    * It also guarantees that the map has a free cell. */
-  if (nf == 0)
+  if (UNLIKELY(nf == 0))
     ERR("alloc_node");
   for(;;) {
     /* Not just under SANITY: an inconsistent num_free must not turn into a
      * read past the map. */
-    if (i >= nwords)
+    if (UNLIKELY(i >= nwords))
       ERR("bump_refill: free_map");
     word = fmap[i];
     if (word)
@@ -2662,6 +2669,12 @@ bump_refill(void)
   next_scan_index = pos + run;
   bump_ptr = HEAPREF(pos);
   bump_end = bump_ptr + run;
+}
+
+static NOINLINE void
+bump_refill(void)
+{
+  bump_refill_body();
 }
 #endif  /* BUMP_ALLOC */
 
@@ -6494,11 +6507,14 @@ struct prim_res { NODEPTR n; enum prim_next next; };
  *  - pops N stack elements
  * NOTE: No GC is allowed after these, since the stack has been popped.
  */
+#define POPARG2 do { POP(2); n = TOP(-1); y = ARG(n); x = ARG(TOP(-2)); } while(0)
+#define POPARG3 do { POP(3); n = TOP(-1); z = ARG(n); y = ARG(TOP(-2)); x = ARG(TOP(-3)); } while(0)
+#define POPARG4 do { POP(4); n = TOP(-1); w = ARG(n); z = ARG(TOP(-2)); y = ARG(TOP(-3)); x = ARG(TOP(-4)); } while(0)
 #define CHKARG0 do { } while(0)
 #define CHKARG1 do { CHECK(1); POP(1); n = TOP(-1); x = ARG(n); } while(0)
-#define CHKARG2 do { CHECK(2); POP(2); n = TOP(-1); y = ARG(n); x = ARG(TOP(-2)); } while(0)
-#define CHKARG3 do { CHECK(3); POP(3); n = TOP(-1); z = ARG(n); y = ARG(TOP(-2)); x = ARG(TOP(-3)); } while(0)
-#define CHKARG4 do { CHECK(4); POP(4); n = TOP(-1); w = ARG(n); z = ARG(TOP(-2)); y = ARG(TOP(-3)); x = ARG(TOP(-4)); } while(0)
+#define CHKARG2 do { CHECK(2); POPARG2; } while(0)
+#define CHKARG3 do { CHECK(3); POPARG3; } while(0)
+#define CHKARG4 do { CHECK(4); POPARG4; } while(0)
 #define CHKARG5 do { CHECK(5); POP(5); n = TOP(-1); /*v = ARG(n);*/ w = ARG(TOP(-2)); z = ARG(TOP(-3)); y = ARG(TOP(-4)); x = ARG(TOP(-5)); } while(0)
 /* Read argument i (0-based) from the unpopped stack, and pop k entries setting n.
  * Use these instead of pre-loading arguments into locals across eval*() or GCCHECK(),
@@ -8089,14 +8105,15 @@ evalprimret(NODEPTR n, enum node_tag tag)
 /*
  * evali keeps the hot globals in locals of the same name, so the C compiler
  * can keep them in registers: stack_ptr, glob_slice, bump_ptr, and bump_end,
- * and the ones it only reads: stack_limit, and (with BUMP_ALLOC, where
- * only refills and GC change it) num_free.  Inside evali the names refer to
- * the locals, so PUSH, TOP, CHKARGn, GCCHECK, etc. use them; the functions
- * below reach the globals.  EV_SAVE writes the locals back, and EV_LOAD reads them again.
+ * and stack_limit (read-only).  Inside evali the names refer to the locals,
+ * so PUSH, TOP, CHKARGn, etc. use them; the functions below reach the globals.
+ * EV_SAVE writes the locals back, and EV_LOAD reads them again.
  * The globals must be current whenever other code runs, so evali does EV_SAVE
  * before every call that can look at them, allocate, GC, or longjmp (an
  * exception or a thread switch), and EV_LOAD after the calls that return.
- * Allocation (new_ap) and GCCHECK have their own versions in evali.
+ * With BUMP_ALLOC, a single check on (bump_end - bump_ptr) guards both GC and
+ * bump refill: whenever k cells remain in the current run they are already
+ * claimed and free, so num_free is not needed in evali at all.
  */
 static INLINE NODEPTR *ev_get_stack_ptr(void) { return stack_ptr; }
 static INLINE void ev_set_stack_ptr(NODEPTR *s) { stack_ptr = s; }
@@ -8105,31 +8122,110 @@ static INLINE NODEPTR *ev_get_stack_limit(void) { return stack_limit; }
 #endif  /* STACKOVL */
 static INLINE int ev_get_glob_slice(void) { return glob_slice; }
 static INLINE void ev_set_glob_slice(int s) { glob_slice = s; }
+
+static ALWAYS_INLINE NODEPTR
+mk_ap_node(struct node *p, NODEPTR f, NODEPTR a)
+{
+  NODEPTR n;
+  n.node_ptr = p;
+  FUN(n) = f;
+  ARG(n) = a;
+  return n;
+}
+
 #if BUMP_ALLOC
-static INLINE counter_t ev_get_num_free(void) { return num_free; }
 static INLINE struct node *ev_get_bump_ptr(void) { return bump_ptr; }
 static INLINE struct node *ev_get_bump_end(void) { return bump_end; }
 static INLINE void ev_set_bump(struct node *p, struct node *e) { bump_ptr = p; bump_end = e; }
 #define EV_SAVE_BUMP() ev_set_bump(bump_ptr, bump_end)
-#define EV_LOAD_BUMP() do { bump_ptr = ev_get_bump_ptr(); bump_end = ev_get_bump_end(); num_free = ev_get_num_free(); } while(0)
+#define EV_LOAD_BUMP() do { bump_ptr = ev_get_bump_ptr(); bump_end = ev_get_bump_end(); } while(0)
 
-/* new_ap allocating from evali's bump_ptr and bump_end, passed by reference,
- * and updating its num_free after a refill.  Always inlined, so they stay in
- * registers. */
-static ALWAYS_INLINE NODEPTR
-ev_new_ap(NODEPTR f, NODEPTR a, struct node **bpp, struct node **bep, counter_t *nfp)
+struct node2 { struct node *p0, *p1; };
+struct node3 { struct node *p0, *p1, *p2; };
+
+/* Cold slow-path allocators for evali: called only when bump_end - bump_ptr < k.
+ * They save stack_ptr and bump state, GC if needed, and allocate k cells
+ * (handling fragmented runs cleanly without wasting the tail of the current run).
+ * Neither modifies stack_ptr or glob_slice on return, so evali only reloads bump_ptr/bump_end. */
+static NOINLINE struct node *
+ev_alloc1(NODEPTR *sp)
 {
-  NODEPTR n;
-  if (*bpp == *bep) {
-    bump_refill();              /* sets the globals; the old run is used up */
-    *bpp = bump_ptr;
-    *bep = bump_end;
-    *nfp = num_free;
+  if (UNLIKELY(num_free <= 1)) {
+    stack_ptr = sp;
+    bump_ptr = bump_end = 0;
+    gc_for(1);
   }
-  n.node_ptr = (*bpp)++;
-  FUN(n) = f;
-  ARG(n) = a;
-  return n;
+  bump_refill_body();
+  return bump_ptr++;
+}
+
+static NOINLINE struct node2
+ev_alloc2(NODEPTR *sp, struct node *bp, struct node *be)
+{
+  struct node2 r;
+  if (UNLIKELY(2 >= num_free + (counter_t)(be - bp))) {
+    stack_ptr = sp;
+    bump_ptr = bp;
+    bump_end = be;
+    gc_for(2);
+    bp = be = 0;
+  }
+  if (bp < be) {
+    r.p0 = bp++;
+  } else {
+    bump_refill_body();
+    bp = bump_ptr;
+    be = bump_end;
+    r.p0 = bp++;
+  }
+  if (bp < be) {
+    r.p1 = bp++;
+  } else {
+    bump_refill_body();
+    bp = bump_ptr;
+    be = bump_end;
+    r.p1 = bp++;
+  }
+  bump_ptr = bp;
+  bump_end = be;
+  return r;
+}
+
+static NOINLINE struct node3
+ev_alloc3(NODEPTR *sp, struct node *bp, struct node *be)
+{
+  struct node3 r;
+  if (UNLIKELY(3 >= num_free + (counter_t)(be - bp))) {
+    stack_ptr = sp;
+    bump_ptr = bp;
+    bump_end = be;
+    gc_for(3);
+    bp = be = 0;
+  }
+  bump_ptr = bp;
+  bump_end = be;
+  r.p0 = alloc_node_ptr();
+  r.p1 = alloc_node_ptr();
+  r.p2 = alloc_node_ptr();
+  return r;
+}
+
+static NOINLINE NODEPTR
+ev_constr_alloc(NODEPTR *sp, struct node *bp, struct node *be, int fidx, int nn)
+{
+  if (UNLIKELY((size_t)(nn - 1) >= num_free + (counter_t)(be - bp))) {
+    stack_ptr = sp;
+    bump_ptr = bp;
+    bump_end = be;
+    gc_for(nn - 1);
+    bp = be = 0;
+  }
+  bump_ptr = bp;
+  bump_end = be;
+  NODEPTR fk = ARG(sp[fidx]);
+  for (int i = 0; i < nn - 1; i++)
+    fk = mk_ap_node(alloc_node_ptr(), fk, ARG(sp[i]));
+  return fk;
 }
 #else  /* BUMP_ALLOC */
 #define EV_SAVE_BUMP() do { } while(0)
@@ -8138,10 +8234,6 @@ ev_new_ap(NODEPTR f, NODEPTR a, struct node **bpp, struct node **bep, counter_t 
 #define EV_SAVE() do { ev_set_stack_ptr(stack_ptr); ev_set_glob_slice(glob_slice); EV_SAVE_BUMP(); } while(0)
 #define EV_LOAD() do { stack_ptr = ev_get_stack_ptr(); glob_slice = ev_get_glob_slice(); EV_LOAD_BUMP(); } while(0)
 
-/* evali's own allocation and GC check, see above */
-#if BUMP_ALLOC
-#define new_ap(f, a) ev_new_ap((f), (a), &bump_ptr, &bump_end, &num_free)
-#endif  /* BUMP_ALLOC */
 #undef GCCHECK
 #define GCCHECK(k) do { if (!((k) < num_free)) { EV_SAVE(); gc_for((k)); EV_LOAD(); } } while(0)
 #define EV_RAISE(e) do { EV_SAVE(); raise_rts(e); } while(0)
@@ -8173,7 +8265,6 @@ evali(NODEPTR an)
 #if BUMP_ALLOC
   struct node *bump_ptr = ev_get_bump_ptr();
   struct node *bump_end = ev_get_bump_end();
-  counter_t num_free = ev_get_num_free();
 #endif  /* BUMP_ALLOC */
   NODEPTR n = an;
   NODEPTR *stk = stack_ptr;
@@ -8192,7 +8283,25 @@ evali(NODEPTR an)
 #define RET do { goto ret; } while(0)
 #define GOIND(x) do { NODEPTR _x = (x); SETIND(n, _x); n = _x; goto top; } while(0)
 #define GOAP(f,a) do { FUN(n) = (f); ARG(n) = (a); goto ap; } while(0)
-#define GOAP2(f,a,b) do { FUN(n) = new_ap((f), (a)); ARG(n) = (b); goto ap2; } while(0)
+#define GOAP2_P(p,f,a,b) do { FUN(n) = mk_ap_node((p), (f), (a)); ARG(n) = (b); goto ap2; } while(0)
+#if BUMP_ALLOC
+#define ALLOC1(p0) do { \
+    if (UNLIKELY(bump_ptr == bump_end)) { (p0) = ev_alloc1(stack_ptr); EV_LOAD_BUMP(); } \
+    else { (p0) = bump_ptr++; } \
+  } while(0)
+#define ALLOC2(p0, p1) do { \
+    if (UNLIKELY(bump_end - bump_ptr < 2)) { struct node2 _r = ev_alloc2(stack_ptr, bump_ptr, bump_end); EV_LOAD_BUMP(); (p0) = _r.p0; (p1) = _r.p1; } \
+    else { (p0) = bump_ptr; (p1) = bump_ptr + 1; bump_ptr += 2; } \
+  } while(0)
+#define ALLOC3(p0, p1, p2) do { \
+    if (UNLIKELY(bump_end - bump_ptr < 3)) { struct node3 _r = ev_alloc3(stack_ptr, bump_ptr, bump_end); EV_LOAD_BUMP(); (p0) = _r.p0; (p1) = _r.p1; (p2) = _r.p2; } \
+    else { (p0) = bump_ptr; (p1) = bump_ptr + 1; (p2) = bump_ptr + 2; bump_ptr += 3; } \
+  } while(0)
+#else
+#define ALLOC1(p0)         do { GCCHECK(1); (p0) = alloc_node_ptr(); } while(0)
+#define ALLOC2(p0, p1)     do { GCCHECK(2); (p0) = alloc_node_ptr(); (p1) = alloc_node_ptr(); } while(0)
+#define ALLOC3(p0, p1, p2) do { GCCHECK(3); (p0) = alloc_node_ptr(); (p1) = alloc_node_ptr(); (p2) = alloc_node_ptr(); } while(0)
+#endif
 
  top:
   /*pp(stdout, an);*/
@@ -8256,29 +8365,35 @@ evali(NODEPTR an)
    * stop reductions from happening.  This can be important for "full laziness".
    * In practice, these reductions almost never happen, but there they are anyway. :)
    */
-  case T_S:    GCCHECK(2); CHKARG3; GOAP2(x, z, new_ap(y, z));                            /* S x y z = x z (y z) */
-  case T_SS:   GCCHECK(3); CHKARG4; GOAP2(x, new_ap(y, w), new_ap(z, w));                 /* S' x y z w = x (y w) (z w) */
+  case T_S:    { struct node *p0, *p1; CHECK(3); ALLOC2(p0, p1); POPARG3; GOAP2_P(p0, x, z, mk_ap_node(p1, y, z)); }             /* S x y z = x z (y z) */
+  case T_SS:   { struct node *p0, *p1, *p2; CHECK(4); ALLOC3(p0, p1, p2); POPARG4; GOAP2_P(p0, x, mk_ap_node(p1, y, w), mk_ap_node(p2, z, w)); } /* S' x y z w = x (y w) (z w) */
   case T_K:                CHKARG2; GOIND(x);                                             /* K x y = *x */
   case T_A:                CHKARG2; GOIND(y);                                             /* A x y = *y */
   case T_U:                CHKARG2; GOAP(y, x);                                           /* U x y = y x */
   case T_I:                CHKARG1; GOIND(x);                                             /* I x = *x */
   case T_Y:                CHKARG1; GOAP(x, n);                                           /* n@(Y x) = x n */
-  case T_B:    GCCHECK(1); CHKARG3; GOAP(x, new_ap(y, z));                                /* B x y z = x (y z) */
+  case T_B:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP(x, mk_ap_node(p0, y, z)); }                              /* B x y z = x (y z) */
   case T_BB:   if (!HASNARGS(4)) {
-               GCCHECK(1); CHKARG2; COUNT(red_bb); GOAP(combB, new_ap(x, y)); } else {    /* B' x y = B (x y) */
-               GCCHECK(2); CHKARG4; GOAP2(x, y, new_ap(z, w)); }                          /* B' x y z w = x y (z w) */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(red_bb); GOAP(combB, mk_ap_node(p0, x, y));             /* B' x y = B (x y) */
+               } else {
+                 struct node *p0, *p1; ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, y, mk_ap_node(p1, z, w));                       /* B' x y z w = x y (z w) */
+               }
   case T_Z:    if (!HASNARGS(3)) {
-               GCCHECK(1); CHKARG2; COUNT(red_z); GOAP(combK, new_ap(x, y)); } else {     /* Z x y = K (x y) */
-                           CHKARG3; GOAP(x, y); }                                         /* Z x y z = x y */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(red_z); GOAP(combK, mk_ap_node(p0, x, y));              /* Z x y = K (x y) */
+               } else {
+                 CHKARG3; GOAP(x, y);                                                                                           /* Z x y z = x y */
+               }
   t_c:
-  case T_C:    GCCHECK(1); CHKARG3; GOAP2(x, z, y);                                       /* C x y z = x z y */
-  case T_CC:   GCCHECK(2); CHKARG4; GOAP2(x, new_ap(y, w), z);                            /* C' x y z w = x (y w) z */
+  case T_C:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP2_P(p0, x, z, y); }                                       /* C x y z = x z y */
+  case T_CC:   { struct node *p0, *p1; CHECK(4); ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, mk_ap_node(p1, y, w), z); }           /* C' x y z w = x (y w) z */
   t_p:
-  case T_P:    GCCHECK(1); CHKARG3; GOAP2(z, x, y);                                       /* P x y z = z x y */
+  case T_P:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP2_P(p0, z, x, y); }                                       /* P x y z = z x y */
   case T_R:    if(!HASNARGS(3)) {
-               GCCHECK(1); CHKARG2; COUNT(red_r); GOAP2(combC, y, x); } else {            /* R x y = C y x */
-               GCCHECK(1); CHKARG3; GOAP2(y, z, x); }                                     /* R x y z = y z x */
-  case T_O:    GCCHECK(1); CHKARG4; GOAP2(w, x, y);                                       /* O x y z w = w x y */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(red_r); GOAP2_P(p0, combC, y, x);                       /* R x y = C y x */
+               } else {
+                 struct node *p0; ALLOC1(p0); POPARG3; GOAP2_P(p0, y, z, x);                                                   /* R x y z = y z x */
+               }
+  case T_O:    { struct node *p0; CHECK(4); ALLOC1(p0); POPARG4; GOAP2_P(p0, w, x, y); }                                       /* O x y z w = w x y */
   case T_K2:   if (!HASNARGS(3)) {
                            CHKARG2; COUNT(red_k2); GOAP(combK, x); } else {               /* K2 x y = K x */
                            CHKARG3; GOIND(x); }                                           /* K2 x y z = *x */
@@ -8289,8 +8404,10 @@ evali(NODEPTR an)
                            CHKARG2; COUNT(red_k4); GOAP(combK3, x); } else {              /* K4 x y = K3 x */
                            CHKARG5; GOIND(x); }                                           /* K4 x y z w v = *x */
   case T_CCB:  if (!HASNARGS(4)) {
-               GCCHECK(2); CHKARG3; COUNT(red_ccb); GOAP2(combB, new_ap(x, z), y);} else{ /* C'B x y z = B (x z) y */
-               GCCHECK(2); CHKARG4; GOAP2(x, z, new_ap(y, w)); }                          /* C'B x y z w = x z (y w) */
+                 struct node *p0, *p1; CHECK(3); ALLOC2(p0, p1); POPARG3; COUNT(red_ccb); GOAP2_P(p0, combB, mk_ap_node(p1, x, z), y); /* C'B x y z = B (x z) y */
+               } else {
+                 struct node *p0, *p1; ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, z, mk_ap_node(p1, y, w));                       /* C'B x y z w = x z (y w) */
+               }
 
     /*
      * Strict primitives require evaluating the arguments before we can proceed.
@@ -8425,9 +8542,13 @@ evali(NODEPTR an)
   case T_IO_RETURN:
     goto t_p;
   case T_IO_THEN:
-    GCCHECK(2);
-    CHKARG2;
-    GOAP2(combIOBIND, x, new_ap(combK, y));
+    {
+      struct node *p0, *p1;
+      CHECK(2);
+      ALLOC2(p0, p1);
+      POPARG2;
+      GOAP2_P(p0, combIOBIND, x, mk_ap_node(p1, combK, y));
+    }
 
   /* The scrutinee is the last argument:
    *   CASED_a0_..._a{m-1} f0 ... f{m-1} e
@@ -8516,10 +8637,21 @@ evali(NODEPTR an)
       }
       /* Build fk e1 ... e{n-1}, and overwrite the case redex with (fk e1 ... e{n-1}) en.
        * This allocates n-1 nodes, and needs no indirection. */
+#if BUMP_ALLOC
+      if (UNLIKELY(bump_end - bump_ptr < nn - 1)) {
+        fk = ev_constr_alloc(stack_ptr, bump_ptr, bump_end, fidx, nn);
+        EV_LOAD_BUMP();
+      } else {
+        fk = ARG(TOP(fidx));
+        for (int i = 0; i < nn - 1; i++)
+          fk = mk_ap_node(bump_ptr++, fk, ARG(TOP(i)));
+      }
+#else
       GCCHECK(nn - 1);
       fk = ARG(TOP(fidx));
       for (int i = 0; i < nn - 1; i++)
         fk = new_ap(fk, ARG(TOP(i)));
+#endif
       NODEPTR en = ARG(TOP(nn - 1));
       POP(npop);
       n = TOP(-1);
@@ -8710,10 +8842,7 @@ evali(NODEPTR an)
   return n;
 }
 
-/* Back to the global versions */
-#if BUMP_ALLOC
-#undef new_ap
-#endif  /* BUMP_ALLOC */
+/* Back to the global version */
 #undef GCCHECK
 #define GCCHECK(n) gc_check((n))
 
