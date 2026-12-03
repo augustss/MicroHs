@@ -3232,6 +3232,8 @@ init_nodes(void)
   /* The permanent nodes occupy [0 .. next_scan_index].
    * Round up heap_start to the next bitword boundary to avoid the permanent nodes. */
   heap_start = (next_scan_index + 1 + BITS_PER_WORD - 1) / BITS_PER_WORD * BITS_PER_WORD;
+  if (heap_start >= heap_size)
+    ERR("heap too small");
   mark_all_free();              /* also sets next_scan_index = heap_start */
 
   num_free = heap_size - heap_start;
@@ -3629,7 +3631,7 @@ mark(NODEPTR *np)
     goto fin;                   /* not a real pointer, but there may be more pending work */
 
   /* n/p points to a real node */
-  if (p < cells || p > cells + heap_size)
+  if (p < cells || p >= cells + heap_size)
     ERR("bad n");
   if (is_marked_used(n)) {
     goto fin;
@@ -5986,7 +5988,7 @@ evalflt(NODEPTR n)
   n = evali(n);
 #if SANITY
   if (get_XTAG(n) != D_FLT32) {
-    ERR1("evaldbl, bad tag %s", TAGNAME(get_XTAG(n)));
+    ERR1("evalflt, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return GETFLTVALUE(n);
@@ -6215,7 +6217,7 @@ bsappend(struct bytestring p, struct bytestring q)
 struct bytestring
 bsappenddot(struct bytestring p, struct bytestring q)
 {
-  struct bytestring r = mk_ro_bytestring(r.bs_size = p.bs_size + q.bs_size + 1, NULL);
+  struct bytestring r = mk_ro_bytestring(p.bs_size + q.bs_size + 1, NULL);
   memcpy(r.bs_array, p.bs_array, p.bs_size);
   memcpy((uint8_t *)r.bs_array + p.bs_size, ".", 1);
   memcpy((uint8_t *)r.bs_array + p.bs_size + 1, q.bs_array, q.bs_size);
@@ -7814,7 +7816,7 @@ evalprimret(NODEPTR n, enum node_tag tag)
       /* First argument */
 #if SANITY
       if (get_XTAG(n) != D_FLT32)
-        ERR("BINDBL 0");
+        ERR("BINFLT 0");
 #endif  /* SANITY */
       xf = GETFLTVALUE(n);
       /* Second argument */
@@ -7823,7 +7825,7 @@ evalprimret(NODEPTR n, enum node_tag tag)
         y = get_IND(y);
 #if SANITY
       if (get_XTAG(y) != D_FLT32)
-        ERR("BINDBL 1");
+        ERR("BINFLT 1");
 #endif  /* SANITY */
       yf = GETFLTVALUE(y);
       p = FUN(TOP(1));
@@ -8695,9 +8697,11 @@ die_exn(NODEPTR exn)
 heapoffs_t
 memsize(const char *p)
 {
-  heapoffs_t n = atoi(p);
-  while (isdigit(*p))
+  heapoffs_t n = 0;
+  while (isdigit((unsigned char)*p)) {
+    n = n * 10 + (heapoffs_t)(*p - '0');
     p++;
+  }
   switch (*p) {
   case 'k': case 'K': n *= 1000; break;
   case 'm': case 'M': n *= 1000000; break;
@@ -8958,9 +8962,11 @@ mhs_main(int argc, char **argv)
   }
 #endif  /* WANT_KPERF */
   start_exec(prog);
+#if WANT_STDIO
   /* Flush standard handles in case there is some BFILE buffering */
   flushb((BFILE*)FORPTR(comb_stdout)->payload.bs_array);
   flushb((BFILE*)FORPTR(comb_stderr)->payload.bs_array);
+#endif  /* WANT_STDIO */
   gc();                      /* Run finalizers */
 #if WANT_KPERF
   instrs = end_kperf();
@@ -9648,8 +9654,6 @@ const struct ffi_entry ffi_table[] = {
   { "tan", 1, mhs_tan},
   { "scalbn", 2, mhs_scalbn},
   { "pow", 2, mhs_pow},
-  { "poke_flt64", 2, mhs_poke_flt64 },
-  { "peek_flt64", 1, mhs_peek_flt64 },
 #endif  /* WANT_FLOAT64 */
 #if WANT_FLOAT32
   { "acosf", 1, mhs_acosf},
@@ -9664,10 +9668,16 @@ const struct ffi_entry ffi_table[] = {
   { "tanf", 1, mhs_tanf},
   { "scalbnf", 2, mhs_scalbnf},
   { "powf", 2, mhs_powf},
+#endif  /* WANT_FLOAT32 */
+#endif  /* WANT_MATH */
+#if WANT_FLOAT64
+  { "poke_flt64", 2, mhs_poke_flt64 },
+  { "peek_flt64", 1, mhs_peek_flt64 },
+#endif  /* WANT_FLOAT64 */
+#if WANT_FLOAT32
   { "poke_flt32", 2, mhs_poke_flt32 },
   { "peek_flt32", 1, mhs_peek_flt32 },
 #endif  /* WANT_FLOAT32 */
-#endif  /* WANT_MATH */
 
 #if defined(__EMSCRIPTEN__)
   { "js_debug", 1, mhs_js_debug},
