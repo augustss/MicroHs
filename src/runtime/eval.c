@@ -2592,26 +2592,33 @@ static INLINE void mark_all_free(void)
 }
 
 #if BUMP_ALLOC
+#if !defined(BUMP_MAX_WORDS)
+#define BUMP_MAX_WORDS 16       /* max extra bitmap words claimed per refill */
+#endif
 /* Claim the next run of free cells.  Out of line: it runs once per run, and
  * keeping it out of alloc_node keeps the hot path to a compare and a bump. */
 static NOINLINE void
 bump_refill(void)
 {
+  counter_t nf = num_free;
   heapoffs_t i = next_scan_index / BITS_PER_WORD;
+  heapoffs_t nwords = free_map_nwords;
+  heapoffs_t h_size = heap_size;
+  bits_t *fmap = free_map;
   heapoffs_t pos;
   bits_t word, inv, mask;
   int k, run;
 
   /* This can happen if we run out of memory when parsing.
    * It also guarantees that the map has a free cell. */
-  if (num_free == 0)
+  if (nf == 0)
     ERR("alloc_node");
   for(;;) {
     /* Not just under SANITY: an inconsistent num_free must not turn into a
      * read past the map. */
-    if (i >= free_map_nwords)
+    if (i >= nwords)
       ERR("bump_refill: free_map");
-    word = free_map[i];
+    word = fmap[i];
     if (word)
       break;
     i++;
@@ -2625,11 +2632,32 @@ bump_refill(void)
   pos = i * BITS_PER_WORD + k;
   /* The last map word has bits past heap_size when heap_size is not a
    * multiple of the word size; those bits are set but the cells do not exist. */
-  if (pos + run > heap_size)
-    run = (int)(heap_size - pos);
+  if (pos + run > h_size)
+    run = (int)(h_size - pos);
   mask = (run == (int)BITS_PER_WORD ? ~(bits_t)0 : (((bits_t)1 << run) - 1)) << k;
-  free_map[i] = word & ~mask;   /* claim the whole run now */
-  num_free -= run;
+  fmap[i] = word & ~mask;       /* claim the whole run now */
+  /* If the run reached the end of this bitmap word and there is plenty of
+   * headroom before GC, extend across consecutive free bits in following words. */
+  if (k + run == (int)BITS_PER_WORD && nf >= 2 * (BUMP_MAX_WORDS + 1) * BITS_PER_WORD) {
+    heapoffs_t j = i + 1;
+    heapoffs_t full_words = h_size / BITS_PER_WORD;
+    heapoffs_t j_end = j + BUMP_MAX_WORDS;
+    if (j_end > full_words)
+      j_end = full_words;
+    while (j < j_end && fmap[j] == ~(bits_t)0) {
+      fmap[j++] = 0;
+      run += (int)BITS_PER_WORD;
+    }
+    if (j < j_end) {
+      bits_t w2 = fmap[j];
+      if (w2 & 1) {
+        int r2 = (int)CTZ(~w2);
+        fmap[j] = w2 & ~(((bits_t)1 << r2) - 1);
+        run += r2;
+      }
+    }
+  }
+  num_free = nf - run;
   num_alloc += run;
   next_scan_index = pos + run;
   bump_ptr = HEAPREF(pos);
