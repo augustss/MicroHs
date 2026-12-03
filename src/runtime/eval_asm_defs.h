@@ -149,11 +149,19 @@
 #define TAG_T_IO_BIND          80
 #define TAG_T_IO_THEN          81
 #define TAG_T_IO_RETURN        82
-#define TAG_EVALA_LAST         TAG_T_IO_RETURN
+#define TAG_T_BSEQ             83
+#define TAG_T_BSNE             84
+#define TAG_T_BSLT             85
+#define TAG_T_BSLE             86
+#define TAG_T_BSGT             87
+#define TAG_T_BSGE             88
+#define TAG_T_BSCMP            89
+#define TAG_EVALA_LAST         TAG_T_BSCMP
 
 /* Encoded virtual combinators / data tags */
 #define DATA_TAG_IND           ASM_MK_DATA_TAG(TAG_D_IND)
 #define DATA_TAG_INT           ASM_MK_DATA_TAG(TAG_D_INT)
+#define DATA_TAG_FORPTR        ASM_MK_DATA_TAG(TAG_D_FORPTR)
 #define COMB_CONSTR0           ASM_MK_TAG(TAG_V_CONSTR)
 #define COMB_K                 ASM_MK_TAG(TAG_T_K)
 #define COMB_B                 ASM_MK_TAG(TAG_T_B)
@@ -169,6 +177,11 @@
 #define ASM_CASE_ARITY_SIZE    24
 #define ASM_CASE_ARITY_M       0
 #define ASM_CASE_ARITY_TAGS    16
+#define ASM_FORPTR_FINALIZER   8
+#define ASM_FORPTR_BS_SIZE     16
+#define ASM_FORPTR_BS_ARRAY    32
+#define ASM_FINAL_FPTYPE       44
+#define ASM_FP_BSTR            1
 
 /* enum rts_exn values */
 #define ASM_EXN_DIVIDEBYZERO   4

@@ -1195,6 +1195,265 @@ L_op_T_CTZ:
     EVALA_RET
 
 /* =========================================================================
+ * Strict ByteString comparisons (bs==, bs/=, bs<, bs<=, bs>, bs>=, bscmp)
+ * ========================================================================= */
+
+/* L_eval_binbs:
+ *   Checks 2 args (else jumps directly to L_evala_ret, preserving rn).
+ *   Evaluates y = ARG(TOP(1)) then x = ARG(TOP(0)) to D_FORPTR (FP_BSTR), pops 2.
+ *   Returns: x0 = n (redex), x12 = len_x, x13 = len_y, x14 = ptr_x, x15 = ptr_y. */
+L_eval_binbs:
+    sub  x8, rstk, rstack_ptr
+    cmp  x8, #(2 * 8)
+    b.lt L_evala_ret
+    ldr  x13, [rstack_ptr]             /* TOP(0) */
+    ldr  x12, [rstack_ptr, #8]         /* n = TOP(1) */
+    ldr  x11, [x12, #8]                /* y = ARG(TOP(1)) */
+    tbnz w11, #1, L_eval_binbs_slow_y
+    ldr  x8, [x11]
+    cmp  x8, #DATA_TAG_FORPTR
+    b.ne L_eval_binbs_slow_y
+    ldr  x10, [x13, #8]                /* x = ARG(TOP(0)) */
+    tbnz w10, #1, L_eval_binbs_slow_x
+    ldr  x8, [x10]
+    cmp  x8, #DATA_TAG_FORPTR
+    b.ne L_eval_binbs_slow_x
+    ldr  x10, [x10, #8]                /* fp_x */
+    ldr  x11, [x11, #8]                /* fp_y */
+    ldr  x8, [x10, #ASM_FORPTR_FINALIZER]
+    ldr  w8, [x8, #ASM_FINAL_FPTYPE]
+    cmp  w8, #ASM_FP_BSTR
+    b.ne L_evala_err_binbs0
+    ldr  x8, [x11, #ASM_FORPTR_FINALIZER]
+    ldr  w8, [x8, #ASM_FINAL_FPTYPE]
+    cmp  w8, #ASM_FP_BSTR
+    b.ne L_evala_err_binbs1
+    mov  x0, x12                       /* n */
+    add  rstack_ptr, rstack_ptr, #16   /* POP(2) */
+    ldr  x12, [x10, #ASM_FORPTR_BS_SIZE]
+    ldr  x13, [x11, #ASM_FORPTR_BS_SIZE]
+    ldr  x14, [x10, #ASM_FORPTR_BS_ARRAY]
+    ldr  x15, [x11, #ASM_FORPTR_BS_ARRAY]
+    ret
+
+L_eval_binbs_slow_x:
+    /* y (x11) is verified D_FORPTR; verify FP_BSTR, save fp_y across bl L_evala(x) */
+    ldr  x11, [x11, #8]                /* fp_y (rooted via TOP(1) on rstack_ptr) */
+    ldr  x8, [x11, #ASM_FORPTR_FINALIZER]
+    ldr  w8, [x8, #ASM_FINAL_FPTYPE]
+    cmp  w8, #ASM_FP_BSTR
+    b.ne L_evala_err_binbs1
+    stp  x30, x11, [sp, #-16]!
+    mov  rn, x10                       /* x */
+    bl   L_evala
+    tbnz rn_w, #1, L_evala_err_binbs0
+    ldr  x8, [rn]
+    cmp  x8, #DATA_TAG_FORPTR
+    b.ne L_evala_err_binbs0
+    ldr  x10, [rn, #8]                 /* fp_x */
+    ldr  x8, [x10, #ASM_FORPTR_FINALIZER]
+    ldr  w8, [x8, #ASM_FINAL_FPTYPE]
+    cmp  w8, #ASM_FP_BSTR
+    b.ne L_evala_err_binbs0
+    ldp  x30, x11, [sp], #16
+    ldr  x0, [rstack_ptr, #8]          /* reload redex n (GC-safe) */
+    add  rstack_ptr, rstack_ptr, #16   /* POP(2) */
+    ldr  x12, [x10, #ASM_FORPTR_BS_SIZE]
+    ldr  x13, [x11, #ASM_FORPTR_BS_SIZE]
+    ldr  x14, [x10, #ASM_FORPTR_BS_ARRAY]
+    ldr  x15, [x11, #ASM_FORPTR_BS_ARRAY]
+    ret
+
+L_eval_binbs_slow_y:
+    /* Evaluate y (x11), then x = ARG(TOP(0)) */
+    str  x30, [sp, #-16]!
+    mov  rn, x11
+    bl   L_evala
+    tbnz rn_w, #1, L_evala_err_binbs1
+    ldr  x8, [rn]
+    cmp  x8, #DATA_TAG_FORPTR
+    b.ne L_evala_err_binbs1
+    ldr  x11, [rn, #8]                 /* fp_y (rooted via TOP(1) on rstack_ptr) */
+    ldr  x8, [x11, #ASM_FORPTR_FINALIZER]
+    ldr  w8, [x8, #ASM_FINAL_FPTYPE]
+    cmp  w8, #ASM_FP_BSTR
+    b.ne L_evala_err_binbs1
+    str  x11, [sp, #8]
+    ldr  x13, [rstack_ptr]             /* reload TOP(0) after GC */
+    ldr  rn, [x13, #8]                 /* x */
+    tbnz rn_w, #1, 3f
+    ldr  x8, [rn]
+    cmp  x8, #DATA_TAG_FORPTR
+    b.eq 4f
+3:  bl   L_evala
+    tbnz rn_w, #1, L_evala_err_binbs0
+    ldr  x8, [rn]
+    cmp  x8, #DATA_TAG_FORPTR
+    b.ne L_evala_err_binbs0
+4:  ldr  x10, [rn, #8]                 /* fp_x */
+    ldr  x8, [x10, #ASM_FORPTR_FINALIZER]
+    ldr  w8, [x8, #ASM_FINAL_FPTYPE]
+    cmp  w8, #ASM_FP_BSTR
+    b.ne L_evala_err_binbs0
+    ldr  x30, [sp]
+    ldr  x11, [sp, #8]
+    add  sp, sp, #16
+    ldr  x0, [rstack_ptr, #8]          /* reload redex n */
+    add  rstack_ptr, rstack_ptr, #16   /* POP(2) */
+    ldr  x12, [x10, #ASM_FORPTR_BS_SIZE]
+    ldr  x13, [x11, #ASM_FORPTR_BS_SIZE]
+    ldr  x14, [x10, #ASM_FORPTR_BS_ARRAY]
+    ldr  x15, [x11, #ASM_FORPTR_BS_ARRAY]
+    ret
+
+/* bs== and bs/= */
+L_op_T_BSNE:
+    bl   L_eval_binbs
+    mov  w16, #1                       /* invert result */
+    b    L_bseq_body
+
+L_op_T_BSEQ:
+    bl   L_eval_binbs
+    mov  w16, #0
+L_bseq_body:
+    cmp  x12, x13                      /* len_x == len_y? */
+    b.ne .Lbseq_false
+    cmp  x14, x15                      /* ptr_x == ptr_y? */
+    b.eq .Lbseq_true
+    cmp  x12, #8
+    b.lo .Lbseq_lt8
+    b.eq 2f
+1:  ldr  x8, [x14], #8
+    ldr  x9, [x15], #8
+    cmp  x8, x9
+    b.ne .Lbseq_false
+    sub  x12, x12, #8
+    cmp  x12, #8
+    b.hi 1b
+2:  sub  x12, x12, #8
+    ldr  x8, [x14, x12]
+    ldr  x9, [x15, x12]
+    cmp  x8, x9
+    b.ne .Lbseq_false
+.Lbseq_true:
+    eor  w10, w16, #1                  /* 1 for BSEQ, 0 for BSNE */
+    b    L_evala_gobool
+.Lbseq_lt8:
+    cmp  x12, #4
+    b.lo .Lbseq_lt4
+    ldr  w8, [x14]
+    ldr  w9, [x15]
+    sub  x12, x12, #4
+    eor  w8, w8, w9
+    ldr  w10, [x14, x12]
+    ldr  w11, [x15, x12]
+    eor  w10, w10, w11
+    orr  w8, w8, w10
+    cbz  w8, .Lbseq_true
+.Lbseq_false:
+    mov  w10, w16                      /* 0 for BSEQ, 1 for BSNE */
+    b    L_evala_gobool
+.Lbseq_lt4:
+    cbz  x12, .Lbseq_true              /* len == 0 */
+    sub  x13, x12, #1                  /* len - 1 */
+    lsr  x12, x12, #1                  /* len >> 1 */
+    ldrb w8, [x14]
+    ldrb w9, [x15]
+    eor  w8, w8, w9
+    ldrb w10, [x14, x12]
+    ldrb w11, [x15, x12]
+    eor  w10, w10, w11
+    orr  w8, w8, w10
+    ldrb w10, [x14, x13]
+    ldrb w11, [x15, x13]
+    eor  w10, w10, w11
+    orr  w8, w8, w10
+    cbz  w8, .Lbseq_true
+    mov  w10, w16
+    b    L_evala_gobool
+
+/* Shared lexicographical compare core:
+ *   Inputs: x12 = len_x, x13 = len_y, x14 = ptr_x, x15 = ptr_y.
+ *   Output: unsigned NZCV flags (lo => LT, eq => EQ, hi => GT). */
+L_bscmp_core:
+    cmp  x14, x15                      /* ptr_x == ptr_y -> compare lengths */
+    b.eq .Lbscmp_len
+    cmp  x12, x13
+    csel x16, x12, x13, lo             /* min_len = min(len_x, len_y) */
+    cmp  x16, #8
+    b.lo .Lbscmp_lt8
+    b.eq 2f
+1:  ldr  x8, [x14], #8
+    ldr  x9, [x15], #8
+    cmp  x8, x9
+    b.ne .Lbscmp_diff8
+    sub  x16, x16, #8
+    cmp  x16, #8
+    b.hi 1b
+2:  sub  x16, x16, #8
+    ldr  x8, [x14, x16]
+    ldr  x9, [x15, x16]
+    cmp  x8, x9
+    b.ne .Lbscmp_diff8
+.Lbscmp_len:
+    cmp  x12, x13
+    ret
+.Lbscmp_diff8:
+    rev  x8, x8                        /* byte-swap to big-endian for unsigned cmp */
+    rev  x9, x9
+    cmp  x8, x9
+    ret
+.Lbscmp_lt8:
+    cmp  x16, #4
+    b.lo .Lbscmp_lt4
+    ldr  w8, [x14]
+    ldr  w9, [x15]
+    cmp  w8, w9
+    b.ne .Lbscmp_diff4
+    sub  x16, x16, #4
+    ldr  w8, [x14, x16]
+    ldr  w9, [x15, x16]
+    cmp  w8, w9
+    b.eq .Lbscmp_len
+.Lbscmp_diff4:
+    rev  w8, w8
+    rev  w9, w9
+    cmp  w8, w9
+    ret
+.Lbscmp_lt4:
+    cbz  x16, .Lbscmp_len
+3:  ldrb w8, [x14], #1
+    ldrb w9, [x15], #1
+    cmp  w8, w9
+    b.ne .Lbscmp_ret
+    subs x16, x16, #1
+    b.ne 3b
+    cmp  x12, x13
+.Lbscmp_ret:
+    ret
+
+.macro DEF_BSCMP_OP name, cond
+L_op_\name:
+    bl   L_eval_binbs
+    bl   L_bscmp_core
+    cset w10, \cond
+    b    L_evala_gobool
+.endm
+
+DEF_BSCMP_OP T_BSLT, lo
+DEF_BSCMP_OP T_BSLE, ls
+DEF_BSCMP_OP T_BSGT, hi
+DEF_BSCMP_OP T_BSGE, hs
+
+L_op_T_BSCMP:
+    bl   L_eval_binbs
+    bl   L_bscmp_core
+    cset w8, hi
+    add  w8, w8, #1                    /* 1 if ==, 2 if > */
+    csel w10, wzr, w8, lo              /* 0 if <, else w8 */
+    b    L_evala_gobool
+
+/* =========================================================================
  * Cold C-call trampolines & error handlers
  * ========================================================================= */
 L_evala_yield:
@@ -1246,6 +1505,16 @@ L_evala_err_binint1:
 L_evala_err_unint0:
     EV_SAVE
     LOAD_ADDR x0, .Lstr_unint0
+    bl   SYM(mhs_err)
+
+L_evala_err_binbs0:
+    EV_SAVE
+    LOAD_ADDR x0, .Lstr_binbs0
+    bl   SYM(mhs_err)
+
+L_evala_err_binbs1:
+    EV_SAVE
+    LOAD_ADDR x0, .Lstr_binbs1
     bl   SYM(mhs_err)
 
 /* =========================================================================
@@ -1539,6 +1808,13 @@ L_evala_jt:
     .short L_op_T_C - L_evala            /* 80: T_IO_BIND */
     .short L_op_T_IO_THEN - L_evala      /* 81: T_IO_THEN */
     .short L_op_T_P - L_evala            /* 82: T_IO_RETURN */
+    .short L_op_T_BSEQ - L_evala         /* 83: T_BSEQ */
+    .short L_op_T_BSNE - L_evala         /* 84: T_BSNE */
+    .short L_op_T_BSLT - L_evala         /* 85: T_BSLT */
+    .short L_op_T_BSLE - L_evala         /* 86: T_BSLE */
+    .short L_op_T_BSGT - L_evala         /* 87: T_BSGT */
+    .short L_op_T_BSGE - L_evala         /* 88: T_BSGE */
+    .short L_op_T_BSCMP - L_evala        /* 89: T_BSCMP */
 
 /* =========================================================================
  * Error message strings
@@ -1548,6 +1824,8 @@ RODATA_SECTION
 .Lstr_binint0:     .asciz "BININT 0"
 .Lstr_binint1:     .asciz "BININT 1"
 .Lstr_unint0:      .asciz "UNINT 0"
+.Lstr_binbs0:      .asciz "BINBS 0"
+.Lstr_binbs1:      .asciz "BINBS 1"
 .Lstr_alloc_node:  .asciz "alloc_node"
 .Lstr_refill_map:  .asciz "bump_refill: free_map"
 

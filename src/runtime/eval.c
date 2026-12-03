@@ -611,7 +611,7 @@ islinux(void)
 /***************************************/
 
 /* All node tags for nodes with a payload.
- * WARNING: Tags D_NONE..T_IO_RETURN (0..82) MUST be kept in sync with
+ * WARNING: Tags D_NONE..T_BSCMP (0..89) MUST be kept in sync with
  * eval_asm_defs.h and eval_arm64.S (jump table order and tag values). */
 
 enum node_tag { D_NONE,
@@ -640,6 +640,7 @@ enum node_tag { D_NONE,
                 T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE, T_ULT, T_ULE, T_UGT, T_UGE, T_ICMP, T_UCMP,
                 T_NEG, T_UNEG, T_INV, T_POPCOUNT, T_CLZ, T_CTZ,
                 T_SEQ, T_IO_BIND, T_IO_THEN, T_IO_RETURN,
+                T_BSEQ, T_BSNE, T_BSLT, T_BSLE, T_BSGT, T_BSGE, T_BSCMP,
                 T_ADD64, T_SUB64, T_MUL64, T_QUOT64, T_REM64, T_SUBR64, T_NEG64,
                 T_UADD64, T_USUB64, T_UMUL64, T_UQUOT64, T_UREM64, T_USUBR64, T_UNEG64,
                 T_AND64, T_OR64, T_XOR64, T_INV64, T_SHL64, T_SHR64, T_ASHR64,
@@ -675,7 +676,7 @@ enum node_tag { D_NONE,
                 T_IO_THREADDELAY, T_IO_THREADSTATUS,
                 T_IO_GETMASKINGSTATE, T_IO_SETMASKINGSTATE,
                 T_PACKCSTRING, T_PACKCSTRINGLEN,
-                T_BSAPPEND, T_BSEQ, T_BSNE, T_BSLT, T_BSLE, T_BSGT, T_BSGE, T_BSCMP,
+                T_BSAPPEND,
                 T_BSUNPACK, T_BSREPLICATE, T_BSLENGTH, T_BSSUBSTR, T_BSINDEX,
                 T_BSNEW, T_BSREAD, T_BSWRITE, T_BSFREEZE, T_BSAPPBYTE, T_BSAPPCHAR, 
                 T_BSFROMUTF8, T_BSHEADUTF8, T_BSTAILUTF8,
@@ -1119,6 +1120,8 @@ node *cells;                 /* All cells */
  * Byte arrays.
  * This is used for both immutable and mutable arrays.
  * This struct is often passed by value.
+ * WARNING: Keep struct bytestring, enum fptype, struct final, and struct forptr
+ * layouts in sync with eval_asm_defs.h.
  */
 struct bytestring {
   size_t   bs_size;                  /* current size of string */
@@ -8269,6 +8272,11 @@ _Static_assert(D_WEAK == TAG_D_WEAK && D_BADDYN == TAG_D_BADDYN, "D_BADDYN");
 _Static_assert(V_CONSTR == TAG_V_CONSTR && V_CASED == TAG_V_CASED && V_CASES == TAG_V_CASES, "V_ tags");
 _Static_assert(T_S == TAG_T_S && T_CCB == TAG_T_CCB && T_ADD == TAG_T_ADD && T_UCMP == TAG_T_UCMP, "T_ tags 1");
 _Static_assert(T_NEG == TAG_T_NEG && T_CTZ == TAG_T_CTZ && T_SEQ == TAG_T_SEQ && T_IO_RETURN == TAG_T_IO_RETURN, "T_ tags 2");
+_Static_assert(T_BSEQ == TAG_T_BSEQ && T_BSNE == TAG_T_BSNE && T_BSLT == TAG_T_BSLT && T_BSLE == TAG_T_BSLE && T_BSGT == TAG_T_BSGT && T_BSGE == TAG_T_BSGE && T_BSCMP == TAG_T_BSCMP, "T_BS tags");
+_Static_assert(offsetof(struct forptr, finalizer) == ASM_FORPTR_FINALIZER, "FORPTR_FINALIZER");
+_Static_assert(offsetof(struct forptr, payload) + offsetof(struct bytestring, bs_size) == ASM_FORPTR_BS_SIZE, "FORPTR_BS_SIZE");
+_Static_assert(offsetof(struct forptr, payload) + offsetof(struct bytestring, bs_array) == ASM_FORPTR_BS_ARRAY, "FORPTR_BS_ARRAY");
+_Static_assert(offsetof(struct final, fptype) == ASM_FINAL_FPTYPE && sizeof(enum fptype) == 4 && FP_BSTR == ASM_FP_BSTR, "FINAL_FPTYPE");
 _Static_assert(sizeof(struct node) == ASM_NODE_SIZE, "NODE_SIZE");
 _Static_assert(offsetof(struct node, ufun) == ASM_NODE_FUN && offsetof(struct node, uarg) == ASM_NODE_ARG, "NODE offsets");
 _Static_assert(sizeof(struct case_arity) == ASM_CASE_ARITY_SIZE, "CASE_ARITY_SIZE");
