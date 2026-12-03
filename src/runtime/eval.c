@@ -6933,8 +6933,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
     CHECK(3);
     struct bytestring bs;
-    bs.bs_size = evalint(STKARG(0));
-    bs.bs_capacity = evalint(STKARG(1));
+    value_t sz = evalint(STKARG(0));
+    value_t cap = evalint(STKARG(1));
+    if (sz < 0 || cap < sz)
+      ERR("BSNEW");
+    bs.bs_size = (size_t)sz;
+    bs.bs_capacity = (size_t)cap;
     GCCHECK(2);                 /* PAIR + StrNode */
     bs.bs_array = mmalloc(bs.bs_capacity);
     memset(bs.bs_array, 0, bs.bs_size);
@@ -6967,38 +6971,40 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GOPAIRUNIT;
     
   case T_BSAPPCHAR:
+    {
     CHECK(3);
     xfp = evalbstr(STKARG(0));
-    xi = evalint(STKARG(1));
-    if (0xdc80 <= xi && xi <= 0xdcff) {
+    uvalue_t c = (uvalue_t)evalint(STKARG(1));
+    if (0xdc80 <= c && c <= 0xdcff) {
       /* Using dc80-dcff to roundtrip bad bytes */
-      bsappbyte(xfp, xi & 0xff);
+      bsappbyte(xfp, c & 0xff);
     } else {
-    if ((xi & 0x1ff800) == 0xd800) {
-      /* xi is a surrogate */
-      xi = 0xfffd; /* replacement character */
-    }
-    if (0 < xi && xi < 0x80) {   /* exclude 0, since this is modified UTF-8 */
-      bsappbyte(xfp, xi);
-    } else if (xi < 0x800) {
-      /* 0 encodes here, with an over-long representation */
-      bsappbyte(xfp, ((xi >> 6 )       ) | 0xc0);
-      bsappbyte(xfp, ((xi      ) & 0x3f) | 0x80);
-    } else if (xi < 0x10000) {
-      bsappbyte(xfp, ((xi >> 12)       ) | 0xe0);
-      bsappbyte(xfp, ((xi >> 6 ) & 0x3f) | 0x80);
-      bsappbyte(xfp, ((xi      ) & 0x3f) | 0x80);
-    } else if (xi < 0x110000) {
-      bsappbyte(xfp, ((xi >> 18)       ) | 0xf0);
-      bsappbyte(xfp, ((xi >> 12) & 0x3f) | 0x80);
-      bsappbyte(xfp, ((xi >> 6 ) & 0x3f) | 0x80);
-      bsappbyte(xfp, ((xi      ) & 0x3f) | 0x80);
-    } else {
-      ERR("invalid char");
-    }
+      if (0xd800 <= c && c <= 0xdfff) {
+        /* c is a surrogate */
+        c = 0xfffd; /* replacement character */
+      }
+      if (0 < c && c < 0x80) {   /* exclude 0, since this is modified UTF-8 */
+        bsappbyte(xfp, c);
+      } else if (c < 0x800) {
+        /* 0 encodes here, with an over-long representation */
+        bsappbyte(xfp, ((c >> 6 )       ) | 0xc0);
+        bsappbyte(xfp, ((c      ) & 0x3f) | 0x80);
+      } else if (c < 0x10000) {
+        bsappbyte(xfp, ((c >> 12)       ) | 0xe0);
+        bsappbyte(xfp, ((c >> 6 ) & 0x3f) | 0x80);
+        bsappbyte(xfp, ((c      ) & 0x3f) | 0x80);
+      } else if (c < 0x110000) {
+        bsappbyte(xfp, ((c >> 18)       ) | 0xf0);
+        bsappbyte(xfp, ((c >> 12) & 0x3f) | 0x80);
+        bsappbyte(xfp, ((c >> 6 ) & 0x3f) | 0x80);
+        bsappbyte(xfp, ((c      ) & 0x3f) | 0x80);
+      } else {
+        ERR("invalid char");
+      }
     }
     POPN(3);
     GOPAIRUNIT;
+    }
 
   case T_BSREAD:
     CHECK(3);
@@ -7335,7 +7341,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       NODEPTR a = evali(STKARG(0));
       if (get_XTAG(a) != D_ARR)
         ERR("bad ARR tag");
-      if (i >= ARR(a)->size) {
+      if (i > ARR(a)->size) {
         ERR("ARR_TRUNC");
       }
       ARR(a)->size = i;
