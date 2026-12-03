@@ -98,6 +98,22 @@ Small runtime helpers called from `evala` and JITted code should use the assembl
 - **Allocation slow paths (`alloc1`/`alloc2`/`alloc3`):** Call the assembly `bump_refill` directly, keeping the hot combinator bodies small.
 - **Error / yield / C-primop trampolines:** Out-of-line cold stubs that handle the C-ABI transition once.
 
+### Profile-Guided Primop Promotion
+Some primitives currently handled in C (`evalprimop()` / `evalprimret()`) may be worth promoting directly into `evala` based on profiling — especially ops that currently pay multiple `EV_SAVE`/`EV_LOAD` C-ABI round-trips per call.
+
+On the compiler self-compile benchmark (`39.5M` `evalprimop` calls, `54.8M` `evalprimret` calls — `99.997%` of which are `binbs1`/`binbs2`):
+
+| Primop | `evalprimop` calls | Share | Notes |
+|---|---:|---:|---|
+| `bs==` (`T_BSEQ`) | 18.72M | 47.4% | + 2× `evalprimret` → **56.2M** C transitions; unequal-length / pointer-equal cases need no `memcmp` |
+| `bscmp` (`T_BSCMP`) | 8.06M | 20.4% | + 2× `evalprimret` → **24.2M** C transitions |
+| `IO.ccall` | 2.33M | 5.9% | Stays in C |
+| `A.read` (`T_ARR_READ`) | 2.16M | 5.5% | Tiny to inline in `evala` (`bl evala` × 2 + bounds check + load) |
+| `bsappchar` / `bsappbyte` | 3.22M | 8.2% | Fast path in `evala` possible if profiling warrants |
+| `IO.lazyBind` | 1.42M | 3.6% | Small combinator-like reduction |
+
+Promoting just `bs==` and `bscmp` (and optionally `A.read`) into `evala` via `bl evala` would eliminate **>80M C-ABI transitions** on self-compile (~68% of `evalprimop` and ~98% of `evalprimret`). Final selection should be guided by profiling across target workloads (including FP/Int64-heavy code).
+
 ---
 
 ## 7. JIT Integration
