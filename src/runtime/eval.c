@@ -5779,10 +5779,11 @@ static value_t
 utf8decodeend(struct bytestring bs, value_t e)
 {
   const uint8_t *p = bs.bs_array;
-  value_t s;
+  value_t lo, s;
   if (e <= 0 || (size_t)e > bs.bs_size)
     ERR("utf8decodeend");
-  for (s = e - 1; s > 0 && UTF8CONT(p[s]); s--)
+  lo = e > 4 ? e - 4 : 0;
+  for (s = e - 1; s > lo && UTF8CONT(p[s]); s--)
     ;
   return (utf8decode(bs, s) & ~(value_t)7) | (e - s);
 }
