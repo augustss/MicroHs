@@ -8671,6 +8671,27 @@ evali(NODEPTR an)
         n = TOP(-1);
         GOIND(fk);
       }
+      /* Specialize the common 1- and 2-field constructors (e.g., Just, (:), (,)):
+       * nn == 1 avoids the allocation check and loop, and nn == 2 uses GOAP2_P to
+       * push the constructed AP node directly onto the stack instead of writing it
+       * out and immediately unwinding it back from memory. */
+      if (nn == 1) {
+        fk = ARG(TOP(fidx));
+        x = ARG(TOP(0));
+        POP(npop);
+        n = TOP(-1);
+        GOAP(fk, x);
+      }
+      if (nn == 2) {
+        struct node *p0;
+        ALLOC1(p0);
+        fk = ARG(TOP(fidx));
+        x = ARG(TOP(0));
+        y = ARG(TOP(1));
+        POP(npop);
+        n = TOP(-1);
+        GOAP2_P(p0, fk, x, y);
+      }
       /* Build fk e1 ... e{n-1}, and overwrite the case redex with (fk e1 ... e{n-1}) en.
        * This allocates n-1 nodes, and needs no indirection. */
 #if BUMP_ALLOC
