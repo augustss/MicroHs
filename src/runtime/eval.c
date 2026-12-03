@@ -1698,7 +1698,7 @@ gc_for(struct engine *eng, size_t k)
 }
 
 /* Check that there are k nodes available, if not then GC. */
-INLINE void
+static INLINE void
 eng_gc_check(struct engine *eng, size_t k)
 {
   if (k < eng->num_free)
