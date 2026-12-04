@@ -36,3 +36,6 @@ main = do
     putMVar done ()
   takeMVar done
   printMaskingState "after fork "
+  uninterruptibleMask_ $
+    catch (error "c")
+          (\ (_ :: SomeException) -> printMaskingState "unintr handler ")

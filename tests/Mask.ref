@@ -9,3 +9,4 @@ end Unmasked
 forkWithUnmask MaskedInterruptible
 unmasked Unmasked
 after fork Unmasked
+unintr handler MaskedUninterruptible

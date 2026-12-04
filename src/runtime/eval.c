@@ -7816,12 +7816,13 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       if (setjmp(h->hdl_buf)) {
         /* An exception occurred: */
         stack_ptr = ostack;
-        runq.mq_head->mt_mask = mask_interruptible; /* evaluate with mask */
         NODEPTR exn = h->hdl_exn;       /* exception value */
         cur_handler = h->hdl_old;       /* reset handler */
         FREE(h);
         GCCHECKSAVE(exn, 7);
         x = STKARG(0);
+        runq.mq_head->mt_mask =
+          GETVALUE(x) == mask_uninterruptible ? mask_uninterruptible : mask_interruptible;
         z = STKARG(2);
         w = STKARG(3);
         POPN(4);
