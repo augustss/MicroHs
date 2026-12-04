@@ -592,8 +592,30 @@ markEvaluated v = map upd
 
 -- Evaluate an Int expression to an unboxed Int64 in rX0, updating env with
 -- any variables that became known-evaluated.
+evalSeqArg :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG [(String, EnvEntry)]
+evalSeqArg jh tags arity depth env x = case x of
+  Lit (LInt _) -> return env
+  Lit (LPrim _) -> return env
+  Var v | Just (Param _ True) <- lookup v env -> return env
+        | Just (Slot _ True) <- lookup v env -> return env
+        | Just (DirectSlot _ True) <- lookup v env -> return env
+        | Just (DirectSlot s False) <- lookup v env -> do
+            emit (Note ("SEQ_DIRECT " ++ v))
+            emitInsns [ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)]
+            emitInsns (stpCS rStackPtr : movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2, ldpCS rStackPtr])
+            emitInsns [strOff rX0 rStackPtr ((depth - 1 - s) * 8)]
+            return (markEvaluated v env)
+  _ -> do
+    emit (Note "SEQ_ARG")
+    compileToX0 jh tags arity depth env x
+    emitInsns (stpCS rStackPtr : movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2, ldpCS rStackPtr])
+    return env
+
 evalToUnboxedInt :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG [(String, EnvEntry)]
 evalToUnboxedInt jh tags arity depth env expr = case expr of
+  App (App (Lit (LPrim "seq")) x) y -> do
+    env1 <- evalSeqArg jh tags arity depth env x
+    evalToUnboxedInt jh tags arity depth env1 y
   Lit (LInt n) -> do
     emit (Note ("INT_IMM " ++ show n))
     emitInsns (movImm64 rX0 (fromIntegral n))
@@ -950,6 +972,9 @@ compileTail jh tags arity depth env expr = case expr of
     compileToX0 jh tags arity depth env e
     emitInsns [pushReg rX0]
     compileTail jh tags arity (depth + 1) ((x, DirectSlot depth False) : env) b
+  App (App (Lit (LPrim "seq")) x) y -> do
+    env1 <- evalSeqArg jh tags arity depth env x
+    compileTail jh tags arity depth env1 y
   App (App (Lit (LPrim op)) _) _
     | isIntArithOp op -> do
         _ <- evalToUnboxedInt jh tags arity depth env expr
