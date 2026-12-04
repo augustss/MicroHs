@@ -87,6 +87,7 @@ OrPat
 PartRed
 PatSyn
 Coerce
+Roles
 PatBind
 NumUnder
 LocalFix
@@ -108,8 +109,10 @@ Block
 Fork
 # Concur        Concur.ref
 MVar
+STM
+BaseExtras
 Delay
-ThrSt
+ThrSt = ThrSt.err - -r
 Throw
 ThrowMVar
 ThrowToSync
@@ -132,5 +135,6 @@ ExtraComma
 InterleaveIO
 CreateDir
 IOEFileName
+RnfNoErr
 DerivingBuiltin  - - -
 -                itest.ref   -   itest.in   --stdin -q

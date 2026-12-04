@@ -90,21 +90,21 @@ hClose h =
     hCloseReal h
 
 hCloseReal :: Handle -> IO ()
-hCloseReal h = do
-  m <- getHandleState h
-  case m of
-    HClosed -> return ()
-    HSemiClosed -> return ()
-    _ -> do
-      killHandle h
-      withHandleAny h c_closeb
-  setHandleState h HClosed
+hCloseReal h =
+  modifyHandleState h $ \ m -> do
+    case m of
+      HClosed -> return ()
+      HSemiClosed -> return ()
+      _ -> do
+        killHandle h
+        withHandleAny h c_closeb
+    return (HClosed, ())
 
 hFlush :: Handle -> IO ()
 hFlush h = withHandleWr h c_flushb
 
-hGetChar :: Handle -> IO Char
-hGetChar h = withHandleRd h $ \ p -> do
+hGetCharB :: Handle -> Ptr BFILE -> IO Char
+hGetCharB h p = do
   c <- c_getb p
   if c == (-1::Int) then
     ioErrH h EOF "hGetChar"
@@ -113,9 +113,12 @@ hGetChar h = withHandleRd h $ \ p -> do
   else
     return (chr c)
 
+hGetChar :: Handle -> IO Char
+hGetChar h = withHandleRd h $ hGetCharB h
+
 hLookAhead :: Handle -> IO Char
 hLookAhead h = withHandleRd h $ \ p -> do
-  c <- hGetChar h
+  c <- hGetCharB h p
   c_ungetb (ord c) p
   return c
 
@@ -210,17 +213,22 @@ readBinaryFile p = do
 
 -- Lazy hGetContents
 hGetContents :: Handle -> IO String
-hGetContents h = withHandleRd h $ \ p -> do
-  c <- c_getb p
-  if c == (-1::Int) then do
-    hClose h                           -- EOF, so close the handle
-    setHandleState h HSemiClosed       -- but still allow a regular close
-    return ""
-  else if c `primIntAnd` 0x1ff800 == 0xd800 then
-    ioErrH h InvalidArgument "hGetContents: surrogate"
-  else do
-    cs <- unsafeInterleaveIO (hGetContents h)
-    return (chr c : cs)
+hGetContents h = modifyHandleState h $ \ m -> do
+  unless (m == HRead || m == HReadWrite) (error "Bad Handle mode")
+  withHandleAny h $ \ p -> do
+    c <- c_getb p
+    if c == (-1::Int) then do
+      -- EOF, so close the handle (unless stdin), leaving it HSemiClosed
+      -- so an explicit hClose is still a no-op.
+      unless (h == stdin) $ do
+        killHandle h
+        c_closeb p
+      return (HSemiClosed, "")
+    else if c `primIntAnd` 0x1ff800 == 0xd800 then
+      ioErrH h InvalidArgument "hGetContents: surrogate"
+    else do
+      cs <- unsafeInterleaveIO (hGetContents h)
+      return (m, chr c : cs)
 
 getContents :: IO String
 getContents = hGetContents stdin

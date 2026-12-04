@@ -1,3 +1,5 @@
+<img src="doc/microhs-logo.jpg" alt="MicroHs" width="420">
+
 # Micro Haskell
 
 MicroHs (`mhs`) is a compiler for an extended subset of Haskell 2010, with many GHC extensions. It compiles to combinators that are executed by a small, portable runtime system written in C. The compiler can compile itself, and all you need to build it is a C compiler; no Haskell compiler is required. The runtime is small enough to run on micro-controllers.
