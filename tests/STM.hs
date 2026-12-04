@@ -2,7 +2,7 @@ module STM where
 import Control.Concurrent
 import Control.Concurrent.STM
 import Control.Exception (BlockedIndefinitelyOnSTM(..), ErrorCall(..), SomeException, catch)
-import Control.Monad (forM_, replicateM, unless)
+import Control.Monad (forM_, replicateM, replicateM_, unless)
 
 main :: IO ()
 main = do
@@ -53,10 +53,9 @@ main = do
   -- 6. catchSTM rolls back failing sub-transaction while preserving outer writes
   r6 <- atomically $ do
     writeTVar a 100
-    x <- catchSTM
-           (writeTVar a 200 >> throwSTM (ErrorCall "inner"))
-           (\ (_ :: ErrorCall) -> readTVar a)
-    return x
+    catchSTM
+      (writeTVar a 200 >> throwSTM (ErrorCall "inner"))
+      (\ (_ :: ErrorCall) -> readTVar a)
   print r6
 
   -- 7. BlockedIndefinitelyOnSTM on deadlocked retry
@@ -69,7 +68,7 @@ main = do
   acc2 <- newTVarIO (100 :: Int)
   dones <- replicateM 4 newEmptyMVar
   forM_ (zip [1..4 :: Int] dones) $ \ (i, d) -> forkIO $ do
-    replicateM 20 $ atomically $ do
+    replicateM_ 20 $ atomically $ do
       let (from, to) = if even i then (acc1, acc2) else (acc2, acc1)
       x <- readTVar from
       writeTVar from (x - 1)
