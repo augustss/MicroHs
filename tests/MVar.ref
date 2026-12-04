@@ -3,9 +3,9 @@ test1 B
 fun A
 test1 C
 test1 D
+test1 E
 999
 fun B
-test1 E
 fun A
 888
 fun B
@@ -23,3 +23,14 @@ Just 111
 True
 Just 333
 Just 333
+---
+[1,2,3,4,5]
+---
+[1,2,3,4,5]
+---
+[10,10,10,20]
+---
+2
+42
+42
+(0,1,2)
