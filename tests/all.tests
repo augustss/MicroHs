@@ -109,6 +109,7 @@ Block
 Fork
 # Concur        Concur.ref
 MVar
+STM
 Delay
 ThrSt
 Throw
