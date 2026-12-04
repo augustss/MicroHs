@@ -319,7 +319,15 @@ dec = go
         (Lit (LPrim c), as)
           | Just (n, rule) <- combinator c ->
             if length as >= n then
-              go (apps (rule (take n as)) (drop n as))
+              let (cas, rest) = splitAt n as
+                  arg = last cas
+              in if c `elem` ["S", "S'"] && not (isAtom arg) then do
+                   arg' <- go arg
+                   v <- head <$> fresh 1
+                   body <- go (apps (rule (init cas ++ [Var v])) rest)
+                   return (Let1 v arg' body)
+                 else
+                   go (apps (rule cas) rest)
             else do
               -- Too few arguments, so eta expand.
               vs <- fresh (n - length as)
@@ -352,6 +360,12 @@ dec = go
           as' <- mapM go as
           return (appLams (Lam x b') as')
         (f, as) -> appLams f <$> mapM go as
+
+    isAtom :: Exp -> Bool
+    isAtom (Var _)   = True
+    isAtom (Lit _)   = True
+    isAtom (Con _ _) = True
+    isAtom _         = False
 
     appLams :: Exp -> [Exp] -> Exp
     appLams (Lam x b) (a : as) = Let1 x a (appLams b as)
