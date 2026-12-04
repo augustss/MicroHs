@@ -12,7 +12,7 @@ import Data.List(nub)
 import MicroHs.Expr
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
-import qualified Mhs.IntMap as IM
+import qualified Mhs.WordMap as WM
 import MicroHs.Names
 import MicroHs.State
 import MicroHs.SymTab
@@ -155,14 +155,14 @@ instance NFData ClassInfo where
 -- TCState
 data TCState = TC {
   moduleName  :: IdentModule,           -- current module name
-  unique      :: Int,                   -- unique number
+  unique      :: Word,                  -- unique number
   fixTable    :: FixTable,              -- fixities, indexed by QIdent
   typeTable   :: TypeTable,             -- type symbol table
   synTable    :: SynTable,              -- synonyms, indexed by QIdent
   dataTable   :: DataTable,             -- data/newtype definitions
   valueTable  :: ValueTable,            -- value symbol table
   assocTable  :: AssocTable,            -- values associated with a type, indexed by QIdent
-  uvarSubst   :: IM.IntMap EType,       -- mapping from unique id to type
+  uvarSubst   :: WM.WordMap EType,      -- mapping from unique id to type
   tcMode      :: TCMode,                -- pattern, value, or type
   classTable  :: ClassTable,            -- class info, indexed by QIdent
   ctxTables   :: (InstTable,            -- instances
@@ -208,7 +208,7 @@ putSynTable senv = modify $ \ ts -> ts{ synTable = senv }
 putDataTable :: DataTable -> T ()
 putDataTable denv = modify $ \ ts -> ts{ dataTable = denv }
 
-putUvarSubst :: IM.IntMap EType -> T ()
+putUvarSubst :: WM.WordMap EType -> T ()
 putUvarSubst sub = modify $ \ ts -> ts{ uvarSubst = sub }
 
 putTCMode :: TCMode -> T ()
@@ -244,7 +244,7 @@ putDefaults :: Defaults -> T ()
 putDefaults ds = modify $ \ ts -> ts{ defaults = ds }
 
 
-type TRef = Int
+type TRef = Word
 
 newUniq :: T TRef
 newUniq = do

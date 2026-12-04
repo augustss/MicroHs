@@ -186,7 +186,7 @@ library base
         Mhs.Print
         Mhs.Reflect
         Mhs.Extract
-        Mhs.IntMap
+        Mhs.WordMap
         Mhs.Text.ParserComb
         Mhs.Text.PrettyPrint.HughesPJLite
         Mhs.Text.PrettyPrint.HughesPJLiteClass
