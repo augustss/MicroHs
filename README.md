@@ -43,6 +43,31 @@ Some factorials
 ```
 Running `mhs` with no arguments starts an interactive session.
 
+## Standard libraries
+
+MicroHs ships a port of the standard `base` libraries, and standard Haskell
+imports work out of the box.  The `System.Directory` module provides most of
+GHC's `directory` package API, e.g.:
+
+```haskell
+import System.Directory
+
+main :: IO ()
+main = do
+  createDirectoryIfMissing True "example"
+  writeFile "example/hello.txt" "Hello, MicroHs!"
+  renameFile "example/hello.txt" "example/greeting.txt"
+  files <- listDirectory "example"
+  print files                              -- ["greeting.txt"]
+  doesPathExist "example/greeting.txt" >>= print
+  p <- canonicalizePath "example/greeting.txt"
+  putStrLn p
+```
+
+Also included: `renamePath`, `renameDirectory`, `removeDirectoryRecursive`,
+`removePathForcibly`, `makeAbsolute`, `makeRelativeToCurrentDirectory`,
+`getSearchPath`, the `findFile`/`findFiles` family, and `exeExtension`.
+
 ## Documentation
 
 The full documentation is in [`doc/MicroHs.md`](doc/MicroHs.md).
