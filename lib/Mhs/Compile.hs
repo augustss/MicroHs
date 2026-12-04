@@ -341,8 +341,8 @@ data DisasmLine
   = DLabel Int
   | DInsn Int Word32 String
 
-assemble :: [AsmItem] -> ([Word32], [DisasmLine])
-assemble items = (words32, disasm)
+assemble :: Bool -> [AsmItem] -> ([Word32], [DisasmLine])
+assemble diag items = (words32, disasm)
   where
     (total, labels, offs) = pass1 0 [] items
     _ = total
@@ -362,6 +362,14 @@ assemble items = (words32, disasm)
       Just pc -> pc
       Nothing -> error ("Mhs.Compile.assemble: missing label " ++ show l)
 
+    resolveWords (pc, it) = case it of
+      Insn (w, _)    -> [w]
+      Label _        -> []
+      BLabel l       -> [bRel (findLabel l - pc)]
+      BCondLabel c l -> [bCondRel c (findLabel l - pc)]
+      BAbsPtr _ p    -> map fst (movImm64 rX2 (fromIntegral (ptrToWordPtr p)) ++ [brReg rX2])
+      Note _         -> []
+
     resolve (pc, it) = case it of
       Insn (w, s)     -> [DInsn (pc * 4) w s]
       Label l         -> [DLabel l]
@@ -373,8 +381,8 @@ assemble items = (words32, disasm)
         in map ann (zip [0 ..] ins)
       Note _          -> []
 
-    disasm  = concatMap resolve (zip offs items)
-    words32 = [ w | DInsn _ w _ <- disasm ]
+    disasm  = if diag then concatMap resolve (zip offs items) else []
+    words32 = if diag then [ w | DInsn _ w _ <- disasm ] else concatMap resolveWords (zip offs items)
 
 ppLittleAsm :: [AsmItem] -> String
 ppLittleAsm = unlines . concatMap pp
@@ -1055,8 +1063,8 @@ compileTail jh tags arity depth env expr = case expr of
       ]
     emit (BAbsPtr "L_evala_top" (jhEvalaTop jh))
 
-compileFun :: JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Maybe String -> Exp -> Maybe ([AsmItem], [Word32], [DisasmLine], Int, [AnyType])
-compileFun jh tags baseEnv selfName expr =
+compileFun :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Maybe String -> Exp -> Maybe ([AsmItem], [Word32], [DisasmLine], Int, [AnyType])
+compileFun diag jh tags baseEnv selfName expr =
   let (params, body) = peelLams expr
       arity = length params
       env0 = maybe [] (\ v -> [(v, DirectSlot 0 True)]) selfName
@@ -1082,7 +1090,7 @@ compileFun jh tags baseEnv selfName expr =
           else return ()
       (_, st) = genClean initState
       items = reverse (cgCode st) ++ reverse (cgStubs st)
-      (insns, disasm) = assemble items
+      (insns, disasm) = assemble diag items
       refs  = reverse (cgRefs st)
   in Just (items, insns, disasm, arity, refs)
 
@@ -1189,7 +1197,7 @@ compileLiftedFun diag jh tags baseEnv nextId selfName expr = do
       bound0 = maybe [] (:[]) selfName ++ params
   (body', extEnv, nextId') <- liftBody diag jh tags baseEnv nextId bound0 body
   let liftedExpr = foldr Lam body' params
-  case compileFun jh tags extEnv selfName liftedExpr of
+  case compileFun diag jh tags extEnv selfName liftedExpr of
     Just (items, insns, disasm, arity, refs) -> do
       when diag $ do
         putStrLn $ "=== JIT" ++ maybe "" (" " ++) selfName ++ " arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
