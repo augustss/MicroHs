@@ -10,6 +10,7 @@ module Mhs.Compile
   ) where
 import qualified Prelude(); import MiniPrelude
 import Data.Bits((.|.), (.&.), shiftL, shiftR)
+import Data.List(nub)
 import Data.Word(Word8, Word32, Word64)
 import Foreign.Marshal.Array(withArray)
 import Foreign.Ptr(Ptr, nullPtr, ptrToWordPtr)
@@ -886,45 +887,149 @@ compileFun :: JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Maybe Str
 compileFun jh tags baseEnv selfName expr =
   let (params, body) = peelLams expr
       arity = length params
-  in if arity == 0
-       then Nothing
-       else
-         let env0 = maybe [] (\ v -> [(v, DirectSlot 0 True)]) selfName
-                 ++ [ (p, Param i False) | (p, i) <- zip params [0 ..] ]
-                 ++ baseEnv
-             initState = CGState 0 [] 0 [] []
-             CG genClean = do
-               lRet <- freshLbl
-               emit (Note ("CHECK_ARITY " ++ show arity))
-               emitInsns [subReg rX8 rRstk rStackPtr, cmpImm64 rX8 (arity * 8)]
-               emit (BCondLabel condLT lRet)
-               emit (Note "PUSH_SELF_ENTRY")
-               emitInsns [pushReg rX0]
-               compileTail jh tags arity 1 env0 body
-               emit (Label lRet)
-               emit (Note "UNDERFLOW_RET")
-               emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
-             (_, st) = genClean initState
-             items = reverse (cgCode st) ++ reverse (cgStubs st)
-             (insns, disasm) = assemble items
-             refs  = reverse (cgRefs st)
-         in Just (items, insns, disasm, arity, refs)
+      env0 = maybe [] (\ v -> [(v, DirectSlot 0 True)]) selfName
+          ++ [ (p, Param i False) | (p, i) <- zip params [0 ..] ]
+          ++ baseEnv
+      initState = CGState 0 [] 0 [] []
+      CG genClean = do
+        lRet <- freshLbl
+        if arity > 0
+          then do
+            emit (Note ("CHECK_ARITY " ++ show arity))
+            emitInsns [subReg rX8 rRstk rStackPtr, cmpImm64 rX8 (arity * 8)]
+            emit (BCondLabel condLT lRet)
+          else return ()
+        emit (Note "PUSH_SELF_ENTRY")
+        emitInsns [pushReg rX0]
+        compileTail jh tags arity 1 env0 body
+        if arity > 0
+          then do
+            emit (Label lRet)
+            emit (Note "UNDERFLOW_RET")
+            emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
+          else return ()
+      (_, st) = genClean initState
+      items = reverse (cgCode st) ++ reverse (cgStubs st)
+      (insns, disasm) = assemble items
+      refs  = reverse (cgRefs st)
+  in Just (items, insns, disasm, arity, refs)
 
-compileDef :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> String -> Exp -> IO AnyType
-compileDef diag jh tags env name expr =
-  case compileFun jh tags env (Just name) expr of
+freeVars :: [String] -> Exp -> [String]
+freeVars outerBound = nub . go []
+  where
+    go b (Var v) | v `elem` outerBound && v `notElem` b = [v]
+                 | otherwise = []
+    go b (Lam v e) = go (v : b) e
+    go b (App f a) = go b f ++ go b a
+    go b (Case s arms md) =
+      go b s ++ concatMap (\ (PCon _ _ vs, e) -> go (vs ++ b) e) arms ++ maybe [] (go b) md
+    go b (Let1 v e body) = go b e ++ go (v : b) body
+    go b (Let bs body) =
+      let b' = map fst bs ++ b
+      in concatMap (go b' . snd) bs ++ go b' body
+    go b (Array es) = concatMap (go b) es
+    go _ _ = []
+
+-- Lambda-lift inner Lams and non-tail Case/Let1 expressions into helper D_JIT nodes.
+liftBody :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Int -> [String] -> Exp -> IO (Exp, [(String, EnvEntry)], Int)
+liftBody diag jh tags baseEnv nextId bound expr = liftTail baseEnv nextId bound expr
+  where
+    liftTail env n bnd e = case e of
+      Case scrut arms md -> do
+        (scrut', env1, n1) <- liftNonTail env n bnd scrut
+        (arms', env2, n2)  <- liftArms env1 n1 bnd arms
+        (md', env3, n3)    <- case md of
+          Nothing -> return (Nothing, env2, n2)
+          Just d  -> do (d', e', n') <- liftTail env2 n2 bnd d
+                        return (Just d', e', n')
+        return (Case scrut' arms' md', env3, n3)
+      Let1 v rhs body -> do
+        (rhs', env1, n1)  <- liftNonTail env n bnd rhs
+        (body', env2, n2) <- liftTail env1 n1 (v : bnd) body
+        return (Let1 v rhs' body', env2, n2)
+      App f a -> do
+        (f', env1, n1) <- liftNonTail env n bnd f
+        (a', env2, n2) <- liftNonTail env1 n1 bnd a
+        return (App f' a', env2, n2)
+      Lam _ _ -> liftToHelper env n bnd e
+      Let [(v, d)] (Var v') | v == v' -> liftRecLet env n bnd v d
+      _ -> return (e, env, n)
+
+    liftArms env n _ [] = return ([], env, n)
+    liftArms env n bnd ((p@(PCon _ _ vs), rhs) : rest) = do
+      (rhs', env1, n1)  <- liftTail env n (vs ++ bnd) rhs
+      (rest', env2, n2) <- liftArms env1 n1 bnd rest
+      return ((p, rhs') : rest', env2, n2)
+
+    liftNonTail env n bnd e = case e of
+      App f a -> do
+        (f', env1, n1) <- liftNonTail env n bnd f
+        (a', env2, n2) <- liftNonTail env1 n1 bnd a
+        return (App f' a', env2, n2)
+      Lam _ _    -> liftToHelper env n bnd e
+      Case _ _ _ -> liftToHelper env n bnd e
+      Let1 _ _ _ -> liftToHelper env n bnd e
+      Let [(v, d)] (Var v') | v == v' -> liftRecLet env n bnd v d
+      _ -> return (e, env, n)
+
+    liftRecLet env n bnd v d = do
+      let fvs = freeVars bnd (Let [(v, d)] (Var v))
+          hName = "__jit_lift_" ++ show n
+          recCall = foldl App (Var hName) (map Var fvs)
+          d' = substVar v recCall d
+          lifted = foldr Lam d' fvs
+      (hVal, n1) <- compileLiftedFun diag jh tags env (n + 1) (Just hName) lifted
+      return (foldl App (Var hName) (map Var fvs), (hName, RefVal hVal) : env, n1)
+
+    liftToHelper env n bnd e = do
+      let fvs = freeVars bnd e
+          lifted = foldr Lam e fvs
+          hName = "__jit_lift_" ++ show n
+      (hVal, n1) <- compileLiftedFun diag jh tags env (n + 1) Nothing lifted
+      return (foldl App (Var hName) (map Var fvs), (hName, RefVal hVal) : env, n1)
+
+substVar :: String -> Exp -> Exp -> Exp
+substVar v repl = go
+  where
+    go e@(Var w) | w == v    = repl
+                 | otherwise = e
+    go (Lam w b) | w == v    = Lam w b
+                 | otherwise = Lam w (go b)
+    go (App f a)             = App (go f) (go a)
+    go (Case s arms md)      =
+      Case (go s)
+           [ (p, if v `elem` vs then rhs else go rhs) | (p@(PCon _ _ vs), rhs) <- arms ]
+           (go <$> md)
+    go (Let1 w rhs b)        = Let1 w (go rhs) (if w == v then b else go b)
+    go (Let bs b)
+      | v `elem` map fst bs  = Let bs b
+      | otherwise            = Let [ (w, go rhs) | (w, rhs) <- bs ] (go b)
+    go (Array es)            = Array (map go es)
+    go e                     = e
+
+compileLiftedFun :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Int -> Maybe String -> Exp -> IO (AnyType, Int)
+compileLiftedFun diag jh tags baseEnv nextId selfName expr = do
+  let (params, body) = peelLams expr
+      bound0 = maybe [] (:[]) selfName ++ params
+  (body', extEnv, nextId') <- liftBody diag jh tags baseEnv nextId bound0 body
+  let liftedExpr = foldr Lam body' params
+  case compileFun jh tags extEnv selfName liftedExpr of
     Just (items, insns, disasm, arity, refs) -> do
       when diag $ do
-        putStrLn $ "=== JIT def " ++ name ++ " arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
+        putStrLn $ "=== JIT" ++ maybe "" (" " ++) selfName ++ " arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
         putStrLn "-- IR / Little Assembly --"
         putStr (ppLittleAsm items)
         putStrLn "-- ARM64 Machine Code --"
         putStr (ppDisasm disasm)
       arr <- mkRefsArray refs
-      withArray insns $ \ p ->
+      val <- withArray insns $ \ p ->
         mkJit p (length insns * 4) arity arr
-    Nothing ->
-      error ("Mhs.Compile: unsupported non-function def " ++ name ++ ": " ++ show expr)
+      return (val, nextId')
+    Nothing -> error "Mhs.Compile.compileLiftedFun: impossible"
+
+compileDef :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> String -> Exp -> IO AnyType
+compileDef diag jh tags env name expr =
+  fst <$> compileLiftedFun diag jh tags env 0 (Just name) expr
 
 compileDefs :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> [(String, Exp)] -> IO [(String, EnvEntry)]
 compileDefs _ _ _ env [] = return env
@@ -952,18 +1057,10 @@ compileWith diag x = do
             Let [(v, d)] (Var v') | v == v' -> (Just v, d, defs)
             _ -> (Nothing, e, defs)
       baseEnv <- compileDefs diag jh tags [] otherDefs
-      case compileFun jh tags baseEnv selfName expr of
-        Nothing -> return x
-        Just (items, insns, disasm, arity, refs) -> do
-          when diag $ do
-            putStrLn $ "=== JIT arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
-            putStrLn "-- IR / Little Assembly --"
-            putStr (ppLittleAsm items)
-            putStrLn "-- ARM64 Machine Code --"
-            putStr (ppDisasm disasm)
-          arr <- mkRefsArray refs
-          withArray insns $ \ p ->
-            mkJit p (length insns * 4) arity arr
+      let (params, _) = peelLams expr
+      if null params
+        then return x
+        else unsafeCoerce . fst <$> compileLiftedFun diag jh tags baseEnv 0 selfName expr
 
 -- | Compile a function to native ARM64 machine code.
 -- Returns a compiled version of the function, or the value itself if not a function,

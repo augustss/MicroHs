@@ -29,6 +29,19 @@ sumTree :: Tree -> Int
 sumTree (Leaf x)   = x
 sumTree (Node l r) = sumTree l + sumTree r
 
+addToAll :: Int -> [Int] -> [Int]
+addToAll k xs = map (\ x -> k + x) xs
+
+nonTailCase :: Maybe Int -> Int
+nonTailCase mx = 10 + case mx of
+  Nothing -> 0
+  Just x  -> x * 2
+
+pickFun :: Bool -> Int -> Int -> Int
+pickFun b x = case b of
+  True  -> \ y -> x + y
+  False -> \ y -> x - y
+
 movImm64 :: Word8 -> Word64 -> [Word32]
 movImm64 reg w =
   [ 0xD2800000 .|. (fromIntegral ((w `shiftR`  0) .&. 0xFFFF) `shiftL` 5) .|. r
@@ -48,16 +61,25 @@ main = do
   print (nfib 10)
   print (nfibLet 10)
   print (sumTree (mkTree 4))
+  print (addToAll 10 [1, 2, 3])
+  print (nonTailCase (Just 5) + nonTailCase Nothing)
+  print (pickFun True 10 3 + pickFun False 10 3)
 
   foo' <- compile foo
   nfib' <- compile nfib
   nfibLet' <- compile nfibLet
   mkTree' <- compile mkTree
   sumTree' <- compile sumTree
+  addToAll' <- compile addToAll
+  nonTailCase' <- compile nonTailCase
+  pickFun' <- compile pickFun
   print (foo' (+ 1) 39)
   print (nfib' 10)
   print (nfibLet' 10)
   print (sumTree' (mkTree' 4))
+  print (addToAll' 10 [1, 2, 3])
+  print (nonTailCase' (Just 5) + nonTailCase' Nothing)
+  print (pickFun' True 10 3 + pickFun' False 10 3)
 
   v <- compile (42 :: Int)
   print v
