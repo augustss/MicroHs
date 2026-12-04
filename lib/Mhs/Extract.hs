@@ -42,6 +42,8 @@ module Mhs.Extract(
   -- Extraction
   Extraction(..), EntryNo, Entry(..), Why(..), Opnd(..),
   defaultLimit, extract, extractionProg, extractionSummary,
+  -- Runtime info
+  Info(..), info, tagName,
   ) where
 import Control.Monad
 import Data.Bits

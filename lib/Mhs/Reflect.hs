@@ -41,6 +41,7 @@ data Exp
   | Con Int Int                   -- constructor number k with n fields, C_k_n
   | Case Exp [(Pat, Exp)] (Maybe Exp)  -- scrutinee, arms, default
   | Let [(Ident, Exp)] Exp        -- recursive bindings
+  | Let1 Ident Exp Exp            -- non-recursive binding: let x = e in b
   | Array [Exp]
   deriving (Show)
 
@@ -346,7 +347,15 @@ dec = go
                       CaseD ars -> dense ars cas
                       CaseS kns -> sparse kns cas
               apps c' <$> mapM go rest
-        (f, as) -> apps f <$> mapM go as
+        (Lam x b, as) -> do
+          b' <- go b
+          as' <- mapM go as
+          return (appLams (Lam x b') as')
+        (f, as) -> appLams f <$> mapM go as
+
+    appLams :: Exp -> [Exp] -> Exp
+    appLams (Lam x b) (a : as) = Let1 x a (appLams b as)
+    appLams f         as       = apps f as
 
     -- D_a0_..._a{m-1} f0 ... f{m-1} e
     dense ars cas = do
@@ -419,6 +428,8 @@ ppr p (Case s arms md) = maybeParens (p > 0) $
         arm l b = hang (l <+> text "->") 2 (ppr 0 b)
 ppr p (Let bs b) = maybeParens (p > 0) $
   sep [block (text "let") (map pprDef bs), text "in" <+> ppr 0 b]
+ppr p (Let1 i e b) = maybeParens (p > 0) $
+  sep [block (text "let") [pprDef (i, e)], text "in" <+> ppr 0 b]
 
 -- A block, h { d1; ...; dn }, on one line, or with a line for each di.
 block :: Doc -> [Doc] -> Doc
@@ -465,5 +476,6 @@ occursIn v = occ
     occ (App f a) = occ f || occ a
     occ (Case s arms md) = occ s || any (\ (PCon _ _ vs, b) -> v `notElem` vs && occ b) arms || maybe False occ md
     occ (Let bs b) = v `notElem` map fst bs && (any (occ . snd) bs || occ b)
+    occ (Let1 i e b) = occ e || (i /= v && occ b)
     occ (Array es) = any occ es
     occ _ = False

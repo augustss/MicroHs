@@ -1846,5 +1846,6 @@ SYM(evala_jit_helpers):
     .quad L_evala_gobool
     .quad L_evala_yield
     .quad L_bump_refill_asm
+    .quad L_alloc1_slow
 
 #endif /* HAS_ASM && __aarch64__ */

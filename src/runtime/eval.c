@@ -697,7 +697,7 @@ enum node_tag { D_NONE,
                 T_NODEADDR, T_IO_RTSINFO, /* for reading the graph, see rts_info */
                 T_IO_STDIN, T_IO_STDOUT, T_IO_STDERR,
                 T_IO_WAITRDFD, T_IO_WAITWRFD,
-                T_IO_MKJIT, T_IO_JITHELPERS,
+                T_IO_MKJIT, T_IO_JITHELPERS, T_IO_NUMTAGS,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -3264,6 +3264,7 @@ struct {
   { "IO.waitwrfd", T_IO_WAITWRFD, 2 },
   { "IO.mkjit", T_IO_MKJIT, 5 },
   { "IO.jithelpers", T_IO_JITHELPERS, 1 },
+  { "IO.numtags", T_IO_NUMTAGS, 1 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -7983,6 +7984,13 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #else
       GOPAIR(mkPtr(NULL));
 #endif
+    }
+  case T_IO_NUMTAGS:
+    {
+      CHECK(1);
+      GCCHECK(2);
+      POPN(1);
+      GOPAIR(mkInt(T_LAST_TAG));
     }
   case T_IO_WAITRDFD:
   case T_IO_WAITWRFD: {

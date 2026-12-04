@@ -2,23 +2,32 @@
 -- See LICENSE file for full license.
 module Mhs.Compile
   ( compile
+  , compileDiag
   , mkJit
   , jitHelpers
   , JitHelpers(..)
   , getJitHelpers
   ) where
 import qualified Prelude(); import MiniPrelude
-import Data.Word(Word32)
-import Foreign.Ptr(Ptr, nullPtr)
+import Data.Bits((.|.), (.&.), shiftL, shiftR)
+import Data.Word(Word8, Word32, Word64)
+import Foreign.Marshal.Array(withArray)
+import Foreign.Ptr(Ptr, nullPtr, ptrToWordPtr)
 import Foreign.Storable(peekByteOff, sizeOf)
-import Primitives(IOArray, AnyType)
-import Mhs.Extract(extract)
+import Numeric(showHex)
+import Primitives(IOArray, AnyType, primArrAlloc, primArrWrite)
+import Unsafe.Coerce(unsafeCoerce)
+import Mhs.Extract(Comb(..), NodePtr(..), encodeNodePtr, tagName)
+import Mhs.Reflect(Exp(..), Literal(..), Pat(..), Prog(..), reflect)
 
 primMkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
 primMkJit = _primitive "IO.mkjit"
 
 primJitHelpers :: IO (Ptr ())
 primJitHelpers = _primitive "IO.jithelpers"
+
+primNumTags :: IO Int
+primNumTags = _primitive "IO.numtags"
 
 data JitHelpers = JitHelpers
   { jhEvala         :: Ptr ()
@@ -27,6 +36,7 @@ data JitHelpers = JitHelpers
   , jhEvalaGobool   :: Ptr ()
   , jhEvalaYield    :: Ptr ()
   , jhBumpRefillAsm :: Ptr ()
+  , jhAlloc1Slow    :: Ptr ()
   } deriving (Show)
 
 jitHelpers :: IO (Ptr ())
@@ -40,19 +50,927 @@ getJitHelpers = do
     else do
       let ws = sizeOf p
           at i = peekByteOff p (i * ws)
-      Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5)
+      Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5 <*> at 6)
 
 mkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
 mkJit = primMkJit
 
--- | Compile a function to native machine code (skeleton).
--- Returns a compiled version of the function, or the value itself if not a function,
--- or errors out if JIT compilation is unavailable or fails.
-compile :: forall a . a -> IO a
-compile x = do
+getTagTable :: IO [(String, Int)]
+getTagTable = do
+  n <- primNumTags
+  entries <- mapM (\ t -> do s <- tagName t; return (s, t)) [0 .. n - 1]
+  return [ (s, t) | (s@(c:_), t) <- entries, c /= '?' ]
+
+-----------------------------------------------------------------------------
+-- ARM64 instruction encoding (with mnemonics)
+
+type Reg = Word8
+type AsmInsn = (Word32, String)
+
+regX :: Reg -> String
+regX r = 'x' : show r
+
+regW :: Reg -> String
+regW r = 'w' : show r
+
+rX0, rX1, rX2, rX8, rX9, rX10, rX11 :: Reg
+rX0  = 0
+rX1  = 1
+rX2  = 2
+rX8  = 8
+rX9  = 9
+rX10 = 10
+rX11 = 11
+
+rRstk, rStackPtr, rBumpPtr, rBumpEnd, rDintTag, rDindTag, rLR :: Reg
+rRstk     = 19
+rStackPtr = 20
+rBumpPtr  = 23
+rBumpEnd  = 24
+rDintTag  = 27
+rDindTag  = 28
+rLR       = 30
+
+hex16 :: Word32 -> String
+hex16 w = "0x" ++ showHex w ""
+
+movReg :: Reg -> Reg -> AsmInsn
+movReg rd rm =
+  ( 0xAA0003E0 .|. (fromIntegral rm `shiftL` 16) .|. fromIntegral rd
+  , "mov " ++ regX rd ++ ", " ++ regX rm
+  )
+
+movImm64 :: Reg -> Word64 -> [AsmInsn]
+movImm64 rd w =
+  [ (0xD2800000 .|. (imm 0  `shiftL` 5) .|. r, "movz " ++ regX rd ++ ", #" ++ hex16 (imm 0))
+  , (0xF2A00000 .|. (imm 16 `shiftL` 5) .|. r, "movk " ++ regX rd ++ ", #" ++ hex16 (imm 16) ++ ", lsl #16")
+  , (0xF2C00000 .|. (imm 32 `shiftL` 5) .|. r, "movk " ++ regX rd ++ ", #" ++ hex16 (imm 32) ++ ", lsl #32")
+  , (0xF2E00000 .|. (imm 48 `shiftL` 5) .|. r, "movk " ++ regX rd ++ ", #" ++ hex16 (imm 48) ++ ", lsl #48")
+  ]
+  where
+    r = fromIntegral rd
+    imm s = fromIntegral ((w `shiftR` s) .&. 0xFFFF)
+
+subReg :: Reg -> Reg -> Reg -> AsmInsn
+subReg rd rn rm =
+  ( 0xCB000000 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "sub " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+addReg :: Reg -> Reg -> Reg -> AsmInsn
+addReg rd rn rm =
+  ( 0x8B000000 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "add " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+mulReg :: Reg -> Reg -> Reg -> AsmInsn
+mulReg rd rn rm =
+  ( 0x9B007C00 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "mul " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+addImm :: Reg -> Reg -> Int -> AsmInsn
+addImm rd rn imm
+  | imm >= 0 && imm < 4096 =
+      ( 0x91000000 .|. (fromIntegral imm `shiftL` 10) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+      , "add " ++ regX rd ++ ", " ++ regX rn ++ ", #" ++ show imm
+      )
+  | otherwise = error "Mhs.Compile.addImm: out of range"
+
+addStackW :: Reg -> AsmInsn
+addStackW rm =
+  ( 0x8B204000 .|. (fromIntegral rm `shiftL` 16) .|. (3 `shiftL` 10) .|. (fromIntegral rStackPtr `shiftL` 5) .|. fromIntegral rStackPtr
+  , "add " ++ regX rStackPtr ++ ", " ++ regX rStackPtr ++ ", " ++ regW rm ++ ", uxtw #3"
+  )
+
+cmpImm64 :: Reg -> Int -> AsmInsn
+cmpImm64 rn imm
+  | imm >= 0 && imm < 4096 =
+      ( 0xF100001F .|. (fromIntegral imm `shiftL` 10) .|. (fromIntegral rn `shiftL` 5)
+      , "cmp " ++ regX rn ++ ", #" ++ show imm
+      )
+  | otherwise = error "Mhs.Compile.cmpImm64: out of range"
+
+cmpImm32 :: Reg -> Int -> AsmInsn
+cmpImm32 rn imm
+  | imm >= 0 && imm < 4096 =
+      ( 0x7100001F .|. (fromIntegral imm `shiftL` 10) .|. (fromIntegral rn `shiftL` 5)
+      , "cmp " ++ regW rn ++ ", #" ++ show imm
+      )
+  | otherwise = error "Mhs.Compile.cmpImm32: out of range"
+
+cmpReg :: Reg -> Reg -> AsmInsn
+cmpReg rn rm =
+  ( 0xEB00001F .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5)
+  , "cmp " ++ regX rn ++ ", " ++ regX rm
+  )
+
+ldrOff :: Reg -> Reg -> Int -> AsmInsn
+ldrOff rt rn off
+  | off >= 0 && off `mod` 8 == 0 && off <= 32760 =
+      ( 0xF9400000 .|. (fromIntegral (off `div` 8) `shiftL` 10) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rt
+      , "ldr " ++ regX rt ++ ", [" ++ regX rn ++ if off == 0 then "]" else ", #" ++ show off ++ "]"
+      )
+  | otherwise = error ("Mhs.Compile.ldrOff: out of range " ++ show off)
+
+strOff :: Reg -> Reg -> Int -> AsmInsn
+strOff rt rn off
+  | off >= 0 && off `mod` 8 == 0 && off <= 32760 =
+      ( 0xF9000000 .|. (fromIntegral (off `div` 8) `shiftL` 10) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rt
+      , "str " ++ regX rt ++ ", [" ++ regX rn ++ if off == 0 then "]" else ", #" ++ show off ++ "]"
+      )
+  | otherwise = error ("Mhs.Compile.strOff: out of range " ++ show off)
+
+pushReg :: Reg -> AsmInsn
+pushReg rt =
+  ( 0xF81F8C00 .|. (fromIntegral rStackPtr `shiftL` 5) .|. fromIntegral rt
+  , "str " ++ regX rt ++ ", [" ++ regX rStackPtr ++ ", #-8]!"
+  )
+
+popReg :: Reg -> AsmInsn
+popReg rt =
+  ( 0xF8408400 .|. (fromIntegral rStackPtr `shiftL` 5) .|. fromIntegral rt
+  , "ldr " ++ regX rt ++ ", [" ++ regX rStackPtr ++ "], #8"
+  )
+
+popPair :: Reg -> Reg -> AsmInsn
+popPair rt1 rt2 =
+  ( 0xA8C10000 .|. (fromIntegral rt2 `shiftL` 10) .|. (fromIntegral rStackPtr `shiftL` 5) .|. fromIntegral rt1
+  , "ldp " ++ regX rt1 ++ ", " ++ regX rt2 ++ ", [" ++ regX rStackPtr ++ "], #16"
+  )
+
+stpLR :: AsmInsn
+stpLR = (0xA9BF7FE0 .|. fromIntegral rLR, "stp x30, xzr, [sp, #-16]!")
+
+ldpLR :: AsmInsn
+ldpLR = (0xA8C17FE0 .|. fromIntegral rLR, "ldp x30, xzr, [sp], #16")
+
+stpCS :: Reg -> AsmInsn
+stpCS rt = (0xA9BF7FE0 .|. fromIntegral rt, "stp " ++ regX rt ++ ", xzr, [sp, #-16]!")
+
+ldpCS :: Reg -> AsmInsn
+ldpCS rt = (0xA8C17FE0 .|. fromIntegral rt, "ldp " ++ regX rt ++ ", xzr, [sp], #16")
+
+ubfxW :: Reg -> Reg -> Int -> Int -> AsmInsn
+ubfxW rd rn lsb width =
+  ( 0x53000000 .|. (fromIntegral lsb `shiftL` 16) .|. (fromIntegral (lsb + width - 1) `shiftL` 10) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "ubfx " ++ regW rd ++ ", " ++ regW rn ++ ", #" ++ show lsb ++ ", #" ++ show width
+  )
+
+lsrW :: Reg -> Reg -> Int -> AsmInsn
+lsrW rd rn sh =
+  ( 0x53007C00 .|. (fromIntegral sh `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "lsr " ++ regW rd ++ ", " ++ regW rn ++ ", #" ++ show sh
+  )
+
+brReg :: Reg -> AsmInsn
+brReg rn =
+  ( 0xD61F0000 .|. (fromIntegral rn `shiftL` 5)
+  , "br " ++ regX rn
+  )
+
+blrReg :: Reg -> AsmInsn
+blrReg rn =
+  ( 0xD63F0000 .|. (fromIntegral rn `shiftL` 5)
+  , "blr " ++ regX rn
+  )
+
+bRel :: Int -> Word32
+bRel off = 0x14000000 .|. (fromIntegral off .&. 0x03FFFFFF)
+
+bCondRel :: Word32 -> Int -> Word32
+bCondRel cond off = 0x54000000 .|. ((fromIntegral off .&. 0x7FFFF) `shiftL` 5) .|. cond
+
+condEQ, condNE, condLO, condGE, condLT, condGT, condLE :: Word32
+condEQ = 0
+condNE = 1
+condLO = 3
+condGE = 10
+condLT = 11
+condGT = 12
+condLE = 13
+
+condName :: Word32 -> String
+condName c
+  | c == condEQ = "eq"
+  | c == condNE = "ne"
+  | c == condLO = "lo"
+  | c == condGE = "ge"
+  | c == condLT = "lt"
+  | c == condGT = "gt"
+  | c == condLE = "le"
+  | otherwise   = show c
+
+-----------------------------------------------------------------------------
+-- Tiny assembler with integer labels
+
+data AsmItem
+  = Insn AsmInsn
+  | Label Int
+  | BLabel Int
+  | BCondLabel Word32 Int
+  | BAbsPtr String (Ptr ())
+  | Note String
+
+data DisasmLine
+  = DLabel Int
+  | DInsn Int Word32 String
+
+assemble :: [AsmItem] -> ([Word32], [DisasmLine])
+assemble items = (words32, disasm)
+  where
+    (total, labels, offs) = pass1 0 [] items
+    _ = total
+    pass1 pc ls [] = (pc, ls, [])
+    pass1 pc ls (it : its) =
+      let (sz, ls') = case it of
+            Insn _         -> (1, ls)
+            Label l        -> (0, (l, pc) : ls)
+            BLabel _       -> (1, ls)
+            BCondLabel _ _ -> (1, ls)
+            BAbsPtr _ _    -> (5, ls)
+            Note _         -> (0, ls)
+          (t, ls'', rest) = pass1 (pc + sz) ls' its
+      in (t, ls'', pc : rest)
+
+    findLabel l = case lookup l labels of
+      Just pc -> pc
+      Nothing -> error ("Mhs.Compile.assemble: missing label " ++ show l)
+
+    resolve (pc, it) = case it of
+      Insn (w, s)     -> [DInsn (pc * 4) w s]
+      Label l         -> [DLabel l]
+      BLabel l        -> [DInsn (pc * 4) (bRel (findLabel l - pc)) ("b L" ++ show l)]
+      BCondLabel c l  -> [DInsn (pc * 4) (bCondRel c (findLabel l - pc)) ("b." ++ condName c ++ " L" ++ show l)]
+      BAbsPtr nm p    ->
+        let ins = movImm64 rX2 (fromIntegral (ptrToWordPtr p)) ++ [brReg rX2]
+            ann (k, (w, s)) = DInsn ((pc + k) * 4) w (if k == 4 then s ++ " ; " ++ nm else s)
+        in map ann (zip [0 ..] ins)
+      Note _          -> []
+
+    disasm  = concatMap resolve (zip offs items)
+    words32 = [ w | DInsn _ w _ <- disasm ]
+
+ppLittleAsm :: [AsmItem] -> String
+ppLittleAsm = unlines . concatMap pp
+  where
+    pp (Note s)         = ["  " ++ s]
+    pp (Label l)        = ["L" ++ show l ++ ":"]
+    pp (BLabel l)       = ["  JUMP L" ++ show l]
+    pp (BCondLabel c l) = ["  BRANCH_" ++ condName c ++ " L" ++ show l]
+    pp (BAbsPtr nm _)   = ["  TAIL_JUMP " ++ nm]
+    pp (Insn _)         = []
+
+ppDisasm :: [DisasmLine] -> String
+ppDisasm = unlines . map pp
+  where
+    pad n s = replicate (n - length s) '0' ++ s
+    hex8 w  = pad 8 (showHex w "")
+    hex4 o  = pad 4 (showHex o "")
+    pp (DLabel l)       = "L" ++ show l ++ ":"
+    pp (DInsn o w mnem) = "  " ++ hex4 o ++ ": " ++ hex8 w ++ "    " ++ mnem
+
+-----------------------------------------------------------------------------
+-- Compiler state
+
+type LabelId = Int
+
+data EnvEntry
+  = Param Int Bool      -- parameter index 0..arity-1, True if known evaluated
+  | Slot Int Bool       -- Case AP slot 1..depth-1, True if known evaluated
+  | DirectSlot Int Bool -- direct NODEPTR slot 0..depth-1 (self or Let1), True if known evaluated
+  | RefVal AnyType      -- compiled top-level def from Prog defs
+
+data CGState = CGState
+  { cgNextLbl :: Int
+  , cgRefs    :: [AnyType]
+  , cgNRefs   :: Int
+  , cgCode    :: [AsmItem]
+  , cgStubs   :: [AsmItem]
+  }
+
+newtype CG a = CG (CGState -> (a, CGState))
+
+instance Functor CG where
+  fmap f (CG g) = CG $ \ s -> let (a, s') = g s in (f a, s')
+
+instance Applicative CG where
+  pure a = CG $ \ s -> (a, s)
+  CG mf <*> CG mx = CG $ \ s ->
+    let (f, s1) = mf s
+        (x, s2) = mx s1
+    in (f x, s2)
+
+instance Monad CG where
+  CG ma >>= k = CG $ \ s ->
+    let (a, s1) = ma s
+        CG mb = k a
+    in mb s1
+
+freshLbl :: CG LabelId
+freshLbl = CG $ \ s -> (cgNextLbl s, s { cgNextLbl = cgNextLbl s + 1 })
+
+emit :: AsmItem -> CG ()
+emit it = CG $ \ s -> ((), s { cgCode = it : cgCode s })
+
+emitMany :: [AsmItem] -> CG ()
+emitMany its = CG $ \ s -> ((), s { cgCode = reverse its ++ cgCode s })
+
+emitInsns :: [AsmInsn] -> CG ()
+emitInsns ws = emitMany (map Insn ws)
+
+emitStubs :: [AsmItem] -> CG ()
+emitStubs its = CG $ \ s -> ((), s { cgStubs = reverse its ++ cgStubs s })
+
+addRef :: AnyType -> CG Int
+addRef v = CG $ \ s ->
+  let idx = cgNRefs s
+  in (idx, s { cgRefs = v : cgRefs s, cgNRefs = idx + 1 })
+
+-----------------------------------------------------------------------------
+-- Combinator-style compilation
+
+peelLams :: Exp -> ([String], Exp)
+peelLams (Lam v b) = let (vs, b') = peelLams b in (v : vs, b')
+peelLams e         = ([], e)
+
+emitLoadRefTo :: Reg -> String -> Int -> Int -> CG ()
+emitLoadRefTo reg desc depth idx = do
+  emit (Note ("LOAD_REF " ++ regX reg ++ " <- #" ++ show idx ++ " (" ++ desc ++ ")"))
+  emitInsns
+    [ ldrOff reg rStackPtr ((depth - 1) * 8)
+    , ldrOff reg reg 8                       -- struct jit_desc *
+    , ldrOff reg reg (40 + idx * 8)          -- jd_refs[idx]
+    ]
+
+emitLoadRef :: String -> Int -> Int -> CG ()
+emitLoadRef desc depth idx = do
+  emitLoadRefTo rX8 desc depth idx
+  emitInsns [pushReg rX8]
+
+emitAlloc1 :: JitHelpers -> CG ()
+emitAlloc1 jh = do
+  lSlow <- freshLbl
+  lBack <- freshLbl
+  emitMany
+    [ Insn (cmpReg rBumpPtr rBumpEnd)
+    , BCondLabel condEQ lSlow
+    , Insn (movReg rX1 rBumpPtr)
+    , Insn (addImm rBumpPtr rBumpPtr 16)
+    , Label lBack
+    ]
+  emitStubs $
+    [ Label lSlow
+    , Note "STUB_ALLOC1_SLOW"
+    , Insn stpLR
+    ] ++ map Insn (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhAlloc1Slow jh)))) ++
+    [ Insn (blrReg rX2)
+    , Insn ldpLR
+    , BLabel lBack
+    ]
+
+loadVarTo :: Reg -> Int -> [(String, EnvEntry)] -> String -> CG ()
+loadVarTo reg depth env v = case lookup v env of
+  Just (DirectSlot s _) -> do
+    emit (Note ("LOAD_DIRECT " ++ regX reg ++ " <- " ++ v))
+    emitInsns [ldrOff reg rStackPtr ((depth - 1 - s) * 8)]
+  Just (Slot s _) -> do
+    emit (Note ("LOAD_SLOT " ++ regX reg ++ " <- " ++ v))
+    emitInsns
+      [ ldrOff reg rStackPtr ((depth - 1 - s) * 8)
+      , ldrOff reg reg 8
+      ]
+  Just (Param i _) -> do
+    emit (Note ("LOAD_ARG " ++ regX reg ++ " <- " ++ v ++ " (param " ++ show i ++ ")"))
+    emitInsns
+      [ ldrOff reg rStackPtr ((depth + i) * 8)
+      , ldrOff reg reg 8
+      ]
+  Just (RefVal val) ->
+    addRef val >>= emitLoadRefTo reg v depth
+  Nothing -> error ("Mhs.Compile: unbound variable " ++ v)
+
+compileVar :: Int -> [(String, EnvEntry)] -> String -> CG ()
+compileVar depth env v = do
+  loadVarTo rX8 depth env v
+  emitInsns [pushReg rX8]
+
+loadLeafTo :: Reg -> [(String, Int)] -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
+loadLeafTo reg tags depth env expr = case expr of
+  Var v -> loadVarTo reg depth env v
+  Con k n -> do
+    emit (Note ("LOAD_CON " ++ regX reg ++ " <- C_" ++ show k ++ "_" ++ show n))
+    let w = fromIntegral (encodeNodePtr (Comb (C k n)))
+    emitInsns (movImm64 reg w)
+  Lit (LPrim name) -> case lookup name tags of
+    Just t -> do
+      emit (Note ("LOAD_PRIM " ++ regX reg ++ " <- " ++ name ++ " (tag " ++ show t ++ ")"))
+      let w = fromIntegral (encodeNodePtr (Comb (Prim t)))
+      emitInsns (movImm64 reg w)
+    Nothing -> error ("Mhs.Compile: unknown primop " ++ name)
+  Lit (LInt n)     -> addRef (unsafeCoerce n) >>= emitLoadRefTo reg (show n) depth
+  Lit (LString s)  -> addRef (unsafeCoerce s) >>= emitLoadRefTo reg (show s) depth
+  Lit (LBytes b)   -> addRef (unsafeCoerce b) >>= emitLoadRefTo reg "bytes" depth
+  Lit (LDouble d)  -> addRef (unsafeCoerce d) >>= emitLoadRefTo reg (show d) depth
+  Lit (LFloat f)   -> addRef (unsafeCoerce f) >>= emitLoadRefTo reg (show f) depth
+  Lit (LInt64 i)   -> addRef (unsafeCoerce i) >>= emitLoadRefTo reg (show i) depth
+  Lit (LInteger i) -> addRef (unsafeCoerce i) >>= emitLoadRefTo reg (show i) depth
+  _ -> error ("Mhs.Compile: unsupported expression in non-tail position: " ++ show expr)
+
+isIntArithOp :: String -> Bool
+isIntArithOp op = op == "+" || op == "-" || op == "*"
+
+intCmpCond :: String -> Maybe Word32
+intCmpCond op = case op of
+  "<"  -> Just condLT
+  "<=" -> Just condLE
+  ">"  -> Just condGT
+  ">=" -> Just condGE
+  "==" -> Just condEQ
+  "/=" -> Just condNE
+  _    -> Nothing
+
+isStrictSafeInt :: [(String, EnvEntry)] -> Exp -> Bool
+isStrictSafeInt _   (Lit (LInt _)) = True
+isStrictSafeInt env (Var v) = case lookup v env of
+  Just (Param _ ev)      -> ev
+  Just (Slot _ ev)       -> ev
+  Just (DirectSlot _ ev) -> ev
+  _                      -> False
+isStrictSafeInt env (App (App (Lit (LPrim op)) a) b)
+  | isIntArithOp op = isStrictSafeInt env a && isStrictSafeInt env b
+isStrictSafeInt _ _ = False
+
+isBoxedSafeIntArith :: [(String, EnvEntry)] -> Exp -> Bool
+isBoxedSafeIntArith env (App (App (Lit (LPrim op)) a) b) =
+  isIntArithOp op && isStrictSafeInt env a && isStrictSafeInt env b
+isBoxedSafeIntArith _ _ = False
+
+markEvaluated :: String -> [(String, EnvEntry)] -> [(String, EnvEntry)]
+markEvaluated v = map upd
+  where
+    upd (k, Param i _)      | k == v = (k, Param i True)
+    upd (k, Slot s _)       | k == v = (k, Slot s True)
+    upd (k, DirectSlot s _) | k == v = (k, DirectSlot s True)
+    upd kv                           = kv
+
+-- Evaluate an Int expression to an unboxed Int64 in rX0, updating env with
+-- any variables that became known-evaluated.
+evalToUnboxedInt :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG [(String, EnvEntry)]
+evalToUnboxedInt jh tags arity depth env expr = case expr of
+  Lit (LInt n) -> do
+    emit (Note ("INT_IMM " ++ show n))
+    emitInsns (movImm64 rX0 (fromIntegral n))
+    return env
+  Var v -> case lookup v env of
+    Just (Param i True) -> do
+      emit (Note ("UNBOX_EVALED_ARG " ++ v))
+      emitInsns
+        [ ldrOff rX0 rStackPtr ((depth + i) * 8)
+        , ldrOff rX0 rX0 8
+        , ldrOff rX0 rX0 8
+        ]
+      return env
+    Just (Param i False) -> do
+      emit (Note ("EVAL_UNBOX_ARG " ++ v))
+      emitInsns
+        [ ldrOff rX0 rStackPtr ((depth + i) * 8)
+        , ldrOff rX0 rX0 8
+        ]
+      emitInsns (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2])
+      emitInsns
+        [ ldrOff rX9 rStackPtr ((depth + i) * 8)
+        , strOff rX0 rX9 8
+        , ldrOff rX0 rX0 8
+        ]
+      return (markEvaluated v env)
+    Just (Slot s True) -> do
+      emit (Note ("UNBOX_EVALED_SLOT " ++ v))
+      emitInsns
+        [ ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)
+        , ldrOff rX0 rX0 8
+        , ldrOff rX0 rX0 8
+        ]
+      return env
+    Just (Slot s False) -> do
+      emit (Note ("EVAL_UNBOX_SLOT " ++ v))
+      emitInsns
+        [ ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)
+        , ldrOff rX0 rX0 8
+        ]
+      emitInsns (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2])
+      emitInsns
+        [ ldrOff rX9 rStackPtr ((depth - 1 - s) * 8)
+        , strOff rX0 rX9 8
+        , ldrOff rX0 rX0 8
+        ]
+      return (markEvaluated v env)
+    Just (DirectSlot s True) -> do
+      emit (Note ("UNBOX_EVALED_DIRECT " ++ v))
+      emitInsns
+        [ ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)
+        , ldrOff rX0 rX0 8
+        ]
+      return env
+    Just (DirectSlot s False) -> do
+      emit (Note ("EVAL_UNBOX_DIRECT " ++ v))
+      emitInsns [ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)]
+      emitInsns (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2])
+      emitInsns
+        [ strOff rX0 rStackPtr ((depth - 1 - s) * 8)
+        , ldrOff rX0 rX0 8
+        ]
+      return (markEvaluated v env)
+    _ -> do
+      compileToX0 jh tags arity depth env expr
+      emitInsns (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2])
+      emitInsns [ldrOff rX0 rX0 8]
+      return env
+  App (App (Lit (LPrim op)) a) b | isIntArithOp op -> do
+    env1 <- evalToUnboxedInt jh tags arity depth env a
+    emitInsns [stpCS rX0]
+    env2 <- evalToUnboxedInt jh tags arity depth env1 b
+    emitInsns [ldpCS rX8]
+    emit (Note ("INT_" ++ op))
+    emitInsns $ case op of
+      "+" -> [addReg rX0 rX8 rX0]
+      "-" -> [subReg rX0 rX8 rX0]
+      "*" -> [mulReg rX0 rX8 rX0]
+      _   -> []
+    return env2
+  _ -> do
+    compileToX0 jh tags arity depth env expr
+    emit (Note "EVAL_UNBOX_EXP")
+    emitInsns (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2])
+    emitInsns [ldrOff rX0 rX0 8]
+    return env
+
+countApps :: [(String, EnvEntry)] -> Exp -> Int
+countApps env e
+  | isBoxedSafeIntArith env e = 1
+countApps env (App f a)       = 1 + countApps env f + countApps env a
+countApps _ _                 = 0
+
+compileFastApp :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Int -> Exp -> CG Int
+compileFastApp jh tags arity depth env myIdx e
+  | isBoxedSafeIntArith env e = do
+      _ <- evalToUnboxedInt jh tags arity depth env e
+      emit (Note ("STORE_DINT #" ++ show myIdx))
+      emitInsns
+        [ strOff rDintTag rBumpPtr (myIdx * 16)
+        , strOff rX0 rBumpPtr (myIdx * 16 + 8)
+        ]
+      return (myIdx + 1)
+compileFastApp jh tags arity depth env myIdx (App f a) = do
+  next1 <- case f of
+    App _ _ -> compileFastApp jh tags arity depth env (myIdx + 1) f
+    _       -> return (myIdx + 1)
+  next2 <- case a of
+    App _ _ -> compileFastApp jh tags arity depth env next1 a
+    _       -> return next1
+  case f of
+    App _ _ -> emitInsns [addImm rX8 rBumpPtr ((myIdx + 1) * 16)]
+    _       -> loadLeafTo rX8 tags depth env f
+  case a of
+    App _ _ -> emitInsns [addImm rX9 rBumpPtr (next1 * 16)]
+    _       -> loadLeafTo rX9 tags depth env a
+  emit (Note ("STORE_AP #" ++ show myIdx))
+  emitInsns
+    [ strOff rX8 rBumpPtr (myIdx * 16)
+    , strOff rX9 rBumpPtr (myIdx * 16 + 8)
+    ]
+  return next2
+compileFastApp _ _ _ _ _ idx _ = return idx
+
+-- Compile an expression into rX0, using a single contiguous bump check on the
+-- fast path and an out-of-line per-cell ALLOC1 fallback on the slow path.
+compileToX0 :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
+compileToX0 jh tags arity depth env expr =
+  let k = countApps env expr
+  in if k == 0
+       then loadLeafTo rX0 tags depth env expr
+       else if k > 255
+         then do
+           compileExpr jh tags arity depth env expr
+           emitInsns [popReg rX0]
+         else do
+           lSlow <- freshLbl
+           lJoin <- freshLbl
+           emit (Note ("ALLOC_BLOCK " ++ show k))
+           emitMany
+             [ Insn (subReg rX8 rBumpEnd rBumpPtr)
+             , Insn (cmpImm64 rX8 (k * 16))
+             , BCondLabel condLO lSlow
+             ]
+           _ <- compileFastApp jh tags arity depth env 0 expr
+           emitInsns
+             [ movReg rX0 rBumpPtr
+             , addImm rBumpPtr rBumpPtr (k * 16)
+             ]
+           emit (Label lJoin)
+           emitStubs =<< captureCG (do
+             emit (Label lSlow)
+             emit (Note ("SLOW_BLOCK " ++ show k))
+             compileExpr jh tags arity depth env expr
+             emitInsns [popReg rX0]
+             emit (BLabel lJoin))
+
+captureCG :: CG () -> CG [AsmItem]
+captureCG (CG m) = CG $ \ s ->
+  let (_, s1) = m (s { cgCode = [] })
+      items = reverse (cgCode s1)
+  in (items, s1 { cgCode = cgCode s })
+
+compileExpr :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
+compileExpr jh tags arity depth env expr = case expr of
+  Var v -> compileVar depth env v
+  Con k n -> do
+    emit (Note ("PUSH_CON C_" ++ show k ++ "_" ++ show n))
+    let w = fromIntegral (encodeNodePtr (Comb (C k n)))
+    emitInsns (movImm64 rX8 w ++ [pushReg rX8])
+  Lit (LPrim name) -> case lookup name tags of
+    Just t -> do
+      emit (Note ("PUSH_PRIM " ++ name ++ " (tag " ++ show t ++ ")"))
+      let w = fromIntegral (encodeNodePtr (Comb (Prim t)))
+      emitInsns (movImm64 rX8 w ++ [pushReg rX8])
+    Nothing -> error ("Mhs.Compile: unknown primop " ++ name)
+  Lit (LInt n)    -> addRef (unsafeCoerce n) >>= emitLoadRef (show n) depth
+  Lit (LString s) -> addRef (unsafeCoerce s) >>= emitLoadRef (show s) depth
+  Lit (LBytes b)  -> addRef (unsafeCoerce b) >>= emitLoadRef "bytes" depth
+  Lit (LDouble d) -> addRef (unsafeCoerce d) >>= emitLoadRef (show d) depth
+  Lit (LFloat f)  -> addRef (unsafeCoerce f) >>= emitLoadRef (show f) depth
+  Lit (LInt64 i)  -> addRef (unsafeCoerce i) >>= emitLoadRef (show i) depth
+  Lit (LInteger i)-> addRef (unsafeCoerce i) >>= emitLoadRef (show i) depth
+  App f a
+    | isBoxedSafeIntArith env expr -> do
+        _ <- evalToUnboxedInt jh tags arity depth env expr
+        emit (Note "BOX_DINT")
+        emitInsns [stpCS rX0]
+        emitAlloc1 jh
+        emitInsns
+          [ ldpCS rX0
+          , strOff rDintTag rX1 0
+          , strOff rX0 rX1 8
+          , pushReg rX1
+          ]
+    | otherwise -> do
+        compileExpr jh tags arity depth env f
+        compileExpr jh tags arity (depth + 1) env a
+        emit (Note "MKAP")
+        emitAlloc1 jh
+        emitInsns
+          [ popPair rX9 rX8
+          , strOff rX8 rX1 0
+          , strOff rX9 rX1 8
+          , pushReg rX1
+          ]
+  _ -> error ("Mhs.Compile: unsupported expression in non-tail position: " ++ show expr)
+
+-- Compile a tail App (f a) by allocating only the (k - 1) child APs,
+-- overwriting the redex node with (f, a), leaving redex at TOP(0), and
+-- returning f in rX0 for L_evala_top.
+compileTailAppToX0 :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
+compileTailAppToX0 jh tags arity depth env expr@(App f a) =
+  let k = countApps env expr - 1   -- child APs only; root overwrites redex
+      emitTailWriteFast = do
+        case f of
+          App _ _ -> emitInsns [addImm rX8 rBumpPtr 0]
+          _       -> loadLeafTo rX8 tags depth env f
+        let nextA = case f of App _ _ -> countApps env f; _ -> 0
+        case a of
+          App _ _ -> emitInsns [addImm rX9 rBumpPtr (nextA * 16)]
+          _       -> loadLeafTo rX9 tags depth env a
+        if k > 0
+          then emitInsns [addImm rBumpPtr rBumpPtr (k * 16)]
+          else return ()
+        emit (Note ("OVERWRITE_REDEX (pop=" ++ show (depth + arity - 1) ++ ")"))
+        emitInsns
+          [ ldrOff rX10 rStackPtr ((depth + arity - 1) * 8)
+          , addImm rStackPtr rStackPtr ((depth + arity - 1) * 8)
+          , strOff rX8 rX10 0
+          , strOff rX9 rX10 8
+          , movReg rX0 rX8
+          ]
+  in if k == 0
+       then emitTailWriteFast
+       else if k > 255
+         then do
+           compileExpr jh tags arity depth env f
+           compileExpr jh tags arity (depth + 1) env a
+           emit (Note ("OVERWRITE_REDEX (pop=" ++ show (depth + arity - 1) ++ ")"))
+           emitInsns
+             [ popPair rX9 rX8
+             , ldrOff rX10 rStackPtr ((depth + arity - 1) * 8)
+             , addImm rStackPtr rStackPtr ((depth + arity - 1) * 8)
+             , strOff rX8 rX10 0
+             , strOff rX9 rX10 8
+             , movReg rX0 rX8
+             ]
+         else do
+           lSlow <- freshLbl
+           lJoin <- freshLbl
+           emit (Note ("ALLOC_BLOCK " ++ show k))
+           emitMany
+             [ Insn (subReg rX8 rBumpEnd rBumpPtr)
+             , Insn (cmpImm64 rX8 (k * 16))
+             , BCondLabel condLO lSlow
+             ]
+           next1 <- case f of
+             App _ _ -> compileFastApp jh tags arity depth env 0 f
+             _       -> return 0
+           _ <- case a of
+             App _ _ -> compileFastApp jh tags arity depth env next1 a
+             _       -> return next1
+           emitTailWriteFast
+           emit (Label lJoin)
+           emitStubs =<< captureCG (do
+             emit (Label lSlow)
+             emit (Note ("SLOW_BLOCK " ++ show k))
+             compileExpr jh tags arity depth env f
+             compileExpr jh tags arity (depth + 1) env a
+             emit (Note ("OVERWRITE_REDEX (pop=" ++ show (depth + arity - 1) ++ ")"))
+             emitInsns
+               [ popPair rX9 rX8
+               , ldrOff rX10 rStackPtr ((depth + arity - 1) * 8)
+               , addImm rStackPtr rStackPtr ((depth + arity - 1) * 8)
+               , strOff rX8 rX10 0
+               , strOff rX9 rX10 8
+               , movReg rX0 rX8
+               ]
+             emit (BLabel lJoin))
+compileTailAppToX0 _ _ _ _ _ _ = error "Mhs.Compile.compileTailAppToX0: not App"
+
+compileTail :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
+compileTail jh tags arity depth env expr = case expr of
+  Case (App (App (Lit (LPrim op)) a) b) arms Nothing
+    | Just cond <- intCmpCond op
+    , Just (_, falseRhs) <- findArm 0 arms
+    , Just (_, trueRhs)  <- findArm 1 arms -> do
+        emit (Note ("INT_CMP " ++ op))
+        env1 <- evalToUnboxedInt jh tags arity depth env a
+        env2 <- case b of
+          Lit (LInt n) | n >= 0 && n < 4096 -> do
+            emitInsns [cmpImm64 rX0 n]
+            return env1
+          _ -> do
+            emitInsns [stpCS rX0]
+            env' <- evalToUnboxedInt jh tags arity depth env1 b
+            emitInsns [ldpCS rX8, cmpReg rX8 rX0]
+            return env'
+        lTrue <- freshLbl
+        emit (BCondLabel cond lTrue)
+        emit (Note "ARM False")
+        compileTail jh tags arity depth env2 falseRhs
+        emit (Label lTrue)
+        emit (Note "ARM True")
+        compileTail jh tags arity depth env2 trueRhs
+    where
+      findArm k [] = Nothing
+      findArm k ((PCon k' 0 [], rhs) : rest) | k == k' = Just (k, rhs)
+      findArm k (_ : rest) = findArm k rest
+  Case scrut arms mdef -> do
+    emit (Note "CASE_SCRUT")
+    compileToX0 jh tags arity depth env scrut
+    emit (Note "EVAL_SCRUT")
+    emitInsns (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2])
+    emitInsns [ubfxW rX10 rX0 13 11, lsrW rX11 rX0 24]
+    armLbls <- mapM (\ _ -> freshLbl) arms
+    mapM_ (\ ((PCon k _ _, _), lbl) -> do
+      emit (Note ("CASE_MATCH tag=" ++ show k ++ " -> L" ++ show lbl))
+      emitInsns [cmpImm32 rX10 k]
+      emit (BCondLabel condEQ lbl)) (zip arms armLbls)
+    case mdef of
+      Just defRhs -> do
+        emit (Note "CASE_DEFAULT")
+        emitInsns [addStackW rX11]
+        compileTail jh tags arity depth env defRhs
+      Nothing ->
+        emit (BAbsPtr "L_evala_top" (jhEvalaTop jh)) -- unreachable for dense cases
+    mapM_ (\ ((PCon k nn pvars, rhs), lbl) -> do
+      emit (Label lbl)
+      emit (Note ("ARM C_" ++ show k ++ "_" ++ show nn ++ " " ++ unwords pvars))
+      let pEnv = [ (pv, Slot (depth + nn - 1 - j) False) | (pv, j) <- zip pvars [0 ..] ]
+      compileTail jh tags arity (depth + nn) (pEnv ++ env) rhs) (zip arms armLbls)
+  Let1 x e b -> do
+    emit (Note ("LET1 " ++ x))
+    compileToX0 jh tags arity depth env e
+    emitInsns [pushReg rX0]
+    compileTail jh tags arity (depth + 1) ((x, DirectSlot depth False) : env) b
+  App (App (Lit (LPrim op)) _) _
+    | isIntArithOp op -> do
+        _ <- evalToUnboxedInt jh tags arity depth env expr
+        emit (Note ("RETURN_DINT (pop=" ++ show (depth + arity) ++ ")"))
+        emitInsns
+          [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
+          , addImm rStackPtr rStackPtr ((depth + arity) * 8)
+          , strOff rDintTag rX9 0
+          , strOff rX0 rX9 8
+          , movReg rX0 rX9
+          ]
+        emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
+  App _ _ -> do
+    compileTailAppToX0 jh tags arity depth env expr
+    emit (BAbsPtr "L_evala_top" (jhEvalaTop jh))
+  _ -> do
+    compileToX0 jh tags arity depth env expr
+    emit (Note ("SETIND_REDEX (pop=" ++ show (depth + arity) ++ ")"))
+    emitInsns
+      [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
+      , addImm rStackPtr rStackPtr ((depth + arity) * 8)
+      , strOff rDindTag rX9 0
+      , strOff rX0 rX9 8
+      ]
+    emit (BAbsPtr "L_evala_top" (jhEvalaTop jh))
+
+compileFun :: JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Maybe String -> Exp -> Maybe ([AsmItem], [Word32], [DisasmLine], Int, [AnyType])
+compileFun jh tags baseEnv selfName expr =
+  let (params, body) = peelLams expr
+      arity = length params
+  in if arity == 0
+       then Nothing
+       else
+         let env0 = maybe [] (\ v -> [(v, DirectSlot 0 True)]) selfName
+                 ++ [ (p, Param i False) | (p, i) <- zip params [0 ..] ]
+                 ++ baseEnv
+             initState = CGState 0 [] 0 [] []
+             CG genClean = do
+               lRet <- freshLbl
+               emit (Note ("CHECK_ARITY " ++ show arity))
+               emitInsns [subReg rX8 rRstk rStackPtr, cmpImm64 rX8 (arity * 8)]
+               emit (BCondLabel condLT lRet)
+               emit (Note "PUSH_SELF_ENTRY")
+               emitInsns [pushReg rX0]
+               compileTail jh tags arity 1 env0 body
+               emit (Label lRet)
+               emit (Note "UNDERFLOW_RET")
+               emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
+             (_, st) = genClean initState
+             items = reverse (cgCode st) ++ reverse (cgStubs st)
+             (insns, disasm) = assemble items
+             refs  = reverse (cgRefs st)
+         in Just (items, insns, disasm, arity, refs)
+
+compileDef :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> String -> Exp -> IO AnyType
+compileDef diag jh tags env name expr =
+  case compileFun jh tags env (Just name) expr of
+    Just (items, insns, disasm, arity, refs) -> do
+      when diag $ do
+        putStrLn $ "=== JIT def " ++ name ++ " arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
+        putStrLn "-- IR / Little Assembly --"
+        putStr (ppLittleAsm items)
+        putStrLn "-- ARM64 Machine Code --"
+        putStr (ppDisasm disasm)
+      arr <- mkRefsArray refs
+      withArray insns $ \ p ->
+        mkJit p (length insns * 4) arity arr
+    Nothing ->
+      error ("Mhs.Compile: unsupported non-function def " ++ name ++ ": " ++ show expr)
+
+compileDefs :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> [(String, Exp)] -> IO [(String, EnvEntry)]
+compileDefs _ _ _ env [] = return env
+compileDefs diag jh tags env ((v, d) : ds) = do
+  val <- compileDef diag jh tags env v d
+  compileDefs diag jh tags ((v, RefVal val) : env) ds
+
+mkRefsArray :: [AnyType] -> IO (IOArray AnyType)
+mkRefsArray [] = primArrAlloc 0 (unsafeCoerce (0 :: Int))
+mkRefsArray rs@(r0 : _) = do
+  arr <- primArrAlloc (length rs) r0
+  mapM_ (uncurry (primArrWrite arr)) (zip [0 ..] rs)
+  return arr
+
+compileWith :: forall a . Bool -> a -> IO a
+compileWith diag x = do
   mjh <- getJitHelpers
   case mjh of
     Nothing -> error "Mhs.Compile.compile: native JIT is not supported in this runtime"
-    Just _jh -> do
-      _mext <- extract 10000 x
-      return x
+    Just jh -> do
+      Prog defs e <- reflect x
+      tags <- getTagTable
+      let (selfName, expr, otherDefs) = case e of
+            Var v | Just d <- lookup v defs -> (Just v, d, filter ((/= v) . fst) defs)
+            Let [(v, d)] (Var v') | v == v' -> (Just v, d, defs)
+            _ -> (Nothing, e, defs)
+      baseEnv <- compileDefs diag jh tags [] otherDefs
+      case compileFun jh tags baseEnv selfName expr of
+        Nothing -> return x
+        Just (items, insns, disasm, arity, refs) -> do
+          when diag $ do
+            putStrLn $ "=== JIT arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
+            putStrLn "-- IR / Little Assembly --"
+            putStr (ppLittleAsm items)
+            putStrLn "-- ARM64 Machine Code --"
+            putStr (ppDisasm disasm)
+          arr <- mkRefsArray refs
+          withArray insns $ \ p ->
+            mkJit p (length insns * 4) arity arr
+
+-- | Compile a function to native ARM64 machine code.
+-- Returns a compiled version of the function, or the value itself if not a function,
+-- or errors out if JIT compilation is unavailable or fails.
+compile :: forall a . a -> IO a
+compile = compileWith False
+
+-- | Like 'compile', but prints the intermediate assembly IR and ARM64 disassembly.
+compileDiag :: forall a . a -> IO a
+compileDiag = compileWith True
