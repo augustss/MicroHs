@@ -52,6 +52,12 @@
 /* Assembly evaluator (eval_asm.S): resolves HAS_ASM from WANT_ASM and build config. */
 #include "eval_asm_defs.h"
 #if HAS_ASM
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#endif
+extern void * const evala_jit_helpers[];
 #define ASM_EXTERN
 #else
 #define ASM_EXTERN static
@@ -611,7 +617,7 @@ islinux(void)
 /***************************************/
 
 /* All node tags for nodes with a payload.
- * WARNING: Tags D_NONE..T_BSCMP (0..89) MUST be kept in sync with
+ * WARNING: Tags D_NONE..T_BSCMP (0..90) MUST be kept in sync with
  * eval_asm_defs.h and eval_arm64.S (jump table order and tag values). */
 
 enum node_tag { D_NONE,
@@ -623,7 +629,7 @@ enum node_tag { D_NONE,
                 D_INT, D_INT64, D_DBL, D_FLT32, D_PTR, D_FUNPTR, D_FORPTR,
                 D_ARR, D_THID, D_MVAR, D_WEAK,
                 D_IO_CCALL,
-                D_BADDYN, D_TICK,
+                D_BADDYN, D_TICK, D_JIT,
 
                 /* Tags with extra info */
                 V_CONSTR, V_TAG, V_CASED, V_LOOKD, V_CASES, V_LOOKS,
@@ -691,6 +697,7 @@ enum node_tag { D_NONE,
                 T_NODEADDR, T_IO_RTSINFO, /* for reading the graph, see rts_info */
                 T_IO_STDIN, T_IO_STDOUT, T_IO_STDERR,
                 T_IO_WAITRDFD, T_IO_WAITWRFD,
+                T_IO_MKJIT, T_IO_JITHELPERS,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -700,7 +707,7 @@ static const char* tag_names [T_LAST_TAG+1] =
   { [D_NONE] = "NONE", [X_AP] = "AP", [D_IND] = "IND",
     [D_INT] = "INT", [D_INT64] = "INT64", [D_DBL] = "DBL", [D_FLT32] = "FLT32", [D_PTR] = "PTR",
     [D_FUNPTR] = "FUNPTR", [D_FORPTR] = "FORPTR", [D_ARR] = "ARR", [D_THID] = "THID", [D_MVAR] = "MVAR", [D_WEAK] = "WEAK",
-    [D_IO_CCALL] = "IO.ccall", [D_BADDYN] = "BADDYN", [D_TICK] = "TICK",
+    [D_IO_CCALL] = "IO.ccall", [D_BADDYN] = "BADDYN", [D_TICK] = "TICK", [D_JIT] = "JIT",
     [V_CONSTR] = "C_", [V_TAG] = "TAG", [V_CASED] = "D_", [V_LOOKD] = "L_", [V_CASES] = "E_", [V_LOOKS] = "M_",
   };
 #define TAGNAME(t) tag_names[t]
@@ -883,6 +890,7 @@ struct forptr;
 struct mthread;
 struct mvar;
 struct weak_ptr;
+struct jit_desc;
 
 /* WARNING: Keep struct node size and ufun/uarg offsets in sync with eval_asm_defs.h. */
 typedef struct PACKED node {
@@ -909,6 +917,7 @@ typedef struct PACKED node {
     struct mthread  *uuthread;
     struct mvar     *uumvar;
     struct weak_ptr *uuweak;
+    struct jit_desc *uujit;
   } uarg;
 } node;
 
@@ -1104,6 +1113,7 @@ mk_AP(NODEPTR n, NODEPTR fun, NODEPTR arg)
 #define THR(p) NPTR(p)->uarg.uuthread
 #define MVAR(p) NPTR(p)->uarg.uumvar
 #define WEAK(p) NPTR(p)->uarg.uuweak
+#define JIT(p) NPTR(p)->uarg.uujit
 
 #define NODE_SIZE sizeof(node)
 #define LABEL(n) ((heapoffs_t)((n).node_ptr - cells))
@@ -1155,6 +1165,60 @@ struct ioarray {
   NODEPTR array[];              /* actual size may be bigger */
 };
 struct ioarray *array_root = 0; /* root of all allocated arrays, linked by next */
+
+/* Descriptor for a JIT-compiled code node (D_JIT).
+ * Kept in writable C heap so GC can mark/short-circuit jd_refs[] without
+ * touching RX MAP_JIT pages.
+ */
+struct jit_desc {
+  void *jd_code;
+  size_t jd_size;
+  struct jit_desc *jd_next;
+  size_t jd_marked;
+  uint32_t jd_arity;
+  uint32_t jd_nrefs;
+  NODEPTR jd_refs[];
+};
+struct jit_desc *all_jits = NULL;
+
+#if HAS_ASM
+static struct jit_desc *
+new_jit(const void *code, size_t bytes, uint32_t arity, struct ioarray *refs)
+{
+  size_t nrefs = refs ? refs->size : 0;
+  size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
+  size_t alloc_sz = bytes == 0 ? pagesz : ((bytes + pagesz - 1) / pagesz) * pagesz;
+  int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_JIT
+  flags |= MAP_JIT;
+#endif
+  void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, flags, -1, 0);
+  if (mem == MAP_FAILED)
+    ERR("mmap JIT failed");
+  if (bytes > 0)
+    memcpy(mem, code, bytes);
+#ifdef __APPLE__
+  sys_icache_invalidate(mem, alloc_sz);
+#else
+  __builtin___clear_cache((char *)mem, (char *)mem + alloc_sz);
+#endif
+  if (mprotect(mem, alloc_sz, PROT_READ | PROT_EXEC) != 0) {
+    munmap(mem, alloc_sz);
+    ERR("mprotect JIT failed");
+  }
+  struct jit_desc *jd = mmalloc(sizeof(struct jit_desc) + nrefs * sizeof(NODEPTR));
+  jd->jd_code = mem;
+  jd->jd_size = alloc_sz;
+  jd->jd_marked = 0;
+  jd->jd_arity = arity;
+  jd->jd_nrefs = (uint32_t)nrefs;
+  for (size_t i = 0; i < nrefs; i++)
+    jd->jd_refs[i] = refs->array[i];
+  jd->jd_next = all_jits;
+  all_jits = jd;
+  return jd;
+}
+#endif
 
 enum fptype {
   FP_FORPTR = 0,                /* a regular foreign pointer to unknown memory */
@@ -3198,6 +3262,8 @@ struct {
   { "undbl1", T_UNDBL1, 0 },
   { "IO.waitrdfd", T_IO_WAITRDFD, 2 },
   { "IO.waitwrfd", T_IO_WAITWRFD, 2 },
+  { "IO.mkjit", T_IO_MKJIT, 5 },
+  { "IO.jithelpers", T_IO_JITHELPERS, 1 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -3952,6 +4018,23 @@ mark(NODEPTR *np)
     WEAK(n)->marked = 1;
     goto fin;
 
+  case D_JIT:
+    {
+      struct jit_desc *jd = JIT(n);
+      if (jd->jd_marked >= jd->jd_nrefs) {
+        if (jd->jd_nrefs == 0)
+          jd->jd_marked = 1;
+        goto fin;
+      }
+      *fp |= mask;
+      marked--;
+      MARK_PUSH_SLOT(np);
+      if (!is_marked_used_fast(jd->jd_refs[jd->jd_marked], h_cells, h_end, h_start, h_fmap))
+        MARK_PUSH_SLOT(&jd->jd_refs[jd->jd_marked]);
+      jd->jd_marked++;
+      goto fin;
+    }
+
   default:
     goto fin;
   }
@@ -4079,6 +4162,21 @@ gc(void)
       *arrp = arr->next;        /* unlink */
       num_arr_free++;
       FREE(arr);                /* and FREE */
+    }
+  }
+
+  /* Free unused JIT code descriptors */
+  for (struct jit_desc **jdp = &all_jits; *jdp; ) {
+    struct jit_desc *jd = *jdp;
+    if (jd->jd_marked) {
+      jd->jd_marked = 0;
+      jdp = &jd->jd_next;
+    } else {
+      *jdp = jd->jd_next;
+#if HAS_ASM
+      munmap(jd->jd_code, jd->jd_size);
+#endif
+      FREE(jd);
     }
   }
 
@@ -5353,6 +5451,7 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
   case D_FLT32: putb('&', f); putb('&', f); putdblb((double)GETFLTVALUE(n), f); break;
 #endif
   case D_WEAK: SER_ERR("serialize WEAK unimplemented");
+  case D_JIT: SER_ERR("serialize JIT unimplemented");
   case D_ARR:
     if (prefix) {
       /* Arrays serialize as '[sz] e_1 ... e_sz' */
@@ -7852,6 +7951,39 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       POPN(2);
       GOPAIR(mkInt(mt->mt_state));
     }
+  case T_IO_MKJIT:
+    {
+#if HAS_ASM
+      CHECK(5);
+      void *code = evalptr(STKARG(0));
+      value_t bytes = evalint(STKARG(1));
+      value_t arity = evalint(STKARG(2));
+      NODEPTR a = evali(STKARG(3));
+      if (get_XTAG(a) != D_ARR)
+        ERR("mkjit: bad ARR tag");
+      if (bytes < 0 || arity < 0)
+        ERR("mkjit: negative size or arity");
+      GCCHECK(2);                 /* D_JIT node + PAIR */
+      struct jit_desc *jd = new_jit(code, (size_t)bytes, (uint32_t)arity, ARR(a));
+      NODEPTR jn = alloc_node(D_JIT);
+      JIT(jn) = jd;
+      POPN(5);
+      GOPAIR(jn);
+#else
+      ERR("IO.mkjit: no ASM evaluator");
+#endif
+    }
+  case T_IO_JITHELPERS:
+    {
+      CHECK(1);
+      GCCHECK(2);                 /* D_PTR node + PAIR */
+      POPN(1);
+#if HAS_ASM
+      GOPAIR(mkPtr((void *)evala_jit_helpers));
+#else
+      GOPAIR(mkPtr(NULL));
+#endif
+    }
   case T_IO_WAITRDFD:
   case T_IO_WAITWRFD: {
 #if WANT_IO_POLL
@@ -8381,8 +8513,10 @@ _Static_assert(ASM_CONSTR_NCON_SHIFT == PTR_TAG_BITS + PTR_TAG_TAG_BITS, "ASM_CO
 _Static_assert(ASM_CONSTR_NARG_SHIFT == PTR_TAG_BITS + PTR_TAG_TAG_BITS + PTR_TAG_NCON_BITS, "ASM_CONSTR_NARG_SHIFT");
 _Static_assert((uint32_t)ASM_CONSTR_MASK == ~(uint32_t)(PTR_TAG_NCON_MASK << (PTR_TAG_BITS + PTR_TAG_TAG_BITS)), "ASM_CONSTR_MASK");
 _Static_assert(D_NONE == TAG_D_NONE && X_AP == TAG_X_AP && D_IND == TAG_D_IND && D_INT == TAG_D_INT, "D_ tags");
-_Static_assert(D_WEAK == TAG_D_WEAK && D_BADDYN == TAG_D_BADDYN, "D_BADDYN");
+_Static_assert(D_WEAK == TAG_D_WEAK && D_BADDYN == TAG_D_BADDYN && D_JIT == TAG_D_JIT, "D_BADDYN/D_JIT");
 _Static_assert(V_CONSTR == TAG_V_CONSTR && V_CASED == TAG_V_CASED && V_CASES == TAG_V_CASES, "V_ tags");
+_Static_assert(offsetof(struct jit_desc, jd_code) == ASM_JIT_DESC_CODE, "JIT_DESC_CODE");
+_Static_assert(offsetof(struct jit_desc, jd_refs) == ASM_JIT_DESC_REFS, "JIT_DESC_REFS");
 _Static_assert(T_S == TAG_T_S && T_CCB == TAG_T_CCB && T_ADD == TAG_T_ADD && T_UCMP == TAG_T_UCMP, "T_ tags 1");
 _Static_assert(T_NEG == TAG_T_NEG && T_CTZ == TAG_T_CTZ && T_SEQ == TAG_T_SEQ && T_IO_RETURN == TAG_T_IO_RETURN, "T_ tags 2");
 _Static_assert(T_BSEQ == TAG_T_BSEQ && T_BSNE == TAG_T_BSNE && T_BSLT == TAG_T_BSLT && T_BSLE == TAG_T_BSLE && T_BSGT == TAG_T_BSGT && T_BSGE == TAG_T_BSGE && T_BSCMP == TAG_T_BSCMP, "T_BS tags");
@@ -8635,6 +8769,7 @@ evali(NODEPTR an)
   case D_THID:   RET;
   case D_MVAR:   RET;
   case D_WEAK:   RET;
+  case D_JIT:    ERR("D_JIT in C eval");
   case D_BADDYN: ERR1("FFI unknown %s", CSTR(n));
 
   /*

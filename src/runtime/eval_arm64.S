@@ -292,15 +292,22 @@ L_evala_data:
     mov  rn, x8
     tbz  w8, #1, 1b                    /* real pointer -> continue unwind */
     b    L_evala_virt
-5:  /* Data node tag >= D_IO_CCALL (14): D_IO_CCALL, D_BADDYN, D_TICK */
+5:  /* Data node tag >= D_IO_CCALL (14): D_IO_CCALL, D_BADDYN, D_TICK, D_JIT */
     lsr  x1, x8, #2
+    cmp  w1, #TAG_D_JIT
+    b.eq L_op_D_JIT
     cmp  w1, #TAG_D_BADDYN
     b.eq L_op_D_BADDYN
     b    L_evala_primop
 
 /* =========================================================================
- * Special data error handler
+ * Special data handlers (D_JIT, D_BADDYN)
  * ========================================================================= */
+L_op_D_JIT:
+    ldr  x1, [rn, #8]                  /* struct jit_desc * */
+    ldr  x2, [x1, #ASM_JIT_DESC_CODE]
+    br   x2
+
 L_op_D_BADDYN:
     EV_SAVE
     ldr  x0, [rn, #8]                  /* CSTR(n) */
@@ -1737,12 +1744,12 @@ L_alloc3_slow:
     ret
 
 /* =========================================================================
- * Main dispatch jump table (indexed by tag - TAG_V_CONSTR, tags 17..82)
+ * Main dispatch jump table (indexed by tag - TAG_V_CONSTR, tags 18..90)
  * ========================================================================= */
 RODATA_SECTION
     .p2align 2
 L_evala_jt:
-    .short L_evala_ret - L_evala         /* 17: V_CONSTR (unwound return!) */
+    .short L_evala_ret - L_evala         /* 18: V_CONSTR (unwound return!) */
     .short L_evala_primop - L_evala      /* 18: V_TAG */
     .short L_op_V_CASED - L_evala        /* 19: V_CASED */
     .short L_evala_ret - L_evala         /* 20: V_LOOKD */
@@ -1828,5 +1835,16 @@ RODATA_SECTION
 .Lstr_binbs1:      .asciz "BINBS 1"
 .Lstr_alloc_node:  .asciz "alloc_node"
 .Lstr_refill_map:  .asciz "bump_refill: free_map"
+
+    .data
+    .p2align 3
+    .globl SYM(evala_jit_helpers)
+SYM(evala_jit_helpers):
+    .quad L_evala
+    .quad L_evala_top
+    .quad L_evala_ret
+    .quad L_evala_gobool
+    .quad L_evala_yield
+    .quad L_bump_refill_asm
 
 #endif /* HAS_ASM && __aarch64__ */

@@ -120,3 +120,23 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
 - **Source format (`.S` with `cpp` + `.macro`):** `eval_arm64.S` uses `cpp` for `config.h`/`eval_asm_defs.h`, register aliases, and Mach-O (`__APPLE__`) vs. ELF wrappers (`SYM`, `LOAD_ADDR`, `RODATA_SECTION`, `FUNC_START`, `FUNC_END`), and multi-line `.macro`s (since `;` is a line comment on ARM64 Mach-O). No `.p2align` directives are placed between `L_evala:` and `L_evala_jt` targets so label differences assemble with zero relocations.
 - **C/Assembly layout sync:** Sync warnings appear in both `eval_asm_defs.h` and `eval.c`, and `_Static_assert`s in `eval.c` verify tag values (`D_NONE..T_BSCMP`), bitmasks (`ASM_CONSTR_MASK`), and struct offsets/sizes (`node`, `case_arity`, `prim_res`, `forptr`, `bytestring`, `final`) at compile time.
 - **Differential testing:** Verified with `WANT_ASM=1` and `-DWANT_ASM=0` across `tests/all.tests`, `tests/err.tests`, GC stress (`-H40K`), and bit-identical `.comb` output on self-compilation.
+
+---
+
+## 10. Compile / JIT Design & Open Issues
+
+- **Runtime & Haskell skeleton:**
+  - `D_JIT` (`TAG_D_JIT`, `uarg.uujit`) points to a writable C-heap `struct jit_desc` (`jd_code`, `jd_size`, `jd_next`, `jd_marked`, `jd_arity`, `jd_nrefs`, `jd_refs[]`) tracked on `all_jits` and `munmap`ped during GC sweep.
+  - Code is mapped per function with `mmap(..., PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT)` + `sys_icache_invalidate` + `mprotect(..., PROT_READ | PROT_EXEC)` (W^X).
+  - `evala_jit_helpers` in `.data` exports `L_evala`, `L_evala_top`, `L_evala_ret`, `L_evala_gobool`, `L_evala_yield`, and `L_bump_refill_asm` via `IO.jithelpers`; `IO.mkjit` constructs `D_JIT` nodes; `Mhs.Compile.compile :: a -> IO a` checks `IO.jithelpers /= nullPtr` and drives `Mhs.Extract` / `Mhs.Reflect`.
+- **Tail-call vs. sub-evaluation helpers:**
+  - `L_op_D_JIT` enters `jd_code` via `br x2` inside an active `L_evala` frame. JIT code must use `bl L_evala` for strict sub-evaluations that return to JIT code, and `br L_evala_top` (or `br L_evala_ret`) for tail calls so the C stack (`sp`) stays balanced.
+- **Preserving source for `reflect` / `extract` / serialization:**
+  - `struct jit_desc` should store a `NODEPTR jd_orig` (marked by `mark()`, or `NIL` if synthesized without source) pointing to the original combinator/`AP` graph.
+  - This lets `Mhs.Extract`, `Mhs.Reflect`, `printrec` serialization, and C-evaluator fallback inspect or run the original graph without decoding machine code. Trade-off: `jd_orig` keeps the original `AP` graph alive as long as the `D_JIT` node is live; if heap retention matters later, a compact serialized combinator `ByteString` or `NIL` can be used instead.
+- **Secondary unboxed entry point for basic-value functions:**
+  - Functions that take/return basic unboxed values (`Int`, `Int64`, `Double`, `Word`, `Bool` — e.g., `nfib`) can expose a second entry point in `jit_desc` that accepts unboxed arguments in registers and returns the unboxed result in a register (`x0` / `d0`), avoiding `D_INT`/`D_DBL` node allocation and `L_evala` unwind overhead on known/recursive calls.
+  - Considerations for this fast entry point:
+    - **Strictness & arity:** Only usable at known-arity call sites (such as self-recursion or saturated direct calls) where arguments are already evaluated or forced by the fast entry; unknown/curried calls still enter `jd_code` via `L_evala`.
+    - **Slice / preemption & stack overflow:** Tight recursive fast-path loops bypass `L_evala_top`, so they must still check stack bounds and decrement/check `rglob_slice_w` (yielding if needed) so concurrency and stack-overflow detection continue to work.
+    - **GC & exceptions:** Any call out to allocation/GC must keep live `NODEPTR`s on the eval stack (`rstack_ptr`), and any path that raises a runtime exception must `EV_SAVE` before calling C.
