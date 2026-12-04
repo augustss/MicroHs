@@ -698,7 +698,7 @@ enum node_tag { D_NONE,
                 T_IO_STDIN, T_IO_STDOUT, T_IO_STDERR,
                 T_IO_WAITRDFD, T_IO_WAITWRFD,
                 T_IO_MKJIT, T_IO_JITHELPERS, T_IO_NUMTAGS,
-                T_IO_MKJITSTUB, T_IO_SETJITREF, T_IO_FFINODE,
+                T_IO_MKJITSTUB, T_IO_SETJITREF, T_IO_FFINODE, T_IO_PTRTONODE,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -3274,6 +3274,7 @@ struct {
   { "IO.mkjitstub", T_IO_MKJITSTUB, 3 },
   { "IO.setjitref", T_IO_SETJITREF, 3 },
   { "IO.ffinode", T_IO_FFINODE, 2 },
+  { "IO.ptrtonode", T_IO_PTRTONODE, 2 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -8044,6 +8045,16 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       NODEPTR n = ffiNode(name);
       POPN(2);
       GOPAIR(n);
+    }
+  case T_IO_PTRTONODE:
+    {
+      CHECK(2);
+      void *p = evalptr(STKARG(0));
+      GCCHECK(2);
+      NODEPTR v;
+      v.node_bits = (tag_t)(uintptr_t)p;
+      POPN(2);
+      GOPAIR(v);
     }
   case T_IO_WAITRDFD:
   case T_IO_WAITWRFD: {

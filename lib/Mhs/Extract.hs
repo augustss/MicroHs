@@ -517,13 +517,13 @@ select limit s = Extraction (M.fromList (zip [0 ..] (map entry (M.keys used))))
       | otherwise = (M.insert jw () u, kp, nk, next)
       where jw = fromIntegral j
     step acc _ = acc
-    newIndex = M.fromList (zip (M.keys used) [0 ..])
-    re (Index j) = Index (newIndex M.! fromIntegral j)
-    re l = l
+    !newIndex = M.fromList (zip (M.keys used) [0 ..])
+    re ni (Index j) = Index (ni M.! fromIntegral j)
+    re _  l         = l
     entry i =
       let w = es M.! i in
       case wWhy w of
-        Copy | isJust (M.lookup i kept) -> Entry (wNode w) Copy Nothing (re (wFun w)) (re (wArg w))
+        Copy | isJust (M.lookup i kept) -> Entry (wNode w) Copy Nothing (re newIndex (wFun w)) (re newIndex (wArg w))
              | otherwise                -> Entry (wNode w) Depth Nothing noOpnd noOpnd
         why                             -> Entry (wNode w) why (wValue w) noOpnd noOpnd
 
@@ -550,10 +550,13 @@ extract limit a = a `seq` do
 -- Using the result
 
 -- The number of uses of each entry by the copies.
+useCounts :: Extraction -> WordMap Int
+useCounts (Extraction es) =
+  foldr (\ j -> M.insertWith (+) j 1) M.empty
+    [ fromIntegral j | (_, e) <- M.toList es, entryWhy e == Copy, Index j <- [entryFun e, entryArg e] ]
+
 uses :: Extraction -> EntryNo -> Int
-uses (Extraction es) = \ i -> fromMaybe 0 (M.lookup (fromIntegral i) us)
-  where us = foldr (\ j -> M.insertWith (+) j 1) M.empty
-               [ fromIntegral j | (_, e) <- M.toList es, entryWhy e == Copy, Index j <- [entryFun e, entryArg e] ]
+uses x = let !us = useCounts x in \ i -> fromMaybe 0 (M.lookup (fromIntegral i) us)
 
 -- | The extracted code as combinator code, for Mhs.Reflect.decompile, and
 -- the cells that its free variables refer to.
@@ -565,7 +568,8 @@ uses (Extraction es) = \ i -> fromMaybe 0 (M.lookup (fromIntegral i) us)
 extractionProg :: Extraction -> (Prog, [(String, Ptr Cell)])
 extractionProg x@(Extraction es) = (Prog defs body, refs)
   where
-    us = uses x
+    uc = useCounts x
+    us i = fromMaybe 0 (M.lookup (fromIntegral i) uc)
     shared i = i /= 0 && entryWhy (es M.! fromIntegral i) == Copy && us i > 1
     name 0 = "self"
     name i = case entryWhy (es M.! fromIntegral i) of

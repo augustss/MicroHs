@@ -19,8 +19,8 @@ import Foreign.Storable(peekByteOff, sizeOf)
 import Numeric(showHex)
 import Primitives(IOArray, AnyType, primArrAlloc, primArrWrite)
 import Unsafe.Coerce(unsafeCoerce)
-import Mhs.Extract(Comb(..), NodePtr(..), encodeNodePtr, tagName)
-import Mhs.Reflect(Exp(..), Literal(..), Pat(..), Prog(..), reflect)
+import Mhs.Extract(Cell, Comb(..), NodePtr(..), encodeNodePtr, extract, extractionProg, nodeAddr, tagName)
+import Mhs.Reflect(Exp(..), Literal(..), Pat(..), Prog(..), decompile)
 
 primMkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
 primMkJit = _primitive "IO.mkjit"
@@ -39,6 +39,9 @@ primSetJitRef = _primitive "IO.setjitref"
 
 primFfiNode :: CString -> IO AnyType
 primFfiNode = _primitive "IO.ffinode"
+
+primPtrToNode :: Ptr Cell -> IO AnyType
+primPtrToNode = _primitive "IO.ptrtonode"
 
 data JitHelpers = JitHelpers
   { jhEvala         :: Ptr ()
@@ -1246,17 +1249,24 @@ compileWith diag x = do
   case mjh of
     Nothing -> error "Mhs.Compile.compile: native JIT is not supported in this runtime"
     Just jh -> do
-      Prog defs e <- reflect x
-      tags <- getTagTable
-      let (selfName, expr, otherDefs) = case e of
-            Var v | Just d <- lookup v defs -> (Just v, d, filter ((/= v) . fst) defs)
-            Let [(v, d)] (Var v') | v == v' -> (Just v, d, defs)
-            _ -> (Nothing, e, defs)
-      baseEnv <- compileDefs diag jh tags [] otherDefs
-      let (params, _) = peelLams expr
-      if null params
-        then return x
-        else unsafeCoerce . fst <$> compileLiftedFun diag jh tags baseEnv 0 selfName expr
+      me <- extract 4000 x
+      case me of
+        Nothing -> return x
+        Just ex -> do
+          let (rawProg, refs) = extractionProg ex
+              Prog defs e = decompile rawProg
+          tags <- getTagTable
+          refEnv <- mapM (\ (nm, p) -> do v <- primPtrToNode p; return (nm, RefVal v)) refs
+          let (selfName, expr, otherDefs) = case e of
+                Var v | Just d <- lookup v defs -> (Just v, d, filter ((/= v) . fst) defs)
+                Let [(v, d)] (Var v') | v == v' -> (Just v, d, defs)
+                _ -> (Nothing, e, defs)
+          baseEnv <- compileDefs diag jh tags refEnv otherDefs
+          let (params, _) = peelLams expr
+          res <- if null params
+                   then return x
+                   else unsafeCoerce . fst <$> compileLiftedFun diag jh tags baseEnv 0 selfName expr
+          nodeAddr x `seq` return res
 
 -- | Compile a function to native ARM64 machine code.
 -- Returns a compiled version of the function, or the value itself if not a function,
