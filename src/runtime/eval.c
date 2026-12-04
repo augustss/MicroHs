@@ -7795,7 +7795,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     CHECK(2);                   /* arg0 = level, arg1 = ST */
     runq.mq_head->mt_mask = evalint(STKARG(0));
     POPN(2);
-    GOPAIRUNIT;
+    FUN(n) = combPUnit;         /* complete redex before check_thrown may unwind */
+    check_thrown(false);
+    GOTOP(n);
 
   case T_CATCH:
     /* CATCH x y z --> CATCHR m (x z) y z
