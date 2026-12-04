@@ -394,7 +394,9 @@ pgoFlags flags = do
   -- figure out which C compiler this is
   let c = get (cconf flags) "cc"
   out <- readProcess c ["--version"] ""
-  if "gcc" `isInfixOf` out then
+  -- The first line has the name gcc was invoked by, e.g., "cc (Ubuntu 13.3.0) 13.3.0",
+  -- so look for the copyright line instead.
+  if "Free Software Foundation" `isInfixOf` out then
     return $ Just ("-fprofile-generate -flto=auto", "-fprofile-use -flto=auto", return ())
    else if "clang" `isInfixOf` out then
     return $ Just ("-fprofile-generate -flto=full", "-fprofile-use=mhs.profdata -flto=full",
