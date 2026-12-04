@@ -34,3 +34,9 @@ Just 333
 42
 42
 (0,1,2)
+---
+caught BlockedIndefinitelyOnMVar
+caught FixIOException
+---
+True
+('x',"xy\n")
