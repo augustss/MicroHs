@@ -29,3 +29,10 @@ main = do
             printMaskingState "handler "
         )
   printMaskingState "end "
+  done <- newEmptyMVar
+  _ <- forkIOWithUnmask $ \ unmask -> do
+    printMaskingState "forkWithUnmask "
+    unmask $ printMaskingState "unmasked "
+    putMVar done ()
+  takeMVar done
+  printMaskingState "after fork "

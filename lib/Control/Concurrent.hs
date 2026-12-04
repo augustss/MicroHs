@@ -78,7 +78,7 @@ forkFinally action and_then =
     forkIO $ try (restore action) >>= and_then
 
 forkIOWithUnmask :: ((forall a . IO a -> IO a) -> IO ()) -> IO ThreadId
-forkIOWithUnmask io = forkIO (io unsafeUnmask)
+forkIOWithUnmask io = mask_ (forkIO (io unsafeUnmask))
 
 killThread :: ThreadId -> IO ()
 killThread tid = throwTo tid ThreadKilled
