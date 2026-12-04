@@ -2380,6 +2380,25 @@ thread_delay(uvalue_t usecs)
 #endif
 }
 
+/* Global deadlock: no runnable threads, no timers, no I/O waiters.
+ * Send BlockedIndefinitelyOnMVar to all interruptible threads blocked on an MVar
+ * so they can catch it (e.g. fixIO) or terminate cleanly via die_exn. */
+static bool
+wake_deadlocked(void)
+{
+  bool woke = false;
+  for (struct mthread *mt = all_threads; mt; mt = mt->mt_next) {
+    if (mt->mt_state == ts_wait_mvar &&
+        mt->mt_mask != mask_uninterruptible &&
+        is_NIL(mt->mt_exn->mv_data) &&
+        !mt->mt_throwto) {
+      async_throwto(mt, mkInt(exn_blockedmvar));
+      woke = true;
+    }
+  }
+  return woke;
+}
+
 /* Pause execution if something might still happen */
 void
 pause_exec(void)
@@ -2397,7 +2416,11 @@ pause_exec(void)
 #if defined(CLOCK_INIT)
      && !timeq.mq_head
 #endif
-    ) ERR("deadlock");
+    ) {
+    if (wake_deadlocked())
+      return;
+    ERR("deadlock");
+  }
 
   /* Loop until at least one thread is runnable.*/
   while (!runq.mq_head) {
@@ -2440,6 +2463,8 @@ pause_exec(void)
       check_sigint();
     }
   } else {
+    if (wake_deadlocked())
+      return;
 #if THREAD_DEBUG
     if (0) {
       dump_q("runq", runq);
