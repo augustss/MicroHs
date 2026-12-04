@@ -68,6 +68,22 @@ Also included: `renamePath`, `renameDirectory`, `removeDirectoryRecursive`,
 `removePathForcibly`, `makeAbsolute`, `makeRelativeToCurrentDirectory`,
 `getSearchPath`, the `findFile`/`findFiles` family, and `exeExtension`.
 
+The `System.FilePath` module is a port of GHC's `filepath` package, with the
+same API and behaviour on both Posix and Windows, e.g.:
+
+```haskell
+import System.FilePath
+
+main :: IO ()
+main = do
+  let path = "/home/user" </> "docs" <.> "txt"
+  print path                    -- "/home/user/docs.txt"
+  print (takeFileName path)     -- "docs.txt"
+  print (takeExtension path)    -- ".txt"
+  print (splitDirectories path) -- ["/","home","user","docs.txt"]
+  print (makeRelative "/home/user" path) -- "docs.txt"
+```
+
 ## Documentation
 
 The full documentation is in [`doc/MicroHs.md`](doc/MicroHs.md).

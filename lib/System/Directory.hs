@@ -76,9 +76,8 @@ import Data.Int.Int64
 import Control.Exception(bracket, catch, IOException)
 import Control.Monad(when, filterM)
 import Data.Bits
-import Data.Char(isLetter, toLower)
+import System.FilePath(isPathSeparator, splitSearchPath, takeExtension, normalise, makeRelative, isAbsolute, (</>))
 import Data.Integer
-import Data.List(intercalate, splitWith)
 import Data.Maybe(listToMaybe)
 import Foreign.C.Error
 import Foreign.C.String
@@ -269,9 +268,6 @@ parentDirectory :: FilePath -> FilePath
 parentDirectory =
   reverse . dropWhile isPathSeparator . dropWhile (not . isPathSeparator) . dropWhile isPathSeparator . reverse
 
-isPathSeparator :: Char -> Bool
-isPathSeparator c = c == '/' || _isWindows && c == '\\'
-
 copyFile :: FilePath -> FilePath -> IO ()
 copyFile src dst = do
   hsrc <- openBinaryFile src ReadMode
@@ -378,11 +374,6 @@ makeRelativeToCurrentDirectory p = (`makeRelative` p) <$> getCurrentDirectory
 getSearchPath :: IO [FilePath]
 getSearchPath = splitSearchPath <$> getEnv "PATH"
 
-splitSearchPath :: FilePath -> [FilePath]
-splitSearchPath s
-  | _isWindows = filter (not . null) (splitWith (== ';') s)
-  | otherwise  = map (\ p -> if null p then "." else p) (splitWith (== ':') s)
-
 findExecutable :: FilePath -> IO (Maybe FilePath)
 findExecutable f = listToMaybe <$> findExecutables f
 
@@ -428,70 +419,4 @@ exeExtension = return exeExt
 
 exeExt :: String
 exeExt = if _isWindows then "exe" else ""
-
---
--- Internal path manipulation; a small subset of the filepath package.
---
-
-pathSeparator :: Char
-pathSeparator = if _isWindows then '\\' else '/'
-
-infixr 5 </>
-(</>) :: FilePath -> FilePath -> FilePath
-a </> b
-  | null a = b
-  | null b = a
-  | isAbsolute b = b
-  | isPathSeparator (last a) = a ++ b
-  | otherwise = a ++ pathSeparator : b
-
-isAbsolute :: FilePath -> Bool
-isAbsolute (c : _) | isPathSeparator c = True
-isAbsolute p@(_ : ':' : r)
-  | _isWindows, c : _ <- p, isLetter c, sep : _ <- r = isPathSeparator sep
-  | _isWindows, c : _ <- p, isLetter c, null r = False
-isAbsolute _ = False
-
--- Lexical normalisation: makes separators uniform, collapses repeated
--- separators, and removes "." components.  ".." components are kept.
-normalise :: FilePath -> FilePath
-normalise p =
-  let p1 = if _isWindows then p else map (\ c -> if c == '\\' then '/' else c) p
-      (lead, body) = span isPathSeparator p1
-      lead' = if _isWindows then lead else take 1 lead
-      comps = filter (\ s -> s /= "." && s /= "") (splitWith isPathSeparator body)
-      trail = if null comps then "" else if isPathSeparator (last body) then [pathSeparator] else ""
-  in lead' ++ intercalate [pathSeparator] comps ++ trail
-
--- Make 'p' relative to 'root' when it has 'root' as a prefix.
-makeRelative :: FilePath -> FilePath -> FilePath
-makeRelative root p
-  | not (isAbsolute p) = p
-  | _isWindows, driveOf p /= driveOf root = p
-  | otherwise =
-      let cs = pathComponents (normalise p)
-          rs = pathComponents (normalise root)
-          eq = if _isWindows then \ a b -> map toLower a == map toLower b else (==)
-          n = length (takeWhile id (zipWith eq cs rs))
-          rel = intercalate [pathSeparator] (replicate (length rs - n) ".." ++ drop n cs)
-      in if null rel then "." else rel
-
--- The drive part of a Windows path ("c" for "c:\x"), "" elsewhere.
-driveOf :: FilePath -> String
-driveOf p
-  | _isWindows, (d, ':' : _) <- span isLetter p = map toLower d
-  | otherwise = ""
-
-pathComponents :: FilePath -> [FilePath]
-pathComponents p =
-  case span isLetter p of
-    (d, ':' : r) | _isWindows -> withRest r
-    _ -> withRest p
-  where withRest r = filter (\ s -> s /= "." && s /= "") (splitWith isPathSeparator r)
-
-takeExtension :: FilePath -> String
-takeExtension n =
-  case break (== '.') (reverse n) of
-    (_, "") -> ""
-    (r, '.' : _) -> '.' : reverse r
 

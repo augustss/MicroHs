@@ -172,6 +172,7 @@ import System.Directory
 import System.Environment
 import System.Environment.Blank
 import System.Exit
+import System.FilePath
 import System.IO
 import System.IO.Base
 import System.IO_Handle

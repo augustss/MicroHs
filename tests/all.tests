@@ -135,6 +135,7 @@ ExtraComma
 InterleaveIO
 CreateDir
 Directory
+FilePath
 IOEFileName
 RnfNoErr
 DerivingBuiltin  - - -
