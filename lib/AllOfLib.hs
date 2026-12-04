@@ -160,7 +160,7 @@ import Mhs.UArr
 import Mhs.Print
 import Mhs.Reflect
 import Mhs.Extract
-import Mhs.IntMap
+import Mhs.WordMap
 import Mhs.Text.ParserComb
 import Mhs.Text.PrettyPrint.HughesPJLite
 import Mhs.Text.PrettyPrint.HughesPJLiteClass

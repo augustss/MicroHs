@@ -34,7 +34,7 @@ import MicroHs.Flags
 import MicroHs.Graph
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
-import qualified Mhs.IntMap as IM
+import qualified Mhs.WordMap as WM
 import MicroHs.List
 import MicroHs.Names
 import MicroHs.Lex(readInt)
@@ -372,7 +372,7 @@ mkTCState mdlName globs mdls =
           dataTable = gDataTable globs,
           valueTable = foldr (uncurry stInsertGlbA) allValues primValues,
           assocTable = allAssocs,
-          uvarSubst = IM.empty,
+          uvarSubst = WM.empty,
           tcMode = TCExpr,
           classTable = gClassTable globs,
           ctxTables = (gInstInfo globs, [], [], []),
@@ -453,7 +453,7 @@ addInstTable ics = do
       -- [u ..] is not portable between 64 and 32 bit since it uses
       -- maxBound::Int which will differ between them.
       -- XXX Using a function in InstInfo is not ideal.
-      zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks [u .. 100000000::Int]
+      zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks [u .. 100000000::Word]
 
     mkInstInfo :: InstDictC -> T (Ident, InstInfo)
     mkInstInfo (e, iks, ctx, ct, fds) = do
@@ -669,10 +669,10 @@ sArrow = tArrow
 
 setUVar :: TRef -> EType -> T ()
 setUVar r1 (EUVar r2) | r1 <= r2 = error "setUVar"
-setUVar i t = modify $ \ ts -> ts{ uvarSubst = IM.insert i t (uvarSubst ts) }
+setUVar i t = modify $ \ ts -> ts{ uvarSubst = WM.insert i t (uvarSubst ts) }
 
-getUVar :: Int -> T (Maybe EType)
-getUVar i = gets (IM.lookup i . uvarSubst)
+getUVar :: TRef -> T (Maybe EType)
+getUVar i = gets (WM.lookup i . uvarSubst)
 
 munify :: HasCallStack =>
           SLoc -> Expected -> EType -> T ()
@@ -893,7 +893,7 @@ niceTypes2 a b = do
     [a', b'] -> return (a', b')
     _        -> impossible
 
-uvarsOf :: EType -> [Int]
+uvarsOf :: EType -> [TRef]
 uvarsOf (EUVar i) = [i]
 uvarsOf (EApp f a) = uvarsOf f ++ uvarsOf a
 uvarsOf (EForall _ _ t) = uvarsOf t
@@ -902,7 +902,7 @@ uvarsOf _ = []
 
 -- Reset unification map
 tcReset :: T ()
-tcReset = modify $ \ ts -> ts{ uvarSubst = IM.empty }
+tcReset = modify $ \ ts -> ts{ uvarSubst = WM.empty }
 
 newUVar :: T EType
 newUVar = EUVar <$> newUniq
@@ -1919,7 +1919,7 @@ instance Show Expected where
   show (Check t) = "(Check " ++ showExpr t ++ ")"
 -}
 instance Pretty Expected where
-  pPrintPrec l _ (Infer r) = parens $ text "Infer" <+> pPrint0 l r
+  pPrintPrec _ _ (Infer r) = parens $ text "Infer" <+> text (show r)
   pPrintPrec l _ (Check t) = parens $ text "Check" <+> pPrint0 l t
 
 
@@ -1954,7 +1954,7 @@ tGetRefType :: HasCallStack =>
                TRef -> T EType
 tGetRefType ref = do
   m <- gets uvarSubst
-  case IM.lookup ref m of
+  case WM.lookup ref m of
     Nothing -> return (EUVar ref)
     Just t  -> return t
 
@@ -1963,8 +1963,8 @@ tSetRefType :: HasCallStack =>
                SLoc -> TRef -> EType -> T ()
 tSetRefType loc ref t = do
   m <- gets uvarSubst
-  case IM.lookup ref m of
-    Nothing -> putUvarSubst (IM.insert ref t m)
+  case WM.lookup ref m of
+    Nothing -> putUvarSubst (WM.insert ref t m)
     Just tt -> unify loc tt t
 
 -- Get the type of an already set Expected
@@ -2436,7 +2436,7 @@ tcExprApFn mt fn atfn aargs = do
         -- have more type information.  See tests/Eq1.hs.
         -- But instSigma may transform the input expression, so we have to be careful.
         let etmp = EUVar ugly
-            ugly = -1::Int
+            ugly = maxBound :: Word
         etmp' <- instSigma loc etmp rt mt
 
         let arg (ArgExpr e t) = do
@@ -3191,7 +3191,7 @@ tcBindGrp' bs = do
         else do
 --        traceM $ "tcBindGrp: u=" ++ show u ++ " xts=" ++ show xts ++ " ts'=" ++ show ts' ++ " cs=" ++ show cs
 --        sub <- gets uvarSubst
---        traceM $ "  subst=" ++ show (IM.toList sub)
+--        traceM $ "  subst=" ++ show (WM.toList sub)
         -- Compute actual type signatures.
         -- Pattern bindings are treated specially.  A binding
         --   let (x, y) = foo z

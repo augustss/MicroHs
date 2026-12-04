@@ -217,7 +217,7 @@ data Expr
   -- only in types
   | EForall QForm [IdKind] EType
   -- only while type checking
-  | EUVar Int
+  | EUVar Word
   | EQVar Expr EType             -- already resolved identifier
   -- only after type checking
   | ECon Con
