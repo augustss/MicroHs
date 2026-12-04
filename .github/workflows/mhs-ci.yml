@@ -90,6 +90,7 @@ jobs:
     - uses: jirutka/setup-alpine@v1
       with:
         arch: x86
+        branch: v3.20   # avoid apk v3 / BAD signature with old apk.static
         packages: >
           build-base
           gcc
@@ -106,6 +107,7 @@ jobs:
     - uses: jirutka/setup-alpine@v1
       with:
         arch: x86
+        branch: v3.20   # avoid apk v3 / BAD signature with old apk.static
         packages: >
           build-base
           gcc
