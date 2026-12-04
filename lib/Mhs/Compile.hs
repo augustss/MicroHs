@@ -592,6 +592,35 @@ markEvaluated v = map upd
 
 -- Evaluate an Int expression to an unboxed Int64 in rX0, updating env with
 -- any variables that became known-evaluated.
+isIntExpr :: Exp -> Bool
+isIntExpr (Lit (LInt _))                 = True
+isIntExpr (App (App (Lit (LPrim op)) _) _) = isIntArithOp op
+isIntExpr (App (Lit (LPrim op)) _)       = isIntUnaryOp op
+isIntExpr _                              = False
+
+-- Conservative bottom-up strictness check: True if evaluating the expression
+-- to WHNF is guaranteed to evaluate @x@ to WHNF on every execution path.
+isStrictIn :: String -> Exp -> Bool
+isStrictIn x = go
+  where
+    go (Var v) = v == x
+    go (App (App (Lit (LPrim "seq")) a) b) = go a || go b
+    go (App (App (Lit (LPrim op)) a) b)
+      | isIntArithOp op || maybe False (const True) (intCmpCond op) = go a || go b
+    go (App (Lit (LPrim op)) a)
+      | isIntUnaryOp op = go a
+    go (App f _) = go f
+    go (Case scrut arms mdef) =
+      go scrut ||
+      ((not (null arms) || maybe False (const True) mdef) &&
+       all (\ (PCon _ _ pvs, rhs) -> x `notElem` pvs && go rhs) arms &&
+       maybe True go mdef)
+    go (Let1 v rhs body) =
+      (x /= v && go body) || (go rhs && isStrictIn v body)
+    go (Let bs body) =
+      x `notElem` map fst bs && go body
+    go _ = False
+
 evalSeqArg :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG [(String, EnvEntry)]
 evalSeqArg jh tags arity depth env x = case x of
   Lit (LInt _) -> return env
@@ -967,6 +996,19 @@ compileTail jh tags arity depth env expr = case expr of
       emit (Note ("ARM C_" ++ show k ++ "_" ++ show nn ++ " " ++ unwords pvars))
       let pEnv = [ (pv, Slot (depth + nn - 1 - j) False) | (pv, j) <- zip pvars [0 ..] ]
       compileTail jh tags arity (depth + nn) (pEnv ++ env) rhs) (zip arms armLbls)
+  Let1 x e b
+    | isIntExpr e && isStrictIn x b -> do
+        emit (Note ("LET1_STRICT_INT " ++ x))
+        env1 <- evalToUnboxedInt jh tags arity depth env e
+        emitInsns [stpCS rX0]
+        emitAlloc1 jh
+        emitInsns
+          [ ldpCS rX0
+          , strOff rDintTag rX1 0
+          , strOff rX0 rX1 8
+          , pushReg rX1
+          ]
+        compileTail jh tags arity (depth + 1) ((x, DirectSlot depth True) : env1) b
   Let1 x e b -> do
     emit (Note ("LET1 " ++ x))
     compileToX0 jh tags arity depth env e
