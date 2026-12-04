@@ -29,12 +29,11 @@ import Control.Concurrent.MVar
 import Control.Exception
 import Control.Monad.Fix
 import Data.Bounded
-import Data.IORef
 import Mhs.Builtin
 import System.IO.Base
 import System.IO.Error
+import System.IO.Internal(HandleState(..), getHandleState)
 import System.IO.Unsafe(unsafeInterleaveIO)
-import System.IO_Handle
 import Text.Read
 
 readLn :: Read a => IO a
@@ -124,8 +123,8 @@ data SeekMode = AbsoluteSeek | RelativeSeek | SeekFromEnd
 -------
 
 hIsOpen :: Handle -> IO Bool
-hIsOpen (Handle _ r _) = do
-  s <- readIORef r
+hIsOpen h = do
+  s <- getHandleState h
   return $
     case s of
       HSemiClosed -> False
@@ -133,16 +132,16 @@ hIsOpen (Handle _ r _) = do
       _ -> True
 
 hIsClosed :: Handle -> IO Bool
-hIsClosed (Handle _ r _) = do
-  s <- readIORef r
+hIsClosed h = do
+  s <- getHandleState h
   return $
     case s of
       HClosed -> True
       _ -> False
 
 hIsReadable :: Handle -> IO Bool
-hIsReadable (Handle _ r _) = do
-  s <- readIORef r
+hIsReadable h = do
+  s <- getHandleState h
   return $
     case s of
       HRead -> True
@@ -150,8 +149,8 @@ hIsReadable (Handle _ r _) = do
       _ -> False
 
 hIsWritable :: Handle -> IO Bool
-hIsWritable (Handle _ r _) = do
-  s <- readIORef r
+hIsWritable h = do
+  s <- getHandleState h
   return $
     case s of
       HWrite -> True

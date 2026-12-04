@@ -109,8 +109,10 @@ Block
 Fork
 # Concur        Concur.ref
 MVar
+STM
+BaseExtras
 Delay
-ThrSt
+ThrSt = ThrSt.err - -r
 Throw
 ThrowMVar
 ThrowToSync

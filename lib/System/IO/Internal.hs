@@ -5,13 +5,14 @@ module System.IO.Internal(
   IOMode(..), ioModeToHMode,
   mkHandle, unsafeHandle,
   withHandleRd, withHandleWr, withHandleAny,
-  getHandleState, setHandleState,
+  getHandleState, modifyHandleState,
   killHandle,
   addTransducer) where
 import qualified Prelude()
 import Primitives
 import Control.Applicative
 import Control.Error
+import Control.Exception.Internal(mask, onException)
 import Control.Monad
 import Control.Monad.Fail
 import Data.Bool
@@ -19,15 +20,37 @@ import Data.Char
 import Data.Enum
 import Data.Eq
 import Data.Function
-import Data.IORef
 import Data.List
 import Data.Ord
+import Data.Tuple
 import {-# SOURCE #-} Data.Typeable
 --import Foreign.ForeignPtr  causes import cycle
 import Foreign.Ptr
 import System.IO_Handle
 import System.IO.Unsafe
 import Text.Show
+
+newMVarH :: a -> IO (MVar a)
+newMVarH v = do
+  mv <- primNewEmptyMVar
+  primPutMVar mv v
+  return mv
+
+withMVarH :: MVar a -> (a -> IO b) -> IO b
+withMVarH mv io =
+  mask $ \ restore -> do
+    a <- primTakeMVar mv
+    b <- restore (io a) `onException` primPutMVar mv a
+    primPutMVar mv a
+    return b
+
+modifyMVarH :: MVar a -> (a -> IO (a, b)) -> IO b
+modifyMVarH mv io =
+  mask $ \ restore -> do
+    a <- primTakeMVar mv
+    (a', b) <- restore (io a) `onException` primPutMVar mv a
+    primPutMVar mv a'
+    return b
 
 instance Eq Handle where
   h == h'  =
@@ -54,7 +77,7 @@ ioModeToHMode ReadWriteMode = HReadWrite
 
 unsafeHandle :: ForeignPtr BFILE -> HandleState -> String -> Handle
 unsafeHandle fp m desc = unsafePerformIO $ do
-  st <- newIORef m
+  st <- newMVarH m
   return (Handle fp st desc)
 
 withHandle :: Handle -> (Ptr BFILE -> IO a) -> IO a
@@ -63,10 +86,10 @@ withHandle (Handle fp _ _) io = do
   seq fp (return a)  -- hold on to fp so it's not gc():ed
 
 withHandleM :: [HandleState] -> Handle -> (Ptr BFILE -> IO a) -> IO a
-withHandleM ms h@(Handle _ st _) io = do
-  m <- readIORef st
-  unless (m `elem` ms) (error "Bad Handle mode")
-  withHandle h io
+withHandleM ms h@(Handle _ st _) io =
+  withMVarH st $ \ m -> do
+    unless (m `elem` ms) (error "Bad Handle mode")
+    withHandle h io
 
 withHandleRd :: Handle -> (Ptr BFILE -> IO a) -> IO a
 withHandleRd = withHandleM [HRead, HReadWrite]
@@ -78,10 +101,10 @@ withHandleAny :: Handle -> (Ptr BFILE -> IO a) -> IO a
 withHandleAny = withHandle
 
 getHandleState :: Handle -> IO HandleState
-getHandleState (Handle _ st _) = readIORef st
+getHandleState (Handle _ st _) = primReadMVar st
 
-setHandleState :: Handle -> HandleState -> IO ()
-setHandleState (Handle _ st _) m = writeIORef st m
+modifyHandleState :: Handle -> (HandleState -> IO (HandleState, a)) -> IO a
+modifyHandleState (Handle _ st _) = modifyMVarH st
 
 foreign import ccall "&closeb" c_close :: FunPtr (Ptr BFILE -> IO ())
 
@@ -98,7 +121,7 @@ mkHandle desc p mode = do
 {-
   primSetDesc desc fp
 -}
-  rmode <- newIORef mode
+  rmode <- newMVarH mode
   return (Handle fp rmode desc)
 
 -- When a handle is closed, we must remove the c_close finalizer.
@@ -108,9 +131,9 @@ killHandle (Handle fp _ _) =
 
 addTransducer :: (Ptr BFILE -> IO (Ptr BFILE)) -> Handle -> IO Handle
 addTransducer trans h@(Handle _ st desc) =
+  withMVarH st $ \ mode ->
   withHandle h $ \ p -> do        -- unwrap handle
     p' <- trans p                 -- add transducer
-    mode <- readIORef st
     killHandle h                  -- old handle should not be finalized,
     mkHandle ("trans-" ++ desc) p' mode         --   because the new handle will do that
 

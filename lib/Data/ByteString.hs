@@ -593,8 +593,8 @@ hGetSome :: Handle -> Int -> IO ByteString
 hGetSome h i = bsUnimp "hGetSome"
 
 hGetContents :: Handle -> IO ByteString
-hGetContents h =
-  withHandleRd h $ \ bfile -> do
+hGetContents h = do
+  bs <- withHandleRd h $ \ bfile -> do
     let
       readChunks chunkSize chunks = do
         fp <- mallocForeignPtrBytes chunkSize
@@ -604,9 +604,9 @@ hGetContents h =
           evaluate $ chunks `append` primFPtr2BS fp bytesRead
         else
           readChunks (chunkSize * 2) (chunks `append` primFPtr2BS fp bytesRead)
-    bs <- readChunks 1024 empty
-    hClose h
-    return bs
+    readChunks 1024 empty
+  hClose h
+  return bs
 
 getContents :: IO ByteString
 getContents = hGetContents stdin

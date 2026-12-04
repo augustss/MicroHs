@@ -1567,7 +1567,9 @@ NORETURN void raise_exn(NODEPTR exn);
 struct mvar* new_mvar(void);
 NODEPTR take_mvar(bool try, struct mvar *mv);
 NORETURN void die_exn(NODEPTR exn);
+static const char *exn_msg(NODEPTR exn);
 void thread_intr(struct mthread *mt);
+void check_thrown(bool intr);
 int put_mvar(bool try, struct mvar *mv, NODEPTR v);
 NODEPTR mkInt(value_t i);
 NODEPTR mkInt64(int64_t i);
@@ -1953,14 +1955,16 @@ throwto(struct mthread *mt, NODEPTR exn)
   struct mthread *me = runq.mq_head;
 
   if (mt == me) {
-    /* Throwing to ourselves: just hand the exception over.  It is raised at the
-     * next interruption point, so there is nothing to wait for. */
+    /* Throwing to ourselves: if unmasked, check_thrown(false) raises immediately
+     * (matching GHC).  If masked, queue the exception for the next interruption
+     * point / unmask. */
     if (!is_NIL(mt->mt_exn->mv_data)) {
       me = remove_q_head(&runq);
       add_q_tail(&mt->mt_exn->mv_put, me);
       resched(me, ts_wait_mvar);        /* never returns */
     }
     mt->mt_exn->mv_data = exn;
+    check_thrown(false);
     return;
   }
   if (me->mt_throwto == mt) {
@@ -2408,6 +2412,25 @@ thread_delay(uvalue_t usecs)
 #endif
 }
 
+/* Global deadlock: no runnable threads, no timers, no I/O waiters.
+ * Send BlockedIndefinitelyOnMVar to all interruptible threads blocked on an MVar
+ * so they can catch it (e.g. fixIO) or terminate cleanly via die_exn. */
+static bool
+wake_deadlocked(void)
+{
+  bool woke = false;
+  for (struct mthread *mt = all_threads; mt; mt = mt->mt_next) {
+    if (mt->mt_state == ts_wait_mvar &&
+        mt->mt_mask != mask_uninterruptible &&
+        is_NIL(mt->mt_exn->mv_data) &&
+        !mt->mt_throwto) {
+      async_throwto(mt, mkInt(exn_blockedmvar));
+      woke = true;
+    }
+  }
+  return woke;
+}
+
 /* Pause execution if something might still happen */
 void
 pause_exec(void)
@@ -2425,7 +2448,11 @@ pause_exec(void)
 #if defined(CLOCK_INIT)
      && !timeq.mq_head
 #endif
-    ) ERR("deadlock");
+    ) {
+    if (wake_deadlocked())
+      return;
+    ERR("deadlock");
+  }
 
   /* Loop until at least one thread is runnable.*/
   while (!runq.mq_head) {
@@ -2468,6 +2495,8 @@ pause_exec(void)
       check_sigint();
     }
   } else {
+    if (wake_deadlocked())
+      return;
 #if THREAD_DEBUG
     if (0) {
       dump_q("runq", runq);
@@ -2867,6 +2896,22 @@ start_exec(NODEPTR root)
       mt->mt_mval = NIL_NODEPTR;
       mt->mt_mvdone = false;
       release_throwto(mt);      /* release anyone blocked in throwTo to it */
+      /* Child threads from forkIO wrap actions in childHandler, so only
+       * unguarded RTS-spawned threads (e.g. weak finalizers) reach here. */
+      if (!(get_XTAG(the_exn) == D_INT &&
+            (GETVALUE(the_exn) == exn_threadkilled ||
+             GETVALUE(the_exn) == exn_blockedmvar ||
+             GETVALUE(the_exn) == exn_blockedstm))) {
+        bool saved_in_raise = in_raise;
+        in_raise = true;
+        const char *msg = exn_msg(the_exn);
+        in_raise = saved_in_raise;
+#if WANT_STDIO
+        fprintf(stderr, "Uncaught child exception: %s\n", msg);
+#else
+        (void)msg;
+#endif
+      }
     }
   }
 #if THREAD_DEBUG
@@ -7863,7 +7908,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     CHECK(2);                   /* arg0 = level, arg1 = ST */
     runq.mq_head->mt_mask = evalint(STKARG(0));
     POPN(2);
-    GOPAIRUNIT;
+    FUN(n) = combPUnit;         /* complete redex before check_thrown may unwind */
+    check_thrown(false);
+    GOTOP(n);
 
   case T_CATCH:
     /* CATCH x y z --> CATCHR m (x z) y z
@@ -7884,12 +7931,13 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       if (setjmp(h->hdl_buf)) {
         /* An exception occurred: */
         stack_ptr = ostack;
-        runq.mq_head->mt_mask = mask_interruptible; /* evaluate with mask */
         NODEPTR exn = h->hdl_exn;       /* exception value */
         cur_handler = h->hdl_old;       /* reset handler */
         FREE(h);
         GCCHECKSAVE(exn, 7);
         x = STKARG(0);
+        runq.mq_head->mt_mask =
+          GETVALUE(x) == mask_uninterruptible ? mask_uninterruptible : mask_interruptible;
         z = STKARG(2);
         w = STKARG(3);
         POPN(4);
@@ -9108,19 +9156,9 @@ evali(NODEPTR an)
 
 static char *progname = "?";
 
-NORETURN void
-die_exn(NODEPTR exn)
+static const char *
+exn_msg(NODEPTR exn)
 {
-  /* No handler:
-   * First convert the exception to a string by calling displaySomeException.
-   * The display function compiles to combShowExn, so we need to build
-   * (combShowExn exn) and evaluate it.
-   */
-  NODEPTR x;
-  const char *msg;
-
-  in_raise = true;
-
   if (get_XTAG(exn) == D_INT) {
     /* This is the special hack for RTS generated exception, represented by a D_INT */
     enum rts_exn eexn = GETVALUE(exn);
@@ -9137,20 +9175,30 @@ die_exn(NODEPTR exn)
         "Deserialize",
         "<<loop>>",
       };
-    if (eexn < 0 || eexn >= exn_last) {
-      msg = "unknown";
-    } else {
-      msg = msgs[eexn];
-    }
-  } else {
-    /* just overwrite the top stack element, we don't need it */
-    CLEARSTK();
-    GCCHECKSAVE(exn, 1);
-    PUSH(new_ap(combShowExn, exn));  /* TOP(0) = (combShowExn exn) */
-    x = evali(TOP(0));               /* evaluate it */
-    msg = evalstring(x).bs_array;    /* and convert to a C string */
-    POP(1);
+    if (eexn < 0 || eexn >= exn_last)
+      return "unknown";
+    return msgs[eexn];
   }
+  /* just overwrite the top stack element, we don't need it */
+  CLEARSTK();
+  GCCHECKSAVE(exn, 1);
+  PUSH(new_ap(combShowExn, exn));    /* TOP(0) = (combShowExn exn) */
+  NODEPTR x = evali(TOP(0));         /* evaluate it */
+  const char *msg = evalstring(x).bs_array; /* and convert to a C string */
+  POP(1);
+  return msg;
+}
+
+NORETURN void
+die_exn(NODEPTR exn)
+{
+  /* No handler:
+   * First convert the exception to a string by calling displaySomeException.
+   * The display function compiles to combShowExn, so we need to build
+   * (combShowExn exn) and evaluate it.
+   */
+  in_raise = true;
+  const char *msg = exn_msg(exn);
 #if WANT_STDIO
   /* A horrible hack until we get proper exceptions */
   if (strcmp(msg, "ExitSuccess") == 0) {

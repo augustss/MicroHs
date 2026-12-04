@@ -1,9 +1,14 @@
 module MVar where
 import Control.Concurrent
 import Control.Concurrent.MVar
-import Control.Exception (mask_)
+import Control.Exception (BlockedIndefinitelyOnMVar(..), catch, mask_)
 import Control.Monad (forM_, replicateM, void)
+import Data.ByteString as BS (hPut, pack)
+import Data.ByteString.Char8 as BS8 (lines, unpack)
 import Data.IORef
+import Data.List (sort)
+import System.IO (FixIOException, fixIO, hClose, hGetContents, hLookAhead)
+import System.IO.StringHandle (handleWriteToByteString, stringToHandle)
 
 delay :: Int -> IO ()
 delay i = loop i `seq` return ()
@@ -31,6 +36,10 @@ main = do
   test5
   putStrLn "---"
   test6
+  putStrLn "---"
+  test7
+  putStrLn "---"
+  test8
 
 test1 :: IO ()
 test1 = do
@@ -141,3 +150,32 @@ test6 = do
   b <- takeMVar mv3
   c <- takeMVar mv3
   print (a, b, c)
+
+-- pause_exec throws BlockedIndefinitelyOnMVar on deadlock (and fixIO catches it)
+test7 :: IO ()
+test7 = do
+  mv <- newEmptyMVar :: IO (MVar Int)
+  r1 <- (takeMVar mv >> return "ok")
+        `catch` \ BlockedIndefinitelyOnMVar -> return "caught BlockedIndefinitelyOnMVar"
+  putStrLn r1
+  r2 <- fixIO (\ x -> x `seq` return (1 :: Int))
+        `catch` \ (_ :: FixIOException) -> return (-1)
+  putStrLn (if r2 == -1 then "caught FixIOException" else "unexpected")
+
+-- Handle MVar locking: concurrent BS.hPut must not interleave, and hLookAhead/hGetContents must not deadlock
+test8 :: IO ()
+test8 = do
+  let mkLine c = replicate 200 c ++ "\n"
+      expected = [replicate 200 'A', replicate 200 'B', replicate 200 'C']
+  out <- handleWriteToByteString $ \ h -> do
+    dones <- replicateM 3 newEmptyMVar
+    forM_ (zip "ABC" dones) $ \ (c, d) ->
+      forkIO $ BS.hPut h (BS.pack (map (fromIntegral . fromEnum) (mkLine c))) >> putMVar d ()
+    mapM_ takeMVar dones
+  print (sort (map BS8.unpack (BS8.lines out)) == expected)
+
+  h <- stringToHandle "xy\n"
+  c1 <- hLookAhead h
+  s <- hGetContents h
+  length s `seq` hClose h
+  print (c1, s)

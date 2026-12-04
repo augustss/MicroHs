@@ -153,12 +153,6 @@ instance NFData ClassInfo where
 
 -----------------------------------------------
 -- TCState
--- Where we are while type checking, for error messages.
-data Ctx
-  = CtxExpr Expr             -- checking this literal
-  | CtxBind Ident            -- in the definition of this identifier
-  deriving (Show)
-
 data TCState = TC {
   moduleName  :: IdentModule,           -- current module name
   unique      :: Int,                   -- unique number
