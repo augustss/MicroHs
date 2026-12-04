@@ -1539,6 +1539,7 @@ NORETURN void raise_exn(NODEPTR exn);
 struct mvar* new_mvar(void);
 NODEPTR take_mvar(bool try, struct mvar *mv);
 NORETURN void die_exn(NODEPTR exn);
+static const char *exn_msg(NODEPTR exn);
 void thread_intr(struct mthread *mt);
 void check_thrown(bool intr);
 int put_mvar(bool try, struct mvar *mv, NODEPTR v);
@@ -2871,6 +2872,22 @@ start_exec(NODEPTR root)
       mt->mt_mval = NIL_NODEPTR;
       mt->mt_mvdone = false;
       release_throwto(mt);      /* release anyone blocked in throwTo to it */
+      /* Child threads from forkIO wrap actions in childHandler, so only
+       * unguarded RTS-spawned threads (e.g. weak finalizers) reach here. */
+      if (!(get_XTAG(the_exn) == D_INT &&
+            (GETVALUE(the_exn) == exn_threadkilled ||
+             GETVALUE(the_exn) == exn_blockedmvar ||
+             GETVALUE(the_exn) == exn_blockedstm))) {
+        bool saved_in_raise = in_raise;
+        in_raise = true;
+        const char *msg = exn_msg(the_exn);
+        in_raise = saved_in_raise;
+#if WANT_STDIO
+        fprintf(stderr, "Uncaught child exception: %s\n", msg);
+#else
+        (void)msg;
+#endif
+      }
     }
   }
 #if THREAD_DEBUG
@@ -9009,19 +9026,9 @@ evali(NODEPTR an)
 
 static char *progname = "?";
 
-NORETURN void
-die_exn(NODEPTR exn)
+static const char *
+exn_msg(NODEPTR exn)
 {
-  /* No handler:
-   * First convert the exception to a string by calling displaySomeException.
-   * The display function compiles to combShowExn, so we need to build
-   * (combShowExn exn) and evaluate it.
-   */
-  NODEPTR x;
-  const char *msg;
-
-  in_raise = true;
-
   if (get_XTAG(exn) == D_INT) {
     /* This is the special hack for RTS generated exception, represented by a D_INT */
     enum rts_exn eexn = GETVALUE(exn);
@@ -9038,20 +9045,30 @@ die_exn(NODEPTR exn)
         "Deserialize",
         "<<loop>>",
       };
-    if (eexn < 0 || eexn >= exn_last) {
-      msg = "unknown";
-    } else {
-      msg = msgs[eexn];
-    }
-  } else {
-    /* just overwrite the top stack element, we don't need it */
-    CLEARSTK();
-    GCCHECKSAVE(exn, 1);
-    PUSH(new_ap(combShowExn, exn));  /* TOP(0) = (combShowExn exn) */
-    x = evali(TOP(0));               /* evaluate it */
-    msg = evalstring(x).bs_array;    /* and convert to a C string */
-    POP(1);
+    if (eexn < 0 || eexn >= exn_last)
+      return "unknown";
+    return msgs[eexn];
   }
+  /* just overwrite the top stack element, we don't need it */
+  CLEARSTK();
+  GCCHECKSAVE(exn, 1);
+  PUSH(new_ap(combShowExn, exn));    /* TOP(0) = (combShowExn exn) */
+  NODEPTR x = evali(TOP(0));         /* evaluate it */
+  const char *msg = evalstring(x).bs_array; /* and convert to a C string */
+  POP(1);
+  return msg;
+}
+
+NORETURN void
+die_exn(NODEPTR exn)
+{
+  /* No handler:
+   * First convert the exception to a string by calling displaySomeException.
+   * The display function compiles to combShowExn, so we need to build
+   * (combShowExn exn) and evaluate it.
+   */
+  in_raise = true;
+  const char *msg = exn_msg(exn);
 #if WANT_STDIO
   /* A horrible hack until we get proper exceptions */
   if (strcmp(msg, "ExitSuccess") == 0) {

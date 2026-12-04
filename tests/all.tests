@@ -111,7 +111,7 @@ Fork
 MVar
 STM
 Delay
-ThrSt
+ThrSt = ThrSt.err - -r
 Throw
 ThrowMVar
 ThrowToSync

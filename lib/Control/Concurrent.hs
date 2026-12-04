@@ -65,9 +65,7 @@ realHandler se
 
 -- The child has an uncaught exception and has to die.
 reportError :: SomeException -> IO ()
-reportError se = do
-  -- Maybe report on stderr?
-  putStrLn $ "Uncaught child exception: " ++ show se
+reportError se = hPutStrLn stderr $ "Uncaught child exception: " ++ displayException se
 
 myThreadId :: IO ThreadId
 myThreadId = primMyThreadId
