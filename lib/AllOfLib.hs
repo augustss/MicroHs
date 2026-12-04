@@ -192,7 +192,7 @@ import System.Timeout
 import Text.Printf
 import Text.Read
 import Text.Show
-import Text.Show.Functions
+-- import Text.Show.Functions  -- orphan Show (a -> b) breaks Error65 when cached
 import Unsafe.Coerce
 
 main :: IO ()
