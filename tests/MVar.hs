@@ -2,7 +2,7 @@ module MVar where
 import Control.Concurrent
 import Control.Concurrent.MVar
 import Control.Exception (mask_)
-import Control.Monad (forM_, replicateM)
+import Control.Monad (forM_, replicateM, void)
 import Data.IORef
 
 delay :: Int -> IO ()
@@ -110,7 +110,7 @@ test6 = do
   -- Killing a woken taker must not deadlock a second blocked taker
   mv1 <- newEmptyMVar
   done <- newEmptyMVar
-  t1 <- forkIO $ takeMVar mv1 >>= \_ -> return ()
+  t1 <- forkIO $ void (takeMVar mv1)
   _  <- forkIO $ takeMVar mv1 >>= putMVar done
   delay 100000
   putMVar mv1 (1 :: Int)
