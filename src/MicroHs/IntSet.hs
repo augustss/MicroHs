@@ -5,24 +5,24 @@ module MicroHs.IntSet(
   empty, member, insert, fromList, toList
   ) where
 import qualified Prelude(); import MHSPrelude
-import qualified Mhs.IntMap as M
+import qualified Mhs.WordMap as M
 
-newtype IntSet = I (M.IntMap ())
+newtype IntSet = I (M.WordMap ())
 
 empty :: IntSet
 empty = I M.empty
 
 member :: Int -> IntSet -> Bool
 member k (I m) =
-  case M.lookup k m of
+  case M.lookup (fromIntegral k) m of
     Nothing -> False
     Just _  -> True
 
 insert :: Int -> IntSet -> IntSet
-insert k (I m) = I (M.insert k () m)
+insert k (I m) = I (M.insert (fromIntegral k) () m)
 
 fromList :: [Int] -> IntSet
-fromList is = I $ M.fromList (map (\ x -> (x, ())) is)
+fromList is = I $ M.fromList (map (\ x -> (fromIntegral x, ())) is)
 
 toList :: IntSet -> [Int]
-toList (I m) = map fst (M.toList m)
+toList (I m) = map (fromIntegral . fst) (M.toList m)
