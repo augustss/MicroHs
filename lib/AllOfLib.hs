@@ -133,12 +133,14 @@ import Foreign.C
 import Foreign.C.Error
 import Foreign.C.String
 import Foreign.C.Types
+import Foreign.Concurrent
 import Foreign.ForeignPtr
 import Foreign.ForeignPtr_Type
 import Foreign.Marshal
 import Foreign.Marshal.Alloc
 import Foreign.Marshal.Array
 import Foreign.Marshal.Error
+import Foreign.Marshal.Pool
 import Foreign.Marshal.Utils
 import Foreign.Ptr
 import Foreign.StablePtr
@@ -168,6 +170,7 @@ import System.Console.GetOpt
 --import System.Console.SimpleReadline
 import System.Directory
 import System.Environment
+import System.Environment.Blank
 import System.Exit
 import System.IO
 import System.IO.Base
@@ -189,6 +192,7 @@ import System.Timeout
 import Text.Printf
 import Text.Read
 import Text.Show
+import Text.Show.Functions
 import Unsafe.Coerce
 
 main :: IO ()

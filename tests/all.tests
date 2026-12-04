@@ -110,6 +110,7 @@ Fork
 # Concur        Concur.ref
 MVar
 STM
+BaseExtras
 Delay
 ThrSt = ThrSt.err - -r
 Throw

@@ -163,12 +163,14 @@ library base
         Foreign.C.Error
         Foreign.C.String
         Foreign.C.Types
+        Foreign.Concurrent
         Foreign.ForeignPtr
         Foreign.ForeignPtr.Unsafe
         Foreign.Marshal
         Foreign.Marshal.Alloc
         Foreign.Marshal.Array
         Foreign.Marshal.Error
+        Foreign.Marshal.Pool
         Foreign.Marshal.Utils
         Foreign.Ptr
         Foreign.StablePtr
@@ -199,6 +201,7 @@ library base
         System.CPUTime
         System.Directory
         System.Environment
+        System.Environment.Blank
         System.Exit
         System.IO
         System.IO.FD
@@ -224,6 +227,7 @@ library base
         Text.Read
         Text.Read.Lex
         Text.Show
+        Text.Show.Functions
         Unsafe.Coerce
         -- These should not be exported, but some modules use them
         Control.Monad.ST_Type
