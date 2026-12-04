@@ -418,11 +418,12 @@ data EnvEntry
   | RefVal AnyType      -- compiled top-level def from Prog defs
 
 data CGState = CGState
-  { cgNextLbl :: Int
-  , cgRefs    :: [AnyType]
-  , cgNRefs   :: Int
-  , cgCode    :: [AsmItem]
-  , cgStubs   :: [AsmItem]
+  { cgNextLbl  :: Int
+  , cgRefs     :: [AnyType]
+  , cgNRefs    :: Int
+  , cgCode     :: [AsmItem]
+  , cgStubs    :: [AsmItem]
+  , cgSelfSlot :: Int
   }
 
 newtype CG a = CG (CGState -> (a, CGState))
@@ -470,11 +471,21 @@ peelLams :: Exp -> ([String], Exp)
 peelLams (Lam v b) = let (vs, b') = peelLams b in (v : vs, b')
 peelLams e         = ([], e)
 
+peelApps :: Exp -> (Exp, [Exp])
+peelApps = go []
+  where
+    go as (App f a) = go (a : as) f
+    go as e         = (e, as)
+
+getSelfSlot :: CG Int
+getSelfSlot = CG $ \ s -> (cgSelfSlot s, s)
+
 emitLoadRefTo :: Reg -> String -> Int -> Int -> CG ()
 emitLoadRefTo reg desc depth idx = do
+  selfSlot <- getSelfSlot
   emit (Note ("LOAD_REF " ++ regX reg ++ " <- #" ++ show idx ++ " (" ++ desc ++ ")"))
   emitInsns
-    [ ldrOff reg rStackPtr ((depth - 1) * 8)
+    [ ldrOff reg rStackPtr ((depth - 1 - selfSlot) * 8)
     , ldrOff reg reg 8                       -- struct jit_desc *
     , ldrOff reg reg (40 + idx * 8)          -- jd_refs[idx]
     ]
@@ -956,8 +967,21 @@ compileTailAppToX0 jh tags arity depth env expr@(App f a) =
              emit (BLabel lJoin))
 compileTailAppToX0 _ _ _ _ _ _ = error "Mhs.Compile.compileTailAppToX0: not App"
 
-compileTail :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
-compileTail jh tags arity depth env expr = case expr of
+hasTailSelfCall :: Maybe String -> Int -> Exp -> Bool
+hasTailSelfCall Nothing _ _ = False
+hasTailSelfCall _ 0 _ = False
+hasTailSelfCall (Just self) arity e0 = go e0
+  where
+    go (Case _ arms md) = any (go . snd) arms || maybe False go md
+    go (Let1 v _ b)     = v /= self && go b
+    go (App (App (Lit (LPrim "seq")) _) b) = go b
+    go expr@(App _ _)   = case peelApps expr of
+      (Var v, args) -> v == self && length args == arity
+      _             -> False
+    go _                = False
+
+compileTail :: JitHelpers -> [(String, Int)] -> Maybe (String, Int, LabelId) -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
+compileTail jh tags selfLoop arity depth env expr = case expr of
   Case (App (App (Lit (LPrim op)) a) b) arms Nothing
     | Just cond <- intCmpCond op
     , Just (_, falseRhs) <- findArm 0 arms
@@ -976,10 +1000,10 @@ compileTail jh tags arity depth env expr = case expr of
         lTrue <- freshLbl
         emit (BCondLabel cond lTrue)
         emit (Note "ARM False")
-        compileTail jh tags arity depth env2 falseRhs
+        compileTail jh tags selfLoop arity depth env2 falseRhs
         emit (Label lTrue)
         emit (Note "ARM True")
-        compileTail jh tags arity depth env2 trueRhs
+        compileTail jh tags selfLoop arity depth env2 trueRhs
     where
       findArm k [] = Nothing
       findArm k ((PCon k' 0 [], rhs) : rest) | k == k' = Just (k, rhs)
@@ -999,14 +1023,14 @@ compileTail jh tags arity depth env expr = case expr of
       Just defRhs -> do
         emit (Note "CASE_DEFAULT")
         emitInsns [addStackW rX11]
-        compileTail jh tags arity depth env defRhs
+        compileTail jh tags selfLoop arity depth env defRhs
       Nothing ->
         emit (BAbsPtr "L_evala_top" (jhEvalaTop jh)) -- unreachable for dense cases
     mapM_ (\ ((PCon k nn pvars, rhs), lbl) -> do
       emit (Label lbl)
       emit (Note ("ARM C_" ++ show k ++ "_" ++ show nn ++ " " ++ unwords pvars))
       let pEnv = [ (pv, Slot (depth + nn - 1 - j) False) | (pv, j) <- zip pvars [0 ..] ]
-      compileTail jh tags arity (depth + nn) (pEnv ++ env) rhs) (zip arms armLbls)
+      compileTail jh tags selfLoop arity (depth + nn) (pEnv ++ env) rhs) (zip arms armLbls)
   Let1 x e b
     | isIntExpr e && isStrictIn x b -> do
         emit (Note ("LET1_STRICT_INT " ++ x))
@@ -1019,15 +1043,15 @@ compileTail jh tags arity depth env expr = case expr of
           , strOff rX0 rX1 8
           , pushReg rX1
           ]
-        compileTail jh tags arity (depth + 1) ((x, DirectSlot depth True) : env1) b
+        compileTail jh tags selfLoop arity (depth + 1) ((x, DirectSlot depth True) : env1) b
   Let1 x e b -> do
     emit (Note ("LET1 " ++ x))
     compileToX0 jh tags arity depth env e
     emitInsns [pushReg rX0]
-    compileTail jh tags arity (depth + 1) ((x, DirectSlot depth False) : env) b
+    compileTail jh tags selfLoop arity (depth + 1) ((x, DirectSlot depth False) : env) b
   App (App (Lit (LPrim "seq")) x) y -> do
     env1 <- evalSeqArg jh tags arity depth env x
-    compileTail jh tags arity depth env1 y
+    compileTail jh tags selfLoop arity depth env1 y
   App (App (Lit (LPrim op)) _) _
     | isIntArithOp op -> do
         _ <- evalToUnboxedInt jh tags arity depth env expr
@@ -1052,6 +1076,25 @@ compileTail jh tags arity depth env expr = case expr of
           , movReg rX0 rX9
           ]
         emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
+  App _ _
+    | Just (self, origArity, lLoop) <- selfLoop
+    , (Var v, args) <- peelApps expr
+    , v == self
+    , length args == origArity
+    , Just (DirectSlot 1 True) <- lookup self env -> do
+        emit (Note ("SELF_TAIL_CALL " ++ self))
+        -- Evaluate all new arguments onto stack (GC-safe), then store into param slots.
+        mapM_ (\ (i, a) -> do
+          compileToX0 jh tags arity (depth + i) env a
+          emitInsns [pushReg rX0]) (zip [0 ..] args)
+        let loopDepth = 2 + origArity
+            curDepth  = depth + origArity
+        mapM_ (\ i -> do
+          let srcOff = (origArity - 1 - i) * 8
+              dstOff = (curDepth - 1 - (2 + i)) * 8
+          emitInsns [ldrOff rX8 rStackPtr srcOff, strOff rX8 rStackPtr dstOff]) [0 .. origArity - 1]
+        emitInsns [addImm rStackPtr rStackPtr ((curDepth - loopDepth) * 8)]
+        emit (BLabel lLoop)
   App _ _ -> do
     compileTailAppToX0 jh tags arity depth env expr
     emit (BAbsPtr "L_evala_top" (jhEvalaTop jh))
@@ -1070,10 +1113,8 @@ compileFun :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> M
 compileFun diag jh tags baseEnv selfName expr =
   let (params, body) = peelLams expr
       arity = length params
-      env0 = maybe [] (\ v -> [(v, DirectSlot 0 True)]) selfName
-          ++ [ (p, Param i False) | (p, i) <- zip params [0 ..] ]
-          ++ baseEnv
-      initState = CGState 0 [] 0 [] []
+      useSelfLoop = hasTailSelfCall selfName arity body
+      initState = CGState 0 [] 0 [] [] (if useSelfLoop then 1 else 0)
       CG genClean = do
         lRet <- freshLbl
         if arity > 0
@@ -1082,9 +1123,39 @@ compileFun diag jh tags baseEnv selfName expr =
             emitInsns [subReg rX8 rRstk rStackPtr, cmpImm64 rX8 (arity * 8)]
             emit (BCondLabel condLT lRet)
           else return ()
-        emit (Note "PUSH_SELF_ENTRY")
-        emitInsns [pushReg rX0]
-        compileTail jh tags arity 1 env0 body
+        if useSelfLoop
+          then do
+            lLoop <- freshLbl
+            let Just self = selfName
+                envLoop = (self, DirectSlot 1 True)
+                       : [ (p, DirectSlot (2 + i) False) | (p, i) <- zip params [0 ..] ]
+                       ++ baseEnv
+            emit (Note "SELF_LOOP_PROLOGUE")
+            emitInsns [pushReg rX0]
+            mapM_ (\ i -> emitInsns
+              [ ldrOff rX8 rStackPtr ((1 + 2 * i) * 8)
+              , ldrOff rX8 rX8 8
+              , pushReg rX8
+              ]) [0 .. arity - 1]
+            if arity > 1
+              then do
+                -- Stack top->bottom: a_{arity-1}..a_0, self, AP_0..AP_{arity-2}, redex.
+                -- Shift (a_{arity-1}..a_0, self) down by (arity - 1) slots over AP_0..AP_{arity-2}.
+                mapM_ (\ k -> do
+                  let srcOff = (arity - k) * 8
+                      dstOff = (2 * arity - 1 - k) * 8
+                  emitInsns [ldrOff rX8 rStackPtr srcOff, strOff rX8 rStackPtr dstOff]) [0 .. arity]
+                emitInsns [addImm rStackPtr rStackPtr ((arity - 1) * 8)]
+              else return ()
+            emit (Label lLoop)
+            compileTail jh tags (Just (self, arity, lLoop)) 0 (2 + arity) envLoop body
+          else do
+            let env0 = maybe [] (\ v -> [(v, DirectSlot 0 True)]) selfName
+                    ++ [ (p, Param i False) | (p, i) <- zip params [0 ..] ]
+                    ++ baseEnv
+            emit (Note "PUSH_SELF_ENTRY")
+            emitInsns [pushReg rX0]
+            compileTail jh tags Nothing arity 1 env0 body
         if arity > 0
           then do
             emit (Label lRet)
