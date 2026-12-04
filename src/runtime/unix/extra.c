@@ -400,6 +400,19 @@ get_file_size(const char *path)
   return st.st_size;
 }
 
+char *
+canon_path(const char *path)
+{
+  return realpath(path, NULL);
+}
+
+int
+rename_path(const char *old, const char *new, int replace)
+{
+  (void)replace;
+  return rename(old, new);
+}
+
 int64_t
 get_fd_size(int fd)
 {

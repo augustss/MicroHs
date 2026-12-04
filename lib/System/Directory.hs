@@ -1,10 +1,10 @@
 module System.Directory(
     createDirectory
   , createDirectoryIfMissing
---  , removeDirectory
---  , removeDirectoryRecursive
---  , removePathForcibly
---  , renameDirectory
+  , removeDirectory
+  , removeDirectoryRecursive
+  , removePathForcibly
+  , renameDirectory
   , listDirectory
   , getDirectoryContents
   , getCurrentDirectory
@@ -23,28 +23,29 @@ module System.Directory(
 --  , getExecSearchPath
 
   , removeFile
---  , renameFile
---  , renamePath
+  , renameFile
+  , renamePath
   , copyFile
 --  , copyFileWithMetadata
   , getFileSize
 
---  , canonicalizePath
---  , makeAbsolute
---  , makeRelativeToCurrentDirectory
+  , canonicalizePath
+  , makeAbsolute
+  , makeRelativeToCurrentDirectory
 
---  , doesPathExist
+  , doesPathExist
   , doesFileExist
   , doesDirectoryExist
 
---  , findExecutable
---  , findExecutables
---  , findExecutablesInDirectories
---  , findFile
---  , findFiles
---  , findFileWith
---  , findFilesWith
---  , exeExtension
+  , getSearchPath
+  , findExecutable
+  , findExecutables
+  , findExecutablesInDirectories
+  , findFile
+  , findFiles
+  , findFileWith
+  , findFilesWith
+  , exeExtension
 
 --  , createFileLink
 --  , createDirectoryLink
@@ -72,10 +73,13 @@ module System.Directory(
   ) where
 import qualified Prelude(); import MiniPrelude
 import Data.Int.Int64
-import Control.Exception(bracket)
-import Control.Monad(when)
+import Control.Exception(bracket, catch, IOException)
+import Control.Monad(when, filterM)
 import Data.Bits
+import Data.Char(isLetter, toLower)
 import Data.Integer
+import Data.List(intercalate, splitWith)
+import Data.Maybe(listToMaybe)
 import Foreign.C.Error
 import Foreign.C.String
 import Foreign.Marshal.Alloc
@@ -98,6 +102,9 @@ foreign import ccall "getcwd"   c_getcwd   :: CString -> Int -> IO CString
 foreign import ccall "get_permissions"   c_getPermissions   :: CString -> IO Int
 foreign import ccall "set_permissions"   c_setPermissions   :: CString -> Int -> IO Int
 foreign import ccall "get_file_size"     c_getFileSize      :: CString -> IO Int64
+foreign import ccall "rmdir"             c_rmdir            :: CString -> IO Int
+foreign import ccall "rename_path"       c_renamePath       :: CString -> CString -> Int -> IO Int
+foreign import ccall "canon_path"        c_canonPath        :: CString -> IO CString
 
 
 -- XXX Use Foreign.C.Error
@@ -107,12 +114,63 @@ removeFile :: FilePath -> IO ()
 removeFile fn = throwErrnoIfMinus1_ "removeFile" $ withCAString fn c_remove
 
 -- OK on Windows
+removeDirectory :: FilePath -> IO ()
+removeDirectory d = throwErrnoIfMinus1_ "removeDirectory" $ withCAString d c_rmdir
+
+removeDirectoryRecursive :: FilePath -> IO ()
+removeDirectoryRecursive d = do
+  ds <- listDirectory d                  -- throws if d is not a directory
+  mapM_ removeRec [ d </> x | x <- ds ]
+  removeDirectory d
+  where
+    removeRec p = do
+      isDir <- doesDirectoryExist p
+      if isDir then removeDirectoryRecursive p else removeFile p
+
+-- Removes the path whatever it is, ignoring all IO errors.
+removePathForcibly :: FilePath -> IO ()
+removePathForcibly p = rmRec p `catch` \ (_ :: IOException) -> return ()
+  where
+    rmRec q = do
+      isDir <- doesDirectoryExist q
+      if isDir
+        then do
+          ds <- listDirectory q
+          mapM_ (rmRec . (q </>)) ds
+          removeDirectory q
+        else removeFile q                -- throws if it does not exist
+
+-- Like POSIX rename(2); on Windows 'replace' allows overwriting an
+-- existing file (as POSIX does).
+renameWithPath :: FilePath -> FilePath -> Bool -> IO ()
+renameWithPath old new replace =
+  throwErrnoIfMinus1_ "renamePath" $
+    withCAString old $ \ co -> withCAString new $ \ cn -> c_renamePath co cn (if replace then 1 else 0)
+
+-- If 'new' exists it is replaced, as with POSIX rename(2).
+renameFile :: FilePath -> FilePath -> IO ()
+renameFile old new = renameWithPath old new True
+
+-- Renaming onto an existing non-empty directory is an error, as with
+-- POSIX rename(2).
+renameDirectory :: FilePath -> FilePath -> IO ()
+renameDirectory old new = renameWithPath old new False
+
+renamePath :: FilePath -> FilePath -> IO ()
+renamePath old new = renameWithPath old new True
+
+-- OK on Windows
 doesFileExist :: FilePath -> IO Bool
 doesFileExist fn = do
   mh <- openFileM fn ReadMode
   case mh of
     Nothing -> return False
     Just h  -> do { hClose h; return True }
+
+doesPathExist :: FilePath -> IO Bool
+doesPathExist p = do
+  isFile <- doesFileExist p
+  if isFile then return True else doesDirectoryExist p
 
 -- Uses emulation in windows/extra.c
 doesDirectoryExist :: FilePath -> IO Bool
@@ -290,3 +348,150 @@ copyPermissions src dst = getPermissions src >>= setPermissions dst
 
 getFileSize :: FilePath -> IO Integer
 getFileSize fp = toInteger <$> withCAString fp (throwErrnoIfMinus1 "getFileSize" . c_getFileSize)
+
+-- Resolves symlinks and makes the path absolute, like realpath(3).
+-- For a path that does not exist (or if the call fails) it falls back
+-- to a lexically absolutized and normalised path, as GHC's version
+-- works on non-existent paths as well.
+canonicalizePath :: FilePath -> IO FilePath
+canonicalizePath p = withCAString p $ \ cp -> do
+  r <- c_canonPath cp
+  if r == nullPtr then
+    makeAbsolute p
+   else do
+    s <- peekCAString r
+    free r
+    return s
+
+-- Makes the path absolute by prepending the current directory to a
+-- relative path; does not resolve symlinks or check for existence.
+makeAbsolute :: FilePath -> IO FilePath
+makeAbsolute p = do
+  ap <- if isAbsolute p then return p else (</> p) <$> getCurrentDirectory
+  return (normalise ap)
+
+makeRelativeToCurrentDirectory :: FilePath -> IO FilePath
+makeRelativeToCurrentDirectory p = (`makeRelative` p) <$> getCurrentDirectory
+
+-- The directories searched for executables, as in GHC's directory
+-- package.  Empty components search the current directory on Unix.
+getSearchPath :: IO [FilePath]
+getSearchPath = splitSearchPath <$> getEnv "PATH"
+
+splitSearchPath :: FilePath -> [FilePath]
+splitSearchPath s
+  | _isWindows = filter (not . null) (splitWith (== ';') s)
+  | otherwise  = map (\ p -> if null p then "." else p) (splitWith (== ':') s)
+
+findExecutable :: FilePath -> IO (Maybe FilePath)
+findExecutable f = listToMaybe <$> findExecutables f
+
+findExecutables :: FilePath -> IO [FilePath]
+findExecutables f = do
+  ds <- getSearchPath
+  findExecutablesInDirectories ds f
+
+-- On Windows, executables also get the ".exe" extension appended when
+-- the name has no extension.
+findExecutablesInDirectories :: [FilePath] -> FilePath -> IO [FilePath]
+findExecutablesInDirectories ds f = findFilesWith isExecutable ds (addExe f)
+  where addExe n | _isWindows && null (takeExtension n) = n ++ '.' : exeExt
+                 | otherwise = n
+        isExecutable p =
+          if _isWindows then
+            return True
+           else
+            (executable <$> getPermissions p) `catch` \ (_ :: IOException) -> return False
+
+findFile :: [FilePath] -> FilePath -> IO (Maybe FilePath)
+findFile ds f = findFileWith doesFileExist ds f
+
+findFiles :: [FilePath] -> FilePath -> IO [FilePath]
+findFiles ds f = findFilesWith (\ _ -> return True) ds f
+
+findFileWith :: (FilePath -> IO Bool) -> [FilePath] -> FilePath -> IO (Maybe FilePath)
+findFileWith p ds f = listToMaybe <$> findFilesWith p ds f
+
+-- As in GHC's directory package: the predicate is applied to the full
+-- path of files that exist, and the full paths of the files that
+-- satisfy it are returned.
+findFilesWith :: (FilePath -> IO Bool) -> [FilePath] -> FilePath -> IO [FilePath]
+findFilesWith p ds f = filterM ok ds >>= return . map (</> f)
+  where ok d = do
+          let path = d </> f
+          isFile <- doesFileExist path
+          if isFile then p path else return False
+
+-- The extension appended to executables, as in GHC's directory package.
+exeExtension :: IO String
+exeExtension = return exeExt
+
+exeExt :: String
+exeExt = if _isWindows then "exe" else ""
+
+--
+-- Internal path manipulation; a small subset of the filepath package.
+--
+
+pathSeparator :: Char
+pathSeparator = if _isWindows then '\\' else '/'
+
+infixr 5 </>
+(</>) :: FilePath -> FilePath -> FilePath
+a </> b
+  | null a = b
+  | null b = a
+  | isAbsolute b = b
+  | isPathSeparator (last a) = a ++ b
+  | otherwise = a ++ pathSeparator : b
+
+isAbsolute :: FilePath -> Bool
+isAbsolute (c : _) | isPathSeparator c = True
+isAbsolute p@(_ : ':' : r)
+  | _isWindows, c : _ <- p, isLetter c, sep : _ <- r = isPathSeparator sep
+  | _isWindows, c : _ <- p, isLetter c, null r = False
+isAbsolute _ = False
+
+-- Lexical normalisation: makes separators uniform, collapses repeated
+-- separators, and removes "." components.  ".." components are kept.
+normalise :: FilePath -> FilePath
+normalise p =
+  let p1 = if _isWindows then p else map (\ c -> if c == '\\' then '/' else c) p
+      (lead, body) = span isPathSeparator p1
+      lead' = if _isWindows then lead else take 1 lead
+      comps = filter (\ s -> s /= "." && s /= "") (splitWith isPathSeparator body)
+      trail = if null comps then "" else if isPathSeparator (last body) then [pathSeparator] else ""
+  in lead' ++ intercalate [pathSeparator] comps ++ trail
+
+-- Make 'p' relative to 'root' when it has 'root' as a prefix.
+makeRelative :: FilePath -> FilePath -> FilePath
+makeRelative root p
+  | not (isAbsolute p) = p
+  | _isWindows, driveOf p /= driveOf root = p
+  | otherwise =
+      let cs = pathComponents (normalise p)
+          rs = pathComponents (normalise root)
+          eq = if _isWindows then \ a b -> map toLower a == map toLower b else (==)
+          n = length (takeWhile id (zipWith eq cs rs))
+          rel = intercalate [pathSeparator] (replicate (length rs - n) ".." ++ drop n cs)
+      in if null rel then "." else rel
+
+-- The drive part of a Windows path ("c" for "c:\x"), "" elsewhere.
+driveOf :: FilePath -> String
+driveOf p
+  | _isWindows, (d, ':' : _) <- span isLetter p = map toLower d
+  | otherwise = ""
+
+pathComponents :: FilePath -> [FilePath]
+pathComponents p =
+  case span isLetter p of
+    (d, ':' : r) | _isWindows -> withRest r
+    _ -> withRest p
+  where withRest r = filter (\ s -> s /= "." && s /= "") (splitWith isPathSeparator r)
+
+takeExtension :: FilePath -> String
+takeExtension n =
+  case break (== '.') (reverse n) of
+    (_, "") -> ""
+    (r, '.' : _) -> '.' : reverse r
+
