@@ -1461,9 +1461,9 @@ struct mthread {
                                   * already handed over the exception; we are waiting for
                                   * the target to take it.  See throwto(). */
   bool            mt_throwdone;  /* The target has taken the exception (or is gone). */
-  NODEPTR         mt_mval;       /* Filled when put_mvar wakes a thread waiting in read_mvar.
-                                  * The value cannot be taken from the mvar by the read, because
-                                  * we need to guarantee that all reads get the same value. */
+  NODEPTR         mt_mval;       /* When blocked in put_mvar: value to put.
+                                  * When woken from take_mvar/read_mvar: value handed over by put_mvar. */
+  bool            mt_mvdone;     /* Set when a blocked put_mvar completes by handoff in take_mvar. */
   bool            mt_mark;       /* marked as accessible */
   uvalue_t        mt_id;         /* thread number, thread 1 is the main thread */
 #if WANT_IO_POLL
@@ -1490,8 +1490,9 @@ struct mqueue pollq = { 0, 0 }; /* waiting for I/O on a file descriptor */
 struct mvar {
   struct mvar    *mv_next;      /* all mvars linked together */
   NODEPTR         mv_data;      /* contents of the mvar, or NIL when empty */
-  struct mqueue   mv_takeput;   /* queue of threads waiting for take or put, single wakeup */
-  struct mqueue   mv_read;      /* queue of threads waiting for read, multiple wakeup */
+  struct mqueue   mv_take;      /* queue of threads waiting for take (only when empty) */
+  struct mqueue   mv_put;       /* queue of threads waiting for put (only when full) */
+  struct mqueue   mv_read;      /* queue of threads waiting for read (only when empty) */
   bool            mv_mark;      /* marked as accessible */
 };
 struct mvar      *all_mvars = 0;   /* all mvars */
@@ -1907,6 +1908,21 @@ wake_throwto(struct mthread *mt)
   }
 }
 
+/* Take a pending exception from an exception MVar and wake any queued throwers.
+ * Wake all queued throwers rather than one: if the first woken thrower is itself
+ * killed before running, remaining throwers must still proceed. */
+static NODEPTR
+take_exn(struct mvar *mv)
+{
+  NODEPTR exn = mv->mv_data;
+  if (!is_NIL(exn)) {
+    mv->mv_data = NIL_NODEPTR;
+    for (struct mthread *k; (k = remove_q_head(&mv->mv_put)); )
+      add_runq_tail(k);
+  }
+  return exn;
+}
+
 /* mt has finished or died, so it takes no more exceptions.  Release everyone
  * blocked in throwTo to it: the thrower whose exception is in mt's exception
  * MVar waits on its read queue, and further throwers wait in its put queue
@@ -1917,7 +1933,7 @@ release_throwto(struct mthread *mt)
 {
   wake_throwto(mt);
   mt->mt_exn->mv_data = NIL_NODEPTR; /* an exception that was never taken */
-  for (struct mthread *k; (k = remove_q_head(&mt->mt_exn->mv_takeput)); ) {
+  for (struct mthread *k; (k = remove_q_head(&mt->mt_exn->mv_put)); ) {
 #if THREAD_DEBUG
     if (thread_trace)
       printf("release_throwto: wake %d, which threw to %d\n", (int)k->mt_id, (int)mt->mt_id);
@@ -1939,7 +1955,12 @@ throwto(struct mthread *mt, NODEPTR exn)
   if (mt == me) {
     /* Throwing to ourselves: just hand the exception over.  It is raised at the
      * next interruption point, so there is nothing to wait for. */
-    (void)put_mvar(false, mt->mt_exn, exn); /* never returns if it blocks */
+    if (!is_NIL(mt->mt_exn->mv_data)) {
+      me = remove_q_head(&runq);
+      add_q_tail(&mt->mt_exn->mv_put, me);
+      resched(me, ts_wait_mvar);        /* never returns */
+    }
+    mt->mt_exn->mv_data = exn;
     return;
   }
   if (me->mt_throwto == mt) {
@@ -1957,10 +1978,16 @@ throwto(struct mthread *mt, NODEPTR exn)
     return;                     /* there is nothing left to interrupt */
 #if THREAD_DEBUG
   if (thread_trace) {
-    printf("throwto: id=%d put_mvar exn\n", (int)mt->mt_id);
+    printf("throwto: id=%d put exn\n", (int)mt->mt_id);
   }
 #endif  /* THREAD_DEBUG */
-  (void)put_mvar(false, mt->mt_exn, exn); /* never returns if it blocks */
+  if (!is_NIL(mt->mt_exn->mv_data)) {
+    /* Another exception is already pending on mt; wait until mt takes it or exits. */
+    me = remove_q_head(&runq);
+    add_q_tail(&mt->mt_exn->mv_put, me);
+    resched(me, ts_wait_mvar);          /* never returns */
+  }
+  mt->mt_exn->mv_data = exn;
   /* GHC's throwTo does not return until the exception has been raised in the
    * target thread, so wait for the target to take it.  Without this the target
    * stays runnable with an exception pending, and can still run a stretch of
@@ -1996,7 +2023,7 @@ revoke_throwto(struct mthread *mt)
 #endif  /* THREAD_DEBUG */
     /* Take our exception back; a thread waiting to throw to target may then put its own.
      * The MVar holds our exception, so this does not block. */
-    (void)take_mvar(true, target->mt_exn);
+    (void)take_exn(target->mt_exn);
   }
   mt->mt_throwto = 0;
   mt->mt_throwdone = false;
@@ -2011,7 +2038,7 @@ check_thrown(bool intr)
     /* interrupts are masked, so don't throw */
     return;
   }
-  NODEPTR exn = take_mvar(true, me->mt_exn); /* get the exception */
+  NODEPTR exn = take_exn(me->mt_exn); /* get the exception */
   if (is_NIL(exn))
     return;            /* no thrown exception */
   /* the current thread has an async exception */
@@ -2019,6 +2046,7 @@ check_thrown(bool intr)
   revoke_throwto(me);  /* we are unwinding; drop any throwTo of our own */
   /* Clear any pending resume state so a caught exception cannot leak it. */
   me->mt_mval = NIL_NODEPTR;
+  me->mt_mvdone = false;
 #if defined(CLOCK_INIT)
   me->mt_at = 0;
 #endif
@@ -2123,6 +2151,7 @@ new_thread(NODEPTR root)
   mt->mt_throwto = 0;
   mt->mt_throwdone = false;
   mt->mt_mval = NIL_NODEPTR;
+  mt->mt_mvdone = false;
   mt->mt_slice = 0;
   mt->mt_mark = false;
   mt->mt_num_slices = 0;
@@ -2157,8 +2186,10 @@ new_mvar(void)
   struct mvar *mv = mmalloc(sizeof(struct mvar));
 
   mv->mv_data = NIL_NODEPTR;
-  mv->mv_takeput.mq_head = 0;
-  mv->mv_takeput.mq_tail = 0;
+  mv->mv_take.mq_head = 0;
+  mv->mv_take.mq_tail = 0;
+  mv->mv_put.mq_head = 0;
+  mv->mv_put.mq_tail = 0;
   mv->mv_read.mq_head = 0;
   mv->mv_read.mq_tail = 0;
 
@@ -2180,7 +2211,8 @@ take_mvar(bool try, struct mvar *mv)
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("take_mvar: start mvar=%p\n", mv);
-    dump_q("takeput", mv->mv_takeput);
+    dump_q("take", mv->mv_take);
+    dump_q("put", mv->mv_put);
   }
 #endif  /* THREAD_DEBUG */
   NODEPTR n;
@@ -2190,22 +2222,29 @@ take_mvar(bool try, struct mvar *mv)
     if (thread_trace)
       printf("take_mvar: mvar=%p full\n", mv);
 #endif  /* THREAD_DEBUG */
-    mv->mv_data = NIL_NODEPTR;           /* now empty */
 
-    /* move one thread waiting to put to the runq */
+    /* If a putter is waiting, move its value directly into the mvar and
+     * wake it as finished; otherwise the mvar becomes empty. */
     struct mthread *mt;
-    if((mt = remove_q_head(&mv->mv_takeput))) {
+    if ((mt = remove_q_head(&mv->mv_put))) {
 #if THREAD_DEBUG
       if (thread_trace) {
-        printf("take_mvar: mvar=%p wake %d\n", mv, (int)mt->mt_id);
+        printf("take_mvar: mvar=%p wake putter %d\n", mv, (int)mt->mt_id);
       }
 #endif  /* THREAD_DEBUG */
+      if (is_NIL(mt->mt_mval))
+        ERR("take_mvar: mt_mval == NIL");
+      mv->mv_data = mt->mt_mval;
+      mt->mt_mval = NIL_NODEPTR;
+      mt->mt_mvdone = true;
       add_runq_tail(mt);
 #if THREAD_DEBUG
       if (thread_trace) {
         dump_q("runq", runq);
       }
 #endif  /* THREAD_DEBUG */
+    } else {
+      mv->mv_data = NIL_NODEPTR;           /* now empty */
     }
 #if THREAD_DEBUG
     if (thread_trace) {
@@ -2219,16 +2258,16 @@ take_mvar(bool try, struct mvar *mv)
     if (thread_trace)
       printf("take_mvar: mvar=%p empty\n", mv);
 #endif  /* THREAD_DEBUG */
-    /* mvar is empty */
     if (try)
       return NIL_NODEPTR;
+    check_thrown(true);         /* blocking takeMVar is interruptible */
     struct mthread *mt = remove_q_head(&runq);
-    add_q_tail(&mv->mv_takeput, mt);
+    add_q_tail(&mv->mv_take, mt);
 #if THREAD_DEBUG
     if (thread_trace) {
       printf("take_mvar: end mvar=%p suspend %d\n", mv, (int)mt->mt_id);
       dump_q("runq", runq);
-      dump_q("takeput", mv->mv_takeput);
+      dump_q("take", mv->mv_take);
     }
 #endif  /* THREAD_DEBUG */
     /* Unlink from runq */
@@ -2241,12 +2280,6 @@ NODEPTR
 read_mvar(bool try, struct mvar *mv)
 {
   NODEPTR n;
-  if (!is_NIL(n = runq.mq_head->mt_mval)) {
-    /* The putMVar delivers the data in mt_mval and wakes the thread.
-     * So first first check if we already have data in mt_mval. */
-    runq.mq_head->mt_mval = NIL_NODEPTR; /* empty again */
-    return n;                    /* returned the stashed data */
-  }
   if (!is_NIL(n = mv->mv_data)) {
     /* mvar is full */
     return n;                   /* return the data */
@@ -2254,6 +2287,7 @@ read_mvar(bool try, struct mvar *mv)
     /* mvar is empty */
     if (try)
       return NIL_NODEPTR;
+    check_thrown(true);         /* blocking readMVar is interruptible */
 #if THREAD_DEBUG
     if (thread_trace) {
       printf("read_mvar: suspend %d\n", (int)runq.mq_head->mt_id);
@@ -2273,7 +2307,8 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("put_mvar: mvar=%p\n", mv);
-    dump_q("takeput", mv->mv_takeput);
+    dump_q("take", mv->mv_take);
+    dump_q("put", mv->mv_put);
     dump_q("read", mv->mv_read);
   }
 #endif  /* THREAD_DEBUG */
@@ -2285,13 +2320,17 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
 #endif  /* THREAD_DEBUG */
     if (try)
       return 0;
+    check_thrown(true);         /* blocking putMVar is interruptible */
     struct mthread *mt = remove_q_head(&runq);
-    add_q_tail(&mv->mv_takeput, mt); /* put on mvar queue */
+    if (!is_NIL(mt->mt_mval))
+      ERR("put_mvar: mt_mval != NIL");
+    mt->mt_mval = v;            /* stash value for direct handoff in take_mvar */
+    add_q_tail(&mv->mv_put, mt); /* put on mvar put queue */
 #if THREAD_DEBUG
     if (thread_trace) {
       printf("put_mvar: suspend %d\n", (int)mt->mt_id);
       dump_q("runq", runq);
-      dump_q("takeput", mv->mv_takeput);
+      dump_q("put", mv->mv_put);
     }
 #endif  /* THREAD_DEBUG */
     resched(mt, ts_wait_mvar);                  /* never returns */
@@ -2301,50 +2340,43 @@ put_mvar(bool try, struct mvar *mv, NODEPTR v)
     if (thread_trace)
       printf("put_mvar: mvar=%p empty\n", mv);
 #endif  /* THREAD_DEBUG */
-    /* mvar is empty */
-    mv->mv_data = v;              /* put the data in the mvar */
-    if (mv->mv_takeput.mq_head || mv->mv_read.mq_head) {
-      /* one or more threads are waiting */
-      struct mthread *mt;
-      if ((mt = remove_q_head(&mv->mv_takeput))) {
-        /* wake up one 'take' */
+    struct mthread *mt;
+    /* Wake up all waiting readers with this value. */
+    while ((mt = remove_q_head(&mv->mv_read))) {
 #if THREAD_DEBUG
-        if (thread_trace)
-          printf("put_mvar: wake-1 %d\n", (int)mt->mt_id);
+      if (thread_trace)
+        printf("put_mvar: wake-read %d\n", (int)mt->mt_id);
 #endif  /* THREAD_DEBUG */
-        add_runq_tail(mt);             /* and schedule for execution later */
-      }
-      for(;;) {
-        /* wake up all 'read' */
-        mt = remove_q_head(&mv->mv_read);
-        if (!mt)
-          break;
+      if (!is_NIL(mt->mt_mval))
+        ERR("put_mvar: read mt_mval != NIL");
+      mt->mt_mval = v;                 /* value for restarted read */
+      add_runq_tail(mt);               /* and schedule for execution later */
+    }
+    /* If a taker is waiting, hand the value directly to it and leave the mvar empty;
+     * otherwise store the value in the mvar. */
+    if ((mt = remove_q_head(&mv->mv_take))) {
 #if THREAD_DEBUG
-        if (thread_trace)
-          printf("put_mvar: wake-N %d\n", (int)mt->mt_id);
+      if (thread_trace)
+        printf("put_mvar: wake-take %d\n", (int)mt->mt_id);
 #endif  /* THREAD_DEBUG */
-        if (!is_NIL(mt->mt_mval))
-          ERR("put_mvar: mt_mval != NIL");
-        mt->mt_mval = v;               /* value for restarted read */
-        add_runq_tail(mt);             /* and schedule for execution later */
-      }
-#if THREAD_DEBUG
-      if (thread_trace) {
-        printf("put_mvar: end\n");
-        dump_q("runq", runq);
-      }
-#endif  /* THREAD_DEBUG */
-      /* return to caller */
+      if (!is_NIL(mt->mt_mval))
+        ERR("put_mvar: take mt_mval != NIL");
+      mt->mt_mval = v;                 /* value for restarted take */
+      add_runq_tail(mt);               /* and schedule for execution later */
     } else {
 #if THREAD_DEBUG
       if (thread_trace) {
-        printf("put_mvar: mvar=%p no waiters\n", mv);
+        printf("put_mvar: mvar=%p no takers\n", mv);
       }
 #endif  /* THREAD_DEBUG */
-      /* no threads waiting, so store the value */
       mv->mv_data = v;
-      /* return to caller */
     }
+#if THREAD_DEBUG
+    if (thread_trace) {
+      printf("put_mvar: end\n");
+      dump_q("runq", runq);
+    }
+#endif  /* THREAD_DEBUG */
   }
   return 1;
 }
@@ -2443,7 +2475,9 @@ pause_exec(void)
       if (0) {
         for(struct mvar *mv = all_mvars; mv; mv = mv->mv_next) {
           printf("mvar %p, data=%p\n", mv, mv->mv_data.node_ptr);
-          dump_q("takeput", mv->mv_takeput);
+          dump_q("take", mv->mv_take);
+          dump_q("put", mv->mv_put);
+          dump_q("read", mv->mv_read);
         }
       }
       for(struct mthread *mt = all_threads; mt; mt = mt->mt_next) {
@@ -2478,7 +2512,9 @@ thread_intr(struct mthread *mt)
     /* we don't know which mvar we are waiting on, so look at all of them */
     /* XXX should add a pointer in mthread to the mvar */
     for (struct mvar *mv = all_mvars; mv; mv = mv->mv_next) {
-      if (find_and_unlink(&mv->mv_takeput, mt))
+      if (find_and_unlink(&mv->mv_take, mt))
+          goto found;
+      if (find_and_unlink(&mv->mv_put, mt))
           goto found;
       if (find_and_unlink(&mv->mv_read, mt))
           goto found;
@@ -2486,6 +2522,7 @@ thread_intr(struct mthread *mt)
     ERR("thread_intr: mvar");
   found:
     mt->mt_mval = NIL_NODEPTR;          /* no longer waiting on the mvar */
+    mt->mt_mvdone = false;
     add_runq_tail(mt);
     break;
   case ts_wait_time:
@@ -2827,6 +2864,8 @@ start_exec(NODEPTR root)
 #endif  /* THREAD_DEBUG */
       mt->mt_state = ts_died;
       mt->mt_root = NIL_NODEPTR;
+      mt->mt_mval = NIL_NODEPTR;
+      mt->mt_mvdone = false;
       release_throwto(mt);      /* release anyone blocked in throwTo to it */
     }
   }
@@ -2861,8 +2900,9 @@ start_exec(NODEPTR root)
 #endif  /* THREAD_DEBUG */
     mt->mt_state = ts_finished;
     mt->mt_root = NIL_NODEPTR;
+    mt->mt_mval = NIL_NODEPTR;
+    mt->mt_mvdone = false;
     release_throwto(mt);        /* release anyone blocked in throwTo to it */
-    /* XXX mt_mval, mt_thrown */
 
     if (mt->mt_id == MAIN_THREAD) {
       main_thread = 0;
@@ -3500,7 +3540,9 @@ mark_mvar(struct mvar *mv)
   mv->mv_mark = true;
   if (!is_NIL(mv->mv_data))
     mark(&mv->mv_data);
-  for (struct mthread *mt = mv->mv_takeput.mq_head; mt; mt = mt->mt_queue)
+  for (struct mthread *mt = mv->mv_take.mq_head; mt; mt = mt->mt_queue)
+    mark_thread(mt);
+  for (struct mthread *mt = mv->mv_put.mq_head; mt; mt = mt->mt_queue)
     mark_thread(mt);
   for (struct mthread *mt = mv->mv_read.mq_head; mt; mt = mt->mt_queue)
     mark_thread(mt);
@@ -7655,8 +7697,16 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_TAKEMVAR:
     {
       CHECK(2);              /* arg0=mvar, arg1=ST */
-      check_thrown(true);    /* check if we have a thrown exception */
-      NODEPTR res = take_mvar(false, evalmvar(STKARG(0))); /* never returns if it blocks */
+      struct mthread *me = runq.mq_head;
+      NODEPTR res;
+      if (!is_NIL(res = me->mt_mval)) {
+        /* Already completed via direct handoff from put_mvar. */
+        me->mt_mval = NIL_NODEPTR;
+        check_thrown(false); /* deliver async exception only if unmasked */
+      } else {
+        check_thrown(false); /* blocking path checks check_thrown(true) */
+        res = take_mvar(false, evalmvar(STKARG(0))); /* never returns if it blocks */
+      }
       GCCHECKSAVE(res, 1);
       POPN(2);
       GOPAIR(res);
@@ -7664,8 +7714,16 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_READMVAR:
     {
       CHECK(2);
-      check_thrown(true);    /* check if we have a thrown exception */
-      NODEPTR res = read_mvar(false, evalmvar(STKARG(0))); /* never returns if it blocks */
+      struct mthread *me = runq.mq_head;
+      NODEPTR res;
+      if (!is_NIL(res = me->mt_mval)) {
+        /* Already completed via direct handoff from put_mvar. */
+        me->mt_mval = NIL_NODEPTR;
+        check_thrown(false); /* deliver async exception only if unmasked */
+      } else {
+        check_thrown(false); /* blocking path checks check_thrown(true) */
+        res = read_mvar(false, evalmvar(STKARG(0))); /* never returns if it blocks */
+      }
       GCCHECKSAVE(res, 1);
       POPN(2);
       GOPAIR(res);
@@ -7673,9 +7731,16 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_PUTMVAR:
     {
       CHECK(3);              /* arg0=mvar, arg1=value, arg2=ST */
-      check_thrown(true);    /* check if we have a thrown exception */
-      struct mvar *mv = evalmvar(STKARG(0));
-      (void)put_mvar(false, mv, STKARG(1)); /* never returns if it blocks */
+      struct mthread *me = runq.mq_head;
+      if (me->mt_mvdone) {
+        /* Already completed via direct handoff in take_mvar. */
+        me->mt_mvdone = false;
+        check_thrown(false); /* deliver async exception only if unmasked */
+      } else {
+        check_thrown(false); /* blocking path checks check_thrown(true) */
+        struct mvar *mv = evalmvar(STKARG(0));
+        (void)put_mvar(false, mv, STKARG(1)); /* never returns if it blocks */
+      }
       POPN(3);
       GOPAIRUNIT;
     }
