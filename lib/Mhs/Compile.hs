@@ -12,6 +12,7 @@ import qualified Prelude(); import MiniPrelude
 import Data.Bits((.|.), (.&.), shiftL, shiftR)
 import Data.List(nub)
 import Data.Word(Word8, Word32, Word64)
+import Foreign.C.String(CString, withCString)
 import Foreign.Marshal.Array(withArray)
 import Foreign.Ptr(Ptr, nullPtr, ptrToWordPtr)
 import Foreign.Storable(peekByteOff, sizeOf)
@@ -29,6 +30,15 @@ primJitHelpers = _primitive "IO.jithelpers"
 
 primNumTags :: IO Int
 primNumTags = _primitive "IO.numtags"
+
+primMkJitStub :: Ptr Word32 -> Int -> IO (Ptr (), AnyType)
+primMkJitStub = _primitive "IO.mkjitstub"
+
+primSetJitRef :: Ptr () -> AnyType -> IO ()
+primSetJitRef = _primitive "IO.setjitref"
+
+primFfiNode :: CString -> IO AnyType
+primFfiNode = _primitive "IO.ffinode"
 
 data JitHelpers = JitHelpers
   { jhEvala         :: Ptr ()
@@ -128,6 +138,54 @@ mulReg :: Reg -> Reg -> Reg -> AsmInsn
 mulReg rd rn rm =
   ( 0x9B007C00 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
   , "mul " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+andReg :: Reg -> Reg -> Reg -> AsmInsn
+andReg rd rn rm =
+  ( 0x8A000000 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "and " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+orReg :: Reg -> Reg -> Reg -> AsmInsn
+orReg rd rn rm =
+  ( 0xAA000000 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "orr " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+xorReg :: Reg -> Reg -> Reg -> AsmInsn
+xorReg rd rn rm =
+  ( 0xCA000000 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "eor " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+lslReg :: Reg -> Reg -> Reg -> AsmInsn
+lslReg rd rn rm =
+  ( 0x9AC02000 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "lsl " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+lsrReg :: Reg -> Reg -> Reg -> AsmInsn
+lsrReg rd rn rm =
+  ( 0x9AC02400 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "lsr " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+asrReg :: Reg -> Reg -> Reg -> AsmInsn
+asrReg rd rn rm =
+  ( 0x9AC02800 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "asr " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+negReg :: Reg -> Reg -> AsmInsn
+negReg rd rm =
+  ( 0xCB0003E0 .|. (fromIntegral rm `shiftL` 16) .|. fromIntegral rd
+  , "neg " ++ regX rd ++ ", " ++ regX rm
+  )
+
+mvnReg :: Reg -> Reg -> AsmInsn
+mvnReg rd rm =
+  ( 0xAA2003E0 .|. (fromIntegral rm `shiftL` 16) .|. fromIntegral rd
+  , "mvn " ++ regX rd ++ ", " ++ regX rm
   )
 
 addImm :: Reg -> Reg -> Int -> AsmInsn
@@ -242,10 +300,13 @@ bRel off = 0x14000000 .|. (fromIntegral off .&. 0x03FFFFFF)
 bCondRel :: Word32 -> Int -> Word32
 bCondRel cond off = 0x54000000 .|. ((fromIntegral off .&. 0x7FFFF) `shiftL` 5) .|. cond
 
-condEQ, condNE, condLO, condGE, condLT, condGT, condLE :: Word32
+condEQ, condNE, condHS, condLO, condHI, condLS, condGE, condLT, condGT, condLE :: Word32
 condEQ = 0
 condNE = 1
+condHS = 2
 condLO = 3
+condHI = 8
+condLS = 9
 condGE = 10
 condLT = 11
 condGT = 12
@@ -255,7 +316,10 @@ condName :: Word32 -> String
 condName c
   | c == condEQ = "eq"
   | c == condNE = "ne"
+  | c == condHS = "hs"
   | c == condLO = "lo"
+  | c == condHI = "hi"
+  | c == condLS = "ls"
   | c == condGE = "ge"
   | c == condLT = "lt"
   | c == condGT = "gt"
@@ -479,17 +543,24 @@ loadLeafTo reg tags depth env expr = case expr of
   _ -> error ("Mhs.Compile: unsupported expression in non-tail position: " ++ show expr)
 
 isIntArithOp :: String -> Bool
-isIntArithOp op = op == "+" || op == "-" || op == "*"
+isIntArithOp op = op `elem` ["+", "-", "*", "u+", "u-", "u*", "and", "or", "xor", "shl", "shr", "ashr"]
+
+isIntUnaryOp :: String -> Bool
+isIntUnaryOp op = op `elem` ["neg", "uneg", "inv"]
 
 intCmpCond :: String -> Maybe Word32
 intCmpCond op = case op of
-  "<"  -> Just condLT
-  "<=" -> Just condLE
-  ">"  -> Just condGT
-  ">=" -> Just condGE
-  "==" -> Just condEQ
-  "/=" -> Just condNE
-  _    -> Nothing
+  "<"   -> Just condLT
+  "<="  -> Just condLE
+  ">"   -> Just condGT
+  ">="  -> Just condGE
+  "=="  -> Just condEQ
+  "/="  -> Just condNE
+  "u<"  -> Just condLO
+  "u<=" -> Just condLS
+  "u>"  -> Just condHI
+  "u>=" -> Just condHS
+  _     -> Nothing
 
 isStrictSafeInt :: [(String, EnvEntry)] -> Exp -> Bool
 isStrictSafeInt _   (Lit (LInt _)) = True
@@ -500,11 +571,15 @@ isStrictSafeInt env (Var v) = case lookup v env of
   _                      -> False
 isStrictSafeInt env (App (App (Lit (LPrim op)) a) b)
   | isIntArithOp op = isStrictSafeInt env a && isStrictSafeInt env b
+isStrictSafeInt env (App (Lit (LPrim op)) a)
+  | isIntUnaryOp op = isStrictSafeInt env a
 isStrictSafeInt _ _ = False
 
 isBoxedSafeIntArith :: [(String, EnvEntry)] -> Exp -> Bool
 isBoxedSafeIntArith env (App (App (Lit (LPrim op)) a) b) =
   isIntArithOp op && isStrictSafeInt env a && isStrictSafeInt env b
+isBoxedSafeIntArith env (App (Lit (LPrim op)) a) =
+  isIntUnaryOp op && isStrictSafeInt env a
 isBoxedSafeIntArith _ _ = False
 
 markEvaluated :: String -> [(String, EnvEntry)] -> [(String, EnvEntry)]
@@ -594,11 +669,29 @@ evalToUnboxedInt jh tags arity depth env expr = case expr of
     emitInsns [ldpCS rX8]
     emit (Note ("INT_" ++ op))
     emitInsns $ case op of
-      "+" -> [addReg rX0 rX8 rX0]
-      "-" -> [subReg rX0 rX8 rX0]
-      "*" -> [mulReg rX0 rX8 rX0]
-      _   -> []
+      "+"    -> [addReg rX0 rX8 rX0]
+      "u+"   -> [addReg rX0 rX8 rX0]
+      "-"    -> [subReg rX0 rX8 rX0]
+      "u-"   -> [subReg rX0 rX8 rX0]
+      "*"    -> [mulReg rX0 rX8 rX0]
+      "u*"   -> [mulReg rX0 rX8 rX0]
+      "and"  -> [andReg rX0 rX8 rX0]
+      "or"   -> [orReg  rX0 rX8 rX0]
+      "xor"  -> [xorReg rX0 rX8 rX0]
+      "shl"  -> [lslReg rX0 rX8 rX0]
+      "shr"  -> [lsrReg rX0 rX8 rX0]
+      "ashr" -> [asrReg rX0 rX8 rX0]
+      _      -> []
     return env2
+  App (Lit (LPrim op)) a | isIntUnaryOp op -> do
+    env1 <- evalToUnboxedInt jh tags arity depth env a
+    emit (Note ("INT_" ++ op))
+    emitInsns $ case op of
+      "neg"  -> [negReg rX0 rX0]
+      "uneg" -> [negReg rX0 rX0]
+      "inv"  -> [mvnReg rX0 rX0]
+      _      -> []
+    return env1
   _ -> do
     compileToX0 jh tags arity depth env expr
     emit (Note "EVAL_UNBOX_EXP")
@@ -869,6 +962,18 @@ compileTail jh tags arity depth env expr = case expr of
           , movReg rX0 rX9
           ]
         emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
+  App (Lit (LPrim op)) _
+    | isIntUnaryOp op -> do
+        _ <- evalToUnboxedInt jh tags arity depth env expr
+        emit (Note ("RETURN_DINT (pop=" ++ show (depth + arity) ++ ")"))
+        emitInsns
+          [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
+          , addImm rStackPtr rStackPtr ((depth + arity) * 8)
+          , strOff rDintTag rX9 0
+          , strOff rX0 rX9 8
+          , movReg rX0 rX9
+          ]
+        emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
   App _ _ -> do
     compileTailAppToX0 jh tags arity depth env expr
     emit (BAbsPtr "L_evala_top" (jhEvalaTop jh))
@@ -953,7 +1058,7 @@ liftBody diag jh tags baseEnv nextId bound expr = liftTail baseEnv nextId bound 
         return (App f' a', env2, n2)
       Lam _ _ -> liftToHelper env n bnd e
       Let [(v, d)] (Var v') | v == v' -> liftRecLet env n bnd v d
-      _ -> return (e, env, n)
+      _ -> liftNonTail env n bnd e
 
     liftArms env n _ [] = return ([], env, n)
     liftArms env n bnd ((p@(PCon _ _ vs), rhs) : rest) = do
@@ -966,6 +1071,10 @@ liftBody diag jh tags baseEnv nextId bound expr = liftTail baseEnv nextId bound 
         (f', env1, n1) <- liftNonTail env n bnd f
         (a', env2, n2) <- liftNonTail env1 n1 bnd a
         return (App f' a', env2, n2)
+      Lit (LFFI name) -> do
+        fn <- withCString name primFfiNode
+        let hName = "__jit_ffi_" ++ show n
+        return (Var hName, (hName, RefVal fn) : env, n + 1)
       Lam _ _    -> liftToHelper env n bnd e
       Case _ _ _ -> liftToHelper env n bnd e
       Let1 _ _ _ -> liftToHelper env n bnd e
@@ -1031,11 +1140,23 @@ compileDef :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> S
 compileDef diag jh tags env name expr =
   fst <$> compileLiftedFun diag jh tags env 0 (Just name) expr
 
+mkJitStub :: JitHelpers -> IO (Ptr (), AnyType)
+mkJitStub jh = do
+  let insns = [ 0xF9401420 ] -- ldr x0, [x1, #40] (jd_refs[0])
+           ++ map fst (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvalaTop jh))))
+           ++ [ fst (brReg rX2) ]
+  withArray insns $ \ p ->
+    primMkJitStub p (length insns * 4)
+
 compileDefs :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> [(String, Exp)] -> IO [(String, EnvEntry)]
 compileDefs _ _ _ env [] = return env
-compileDefs diag jh tags env ((v, d) : ds) = do
-  val <- compileDef diag jh tags env v d
-  compileDefs diag jh tags ((v, RefVal val) : env) ds
+compileDefs diag jh tags env defs = do
+  phs <- mapM (\ _ -> mkJitStub jh) defs
+  let env' = zipWith (\ (v, _) (_, p) -> (v, RefVal p)) defs phs ++ env
+  zipWithM_ (\ (v, d) (ptr, _) -> do
+    val <- compileDef diag jh tags env' v d
+    primSetJitRef ptr val) defs phs
+  return env'
 
 mkRefsArray :: [AnyType] -> IO (IOArray AnyType)
 mkRefsArray [] = primArrAlloc 0 (unsafeCoerce (0 :: Int))

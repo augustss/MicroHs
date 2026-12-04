@@ -698,6 +698,7 @@ enum node_tag { D_NONE,
                 T_IO_STDIN, T_IO_STDOUT, T_IO_STDERR,
                 T_IO_WAITRDFD, T_IO_WAITWRFD,
                 T_IO_MKJIT, T_IO_JITHELPERS, T_IO_NUMTAGS,
+                T_IO_MKJITSTUB, T_IO_SETJITREF, T_IO_FFINODE,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -1183,9 +1184,8 @@ struct jit_desc *all_jits = NULL;
 
 #if HAS_ASM
 static struct jit_desc *
-new_jit(const void *code, size_t bytes, uint32_t arity, struct ioarray *refs)
+new_jit_raw(const void *code, size_t bytes, uint32_t arity, size_t nrefs, const NODEPTR *refs)
 {
-  size_t nrefs = refs ? refs->size : 0;
   size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
   size_t alloc_sz = bytes == 0 ? pagesz : ((bytes + pagesz - 1) / pagesz) * pagesz;
   int flags = MAP_PRIVATE | MAP_ANON;
@@ -1213,10 +1213,16 @@ new_jit(const void *code, size_t bytes, uint32_t arity, struct ioarray *refs)
   jd->jd_arity = arity;
   jd->jd_nrefs = (uint32_t)nrefs;
   for (size_t i = 0; i < nrefs; i++)
-    jd->jd_refs[i] = refs->array[i];
+    jd->jd_refs[i] = refs[i];
   jd->jd_next = all_jits;
   all_jits = jd;
   return jd;
+}
+
+static struct jit_desc *
+new_jit(const void *code, size_t bytes, uint32_t arity, struct ioarray *refs)
+{
+  return new_jit_raw(code, bytes, arity, refs ? refs->size : 0, refs ? refs->array : NULL);
 }
 #endif
 
@@ -3265,6 +3271,9 @@ struct {
   { "IO.mkjit", T_IO_MKJIT, 5 },
   { "IO.jithelpers", T_IO_JITHELPERS, 1 },
   { "IO.numtags", T_IO_NUMTAGS, 1 },
+  { "IO.mkjitstub", T_IO_MKJITSTUB, 3 },
+  { "IO.setjitref", T_IO_SETJITREF, 3 },
+  { "IO.ffinode", T_IO_FFINODE, 2 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -7991,6 +8000,50 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GCCHECK(2);
       POPN(1);
       GOPAIR(mkInt(T_LAST_TAG));
+    }
+  case T_IO_MKJITSTUB:
+    {
+#if HAS_ASM
+      CHECK(3);
+      void *code = evalptr(STKARG(0));
+      value_t bytes = evalint(STKARG(1));
+      if (bytes < 0)
+        ERR("mkjitstub: negative size");
+      GCCHECK(5);
+      NODEPTR init = combI;
+      struct jit_desc *jd = new_jit_raw(code, (size_t)bytes, 0, 1, &init);
+      NODEPTR jn = alloc_node(D_JIT);
+      JIT(jn) = jd;
+      NODEPTR pair = new_ap(new_ap(combPair, mkPtr(jd)), jn);
+      POPN(3);
+      GOPAIR(pair);
+#else
+      ERR("IO.mkjitstub: no ASM evaluator");
+#endif
+    }
+  case T_IO_SETJITREF:
+    {
+#if HAS_ASM
+      CHECK(3);
+      GCCHECK(1);
+      struct jit_desc *jd = (struct jit_desc *)evalptr(STKARG(0));
+      if (!jd || jd->jd_nrefs < 1)
+        ERR("IO.setjitref: bad jit_desc");
+      jd->jd_refs[0] = STKARG(1);
+      POPN(3);
+      GOPAIRUNIT;
+#else
+      ERR("IO.setjitref: no ASM evaluator");
+#endif
+    }
+  case T_IO_FFINODE:
+    {
+      CHECK(2);
+      const char *name = (const char *)evalptr(STKARG(0));
+      GCCHECK(3);
+      NODEPTR n = ffiNode(name);
+      POPN(2);
+      GOPAIR(n);
     }
   case T_IO_WAITRDFD:
   case T_IO_WAITWRFD: {

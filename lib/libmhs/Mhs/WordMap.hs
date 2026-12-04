@@ -5,7 +5,7 @@ module Mhs.WordMap(
   empty, lookup, insert, fromList, toList, insertWith, (!), keys
   ) where
 import qualified Prelude(); import MiniPrelude hiding(lookup)
-import Data.Bits((.&.), shiftR)
+import Data.Bits((.&.), unsafeShiftR)
 import Data.Word(Word)
 
 data WordMap a
@@ -17,7 +17,7 @@ instance Show a => Show (WordMap a) where
   showsPrec p m = showParen (p > 0) $ showsPrec 10 (toList m)
 
 div4 :: Word -> Word
-div4 i = i `shiftR` 2
+div4 i = i `unsafeShiftR` 2
 
 mod4 :: Word -> Word
 mod4 i = i .&. 3
