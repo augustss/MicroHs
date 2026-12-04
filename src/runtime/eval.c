@@ -1540,6 +1540,7 @@ struct mvar* new_mvar(void);
 NODEPTR take_mvar(bool try, struct mvar *mv);
 NORETURN void die_exn(NODEPTR exn);
 void thread_intr(struct mthread *mt);
+void check_thrown(bool intr);
 int put_mvar(bool try, struct mvar *mv, NODEPTR v);
 NODEPTR mkInt(value_t i);
 NODEPTR mkInt64(int64_t i);
@@ -1925,14 +1926,16 @@ throwto(struct mthread *mt, NODEPTR exn)
   struct mthread *me = runq.mq_head;
 
   if (mt == me) {
-    /* Throwing to ourselves: just hand the exception over.  It is raised at the
-     * next interruption point, so there is nothing to wait for. */
+    /* Throwing to ourselves: if unmasked, check_thrown(false) raises immediately
+     * (matching GHC).  If masked, queue the exception for the next interruption
+     * point / unmask. */
     if (!is_NIL(mt->mt_exn->mv_data)) {
       me = remove_q_head(&runq);
       add_q_tail(&mt->mt_exn->mv_put, me);
       resched(me, ts_wait_mvar);        /* never returns */
     }
     mt->mt_exn->mv_data = exn;
+    check_thrown(false);
     return;
   }
   if (me->mt_throwto == mt) {

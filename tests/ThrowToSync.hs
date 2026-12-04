@@ -43,11 +43,13 @@ main = do
   killThread old
   putStrLn "killing a dead thread twice is a no-op"
 
-  -- throwTo to ourselves must not deadlock: the exception is raised at the next
-  -- interruption point, not inside throwTo.
+  -- throwTo to ourselves when unmasked raises immediately (like throwIO),
+  -- before any following action runs.
   me <- myThreadId
-  r3 <- try (throwTo me (userError "self") >> threadDelay 1000)
-  putStrLn ("self throwTo: " ++ either (\ e -> show (e :: SomeException)) (const "no exception") r3)
+  r3s <- newIORef "not continued"
+  r3 <- try (throwTo me (userError "self") >> writeIORef r3s "continued")
+  s3 <- readIORef r3s
+  putStrLn ("self throwTo: " ++ either (\ e -> show (e :: SomeException)) (const "no exception") r3 ++ ", " ++ s3)
 
   -- Exiting mask delivers a pending async exception immediately (before the next action runs).
   m7 <- newEmptyMVar :: IO (MVar ())
