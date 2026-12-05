@@ -1,6 +1,7 @@
 module FilePath(main) where
 
 import Primitives(_isWindows)
+import Data.Maybe(isNothing)
 import System.FilePath
 
 plat :: a -> a -> a
@@ -14,7 +15,7 @@ main = do
   print (isPathSeparator '/' == not _isWindows)
   print (isPathSeparator '\\' == _isWindows)
   print (searchPathSeparator == plat ':' ';')
-  print (isSearchPathSeparator (searchPathSeparator))
+  print (isSearchPathSeparator searchPathSeparator)
   print (isExtSeparator '.')
   -- splitSearchPath
   print (splitSearchPath "File1:File2:File3" == plat ["File1","File2","File3"] ["File1","File2","File3"])
@@ -44,7 +45,7 @@ main = do
   print (isExtensionOf ".hs" "x.hs")
   print (stripExtension ".c.d" "a.b.c.d" == Just "a.b")
   print (stripExtension ".c.d" "a.b..c.d" == Just "a.b.")
-  print (stripExtension ".c.d" "a.b.c" == Nothing)
+  print (isNothing (stripExtension ".c.d" "a.b.c"))
   print (stripExtension "" "a.b.c" == Just "a.b.c")
   -- splitFileName & friends
   print (splitFileName "/directory/file.ext" == plat ("/directory/","file.ext") ("/directory\\","file.ext"))
@@ -81,7 +82,7 @@ main = do
   print (joinPath ["tmp","file.txt"] == plat "tmp/file.txt" "tmp\\file.txt")
   -- Trailing separators
   print (hasTrailingPathSeparator "/tmp/" == plat True True)
-  print (hasTrailingPathSeparator "/tmp" == False)
+  print (not (hasTrailingPathSeparator "/tmp"))
   print (addTrailingPathSeparator "/tmp" == plat "/tmp/" "/tmp\\")
   print (dropTrailingPathSeparator "/tmp/" == "/tmp")
   print (dropTrailingPathSeparator "/" == "/")
@@ -96,10 +97,10 @@ main = do
   -- Equal & relative
   print (equalFilePath "foo" "foo")
   print (equalFilePath "foo" "FOO" == _isWindows)
-  print (equalFilePath "foo/../foo" "foo/foo" == False)
+  print (not (equalFilePath "foo/../foo" "foo/foo"))
   print (isRelative "/test" == _isWindows)
-  print (isRelative "test" == True)
-  print (isRelative "c:test" == True)
+  print (isRelative "test")
+  print (isRelative "c:test")
   print (isAbsolute "/test" == not _isWindows)
   print (isAbsolute "c:/test" == _isWindows)
   -- makeRelative

@@ -407,7 +407,7 @@ mainCompile flags mn = do
       h <- openBinaryFile outFile WriteMode
       h' <- if base64 flags then do addBase64 h else return h
       h'' <- if compress flags then do hPutChar h' 'z'; addLZMA h' else return h'
-      hPutStr h'' outData
+      BS.hPutStr h'' (BS.pack outData)
       when (outFile `hasTheExtension` ".combffi") $ do
         -- add FFI info
         hPutStrLn h'' "\n#####FFI"
