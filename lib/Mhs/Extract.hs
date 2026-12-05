@@ -209,10 +209,11 @@ data Info = Info
   , dArr, dThid, dMVar, dWeak, dCCall, dBadDyn, dTick
   , vConstr, vCaseD, vCaseS
   , forPtrFinalizer, forPtrPayload, finalFpType, fpBstr :: Int
+  , jitDescRefs :: Int            -- offset of jd_refs in struct jit_desc
   }
 
 rtsInfoVersion :: Int
-rtsInfoVersion = 2
+rtsInfoVersion = 3
 
 -- The unsafePerformIO is safe: rts_info is a static struct in the runtime,
 -- which is filled in before any Haskell code runs, and then never changes.
@@ -236,7 +237,7 @@ info = unsafePerformIO $ do
   [names, arities, cases, ffi, nffi, xffi] <- mapM ptr [4 .. 9]
   [ind, i, i64, dbl, flt, ptr', funptr, fp, arr, thid, mvar, weak, ccall, baddyn, tick,
    con, cased, cases',
-   fin, fppayload, fptype, bstr] <- mapM int [10 .. 31]
+   fin, fppayload, fptype, bstr, jdrefs] <- mapM int [10 .. 32]
   return Info
     { wordBytes = ws, nodeSize = size, payload = pl
     , tagNames = names, tagArities = arities, caseArities = cases
@@ -246,6 +247,7 @@ info = unsafePerformIO $ do
     , dCCall = ccall, dBadDyn = baddyn, dTick = tick
     , vConstr = con, vCaseD = cased, vCaseS = cases'
     , forPtrFinalizer = fin, forPtrPayload = fppayload, finalFpType = fptype, fpBstr = bstr
+    , jitDescRefs = jdrefs
     }
 
 tagName :: Int -> IO String

@@ -25,7 +25,7 @@ import Numeric(showHex)
 import Primitives(IOArray, AnyType, primArrAlloc, primArrWrite)
 import System.IO.Unsafe(unsafePerformIO)
 import Unsafe.Coerce(unsafeCoerce)
-import Mhs.Extract(Cell, Comb(..), NodePtr(..), encodeNodePtr, extract, extractionProg, nodeAddr, tagName)
+import Mhs.Extract(Cell, Comb(..), Info(jitDescRefs), NodePtr(..), encodeNodePtr, extract, extractionProg, info, nodeAddr, tagName)
 import Mhs.Reflect(Exp(..), Literal(..), Pat(..), Prog(..), decompile)
 
 primMkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> Maybe a -> IO a
@@ -523,7 +523,7 @@ emitLoadRefTo reg desc depth idx = do
   emitInsns
     [ ldrOff reg rStackPtr ((depth - 1 - selfSlot) * 8)
     , ldrOff reg reg 8                       -- struct jit_desc *
-    , ldrOff reg reg (48 + idx * 8)          -- jd_refs[idx]
+    , ldrOff reg reg (jitDescRefs info + idx * 8)   -- jd_refs[idx]
     ]
 
 emitLoadRef :: String -> Int -> Int -> CG ()
@@ -1366,7 +1366,7 @@ compileDef diag jh tags env name expr =
 
 mkJitStub :: JitHelpers -> IO (Ptr (), AnyType)
 mkJitStub jh = do
-  let insns = [ 0xF9401820 ] -- ldr x0, [x1, #48] (jd_refs[0])
+  let insns = [ fst (ldrOff rX0 rX1 (jitDescRefs info)) ] -- x1 is the struct jit_desc *, load jd_refs[0]
            ++ map fst (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvalaTop jh))))
            ++ [ fst (brReg rX2) ]
   withArray insns $ \ p ->

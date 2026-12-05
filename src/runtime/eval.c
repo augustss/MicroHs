@@ -1309,8 +1309,10 @@ static struct {
   uintptr_t                forptr_payload;    /* offsetof(struct forptr, payload) */
   uintptr_t                final_fptype;      /* offsetof(struct final, fptype) */
   uintptr_t                fp_bstr;           /* FP_BSTR */
+  /* JIT code, see lib/Mhs/Compile.hs */
+  uintptr_t                jit_desc_refs;     /* offsetof(struct jit_desc, jd_refs) */
 } rts_info = {
-  2,
+  3,
   sizeof(struct node), offsetof(struct node, uarg),
   T_LAST_TAG, tag_names, tag_arity, &case_arities, ffi_table, &num_ffi, &xffi_table,
   D_IND, D_INT, D_INT64, D_DBL, D_FLT32, D_PTR, D_FUNPTR, D_FORPTR,
@@ -1318,6 +1320,7 @@ static struct {
   V_CONSTR, V_CASED, V_CASES,
   offsetof(struct forptr, finalizer), offsetof(struct forptr, payload),
   offsetof(struct final, fptype), FP_BSTR,
+  offsetof(struct jit_desc, jd_refs),
 };
 
 counter_t num_reductions = 0;
