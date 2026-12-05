@@ -614,7 +614,7 @@ inst$Data.Eq.Eq@System.IO_Handle.HandleState: 56 reductions in 2 contexts
              54   96.43                60  Data.List.elem <- System.IO.Internal.withHandleM <- System.IO.Base.hPutChar <- System.IO.Base.hPutStr <- System.IO.Base.hPutStrLn
               2    3.57                 1  Data.Eq.== <- Data.List.elem <- System.IO.Internal.withHandleM <- System.IO.Base.hPutChar <- System.IO.Base.hPutStr <- System.IO.Base.hPutStrLn
 ```
-The profiling runtime uses 56 bytes per cell instead of 16, and is about 65% slower.
+The profiling runtime uses 80 bytes per cell instead of 16, and compiling the compiler itself with it takes about 2.3 times as long.
 
 For overall numbers, use `+RTS -v -RTS`, which prints the number of reductions, allocated cells, garbage collections, etc. In interactive mode, `:set +s` shows the time, reductions, and allocated cells for each evaluation.
 
