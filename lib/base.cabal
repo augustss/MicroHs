@@ -1,6 +1,6 @@
 cabal-version:  3.0
 name:           base
-version:        0.17.2.0
+version:        0.17.4.0
 license:        Apache-2.0
 license-file:   LICENSE
 maintainer:     lennart@augustsson.net
@@ -17,9 +17,9 @@ flag gmp
 
 library base
     if flag(gmp)
-      hs-source-dirs: gmp .
+      hs-source-dirs: gmp . libmhs
     else
-      hs-source-dirs: .
+      hs-source-dirs: . libmhs
     exposed-modules:
         Control.Applicative
         Control.Arrow
@@ -163,12 +163,14 @@ library base
         Foreign.C.Error
         Foreign.C.String
         Foreign.C.Types
+        Foreign.Concurrent
         Foreign.ForeignPtr
         Foreign.ForeignPtr.Unsafe
         Foreign.Marshal
         Foreign.Marshal.Alloc
         Foreign.Marshal.Array
         Foreign.Marshal.Error
+        Foreign.Marshal.Pool
         Foreign.Marshal.Utils
         Foreign.Ptr
         Foreign.StablePtr
@@ -183,6 +185,11 @@ library base
         Mhs.UArr
         Mhs.Print
         Mhs.Reflect
+        Mhs.Extract
+        Mhs.WordMap
+        Mhs.Text.ParserComb
+        Mhs.Text.PrettyPrint.HughesPJLite
+        Mhs.Text.PrettyPrint.HughesPJLiteClass
         Numeric
         Numeric.FormatFloat
         Numeric.Natural
@@ -194,7 +201,9 @@ library base
         System.CPUTime
         System.Directory
         System.Environment
+        System.Environment.Blank
         System.Exit
+        System.FilePath
         System.IO
         System.IO.FD
         System.IO.Error
@@ -219,6 +228,7 @@ library base
         Text.Read
         Text.Read.Lex
         Text.Show
+        Text.Show.Functions
         Unsafe.Coerce
         -- These should not be exported, but some modules use them
         Control.Monad.ST_Type

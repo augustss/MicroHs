@@ -4,7 +4,6 @@ import Primitives
 import Control.DeepSeq.Class
 import Control.Error
 import Data.Bool
-import Data.Coerce
 import Data.Enum
 import Data.Eq
 import Data.Function
@@ -58,6 +57,11 @@ primPackCStringLen = _primitive "packCStringLen"
 
 primBS2FPtr :: ByteString -> ForeignPtr CChar
 primBS2FPtr = _primitive "bs2fp"
+
+-- Are two bytestrings the identical object?
+primBSsame :: ByteString -> ByteString -> Bool
+primBSsame a b =
+  primPtrToWord (primForeignPtrToPtr (primBS2FPtr a)) `primWordEQ` primPtrToWord (primForeignPtrToPtr (primBS2FPtr b))
 
 -- Warning: This function modifies the `ForeignPtr`,
 -- avoid using the `ForeignPtr` after calling `primFPtr2BS`.
@@ -180,7 +184,7 @@ instance Show ByteString where
   showsPrec p bs = showsPrec p (toString bs)
 
 instance IsString ByteString where
-  fromString = coerce pack
+  fromString = primUnsafeCoerce pack  -- Char and Word8 have the same representation
 
 instance Semigroup ByteString where
   (<>) = append
@@ -189,7 +193,7 @@ instance Monoid ByteString where
   mempty = empty
 
 toString :: ByteString -> String
-toString = coerce unpack
+toString = primUnsafeCoerce unpack  -- Char and Word8 have the same representation
 
 empty :: ByteString
 empty = pack []

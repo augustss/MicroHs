@@ -3,3 +3,10 @@ catch start Unmasked
 unintr start MaskedUninterruptible
 handler MaskedInterruptible
 end Unmasked
+rescheduled MaskedInterruptible
+handler MaskedInterruptible
+end Unmasked
+forkWithUnmask MaskedInterruptible
+unmasked Unmasked
+after fork Unmasked
+unintr handler MaskedUninterruptible

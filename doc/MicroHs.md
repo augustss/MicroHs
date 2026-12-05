@@ -2,6 +2,8 @@
 
 MicroHs (`mhs`) is a compiler for an extended subset of Haskell. It compiles Haskell to combinators, which are then executed by a small runtime system written in C. The compiler is written in MicroHs and can compile itself. All you need to build and run MicroHs is a C compiler.
 
+There are some [slides](https://augustss.github.io/miso-slides/) with a general presentation of MicroHs.
+
 Contents:
 * [Language](#language)
 * [Compiler](#compiler)
@@ -266,6 +268,8 @@ Besides the usual modules, `base` has some modules that are specific to MicroHs:
 * `Data.TypeLits`, for [type-level literals](#type-level-literals).
 * `Mhs.Builtin` exports what the compiler refers to in the code it generates, e.g., in derived instances. It is imported automatically, qualified with a name that cannot be written in a program.
 * `Mhs.Print` has `cuprint` and `cprint`, which print the combinator graph of a value (see [Debugging](#debugging)).
+* `Mhs.IntMap` is a simple map from `Int`s that are not negative, `Mhs.Text.ParserComb` a parser combinator library, and `Mhs.Text.PrettyPrint.HughesPJLite` a pretty printer, with the class `Pretty` in `Mhs.Text.PrettyPrint.HughesPJLiteClass`. The compiler uses them too, see `lib/libmhs`.
+* `Mhs.Reflect` turns a value, or a combinator file, back into lambda expressions. `Mhs.Extract` reads the graph directly (with the primitive `nodeAddr`), and extracts the code of a function, i.e., the partial applications in the graph of its value that make up the function.
 * `System.Compress` compresses and decompresses strings of bytes, e.g., `compressLZMA` and `decompressLZMA`.
 * `System.IO.MD5` computes MD5 checksums of strings, files, and handles.
 * `System.IO.Serialize` writes and reads values, see [below](#serialization).
@@ -337,14 +341,20 @@ main = do
 
 MicroHs supports `foreign import ccall`, `foreign import capi`, `foreign export ccall`, `foreign import javascript`, and `foreign export javascript` (the last two for the emscripten target, see [JavaScript](#javascript)). When running a program directly (using `-r`), in the interactive system, or when generating a `.comb` file, only the C functions built into the runtime (plus those from embedded packages) can be called. When generating a `.c` file or an executable, any C function can be called.
 
-As in GHC, the import string can name header files and use `&` to import the address of a C object. In addition, MicroHs has a non-standard form, `"value EXPR"`, which imports the value of an arbitrary C expression. Inside `EXPR`, `$0`, `$1`, … (up to `$9`) are replaced by the function's arguments, numbered from 0 as in a JavaScript import. For example:
+As in GHC, the import string can name header files and use `&` to import the address of a C object. In addition, MicroHs has a non-standard form, `"value EXPR"`, which imports the value of an arbitrary C expression. Inside `EXPR`, `$1`, `$2`, … (up to `$9`) are replaced by the function's arguments, numbered from 1 as in a JavaScript import (and as in GHC); any other `$k`, in particular `$0`, is an error. For example:
 ```haskell
 foreign import capi "value EINTR" eINTR :: Errno
-foreign import ccall "value ($0 + $1) * 2" addTwice :: CInt -> CInt -> IO CInt
+foreign import ccall "value ($1 + $2) * 2" addTwice :: CInt -> CInt -> IO CInt
 ```
 The expression is pasted verbatim into the generated C code, so it must be a valid C expression for the argument and result types. A type without `IO` gives a pure value.
 
-Some of the FFI is still missing compared to GHC. In particular, `foreign import ccall "wrapper"` and `foreign import ccall "dynamic"` are not implemented.
+As in GHC, `foreign import ccall "dynamic"` turns a pointer to a C function into a Haskell function; its type must be `FunPtr ft -> ft`. For example:
+```haskell
+foreign import ccall "dynamic" callIntFun :: FunPtr (CInt -> IO CInt) -> CInt -> IO CInt
+```
+Like other imports of C functions, it needs a `.c` file or an executable. A call through a pointer has no C prototype to convert the arguments and the result, so the types must match the C function exactly. The types from `Foreign.C.Types`, `Int8` to `Int64`, `Word8` to `Word64`, `Float`, `Double`, `Ptr`, and `FunPtr` (and newtypes of them) are passed as the corresponding C types; `Int` and `Word` are `intptr_t` and `uintptr_t`.
+
+Some of the FFI is still missing compared to GHC. In particular, `foreign import ccall "wrapper"` is not implemented.
 
 ### Calling Haskell from C
 
@@ -382,9 +392,9 @@ Alternatively, `mhs -c ForExp -oForExpHs.c` writes the C code for the Haskell pa
 
 ### JavaScript
 
-With the `emscripten` target (see [Targets](#targets)), `foreign import javascript` calls JavaScript code. The import string is the body of a JavaScript function, where `$0`, `$1`, … are the arguments, numbered from 0 as in a `"value"` import. The arguments can have the types `Int`, `Double`, `Float`, and `Ptr`, and the result can also be `()`. As usual, the result can be in `IO`:
+With the `emscripten` target (see [Targets](#targets)), `foreign import javascript` calls JavaScript code. The import string is the body of a JavaScript function, where `$1`, `$2`, … (up to `$9`) are the arguments, numbered from 1 as in GHC and in a `"value"` import. The arguments can have the types `Int`, `Double`, `Float`, and `Ptr`, and the result can also be `()`. As usual, the result can be in `IO`:
 ```haskell
-foreign import javascript "return jsAdd($0, $1)" jsAdd :: Int -> Int -> IO Int
+foreign import javascript "return jsAdd($1, $2)" jsAdd :: Int -> Int -> IO Int
 ```
 A function like `jsAdd` can be defined in a JavaScript file that is given on the command line, e.g., `mhs -temscripten add.js Main -oout.js`. The file is embedded in the output. A package can also provide JavaScript files, in its `jsbits` directory; they are embedded in every program that uses the package.
 
@@ -392,7 +402,7 @@ A function like `jsAdd` can be defined in a JavaScript file that is given on the
 
 ## Preprocessor
 
-Sadly, many Haskell packages need the C preprocessor. MicroHs uses `cpphs`, and the distribution contains the combinator code for it, so `make` builds `bin/cpphs`. The symbol `__MHS__` is defined when compiling with MicroHs.
+Sadly, many Haskell packages need the C preprocessor. MicroHs uses `cpphs`, and the distribution contains the combinator code for it, so `make` builds `bin/cpphs`. The symbol `__MHS__` is defined when compiling with MicroHs. As in GHC, so are `OS_HOST_OS` and `ARCH_HOST_ARCH` (and `OS_BUILD_OS` and `ARCH_BUILD_ARCH`), where `OS` and `ARCH` are the values of `System.Info.os` and `System.Info.arch`, which are the names GHC uses, e.g., `darwin_HOST_OS`, `linux_HOST_OS`, `aarch64_HOST_ARCH`, and `x86_64_HOST_ARCH`. On Windows the system is `mingw32` when the runtime is compiled with MinGW (as for GHC), and `windows` otherwise, e.g., with `cl`.
 
 ---
 
@@ -703,7 +713,7 @@ Some important packages that are known to work: `containers`, `transformers`, `m
 
 ## Compiler
 
-The compiler is written in MicroHs and lives in `src/MicroHs/`. It can also be compiled with GHC (`make bin/gmhs`) and with a slightly patched Hugs (see below). When compiling with GHC, the `ghc/` directory provides some compatibility modules.
+The compiler is written in MicroHs and lives in `src/MicroHs/`. It can also be compiled with GHC (`make bin/gmhs`) and with a slightly patched Hugs (see below). When compiling with GHC, the `ghc/` directory provides some compatibility modules. The compiler also uses some modules of `base`, which are in `lib/libmhs`, so that GHC and Hugs can compile them too; they import `MiniPrelude`, which `ghc/` and `hugs/` provide as well.
 
 The compiler pipeline is:
 1. Lexing and layout processing (`Lex`), and parsing to an abstract syntax tree (`Parse`, `Expr`).
@@ -785,13 +795,17 @@ Data types are not encoded as functions; the runtime handles constructors and `c
 ### Constructors
 Constructor number `k` with `n` fields is the combinator `C_k_n`, where the constructors are numbered from 0 in the order they appear in the `data` declaration. A value is the constructor applied to its fields. For example, with `data Maybe a = Nothing | Just a`, `Nothing` is `C_0_0` and `Just 42` is `C_1_1 42`. A constructor applied to at most `n` arguments is in weak head normal form. A constructor with strict fields is a function that evaluates those fields before building the value, e.g., `\ x y -> seq x (C_0_2 x y)` when the first field is strict. A `newtype` constructor is just `I`.
 
-The runtime knows the encoding of booleans, lists, and tuples:
+The runtime knows the encoding of a few types, since some primitives take or return them:
 
 | Type | Constructors |
 | ---- | ------------ |
 | `Bool` | `False` = `C_0_0`, `True` = `C_1_0` |
+| `Ordering` | `LT` = `C_0_0`, `EQ` = `C_1_0`, `GT` = `C_2_0` (returned by the comparison primitives, e.g., `icmp` and `bscmp`) |
+| `Maybe a` | `Nothing` = `C_0_0`, `Just` = `C_1_1` (returned by, e.g., `tryTakeMVar` and `deRefWeak`) |
 | `[a]` | `[]` = `C_0_0`, `(:)` = `C_1_2` |
 | tuples | `()` = `C_0_0`, `(,)` = `C_0_2`, `(,,)` = `C_0_3`, ... |
+
+The runtime also knows the `Exception` class, so that it can show an exception that has no handler. It does that with `D_2 (U (K2 A))`, i.e., a `case` on the `SomeException`, whose fields are the `Exception` dictionary and the exception itself, that selects `displayException` from the dictionary and applies it to the exception. This code is built by the runtime (`combShowExn` in `src/runtime/eval.c`), so a change to `SomeException` or to the `Exception` class in `Control.Exception.Internal` must be reflected there.
 
 ### Case
 A `case` on a type with `m` constructors normally becomes
@@ -809,16 +823,16 @@ The runtime does not need the arities `ak`, since a constructor knows its number
 
 If the type has more than 4 constructors and fewer than 3/4 of them have an arm, a sparse `case` is used instead:
 ```
-E_m d A_k1_n1 f1 ... A_km_nm fm e
+E_k1_n1_..._km_nm d f1 ... fm e
 ```
-Here `m` is the number of arms, `d` is the default, and each arm `fi` is preceded by `A_ki_ni`, which gives its constructor number and number of fields. The arms are sorted by constructor number.
+Here `m` is the number of arms, `d` is the default, and the arm `fj` is for constructor `kj`, which has `nj` fields. The arms are sorted by constructor number. Since the constructor numbers are part of the combinator, bracket abstraction cannot separate them from the `case`. Below, `E_m` stands for a sparse `case` with `m` arms.
 
 The scrutinee comes last so that `\ x -> case x of ...` becomes just `D_m f0 ... f{m-1}` after bracket abstraction, without any extra combinators.
 
 ### Evaluation
-The constructor and `case` combinators take no space in the heap. Their tag, the constructor number, and the number of fields (or arms) are stored in the pointer itself (see [Memory layout](#memory-layout)). There are 11 bits for the constructor number and 8 bits for the number of fields. A `D_m` uses those 19 bits for an index into a table of case arities, where each entry holds `m` and the arities. Equal entries are shared, and the table is never freed.
+The constructor and `case` combinators take no space in the heap. Their tag, the constructor number, and the number of fields (or arms) are stored in the pointer itself (see [Memory layout](#memory-layout)). There are 11 bits for the constructor number and 8 bits for the number of fields. A `D_m` or `E_m` uses those 19 bits for an index into a table of case arities, where each entry holds `m`, the arities, and for an `E_m` the constructor numbers. Equal entries are shared, and the table is never freed.
 
-To reduce `D_m f0 ... f{m-1} e`, the runtime leaves the arms on the stack, pushes a marker, and evaluates `e`. When the evaluation of `e` reaches a constructor `C_k_n` applied to its `n` fields, the marker is right below it on the stack. The runtime then selects the arm `fk` and overwrites the case redex with `fk e1 ... en`, which needs `n-1` new cells (or with an indirection to `fk` when `n` is 0). For `E_m`, the arm is found by binary search on the constructor numbers, and if there is no match the result is `d`. A constructor that is not directly above a marker is a value.
+To reduce `D_m f0 ... f{m-1} e`, the runtime leaves the arms on the stack, pushes a marker, and evaluates `e`. When the evaluation of `e` reaches a constructor `C_k_n` applied to its `n` fields, the marker is right below it on the stack. The runtime then selects the arm `fk` and overwrites the case redex with `fk e1 ... en`, which needs `n-1` new cells (or with an indirection to `fk` when `n` is 0). For `E_m`, the arm is found by binary search on the constructor numbers in the table, and if there is no match the result is `d`. A constructor that is not directly above a marker is a value.
 
 ### Class dictionaries
 
@@ -846,7 +860,7 @@ The runtime also contains:
 * Buffered file I/O with UTF-8 encoding.
 
 ### Types
-Some types are primitive and known by the runtime, e.g., `Int`, `Word`, `Double`, `Float`, `Ptr`, `IO`, and arrays. The function type, `->`, is (of course) also built in. All other types are defined in Haskell, and the compiler encodes them with constructor and `case` combinators. The runtime knows how lists, booleans, and tuples are encoded (see [Data type encoding](#data-type-encoding)).
+Some types are primitive and known by the runtime, e.g., `Int`, `Word`, `Double`, `Float`, `Ptr`, `IO`, and arrays. The function type, `->`, is (of course) also built in. All other types are defined in Haskell, and the compiler encodes them with constructor and `case` combinators. The runtime knows how booleans, orderings, `Maybe`, lists, and tuples are encoded (see [Data type encoding](#data-type-encoding)).
 
 ### Memory layout
 Memory is allocated in cells.  Each cell has room for two pointers (two words, typically 16 bytes), so it can represent an application node.  A few bits indicate if the cell is an application or something else. If it is something else, one word is a tag, e.g., an integer or an indirection, and the other word stores the payload, e.g., the integer value.

@@ -24,7 +24,8 @@ handleWriteToString act = do
   act h
   with nullPtr $ \ bufp ->
     with 0 $ \ lenp -> do
-      c_get_mem bf bufp lenp                   -- get buffer and length
+      -- get buffer and length; h must be alive here, its finalizer closes bf
+      withHandleAny h $ \ bf' -> c_get_mem bf' bufp lenp
       buf <- peek bufp
       len <- peek lenp
       res <- peekCAStringLen (buf, len)        -- encode as a string
@@ -50,7 +51,8 @@ handleWriteToByteString act = do
   act h
   with nullPtr $ \ bufp ->
     with 0 $ \ lenp -> do
-      c_get_mem bf bufp lenp                   -- get buffer and length
+      -- get buffer and length; h must be alive here, its finalizer closes bf
+      withHandleAny h $ \ bf' -> c_get_mem bf' bufp lenp
       buf <- peek bufp
       len <- peek lenp
       res <- BS.primPackCStringLen buf len        -- create the bytestring

@@ -5,23 +5,30 @@
 -- The value is serialized to the combinator file format (see doc/COMB.md),
 -- the combinator code is parsed, and then decompiled to lambda expressions
 -- by reducing the combinators symbolically.  Constructors (C_k_n) and the
--- case combinators (D_a0_..._a{m-1} and E_m) become constructors and case
--- expressions.  The number of fields of each arm comes from the arities ak
--- of a dense case, and from the A_k_n tags of a sparse case.
+-- case combinators (D_a0_..._a{m-1} and E_k1_n1_..._km_nm) become constructors
+-- and case expressions.  The number of fields of each arm comes from the
+-- arities in the case combinator.
+-- The definitions are named by their labels, or by their names when the
+-- file has them (mhs -oFILE.combffi).
 module Mhs.Reflect(
   Ident, Exp(..), Literal(..), Pat(..), Prog(..),
-  reflect, reflectCombinators,
+  reflect, reflectCombinators, hReflect,
   parseCombinators, decompile,
   ppProg, ppExp,
   ) where
 import Control.Monad
-import Data.ByteString.Char8(unpack, pack, ByteString)
+import Data.ByteString.Char8(unpack, pack, ByteString, hGetContents)
 import Data.Char(isAlphaNum, isDigit, isSpace, chr, ord)
 import Data.Int(Int64)
-import Data.List(stripPrefix)
+import Data.List(isSuffixOf, stripPrefix)
 import qualified Data.Text as T
 import Data.Text.Encoding(decodeUtf8)
+import Foreign.Ptr(Ptr)
 import Mhs.Array(accumArray, (!))
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(Pretty(..), Doc, text, (<+>), sep, vcat, hsep, nest, hang,
+                                           punctuate, maybeParens, render, appPrec)
+import System.IO(Handle, hLookAhead, hGetChar)
+import System.IO.Internal(BFILE, addTransducer)
 import System.IO.Serialize(writeSerializedBS)
 
 type Ident = String
@@ -32,7 +39,6 @@ data Exp
   | App Exp Exp
   | Lit Literal
   | Con Int Int                   -- constructor number k with n fields, C_k_n
-  | Arm Int Int                   -- the tag of an arm of a sparse case, A_k_n
   | Case Exp [(Pat, Exp)] (Maybe Exp)  -- scrutinee, arms, default
   | Let [(Ident, Exp)] Exp        -- recursive bindings
   | Array [Exp]
@@ -67,28 +73,51 @@ reflect a = decompile <$> reflectCombinators a
 reflectCombinators :: a -> IO Prog
 reflectCombinators a = parseCombinators . unpack <$> writeSerializedBS a
 
+foreign import ccall "add_lzma_decompressor" c_add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
+
+-- | Read a serialized value, e.g., a combinator file written by mhs or a
+-- file written by writeSerialized, and turn it into an expression.
+-- A .combffi file written by mhs has the names of the definitions,
+-- and then they are used instead of the labels.
+-- The file may be compressed (mhs -z, or writeSerializedCompressed).
+-- Open the file with openBinaryFile, since it may contain bytes that
+-- are not UTF-8.  The handle is closed.
+hReflect :: Handle -> IO Prog
+hReflect h = do
+  c <- hLookAhead h
+  h' <- if c == 'z' || c == 'q' then do        -- compressed?
+          _ <- hGetChar h
+          addTransducer c_add_lzma_decompressor h
+        else
+          return h
+  decompile . parseCombinators . unpack <$> hGetContents h'
+
 -----------------------------------------------------------------------------
 -- Parsing the combinator file format
 
 -- This must agree with the version in src/runtime/eval.c.
 combVersion :: String
-combVersion = "v9.2"
+combVersion = "v9.3"
 
--- | Parse a serialized value, including the header.
+-- | Parse a serialized value, including the header, and the names
+-- of the definitions, if present.
 parseCombinators :: String -> Prog
 parseCombinators s =
   case stripPrefix (combVersion ++ "\n") s of
-    Just r | (n@(_:_), '\n':r') <- span isDigit r, all isDigit n -> renameLabels (parseGraph r')
+    Just r | (n@(_:_), '\n':r') <- span isDigit r, all isDigit n ->
+      case parseGraph r' of
+        (Prog defs e, rest) -> renameLabels (parseNames rest) (Prog defs (dropAs e))
     _ -> error $ "Mhs.Reflect: unsupported combinator file format: " ++ show (takeWhile (/= '\n') s)
 
-parseGraph :: String -> Prog
+-- Parse the graph, and return what follows it.
+parseGraph :: String -> (Prog, String)
 parseGraph = p [] []
   where
-    p :: [(Ident, Exp)] -> [Exp] -> String -> Prog
+    p :: [(Ident, Exp)] -> [Exp] -> String -> (Prog, String)
     p defs stk (' ':s) = p defs stk s
     p defs stk ('\n':s) = p defs stk s
     p defs (x:f:stk) ('@':s) = p defs (App f x : stk) s
-    p defs [e] ('}':_) = Prog (reverse defs) e
+    p defs [e] ('}':s) = (Prog (reverse defs) e, s)
     p defs stk ('#':'#':s) = lit (LInt64 . read) defs stk s
     p defs stk ('#':s) = lit (LInt . read) defs stk s
     p defs stk ('&':'&':s) = lit (LFloat . read) defs stk s
@@ -119,22 +148,47 @@ parseGraph = p [] []
     p defs stk s@(_:_) = case tok s of (c, r) -> p defs (atom c : stk) r
     p _ _ s = perr s
 
-    lit :: (String -> Literal) -> [(Ident, Exp)] -> [Exp] -> String -> Prog
+    lit :: (String -> Literal) -> [(Ident, Exp)] -> [Exp] -> String -> (Prog, String)
     lit con defs stk s =
       case tok s of (sn, r) -> p defs (Lit (con sn) : stk) r
 
     tok = break isSpace
     perr s = error $ "Mhs.Reflect: parse error at " ++ show (take 20 s)
 
--- The label numbers depend on heap addresses, so they differ between runs.
--- Rename the labels to _1, _2, ... in the order they are defined, which only
--- depends on the shape of the graph.
-renameLabels :: Prog -> Prog
-renameLabels (Prog defs e) = Prog [ (ren i, sub d) | (i, d) <- defs ] (sub e)
+-- In a file written by mhs the graph ends with A d1 (A d2 (... (A dn e))),
+-- where the di are the definitions.  Since A x y = y, that is just e.
+dropAs :: Exp -> Exp
+dropAs (App (App (Lit (LPrim "A")) _) e) = dropAs e
+dropAs e = e
+
+-- The names of the definitions, which mhs puts last in a .combffi file,
+-- after the foreign imports:
+--   #####Names
+--   label name
+--   ...
+parseNames :: String -> [(Int, Ident)]
+parseNames s =
+  case dropWhile (/= "#####Names") (lines s) of
+    _ : lns -> names lns
+    [] -> []
+  where
+    names (ln : lns) | (l@(_:_), ' ':n@(_:_)) <- span isDigit ln = (read l, n) : names lns
+    names _ = []
+
+-- A label that has a name is renamed to it.
+-- The label numbers of a serialized value depend on heap addresses, so they
+-- differ between runs.  Rename the other labels to _1, _2, ... in the order
+-- they are defined, which only depends on the shape of the graph.
+renameLabels :: [(Int, Ident)] -> Prog -> Prog
+renameLabels names (Prog defs e) = Prog [ (ren i, sub d) | (i, d) <- defs ] (sub e)
   where
     nums = [ read l | ('_':l, _) <- defs ] :: [Int]
-    tbl = accumArray (\ _ x -> x) 0 (0, maximum (0 : nums)) (zip nums [1 :: Int ..])
-    ren ('_':l) = '_' : show (tbl ! read l)
+    top = maximum (0 : nums)
+    tbl = accumArray (\ _ x -> x) 0 (0, top) (zip nums [1 :: Int ..])
+    named = accumArray (\ _ x -> Just x) Nothing (0, top) [ ln | ln@(l, _) <- names, l <= top ]
+    ren ('_':l) | Just n <- named ! k = n
+                | otherwise = '_' : show (tbl ! k)
+                where k = read l
     ren i = i
     sub (Var i) = Var (ren i)
     sub (App f a) = App (sub f) (sub a)
@@ -146,7 +200,6 @@ atom :: String -> Exp
 atom s =
   case s of
     'C':'_':r | Just (k, n) <- twoNums r -> Con k n
-    'A':'_':r | Just (k, n) <- twoNums r -> Arm k n
     _ -> Lit (LPrim s)
   where
     twoNums r =
@@ -225,12 +278,16 @@ spine = go []
   where go as (App f a) = go (a:as) f
         go as e = (e, as)
 
--- The case combinators: D_a0_..._a{m-1}, with the arities of the arms, and E_m.
-data CaseComb = CaseD [Int] | CaseS Int
+-- The case combinators: D_a0_..._a{m-1}, with the arities of the arms, and
+-- E_k1_n1_..._km_nm, with the constructor numbers and arities of the arms.
+data CaseComb = CaseD [Int] | CaseS [(Int, Int)]
 
 caseComb :: String -> Maybe CaseComb
 caseComb ('D':'_':r) | Just as <- nums r = Just (CaseD as)
-caseComb ('E':'_':r) | Just [m] <- nums r = Just (CaseS m)
+caseComb ('E':'_':r) | Just kns <- nums r >>= pairs = Just (CaseS kns)
+  where pairs (k : n : ns) = ((k, n) :) <$> pairs ns
+        pairs [] = Just []
+        pairs _ = Nothing
 caseComb _ = Nothing
 
 -- Numbers separated by _
@@ -244,7 +301,7 @@ nums r =
 -- The number of arguments of a case combinator, including the scrutinee.
 caseArgs :: CaseComb -> Int
 caseArgs (CaseD as) = length as + 1
-caseArgs (CaseS m) = 2 * m + 2
+caseArgs (CaseS kns) = length kns + 2
 
 -- | Decompile combinator code to lambda expressions.
 decompile :: Prog -> Prog
@@ -287,7 +344,7 @@ dec = go
               let (cas, rest) = splitAt n as
               c' <- case cc of
                       CaseD ars -> dense ars cas
-                      CaseS _   -> sparse cas
+                      CaseS kns -> sparse kns cas
               apps c' <$> mapM go rest
         (f, as) -> apps f <$> mapM go as
 
@@ -298,19 +355,14 @@ dec = go
       s <- go scrut
       return (Case s arms' Nothing)
 
-    -- E_m d A_k1_n1 f1 ... A_km_nm fm e
-    sparse (d : cas) = do
-      let pairs (Arm k n : f : r) = (\ ps -> (k, n, f) : ps) <$> pairs r
-          pairs [_] = Just []
-          pairs _ = Nothing
-      case pairs cas of
-        Just kns -> do
-          arms' <- mapM (\ (k, n, f) -> arm k n f) kns
-          d' <- go d
-          s <- go (last cas)
-          return (Case s arms' (Just d'))
-        Nothing -> error "Mhs.Reflect: bad sparse case"
-    sparse [] = error "Mhs.Reflect: bad sparse case"
+    -- E_k1_n1_..._km_nm d f1 ... fm e
+    sparse kns (d : cas) = do
+      let (arms, scrut) = splitAt (length kns) cas
+      arms' <- zipWithM (uncurry arm) kns arms
+      d' <- go d
+      s <- go (head scrut)
+      return (Case s arms' (Just d'))
+    sparse _ [] = error "Mhs.Reflect: bad sparse case"
 
     -- An arm for constructor k with n fields.
     arm k n f = do
@@ -319,59 +371,87 @@ dec = go
       return (PCon k n vs, b)
 
 -----------------------------------------------------------------------------
--- Printing
+-- Printing, as Haskell code.  What fits on a line is printed on one line,
+-- e.g., case x of { C_0_0 -> 0; C_1_2 y z -> y }, and otherwise a case or
+-- let has a line for each arm or definition, still with the braces and
+-- semicolons, and an application a line for each argument.
 
+instance Pretty Exp where
+  pPrintPrec _ d = ppr (if d <= 0 then 0 else if d <= appPrec then 1 else 2)
+
+instance Pretty Prog where
+  pPrint = pprProg
+
+-- | A program as Haskell code, a let with a definition per line if it has
+-- definitions.  There is no newline at the end.
 ppProg :: Prog -> String
-ppProg (Prog [] b) = ppExp b
-ppProg (Prog ies b) = unlines $
-  ["let"] ++ map (\ (i, e) -> "  " ++ i ++ " = " ++ ppExp e) ies ++ ["in  " ++ ppExp b]
+ppProg = render . pprProg
 
+-- | An expression as Haskell code.
 ppExp :: Exp -> String
-ppExp e = pp 0 e ""
+ppExp = render . ppr 0
+
+pprProg :: Prog -> Doc
+pprProg (Prog [] b) = ppr 0 b
+pprProg (Prog ies b) = vcat [text "let", nest 2 (vcat (map pprDef ies)), text "in " <+> ppr 0 b]
+
+-- A definition.  The variables of a lambda are on the line of the name.
+pprDef :: (Ident, Exp) -> Doc
+pprDef (i, e@(Lam _ _)) = hang (ppIdent i <+> text "=" <+> h) 2 b where (h, b) = pprLam e
+pprDef (i, e) = hang (ppIdent i <+> text "=") 2 (ppr 0 e)
+
+-- The variables of a lambda, and its body.
+pprLam :: Exp -> (Doc, Doc)
+pprLam e = (text ("\\" ++ unwords vs ++ " ->"), ppr 0 b)
+  where (vs, b) = lams e
 
 -- Precedence: 0 anywhere, 1 function in an application, 2 argument.
-pp :: Int -> Exp -> ShowS
-pp _ (Var i) = showString i
-pp p (Lit l) = ppLit p l
-pp _ (Con k n) = showString ("C_" ++ show k ++ "_" ++ show n)
-pp _ (Arm k n) = showString ("A_" ++ show k ++ "_" ++ show n)
-pp _ (Array es) = showString "[|" . commas (map (pp 0) es) . showString "|]"
-pp p e@(Lam _ _) = paren (p > 0) $
-  let (vs, b) = lams e
-  in  showString "\\" . showString (unwords vs) . showString " -> " . pp 0 b
-pp p (App f a) = paren (p > 1) $ pp 1 f . showString " " . pp 2 a
-pp p (Case s arms md) = paren (p > 0) $
-  showString "case " . pp 0 s . showString " of { " .
-  semis (map ppArm arms ++ maybe [] (\ d -> [showString "_ -> " . pp 0 d]) md) .
-  showString " }"
-  where ppArm (PCon k n vs, b) =
-          showString ("C_" ++ show k ++ "_" ++ show n) .
-          foldr (\ v r -> showString " " . showString (if v `occursIn` b then v else "_") . r) id vs .
-          showString " -> " . pp 0 b
-pp p (Let bs b) = paren (p > 0) $
-  showString "let { " . semis (map (\ (i, e) -> showString i . showString " = " . pp 0 e) bs) .
-  showString " } in " . pp 0 b
+ppr :: Int -> Exp -> Doc
+ppr _ (Var i) = ppIdent i
+ppr p (Lit l) = pprLit p l
+ppr _ (Con k n) = conName k n
+ppr _ (Array es) = text "[|" <> sep (punctuate (text ",") (map (ppr 0) es)) <> text "|]"
+ppr p e@(Lam _ _) = maybeParens (p > 0) (hang h 2 b) where (h, b) = pprLam e
+ppr p e@(App _ _) = maybeParens (p > 1) (sep (ppr 1 f : map (nest 2 . ppr 2) as)) where (f, as) = spine e
+ppr p (Case s arms md) = maybeParens (p > 0) $
+  block (text "case" <+> ppr 0 s <+> text "of") (map pprArm arms ++ [ arm (text "_") d | Just d <- [md] ])
+  where pprArm (PCon k n vs, b) = arm (hsep (conName k n : [ text (if v `occursIn` b then v else "_") | v <- vs ])) b
+        arm l b = hang (l <+> text "->") 2 (ppr 0 b)
+ppr p (Let bs b) = maybeParens (p > 0) $
+  sep [block (text "let") (map pprDef bs), text "in" <+> ppr 0 b]
 
-ppLit :: Int -> Literal -> ShowS
-ppLit p l =
+-- A block, h { d1; ...; dn }, on one line, or with a line for each di.
+block :: Doc -> [Doc] -> Doc
+block h ds = sep ([h <+> text "{"] ++ map (nest 2) (punctuate (text ";") ds) ++ [text "}"])
+
+pprLit :: Int -> Literal -> Doc
+pprLit p l =
   case l of
     LInt i      -> num i
     LInt64 i    -> num i
     LDouble d   -> num d
     LFloat f    -> num f
     LInteger i  -> num i
-    LBytes bs   -> showString "B" . shows (unpack bs)
-    LString s   -> shows s
-    LPrim s     -> paren (isOper s) (showString s)
-    LFFI s      -> showString ("^" ++ s)
-    LFunPtr s   -> showString (";" ++ s)
-    LTick s     -> showString ("!" ++ show s)
-  where num :: (Show a) => a -> ShowS
-        num x = let s = show x in paren (p > 1 && take 1 s == "-") (showString s)
+    LBytes bs   -> text ("B" ++ show (unpack bs))
+    LString s   -> text (show s)
+    LPrim s     -> maybeParens (isOper s) (text s)
+    LFFI s      -> text ("^" ++ s)
+    LFunPtr s   -> text (";" ++ s)
+    LTick s     -> text ("!" ++ show s)
+  where num :: (Show a) => a -> Doc
+        num x = let s = show x in maybeParens (p > 1 && take 1 s == "-") (text s)
+
+conName :: Int -> Int -> Doc
+conName k n = text ("C_" ++ show k ++ "_" ++ show n)
+
+-- A variable, which can be the name of a definition, e.g., Data.List.++
+ppIdent :: Ident -> Doc
+ppIdent i = maybeParens (isOper i) (text i)
 
 -- Operators, e.g., + and IO.>>=, are printed in parentheses.
+-- A name that ends with a dot is the operator ., e.g., Data.Function..
 isOper :: String -> Bool
-isOper = not . all (\ c -> isAlphaNum c || c == '_' || c == '\'' || c == '.')
+isOper s = not (all (\ c -> isAlphaNum c || c == '_' || c == '\'' || c == '.') s) || "." `isSuffixOf` s
 
 lams :: Exp -> ([Ident], Exp)
 lams (Lam v e) = case lams e of (vs, b) -> (v:vs, b)
@@ -387,15 +467,3 @@ occursIn v = occ
     occ (Let bs b) = v `notElem` map fst bs && (any (occ . snd) bs || occ b)
     occ (Array es) = any occ es
     occ _ = False
-
-paren :: Bool -> ShowS -> ShowS
-paren True s = showString "(" . s . showString ")"
-paren False s = s
-
-semis :: [ShowS] -> ShowS
-semis [] = id
-semis (s:ss) = s . foldr (\ t r -> showString "; " . t . r) id ss
-
-commas :: [ShowS] -> ShowS
-commas [] = id
-commas (s:ss) = s . foldr (\ t r -> showString ", " . t . r) id ss

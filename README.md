@@ -1,3 +1,5 @@
+<img src="doc/microhs-logo.jpg" alt="MicroHs" width="420">
+
 # Micro Haskell
 
 MicroHs (`mhs`) is a compiler for an extended subset of Haskell 2010, with many GHC extensions. It compiles to combinators that are executed by a small, portable runtime system written in C. The compiler can compile itself, and all you need to build it is a C compiler; no Haskell compiler is required. The runtime is small enough to run on micro-controllers.
@@ -44,5 +46,7 @@ Running `mhs` with no arguments starts an interactive session.
 ## Documentation
 
 The full documentation is in [`doc/MicroHs.md`](doc/MicroHs.md).
+
+There are some [slides](https://augustss.github.io/miso-slides/) with a general presentation of MicroHs.
 
 There is also a [presentation from the Haskell Symposium 2024](https://docs.google.com/presentation/d/1WsSiSwypNVTm0oZ3spRYF8gA59wyteOsIkPRjCUAZec/edit?usp=sharing) ([video](https://m.youtube.com/watch?v=uMurx1a6Zck&t=36m)) and a short paper, [`doc/hs2024.pdf`](doc/hs2024.pdf).

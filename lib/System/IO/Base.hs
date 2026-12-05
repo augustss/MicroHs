@@ -90,21 +90,21 @@ hClose h =
     hCloseReal h
 
 hCloseReal :: Handle -> IO ()
-hCloseReal h = do
-  m <- getHandleState h
-  case m of
-    HClosed -> return ()
-    HSemiClosed -> return ()
-    _ -> do
-      killHandle h
-      withHandleAny h c_closeb
-  setHandleState h HClosed
+hCloseReal h =
+  modifyHandleState h $ \ m -> do
+    case m of
+      HClosed -> return ()
+      HSemiClosed -> return ()
+      _ -> do
+        killHandle h
+        withHandleAny h c_closeb
+    return (HClosed, ())
 
 hFlush :: Handle -> IO ()
 hFlush h = withHandleWr h c_flushb
 
-hGetChar :: Handle -> IO Char
-hGetChar h = withHandleRd h $ \ p -> do
+hGetCharB :: Handle -> Ptr BFILE -> IO Char
+hGetCharB h p = do
   c <- c_getb p
   if c == (-1::Int) then
     ioErrH h EOF "hGetChar"
@@ -113,9 +113,12 @@ hGetChar h = withHandleRd h $ \ p -> do
   else
     return (chr c)
 
+hGetChar :: Handle -> IO Char
+hGetChar h = withHandleRd h $ hGetCharB h
+
 hLookAhead :: Handle -> IO Char
 hLookAhead h = withHandleRd h $ \ p -> do
-  c <- hGetChar h
+  c <- hGetCharB h p
   c_ungetb (ord c) p
   return c
 
@@ -165,22 +168,31 @@ hGetLine h = loop ""
 getLine :: IO String
 getLine = hGetLine stdin
 
+hPutCharRaw :: Handle -> Char -> IO ()
+hPutCharRaw h c
+  | i `primIntAnd` 0x1ff800 == 0xd800 = ioErrH h InvalidArgument "hPutChar: surrogate"
+  | otherwise = withHandleAny h $ c_putb i
+  where i = ord c
+
+hPutStrRaw :: Handle -> String -> IO ()
+hPutStrRaw h = mapM_ (hPutCharRaw h)
+
 writeFile :: FilePath -> String -> IO ()
 writeFile p s = do
   h <- openFile p WriteMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 writeBinaryFile :: FilePath -> String -> IO ()
 writeBinaryFile p s = do
   h <- openBinaryFile p WriteMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 appendFile :: FilePath -> String -> IO ()
 appendFile p s = do
   h <- openFile p AppendMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 {-
@@ -210,17 +222,28 @@ readBinaryFile p = do
 
 -- Lazy hGetContents
 hGetContents :: Handle -> IO String
-hGetContents h = withHandleRd h $ \ p -> do
-  c <- c_getb p
-  if c == (-1::Int) then do
-    hClose h                           -- EOF, so close the handle
-    setHandleState h HSemiClosed       -- but still allow a regular close
-    return ""
-  else if c `primIntAnd` 0x1ff800 == 0xd800 then
-    ioErrH h InvalidArgument "hGetContents: surrogate"
-  else do
-    cs <- unsafeInterleaveIO (hGetContents h)
-    return (chr c : cs)
+hGetContents h = do
+  modifyHandleState h $ \ m -> do
+    unless (m == HRead || m == HReadWrite) (error "Bad Handle mode")
+    return (HSemiClosed, ())
+  hGetContentsRaw h
+
+hGetContentsRaw :: Handle -> IO String
+hGetContentsRaw h =
+  withHandleAny h $ \ p -> do
+    c <- c_getb p
+    if c == (-1::Int) then do
+      -- EOF, so close the handle (unless stdin).
+      -- The handle state is already HSemiClosed.
+      unless (h == stdin) $ do
+        killHandle h
+        c_closeb p
+      return ""
+    else if c `primIntAnd` 0x1ff800 == 0xd800 then
+      ioErrH h InvalidArgument "hGetContents: surrogate"
+    else do
+      cs <- unsafeInterleaveIO (hGetContentsRaw h)
+      return (chr c : cs)
 
 getContents :: IO String
 getContents = hGetContents stdin

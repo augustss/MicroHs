@@ -1,0 +1,8 @@
+Foo
+P 1
+Just (P 2)
+[3]
+N 4
+N (Age 5)
+N (Age 6)
+P 7

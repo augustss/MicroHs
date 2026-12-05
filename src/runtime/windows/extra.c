@@ -243,6 +243,7 @@ closedir(DIR *d)
 }
 
 #define MKDIR(s, m) mkdir(s)
+#define RMDIR(s) _rmdir(s)
 
 int
 setenv(const char *name, const char *value, int overwrite)
@@ -346,6 +347,28 @@ get_file_size(const char *path)
     return -1;
   }
   return st.st_size;
+}
+
+char *
+canon_path(const char *path)
+{
+  size_t len = strlen(path) + 1024;
+  char *buf = malloc(len);
+  char *r;
+  if (buf == NULL)
+    return NULL;
+  r = _fullpath(buf, path, len);
+  if (r == NULL)
+    free(buf);
+  return r;
+}
+
+int
+rename_path(const char *old, const char *new, int replace)
+{
+  if (replace)
+    return MoveFileExA(old, new, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+  return rename(old, new);
 }
 
 int64_t

@@ -38,7 +38,7 @@ import System.IO
 import System.IO.Serialize
 import System.IO.TimeMilli
 import System.IO.Transducers(addLZMA, addBase64)
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 
 main :: IO ()
 main = do
@@ -411,13 +411,16 @@ mainCompile flags mn = do
       h <- openBinaryFile outFile WriteMode
       h' <- if base64 flags then do addBase64 h else return h
       h'' <- if compress flags then do hPutChar h' 'z'; addLZMA h' else return h'
-      hPutStr h'' outData
+      BS.hPutStr h'' (BS.pack outData)
       when (outFile `hasTheExtension` ".combffi") $ do
         -- add FFI info
-        hPutStrLn h'' "\n#####"
+        hPutStrLn h'' "\n#####FFI"
         let putFFI (_, Lit (LForImp _ i n t)) = hPutStrLn h'' $ n ++ " = " ++ show i ++ " :: " ++ prettyShow t
             putFFI _ = return ()
         mapM_ putFFI outDefs
+        -- add the names of the definitions, after their labels
+        hPutStrLn h'' "#####Names"
+        mapM_ (\ (l, i) -> hPutStrLn h'' $ l ++ " " ++ showIdent i) labelNames
       hClose h''
      else if outFile `hasTheExtension` ".c" then
       writeFile outFile cCode

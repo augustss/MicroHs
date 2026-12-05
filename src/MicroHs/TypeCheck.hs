@@ -34,14 +34,14 @@ import MicroHs.Flags
 import MicroHs.Graph
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
-import qualified MicroHs.IntMap as IM
+import qualified Mhs.WordMap as WM
 import MicroHs.List
 import MicroHs.Names
 import MicroHs.Lex(readInt)
 import MicroHs.Parse(dotDotIdent)
 import MicroHs.SymTab
 import MicroHs.TCMonad
-import Text.PrettyPrint.HughesPJLiteClass
+import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import Debug.Trace
 
 --primitiveKinds :: [String]
@@ -361,6 +361,9 @@ mkTCState mdlName globs mdls =
 
     dflts = foldr (mergeDefaults . tDefaults . snd) M.empty mdls
 
+    -- Every import makes its names available qualified with one of these.
+    quals = nub $ mdlName : [ fromMaybe mn mas | (ImportSpec _ _ _ mas _, TModule mn _ _ _ _ _) <- mdls ]
+
   in TC { moduleName = mdlName,
           unique = 1,
           fixTable = addPrimFixs allFixes,
@@ -369,12 +372,13 @@ mkTCState mdlName globs mdls =
           dataTable = gDataTable globs,
           valueTable = foldr (uncurry stInsertGlbA) allValues primValues,
           assocTable = allAssocs,
-          uvarSubst = IM.empty,
+          uvarSubst = WM.empty,
           tcMode = TCExpr,
           classTable = gClassTable globs,
           ctxTables = (gInstInfo globs, [], [], []),
           constraints = [],
-          defaults = dflts
+          defaults = dflts,
+          importQuals = quals
         }
 
 mergeDefaults :: Defaults -> Defaults -> Defaults
@@ -449,7 +453,7 @@ addInstTable ics = do
       -- [u ..] is not portable between 64 and 32 bit since it uses
       -- maxBound::Int which will differ between them.
       -- XXX Using a function in InstInfo is not ideal.
-      zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks [u .. 100000000::Int]
+      zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks [u .. 100000000::Word]
 
     mkInstInfo :: InstDictC -> T (Ident, InstInfo)
     mkInstInfo (e, iks, ctx, ct, fds) = do
@@ -665,10 +669,10 @@ sArrow = tArrow
 
 setUVar :: TRef -> EType -> T ()
 setUVar r1 (EUVar r2) | r1 <= r2 = error "setUVar"
-setUVar i t = modify $ \ ts -> ts{ uvarSubst = IM.insert i t (uvarSubst ts) }
+setUVar i t = modify $ \ ts -> ts{ uvarSubst = WM.insert i t (uvarSubst ts) }
 
-getUVar :: Int -> T (Maybe EType)
-getUVar i = gets (IM.lookup i . uvarSubst)
+getUVar :: TRef -> T (Maybe EType)
+getUVar i = gets (WM.lookup i . uvarSubst)
 
 munify :: HasCallStack =>
           SLoc -> Expected -> EType -> T ()
@@ -700,12 +704,6 @@ expandSyn at = do
     chk _ = impossible
   chk rt
   return rt
-
-expandSynNoChk :: HasCallStack =>
-                  EType -> T EType
-expandSynNoChk t = do
-  syns <- gets synTable
-  return $ expandSyn' syns t
 
 -- Expand with the given synonym table.
 expandSyn' :: HasCallStack =>
@@ -895,7 +893,7 @@ niceTypes2 a b = do
     [a', b'] -> return (a', b')
     _        -> impossible
 
-uvarsOf :: EType -> [Int]
+uvarsOf :: EType -> [TRef]
 uvarsOf (EUVar i) = [i]
 uvarsOf (EApp f a) = uvarsOf f ++ uvarsOf a
 uvarsOf (EForall _ _ t) = uvarsOf t
@@ -904,7 +902,7 @@ uvarsOf _ = []
 
 -- Reset unification map
 tcReset :: T ()
-tcReset = modify $ \ ts -> ts{ uvarSubst = IM.empty }
+tcReset = modify $ \ ts -> ts{ uvarSubst = WM.empty }
 
 newUVar :: T EType
 newUVar = EUVar <$> newUniq
@@ -1813,7 +1811,8 @@ tcDefValue adef =
       return $ Fcn (qualIdent' mn i) teqns
     ForImp cc sf ie i t -> do
       mn <- gets moduleName
-      t' <- withNewtypeAsSyns (expandSynLoc t)
+      -- Keep the newtypes for C types, see cNewtypes.
+      t' <- withSomeNewtypesAsSyns ((`notElem` map fst cNewtypes) . unIdent) (expandSynLoc t)
       pure $ ForImp cc sf ie (qualIdent' mn i) t'
     -- Check that a foreign export match the declaration type.
     -- In most cases the types will be the same, but the declaration can be overloaded
@@ -1920,7 +1919,7 @@ instance Show Expected where
   show (Check t) = "(Check " ++ showExpr t ++ ")"
 -}
 instance Pretty Expected where
-  pPrintPrec l _ (Infer r) = parens $ text "Infer" <+> pPrint0 l r
+  pPrintPrec _ _ (Infer r) = parens $ text "Infer" <+> text (show r)
   pPrintPrec l _ (Check t) = parens $ text "Check" <+> pPrint0 l t
 
 
@@ -1955,7 +1954,7 @@ tGetRefType :: HasCallStack =>
                TRef -> T EType
 tGetRefType ref = do
   m <- gets uvarSubst
-  case IM.lookup ref m of
+  case WM.lookup ref m of
     Nothing -> return (EUVar ref)
     Just t  -> return t
 
@@ -1964,8 +1963,8 @@ tSetRefType :: HasCallStack =>
                SLoc -> TRef -> EType -> T ()
 tSetRefType loc ref t = do
   m <- gets uvarSubst
-  case IM.lookup ref m of
-    Nothing -> putUvarSubst (IM.insert ref t m)
+  case WM.lookup ref m of
+    Nothing -> putUvarSubst (WM.insert ref t m)
     Just tt -> unify loc tt t
 
 -- Get the type of an already set Expected
@@ -2081,10 +2080,13 @@ tcExprR mt ae =
         _ -> impossible
     ECase a arms -> do
       -- XXX should look more like EIf
-      (ea, ta) <- tInferExpr a
+      -- Solve the scrutinee's constraints before checking the arms.
+      -- Solving can refine its type (e.g., HasField for r.f), and a
+      -- GADT pattern needs the refined type for its given equalities.
+      ((ea, ta), bs) <- solveLocalConstraints $ tInferExpr a
       tt <- tGetExpType mt
       earms <- mapM (tcArm tt ta) arms
-      return (ECase ea earms)
+      return (ECase (eLetB (eBinds bs) ea) earms)
     ELet bs a -> tcBinds bs $ \ ebs -> do { ea <- tcExpr mt a; return (ELet ebs ea) }
     ETuple es ->
       case unTuple mt of
@@ -2165,6 +2167,7 @@ tcExprR mt ae =
           es' <- mapM (tCheckExpr te) es
           return (EListish (LList es'))
     EListish (LCompr eret ass) -> do
+      tr <- newUVar
       let
         doStmts :: [EStmt] -> [EStmt] -> T ([EStmt], Typed Expr)
         doStmts rss xs =
@@ -2177,7 +2180,7 @@ tcExprR mt ae =
                 SBind p a -> do
                   v <- newUVar
                   ea <- tCheckExprAndSolve (tApp (tList loc) v) a
-                  tCheckPatC v p $ \ ep -> doStmts (SBind ep ea : rss) ss
+                  tCheckPatC tr v p $ \ ep -> doStmts (SBind ep ea : rss) ss
                 SThen a -> do
                   ea <- tCheckExprAndSolve (tBool (getSLoc a)) a
                   doStmts (SThen ea : rss) ss
@@ -2187,8 +2190,7 @@ tcExprR mt ae =
                 SRec _ ->
                   tcError (getSLoc as) "rec not allowed"
       (rss, (ea, ta)) <- doStmts [] ass
-      let
-        tr = tApp (tList loc) ta
+      unify loc tr (tApp (tList loc) ta)
       munify loc mt tr
       return (EListish (LCompr ea rss))
     EListish (LFrom       e)        -> tcExpr mt (enumCall loc "From" [e])
@@ -2434,7 +2436,7 @@ tcExprApFn mt fn atfn aargs = do
         -- have more type information.  See tests/Eq1.hs.
         -- But instSigma may transform the input expression, so we have to be careful.
         let etmp = EUVar ugly
-            ugly = -1::Int
+            ugly = maxBound :: Word
         etmp' <- instSigma loc etmp rt mt
 
         let arg (ArgExpr e t) = do
@@ -2823,7 +2825,7 @@ tcPats at pps ta =
         p:ps -> do
           (tp, tr) <- unArrow (getSLoc p) at'
           -- tCheckPatC dicts used in tcAlt solve
-          tCheckPatC tp p $ \ p' -> tcPats tr ps $ \ t' ps' -> ta t' (p' : ps')
+          tCheckPatC tr tp p $ \ p' -> tcPats tr ps $ \ t' ps' -> ta t' (p' : ps')
         [] -> ta at' []   -- base case, no more arguments, explicit or implicit
 
 
@@ -2837,34 +2839,35 @@ tcAlts t (EAlts alts bs) =
 
 tcAlt :: HasCallStack => EType -> EAlt -> T EAlt
 --tcAlt t (_, rhs) | trace ("tcAlt: " ++ showExpr rhs ++ " :: " ++ showEType t) False = undefined
-tcAlt t (ss, rhs) = tcGuards ss $ \ ss' -> do
+tcAlt t (ss, rhs) = tcGuards t ss $ \ ss' -> do
   rhs' <- tCheckExprAndSolve t rhs
   return (ss', rhs')
 
-tcGuards :: [EStmt] -> ([EStmt] -> T EAlt) -> T EAlt
-tcGuards [] ta = ta []
-tcGuards (s:ss) ta = tcGuard s $ \ rs -> tcGuards ss $ \ rss -> ta (rs:rss)
+tcGuards :: EType -> [EStmt] -> ([EStmt] -> T EAlt) -> T EAlt
+tcGuards _ [] ta = ta []
+tcGuards t (s:ss) ta = tcGuard t s $ \ rs -> tcGuards t ss $ \ rss -> ta (rs:rss)
 
-tcGuard :: EStmt -> (EStmt -> T EAlt) -> T EAlt
-tcGuard (SBind p e) ta = do
+-- The EType is the type of the alternative's right hand side.
+tcGuard :: EType -> EStmt -> (EStmt -> T EAlt) -> T EAlt
+tcGuard t (SBind p e) ta = do
   --traceM ("tcGuard: " ++ show p ++ " <- " ++ show e)
   ((e', tt), bs) <- solveLocalConstraints $ tInferExpr e
   let e'' = eLetB (eBinds bs) e'
   -- tCheckPatC dicts used in solving in tcAlt
-  tCheckPatC tt p $ \ p' -> ta (SBind p' e'')
-tcGuard (SThen e) ta = do
+  tCheckPatC t tt p $ \ p' -> ta (SBind p' e'')
+tcGuard _ (SThen e) ta = do
   e' <- tCheckExprAndSolve (tBool (getSLoc e)) e
   ta (SThen e')
 -- XXX do we have solves
-tcGuard (SLet bs) ta = tcBinds bs $ \ bs' -> ta (SLet bs')
-tcGuard (SRec ss) _ = tcError (getSLoc ss) "rec not allowed"
+tcGuard _ (SLet bs) ta = tcBinds bs $ \ bs' -> ta (SLet bs')
+tcGuard _ (SRec ss) _ = tcError (getSLoc ss) "rec not allowed"
 
 tcArm :: EType -> EType -> ECaseArm -> T ECaseArm
 tcArm t tpat arm =
   case arm of
     -- The dicts introduced by tCheckPatC are
     -- used in the tCheckExprAndSolve in tcAlt.
-    (p, alts) -> tCheckPatC tpat p $ \ pp -> do
+    (p, alts) -> tCheckPatC t tpat p $ \ pp -> do
       alts' <- tcAlts t alts
       return (pp, alts')
 
@@ -2901,23 +2904,35 @@ subsCheck loc exp1 sigma1 sigma2 = do -- Rule DEEP-SKOL
     tcErrorTK loc "Subsumption check failed"
   return exp1'
 
-tCheckPatC :: forall a . EType -> EPat -> (EPat -> T a) -> T a
-tCheckPatC t p@(EVar v) ta | not (isConIdent v) = do  -- simple special case
+-- The first EType is the type of the context of the pattern match, e.g., the result type of a case.
+-- Existential type variables bound by the pattern must not escape into it,
+-- nor into the pattern type, nor into the types of the variables in the environment.
+tCheckPatC :: forall a . EType -> EType -> EPat -> (EPat -> T a) -> T a
+tCheckPatC _ t p@(EVar v) ta | not (isConIdent v) = do  -- simple special case
   withExtVals [(v, t)] $ ta p
-tCheckPatC t app ta = do
+tCheckPatC rt t app ta = do
 --  tcTrace $ "tCheckPatC: " ++ show app ++ " :: " ++ show t
   app' <- dsEFields app
   let vs = patVars app'
   multCheck vs
   env <- mapM (\ v -> (,) v <$> newUVar) vs
-  withExtVals env $ do
-    (_sks, ds, pp) <- tCheckPat t app'
+  (sks, r) <- withExtVals env $ do
+    (sks, ds, pp) <- tCheckPat t app'
 --    tcTrace ("tCheckPatC: " ++ show pp)
 --    xt <- derefUVar t
 --    tcTrace ("tCheckPatC ds=" ++ show ds ++ "t=" ++ show xt)
-    -- XXX must check for leaking skolems
-    withDicts ds $
+    r <- withDicts ds $
       ta pp
+    return (sks, r)
+  -- Check for escaping existentials (skolems).
+  -- The pattern variables are no longer in the environment.
+  unless (null sks) $ do
+    env_tys <- getEnvTypes
+    esc_tvs <- getFreeTyVars (rt : t : env_tys)
+    let bad_tvs = filter (`elem` esc_tvs) sks
+    unless (null bad_tvs) $
+      tcError (getSLoc app) $ "existential type variable escapes its scope: " ++ unwords (map (showTypeUser . EVar) bad_tvs)
+  return r
 
 type EPatRet = ([TyVar], [(Ident, EConstraint)], EPat)  -- skolems, dictionaries, pattern
 
@@ -3072,7 +3087,7 @@ tcPatApCon mt args con xpt = do
       (sks, spt) <- shallowSkolemise avs apt
       (df, pf, pt) <-
         case getImplies spt of
-          Nothing -> return ([], con, apt)
+          Nothing -> return ([], con, spt)
           Just (ctx, pt') -> do
             di <- newADictIdent loc
             return ([(di, ctx)], EApp con (EVar di), pt')
@@ -3176,7 +3191,7 @@ tcBindGrp' bs = do
         else do
 --        traceM $ "tcBindGrp: u=" ++ show u ++ " xts=" ++ show xts ++ " ts'=" ++ show ts' ++ " cs=" ++ show cs
 --        sub <- gets uvarSubst
---        traceM $ "  subst=" ++ show (IM.toList sub)
+--        traceM $ "  subst=" ++ show (WM.toList sub)
         -- Compute actual type signatures.
         -- Pattern bindings are treated specially.  A binding
         --   let (x, y) = foo z
@@ -3890,13 +3905,16 @@ solveTypeEq _ _ _ = impossible
 solveCoercible :: HasCallStack => SolveOne
 solveCoercible loc iCls [t1, t2] = do
 --  traceM $ "solveCoercible " ++ prettyShow [t1, t2]
-  -- pretend newtypes are type synonyms
-  (t1', t2') <- withNewtypeAsSyns $
-    (,) <$> expandSynNoChk t1 <*> expandSynNoChk t2
+  hasRoles <- coercibleHeads iCls
+  -- pretend newtypes are type synonyms, if their constructor is in scope
+  ntSyn <- getNewtypeSyn
+  syns <- gets synTable
+  let t1' = expandSynCo hasRoles ntSyn syns t1
+      t2' = expandSynCo hasRoles ntSyn syns t2
   -- walk over the types in parallel,
   -- and generate new Coercible constraints when not equal.
 --  traceM $ "solveCoercible: " ++ showExprRaw t1' ++ " and " ++ showExprRaw t2'
-  case genCoerce t1' t2' of
+  case genCoerce hasRoles t1' t2' of
     Nothing -> solveInstCoercible loc iCls t1 t2  -- look for a dict argument
     Just [(u1, u2)] | u1 `eqEType` t1 && u2 `eqEType` t2 -> solveInstCoercible loc iCls t1 t2  -- look for a dict argument
     Just tts -> do
@@ -3907,14 +3925,91 @@ solveCoercible loc iCls [t1, t2] = do
       return $ Just (ETuple [], ncs, [])
 solveCoercible _ _ _ = impossible
 
-genCoerce :: EType -> EType -> Maybe [(EType, EType)]
-genCoerce t1 t2 | eqEType t1 t2 = Just []
-genCoerce t1@(EUVar _) t2 = Just [(t1, t2)]
-genCoerce t1@(EVar _)  t2 = Just [(t1, t2)]
-genCoerce t1 t2@(EUVar _) = Just [(t1, t2)]
-genCoerce t1 t2@(EVar _)  = Just [(t1, t2)]
-genCoerce (EApp f1 a1) (EApp f2 a2) = (++) <$> genCoerce f1 f2 <*> genCoerce a1 a2
-genCoerce _ _ = Nothing
+-- Walk over the types in parallel and generate Coercible constraints where they differ.
+-- An application of a type constructor that has a Coercible instance (i.e., a role
+-- annotation) is not decomposed, instead it is left for the instance to solve.
+genCoerce :: ((Ident, Int) -> Bool) -> EType -> EType -> Maybe [(EType, EType)]
+genCoerce hasRoles = gen
+  where
+    gen t1 t2 | eqEType t1 t2 = Just []
+    gen t1@(EUVar _) t2 = Just [(t1, t2)]
+    gen t1@(EVar _)  t2 = Just [(t1, t2)]
+    gen t1 t2@(EUVar _) = Just [(t1, t2)]
+    gen t1 t2@(EVar _)  = Just [(t1, t2)]
+    gen t1@(EApp f1 a1) t2@(EApp f2 a2)
+      | Just h1 <- tyConApp t1, Just h2 <- tyConApp t2, h1 == h2, hasRoles h1 = Just [(t1, t2)]
+      | otherwise = (++) <$> gen f1 f2 <*> gen a1 a2
+    gen _ _ = Nothing
+
+-- Expand synonyms, but not inside applications of type constructors that have roles,
+-- since e.g. a nominal argument must not have its newtypes expanded.
+-- Synonym arguments are substituted unexpanded, so that an application with roles
+-- in the synonym body gets the original arguments.
+expandSynCo :: ((Ident, Int) -> Bool) -> (Ident -> Maybe EType) -> SynTable -> EType -> EType
+expandSynCo hasRoles ntSyn syns = esyn
+  where
+    esyn = syn []
+    syn ts t =
+      case t of
+        EApp f a -> syn (a : ts) f
+        EVar i
+          | hasRoles (i, length ts) -> eApps t ts
+          | Just (EForall _ vks tt) <- M.lookup i syns <|> ntSyn i, length vks <= length ts ->
+              let (as, ts') = splitAt (length vks) ts
+              in  syn ts' (subst (zip (map idKindIdent vks) as) tt)
+          | otherwise -> eApps t (map esyn ts)
+        EUVar _ -> eApps t (map esyn ts)
+        ESign a _ -> syn ts a
+        EForall b iks tt | null ts -> EForall b iks (esyn tt)
+        ELit _ _ -> t
+        _ -> impossiblePP t
+
+-- Get a function that gives the representation type of a newtype, as a type synonym.
+-- It only does so if the newtype constructor is in scope, i.e.,
+-- it is visible unqualified or qualified with one of the import qualifiers.
+-- Directly recursive newtypes are not expanded.
+getNewtypeSyn :: T (Ident -> Maybe EType)
+getNewtypeSyn = do
+  dt <- gets dataTable
+  venv <- gets valueTable
+  quals <- gets importQuals
+  let ntSyn qi =
+        case M.lookup qi dt of
+          Just (Newtype (_, vs) (Constr _ _ c _ et) _) ->
+            let t = either (snd . head) (snd . snd . head) et
+            in  if qi `notElem` allVarsExpr t && visible (qualIdent (qualOf qi) c) c then
+                  case etaReduce vs t of (vs', t') -> Just (EForall QExpl vs' t')
+                else
+                  Nothing
+          _ -> Nothing
+      -- Check if the constructor qc is in scope, under the name c or q.c.
+      visible qc c = any isCon (c : map (`qualIdent` c) quals)
+        where isCon i =
+                case stLookupST i venv of
+                  STOne e   -> isQc e
+                  STMany es -> any isQc es
+                  STNone    -> False
+              isQc (Entry (ECon con) _) = conIdent con == qc
+              isQc _ = False
+  return ntSyn
+
+-- Get the type constructor and number of arguments of a type application.
+tyConApp :: EType -> Maybe (Ident, Int)
+tyConApp = go 0
+  where go n (EApp f _) = go (n + 1) f
+        go n (EVar i) | isConIdent i = Just (i, n)
+        go _ _ = Nothing
+
+-- The type constructors (and their arity) that have Coercible instances.
+-- These instances come from role annotations.
+coercibleHeads :: Ident -> T ((Ident, Int) -> Bool)
+coercibleHeads iCls = do
+  it <- gets instTable
+  case M.lookup iCls it of
+    Nothing -> return (const False)
+    Just (InstInfo _ insts _) -> do
+      let hds = [ h | InstDict _ f <- insts, t : _ <- [snd (f 0)], Just h <- [tyConApp t] ]
+      return (`elem` hds)
 
 solveInstCoercible :: SLoc -> Ident -> EType -> EType -> T (Maybe (Expr, [Goal], [Improve]))
 solveInstCoercible loc iCls t1 t2 = do
@@ -3936,11 +4031,15 @@ solveInstCoercible loc iCls t1 t2 = do
 -- XXX It's rather inefficient to do this over and over.
 -- XXX We give up on direct recursive newtypes.  Should do it for mutual recursion too.
 withNewtypeAsSyns :: T a -> T a
-withNewtypeAsSyns act = do
+withNewtypeAsSyns = withSomeNewtypesAsSyns (const True)
+
+-- Treat the newtypes whose names satisfy the predicate as synonyms.
+withSomeNewtypesAsSyns :: (Ident -> Bool) -> T a -> T a
+withSomeNewtypesAsSyns expand act = do
   st <- gets synTable  -- get old syntable
   -- Copy newtypes to syn table
   dt <- gets dataTable
-  let ext (qi, Newtype (_, vs) (Constr _ _ _c _ et) _) = do
+  let ext (qi, Newtype (_, vs) (Constr _ _ _c _ et) _) | expand qi = do
           -- XXX We should check that the constructor name (_c) is visible.
           -- But this is tricky since we don't know under what qualified name it
           -- it could be visible.
