@@ -379,12 +379,14 @@ data DisasmLine
   = DLabel Int
   | DInsn Int Word32 String
 
-assemble :: Bool -> [AsmItem] -> ([Word32], [DisasmLine])
-assemble diag items = (words32, disasm)
+-- Assemble to machine code and its disassembly.
+-- The machine code is taken from the disassembly, so they always agree;
+-- the disassembly text is lazy, so it costs nothing unless it is printed.
+assemble :: [AsmItem] -> ([Word32], [DisasmLine])
+assemble items = (words32, disasm)
   where
-    (total, labels, offs) = pass1 0 [] items
-    _ = total
-    pass1 pc ls [] = (pc, ls, [])
+    (labels, offs) = pass1 0 [] items
+    pass1 _  ls [] = (ls, [])
     pass1 pc ls (it : its) =
       let (sz, ls') = case it of
             Insn _         -> (1, ls)
@@ -393,20 +395,12 @@ assemble diag items = (words32, disasm)
             BCondLabel _ _ -> (1, ls)
             BAbsPtr _ _    -> (5, ls)
             Note _         -> (0, ls)
-          (t, ls'', rest) = pass1 (pc + sz) ls' its
-      in (t, ls'', pc : rest)
+          (ls'', rest) = pass1 (pc + sz) ls' its
+      in (ls'', pc : rest)
 
     findLabel l = case lookup l labels of
       Just pc -> pc
       Nothing -> error ("Mhs.Compile.assemble: missing label " ++ show l)
-
-    resolveWords (pc, it) = case it of
-      Insn (w, _)    -> [w]
-      Label _        -> []
-      BLabel l       -> [bRel (findLabel l - pc)]
-      BCondLabel c l -> [bCondRel c (findLabel l - pc)]
-      BAbsPtr _ p    -> map fst (movImm64 rX2 (fromIntegral (ptrToWordPtr p)) ++ [brReg rX2])
-      Note _         -> []
 
     resolve (pc, it) = case it of
       Insn (w, s)     -> [DInsn (pc * 4) w s]
@@ -419,8 +413,8 @@ assemble diag items = (words32, disasm)
         in zipWith ann [0 ..] ins
       Note _          -> []
 
-    disasm  = if diag then concatMap resolve (zip offs items) else []
-    words32 = if diag then [ w | DInsn _ w _ <- disasm ] else concatMap resolveWords (zip offs items)
+    disasm  = concatMap resolve (zip offs items)
+    words32 = [ w | DInsn _ w _ <- disasm ]
 
 ppLittleAsm :: [AsmItem] -> String
 ppLittleAsm = unlines . concatMap pp
@@ -1163,8 +1157,8 @@ compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr
       ]
     emit (BAbsPtr "L_evala_top" (jhEvalaTop jh))
 
-compileFun :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Maybe String -> Exp -> Maybe ([AsmItem], [Word32], [DisasmLine], Int, [AnyType])
-compileFun diag jh tags baseEnv selfName expr =
+compileFun :: JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Maybe String -> Exp -> Maybe ([AsmItem], [Word32], [DisasmLine], Int, [AnyType])
+compileFun jh tags baseEnv selfName expr =
   let (params, body) = peelLams expr
       arity = length params
       useSelfLoop = hasTailSelfCall selfName arity body
@@ -1245,7 +1239,7 @@ compileFun diag jh tags baseEnv selfName expr =
         , BAbsPtr "L_evala_stackerr" (jhStackErr jh)
         ]
       items = stackCheck ++ reverse (cgCode st) ++ reverse (cgStubs st) ++ stackErr
-      (insns, disasm) = assemble diag items
+      (insns, disasm) = assemble items
       refs  = reverse (cgRefs st)
   in Just (items, insns, disasm, arity, refs)
 
@@ -1352,7 +1346,7 @@ compileLiftedFun diag jh tags baseEnv nextId selfName mOrig expr = do
       bound0 = maybeToList selfName ++ params
   (body', extEnv, nextId') <- liftBody diag jh tags baseEnv nextId bound0 body
   let liftedExpr = foldr Lam body' params
-  case compileFun diag jh tags extEnv selfName liftedExpr of
+  case compileFun jh tags extEnv selfName liftedExpr of
     Just (items, insns, disasm, arity, refs) -> do
       when diag $ do
         putStrLn $ "=== JIT" ++ maybe "" (" " ++) selfName ++ " arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
