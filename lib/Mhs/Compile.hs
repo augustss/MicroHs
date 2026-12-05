@@ -77,7 +77,7 @@ getJitHelpers = do
 mkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
 mkJit code bytes arity arr = primMkJit code bytes arity arr Nothing
 
-getTagTable :: IO [(String, Int)]
+getTagTable :: IO Tags
 getTagTable = do
   n <- primNumTags
   entries <- mapM (\ t -> do s <- tagName t; return (s, t)) [0 .. n - 1]
@@ -490,6 +490,16 @@ ptrWord p = fromIntegral (ptrToWordPtr p)
 -----------------------------------------------------------------------------
 -- Compiler state
 
+type Env  = [(String, EnvEntry)]
+type Tags = [(String, Int)]      -- the tag of each primitive
+
+-- What compiling needs, besides the code.
+data Ctx = Ctx
+  { cxDiag    :: Bool            -- print the code
+  , cxHelpers :: JitHelpers
+  , cxTags    :: Tags
+  }
+
 type LabelId = Int
 
 data EnvEntry
@@ -507,6 +517,8 @@ data CGState = CGState
   , cgSelfSlot  :: Int
   , cgMaxPush   :: Int        -- most words pushed below the stack pointer at entry
   , cgDepthBase :: Int        -- words below the entry stack pointer = depth + cgDepthBase
+  , cgHelpers   :: JitHelpers
+  , cgTags      :: Tags
   }
 
 newtype CG a = CG (CGState -> (a, CGState))
@@ -547,9 +559,19 @@ emitStubs its = CG $ \ s -> ((), s { cgStubs = reverse its ++ cgStubs s })
 noteDepth :: Int -> CG ()
 noteDepth depth = CG $ \ s -> ((), s { cgMaxPush = max (cgMaxPush s) (depth + cgDepthBase s) })
 
-emitCall, emitJump :: String -> Ptr () -> CG ()
-emitCall nm p = emitMany (callAbs nm p)
-emitJump nm p = emitMany (jumpAbs nm p)
+getHelpers :: CG JitHelpers
+getHelpers = CG $ \ s -> (cgHelpers s, s)
+
+-- The tag of a primitive.
+getPrimTag :: String -> CG Int
+getPrimTag name = CG $ \ s ->
+  case lookup name (cgTags s) of
+    Just t  -> (t, s)
+    Nothing -> error ("Mhs.Compile: unknown primop " ++ name)
+
+emitCall, emitJump :: String -> (JitHelpers -> Ptr ()) -> CG ()
+emitCall nm helper = getHelpers >>= emitMany . callAbs nm . helper
+emitJump nm helper = getHelpers >>= emitMany . jumpAbs nm . helper
 
 addRef :: AnyType -> CG Int
 addRef v = CG $ \ s ->
@@ -587,8 +609,9 @@ emitLoadRef desc depth idx = do
   emitLoadRefTo rX8 desc depth idx
   emitInsns [pushReg rX8]
 
-emitAlloc1 :: JitHelpers -> CG ()
-emitAlloc1 jh = do
+emitAlloc1 :: CG ()
+emitAlloc1 = do
+  jh <- getHelpers
   lSlow <- freshLbl
   lBack <- freshLbl
   emitMany
@@ -607,7 +630,7 @@ emitAlloc1 jh = do
     , BLabel lBack
     ]
 
-loadVarTo :: Reg -> Int -> [(String, EnvEntry)] -> String -> CG ()
+loadVarTo :: Reg -> Int -> Env -> String -> CG ()
 loadVarTo reg depth env v = case lookup v env of
   Just (DirectSlot s _) -> do
     emit (Note ("LOAD_DIRECT " ++ regX reg ++ " <- " ++ v))
@@ -628,24 +651,23 @@ loadVarTo reg depth env v = case lookup v env of
     addRef val >>= emitLoadRefTo reg v depth
   Nothing -> error ("Mhs.Compile: unbound variable " ++ v)
 
-compileVar :: Int -> [(String, EnvEntry)] -> String -> CG ()
+compileVar :: Int -> Env -> String -> CG ()
 compileVar depth env v = do
   loadVarTo rX8 depth env v
   emitInsns [pushReg rX8]
 
-loadLeafTo :: Reg -> [(String, Int)] -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
-loadLeafTo reg tags depth env expr = case expr of
+loadLeafTo :: Reg -> Int -> Env -> Exp -> CG ()
+loadLeafTo reg depth env expr = case expr of
   Var v -> loadVarTo reg depth env v
   Con k n -> do
     emit (Note ("LOAD_CON " ++ regX reg ++ " <- C_" ++ show k ++ "_" ++ show n))
     let w = fromIntegral (encodeNodePtr (Comb (C k n)))
     emit (LoadImm reg w "")
-  Lit (LPrim name) -> case lookup name tags of
-    Just t -> do
-      emit (Note ("LOAD_PRIM " ++ regX reg ++ " <- " ++ name ++ " (tag " ++ show t ++ ")"))
-      let w = fromIntegral (encodeNodePtr (Comb (Prim t)))
-      emit (LoadImm reg w "")
-    Nothing -> error ("Mhs.Compile: unknown primop " ++ name)
+  Lit (LPrim name) -> do
+    t <- getPrimTag name
+    emit (Note ("LOAD_PRIM " ++ regX reg ++ " <- " ++ name ++ " (tag " ++ show t ++ ")"))
+    let w = fromIntegral (encodeNodePtr (Comb (Prim t)))
+    emit (LoadImm reg w "")
   Lit (LInt n)     -> addRef (unsafeCoerce n) >>= emitLoadRefTo reg (show n) depth
   Lit (LString s)  -> addRef (unsafeCoerce s) >>= emitLoadRefTo reg (show s) depth
   Lit (LBytes b)   -> addRef (unsafeCoerce b) >>= emitLoadRefTo reg "bytes" depth
@@ -675,7 +697,7 @@ intCmpCond op = case op of
   "u>=" -> Just condHS
   _     -> Nothing
 
-isStrictSafeInt :: [(String, EnvEntry)] -> Exp -> Bool
+isStrictSafeInt :: Env -> Exp -> Bool
 isStrictSafeInt _   (Lit (LInt _)) = True
 isStrictSafeInt env (Var v) = case lookup v env of
   Just (Param _ ev)      -> ev
@@ -688,14 +710,14 @@ isStrictSafeInt env (App (Lit (LPrim op)) a)
   | isIntUnaryOp op = isStrictSafeInt env a
 isStrictSafeInt _ _ = False
 
-isBoxedSafeIntArith :: [(String, EnvEntry)] -> Exp -> Bool
+isBoxedSafeIntArith :: Env -> Exp -> Bool
 isBoxedSafeIntArith env (App (App (Lit (LPrim op)) a) b) =
   isIntArithOp op && isStrictSafeInt env a && isStrictSafeInt env b
 isBoxedSafeIntArith env (App (Lit (LPrim op)) a) =
   isIntUnaryOp op && isStrictSafeInt env a
 isBoxedSafeIntArith _ _ = False
 
-markEvaluated :: String -> [(String, EnvEntry)] -> [(String, EnvEntry)]
+markEvaluated :: String -> Env -> Env
 markEvaluated v = map upd
   where
     upd (k, Param i _)      | k == v = (k, Param i True)
@@ -734,8 +756,8 @@ isStrictIn x = go
       x `notElem` map fst bs && go body
     go _ = False
 
-evalSeqArg :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG [(String, EnvEntry)]
-evalSeqArg jh tags arity depth env x = case x of
+evalSeqArg :: Int -> Int -> Env -> Exp -> CG Env
+evalSeqArg arity depth env x = case x of
   Lit (LInt _) -> return env
   Lit (LPrim _) -> return env
   Var v | Just (Param _ True) <- lookup v env -> return env
@@ -750,7 +772,7 @@ evalSeqArg jh tags arity depth env x = case x of
             lNoSpine <- freshLbl
             emitInsns [ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)]
             emitInsns [stpCS rStackPtr]
-            emitCall "L_evala" (jhEvala jh)
+            emitCall "L_evala" jhEvala
             emitInsns [ldpCS rX9]
             emitMany
               [ Insn (cmpReg rStackPtr rX9)
@@ -763,17 +785,17 @@ evalSeqArg jh tags arity depth env x = case x of
             return (markEvaluated v env)
   _ -> do
     emit (Note "SEQ_ARG")
-    compileToX0 jh tags arity depth env x
+    compileToX0 arity depth env x
     emitInsns [stpCS rStackPtr]
-    emitCall "L_evala" (jhEvala jh)
+    emitCall "L_evala" jhEvala
     emitInsns [ldpCS rStackPtr]
     return env
 
-evalToUnboxedInt :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG [(String, EnvEntry)]
-evalToUnboxedInt jh tags arity depth env expr = case expr of
+evalToUnboxedInt :: Int -> Int -> Env -> Exp -> CG Env
+evalToUnboxedInt arity depth env expr = case expr of
   App (App (Lit (LPrim "seq")) x) y -> do
-    env1 <- evalSeqArg jh tags arity depth env x
-    evalToUnboxedInt jh tags arity depth env1 y
+    env1 <- evalSeqArg arity depth env x
+    evalToUnboxedInt arity depth env1 y
   Lit (LInt n) -> do
     emit (Note ("INT_IMM " ++ show n))
     emit (LoadImm rX0 (fromIntegral n) "")
@@ -793,7 +815,7 @@ evalToUnboxedInt jh tags arity depth env expr = case expr of
         [ ldrOff rX0 rStackPtr ((depth + i) * 8)
         , ldrOff rX0 rX0 8
         ]
-      emitCall "L_evala" (jhEvala jh)
+      emitCall "L_evala" jhEvala
       emitInsns
         [ ldrOff rX9 rStackPtr ((depth + i) * 8)
         , strOff rX0 rX9 8
@@ -814,7 +836,7 @@ evalToUnboxedInt jh tags arity depth env expr = case expr of
         [ ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)
         , ldrOff rX0 rX0 8
         ]
-      emitCall "L_evala" (jhEvala jh)
+      emitCall "L_evala" jhEvala
       emitInsns
         [ ldrOff rX9 rStackPtr ((depth - 1 - s) * 8)
         , strOff rX0 rX9 8
@@ -831,21 +853,21 @@ evalToUnboxedInt jh tags arity depth env expr = case expr of
     Just (DirectSlot s False) -> do
       emit (Note ("EVAL_UNBOX_DIRECT " ++ v))
       emitInsns [ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)]
-      emitCall "L_evala" (jhEvala jh)
+      emitCall "L_evala" jhEvala
       emitInsns
         [ strOff rX0 rStackPtr ((depth - 1 - s) * 8)
         , ldrOff rX0 rX0 8
         ]
       return (markEvaluated v env)
     _ -> do
-      compileToX0 jh tags arity depth env expr
-      emitCall "L_evala" (jhEvala jh)
+      compileToX0 arity depth env expr
+      emitCall "L_evala" jhEvala
       emitInsns [ldrOff rX0 rX0 8]
       return env
   App (App (Lit (LPrim op)) a) b | isIntArithOp op -> do
-    env1 <- evalToUnboxedInt jh tags arity depth env a
+    env1 <- evalToUnboxedInt arity depth env a
     emitInsns [stpCS rX0]
-    env2 <- evalToUnboxedInt jh tags arity depth env1 b
+    env2 <- evalToUnboxedInt arity depth env1 b
     emitInsns [ldpCS rX8]
     emit (Note ("INT_" ++ op))
     emitInsns $ case op of
@@ -864,7 +886,7 @@ evalToUnboxedInt jh tags arity depth env expr = case expr of
       _      -> []
     return env2
   App (Lit (LPrim op)) a | isIntUnaryOp op -> do
-    env1 <- evalToUnboxedInt jh tags arity depth env a
+    env1 <- evalToUnboxedInt arity depth env a
     emit (Note ("INT_" ++ op))
     emitInsns $ case op of
       "neg"  -> [negReg rX0 rX0]
@@ -873,59 +895,59 @@ evalToUnboxedInt jh tags arity depth env expr = case expr of
       _      -> []
     return env1
   _ -> do
-    compileToX0 jh tags arity depth env expr
+    compileToX0 arity depth env expr
     emit (Note "EVAL_UNBOX_EXP")
-    emitCall "L_evala" (jhEvala jh)
+    emitCall "L_evala" jhEvala
     emitInsns [ldrOff rX0 rX0 8]
     return env
 
-countApps :: [(String, EnvEntry)] -> Exp -> Int
+countApps :: Env -> Exp -> Int
 countApps env e
   | isBoxedSafeIntArith env e = 1
 countApps env (App f a)       = 1 + countApps env f + countApps env a
 countApps _ _                 = 0
 
-compileFastApp :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Int -> Exp -> CG Int
-compileFastApp jh tags arity depth env myIdx e
+compileFastApp :: Int -> Int -> Env -> Int -> Exp -> CG Int
+compileFastApp arity depth env myIdx e
   | isBoxedSafeIntArith env e = do
-      _ <- evalToUnboxedInt jh tags arity depth env e
+      _ <- evalToUnboxedInt arity depth env e
       emit (Note ("STORE_DINT #" ++ show myIdx))
       emitInsns
         [ strOff rDintTag rBumpPtr (myIdx * 16)
         , strOff rX0 rBumpPtr (myIdx * 16 + 8)
         ]
       return (myIdx + 1)
-compileFastApp jh tags arity depth env myIdx (App f a) = do
+compileFastApp arity depth env myIdx (App f a) = do
   next1 <- case f of
-    App _ _ -> compileFastApp jh tags arity depth env (myIdx + 1) f
+    App _ _ -> compileFastApp arity depth env (myIdx + 1) f
     _       -> return (myIdx + 1)
   next2 <- case a of
-    App _ _ -> compileFastApp jh tags arity depth env next1 a
+    App _ _ -> compileFastApp arity depth env next1 a
     _       -> return next1
   case f of
     App _ _ -> emitInsns [addImm rX8 rBumpPtr ((myIdx + 1) * 16)]
-    _       -> loadLeafTo rX8 tags depth env f
+    _       -> loadLeafTo rX8 depth env f
   case a of
     App _ _ -> emitInsns [addImm rX9 rBumpPtr (next1 * 16)]
-    _       -> loadLeafTo rX9 tags depth env a
+    _       -> loadLeafTo rX9 depth env a
   emit (Note ("STORE_AP #" ++ show myIdx))
   emitInsns
     [ strOff rX8 rBumpPtr (myIdx * 16)
     , strOff rX9 rBumpPtr (myIdx * 16 + 8)
     ]
   return next2
-compileFastApp _ _ _ _ _ idx _ = return idx
+compileFastApp _ _ _ idx _ = return idx
 
 -- Compile an expression into rX0, using a single contiguous bump check on the
 -- fast path and an out-of-line per-cell ALLOC1 fallback on the slow path.
-compileToX0 :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
-compileToX0 jh tags arity depth env expr =
+compileToX0 :: Int -> Int -> Env -> Exp -> CG ()
+compileToX0 arity depth env expr =
   let k = countApps env expr
   in if k == 0
-       then loadLeafTo rX0 tags depth env expr
+       then loadLeafTo rX0 depth env expr
        else if k > 255
          then do
-           compileExpr jh tags arity depth env expr
+           compileExpr arity depth env expr
            emitInsns [popReg rX0]
          else do
            lSlow <- freshLbl
@@ -936,7 +958,7 @@ compileToX0 jh tags arity depth env expr =
              , Insn (cmpImm64 rX8 (k * 16))
              , BCondLabel condLO lSlow
              ]
-           _ <- compileFastApp jh tags arity depth env 0 expr
+           _ <- compileFastApp arity depth env 0 expr
            emitInsns
              [ movReg rX0 rBumpPtr
              , addImm rBumpPtr rBumpPtr (k * 16)
@@ -945,7 +967,7 @@ compileToX0 jh tags arity depth env expr =
            emitStubs =<< captureCG (do
              emit (Label lSlow)
              emit (Note ("SLOW_BLOCK " ++ show k))
-             compileExpr jh tags arity depth env expr
+             compileExpr arity depth env expr
              emitInsns [popReg rX0]
              emit (BLabel lJoin))
 
@@ -955,19 +977,18 @@ captureCG (CG m) = CG $ \ s ->
       items = reverse (cgCode s1)
   in (items, s1 { cgCode = cgCode s })
 
-compileExpr :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
-compileExpr jh tags arity depth env expr = noteDepth (depth + 1) >> case expr of
+compileExpr :: Int -> Int -> Env -> Exp -> CG ()
+compileExpr arity depth env expr = noteDepth (depth + 1) >> case expr of
   Var v -> compileVar depth env v
   Con k n -> do
     emit (Note ("PUSH_CON C_" ++ show k ++ "_" ++ show n))
     let w = fromIntegral (encodeNodePtr (Comb (C k n)))
     emitMany [LoadImm rX8 w "", Insn (pushReg rX8)]
-  Lit (LPrim name) -> case lookup name tags of
-    Just t -> do
-      emit (Note ("PUSH_PRIM " ++ name ++ " (tag " ++ show t ++ ")"))
-      let w = fromIntegral (encodeNodePtr (Comb (Prim t)))
-      emitMany [LoadImm rX8 w "", Insn (pushReg rX8)]
-    Nothing -> error ("Mhs.Compile: unknown primop " ++ name)
+  Lit (LPrim name) -> do
+    t <- getPrimTag name
+    emit (Note ("PUSH_PRIM " ++ name ++ " (tag " ++ show t ++ ")"))
+    let w = fromIntegral (encodeNodePtr (Comb (Prim t)))
+    emitMany [LoadImm rX8 w "", Insn (pushReg rX8)]
   Lit (LInt n)    -> addRef (unsafeCoerce n) >>= emitLoadRef (show n) depth
   Lit (LString s) -> addRef (unsafeCoerce s) >>= emitLoadRef (show s) depth
   Lit (LBytes b)  -> addRef (unsafeCoerce b) >>= emitLoadRef "bytes" depth
@@ -977,10 +998,10 @@ compileExpr jh tags arity depth env expr = noteDepth (depth + 1) >> case expr of
   Lit (LInteger i)-> addRef (unsafeCoerce i) >>= emitLoadRef (show i) depth
   App f a
     | isBoxedSafeIntArith env expr -> do
-        _ <- evalToUnboxedInt jh tags arity depth env expr
+        _ <- evalToUnboxedInt arity depth env expr
         emit (Note "BOX_DINT")
         emitInsns [stpCS rX0]
-        emitAlloc1 jh
+        emitAlloc1
         emitInsns
           [ ldpCS rX0
           , strOff rDintTag rX1 0
@@ -988,10 +1009,10 @@ compileExpr jh tags arity depth env expr = noteDepth (depth + 1) >> case expr of
           , pushReg rX1
           ]
     | otherwise -> do
-        compileExpr jh tags arity depth env f
-        compileExpr jh tags arity (depth + 1) env a
+        compileExpr arity depth env f
+        compileExpr arity (depth + 1) env a
         emit (Note "MKAP")
-        emitAlloc1 jh
+        emitAlloc1
         emitInsns
           [ popPair rX9 rX8
           , strOff rX8 rX1 0
@@ -1003,17 +1024,17 @@ compileExpr jh tags arity depth env expr = noteDepth (depth + 1) >> case expr of
 -- Compile a tail App (f a) by allocating only the (k - 1) child APs,
 -- overwriting the redex node with (f, a), leaving redex at TOP(0), and
 -- returning f in rX0 for L_evala_top.
-compileTailAppToX0 :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
-compileTailAppToX0 jh tags arity depth env expr@(App f a) =
+compileTailAppToX0 :: Int -> Int -> Env -> Exp -> CG ()
+compileTailAppToX0 arity depth env expr@(App f a) =
   let k = countApps env expr - 1   -- child APs only; root overwrites redex
       emitTailWriteFast = do
         case f of
           App _ _ -> emitInsns [addImm rX8 rBumpPtr 0]
-          _       -> loadLeafTo rX8 tags depth env f
+          _       -> loadLeafTo rX8 depth env f
         let nextA = case f of App _ _ -> countApps env f; _ -> 0
         case a of
           App _ _ -> emitInsns [addImm rX9 rBumpPtr (nextA * 16)]
-          _       -> loadLeafTo rX9 tags depth env a
+          _       -> loadLeafTo rX9 depth env a
         when (k > 0) $
           emitInsns [addImm rBumpPtr rBumpPtr (k * 16)]
         emit (Note ("OVERWRITE_REDEX (pop=" ++ show (depth + arity - 1) ++ ")"))
@@ -1028,8 +1049,8 @@ compileTailAppToX0 jh tags arity depth env expr@(App f a) =
        then emitTailWriteFast
        else if k > 255
          then do
-           compileExpr jh tags arity depth env f
-           compileExpr jh tags arity (depth + 1) env a
+           compileExpr arity depth env f
+           compileExpr arity (depth + 1) env a
            emit (Note ("OVERWRITE_REDEX (pop=" ++ show (depth + arity - 1) ++ ")"))
            emitInsns
              [ popPair rX9 rX8
@@ -1049,18 +1070,18 @@ compileTailAppToX0 jh tags arity depth env expr@(App f a) =
              , BCondLabel condLO lSlow
              ]
            next1 <- case f of
-             App _ _ -> compileFastApp jh tags arity depth env 0 f
+             App _ _ -> compileFastApp arity depth env 0 f
              _       -> return 0
            _ <- case a of
-             App _ _ -> compileFastApp jh tags arity depth env next1 a
+             App _ _ -> compileFastApp arity depth env next1 a
              _       -> return next1
            emitTailWriteFast
            emit (Label lJoin)
            emitStubs =<< captureCG (do
              emit (Label lSlow)
              emit (Note ("SLOW_BLOCK " ++ show k))
-             compileExpr jh tags arity depth env f
-             compileExpr jh tags arity (depth + 1) env a
+             compileExpr arity depth env f
+             compileExpr arity (depth + 1) env a
              emit (Note ("OVERWRITE_REDEX (pop=" ++ show (depth + arity - 1) ++ ")"))
              emitInsns
                [ popPair rX9 rX8
@@ -1071,7 +1092,7 @@ compileTailAppToX0 jh tags arity depth env expr@(App f a) =
                , movReg rX0 rX8
                ]
              emit (BLabel lJoin))
-compileTailAppToX0 _ _ _ _ _ _ = error "Mhs.Compile.compileTailAppToX0: not App"
+compileTailAppToX0 _ _ _ _ = error "Mhs.Compile.compileTailAppToX0: not App"
 
 hasTailSelfCall :: Maybe String -> Int -> Exp -> Bool
 hasTailSelfCall Nothing _ _ = False
@@ -1086,39 +1107,39 @@ hasTailSelfCall (Just self) arity e0 = go e0
       _             -> False
     go _                = False
 
-compileTail :: JitHelpers -> [(String, Int)] -> Maybe (String, Int, LabelId) -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
-compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr of
+compileTail :: Maybe (String, Int, LabelId) -> Int -> Int -> Env -> Exp -> CG ()
+compileTail selfLoop arity depth env expr = noteDepth depth >> case expr of
   Case (App (App (Lit (LPrim op)) a) b) arms Nothing
     | Just cond <- intCmpCond op
-    , Just (_, falseRhs) <- findArm 0 arms
-    , Just (_, trueRhs)  <- findArm 1 arms -> do
+    , Just falseRhs <- findArm 0 arms
+    , Just trueRhs  <- findArm 1 arms -> do
         emit (Note ("INT_CMP " ++ op))
-        env1 <- evalToUnboxedInt jh tags arity depth env a
+        env1 <- evalToUnboxedInt arity depth env a
         env2 <- case b of
           Lit (LInt n) | n >= 0 && n < 4096 -> do
             emitInsns [cmpImm64 rX0 n]
             return env1
           _ -> do
             emitInsns [stpCS rX0]
-            env' <- evalToUnboxedInt jh tags arity depth env1 b
+            env' <- evalToUnboxedInt arity depth env1 b
             emitInsns [ldpCS rX8, cmpReg rX8 rX0]
             return env'
         lTrue <- freshLbl
         emit (BCondLabel cond lTrue)
         emit (Note "ARM False")
-        compileTail jh tags selfLoop arity depth env2 falseRhs
+        compileTail selfLoop arity depth env2 falseRhs
         emit (Label lTrue)
         emit (Note "ARM True")
-        compileTail jh tags selfLoop arity depth env2 trueRhs
+        compileTail selfLoop arity depth env2 trueRhs
     where
-      findArm k [] = Nothing
-      findArm k ((PCon k' 0 [], rhs) : rest) | k == k' = Just (k, rhs)
+      findArm _ [] = Nothing
+      findArm k ((PCon k' 0 [], rhs) : _) | k == k' = Just rhs
       findArm k (_ : rest) = findArm k rest
   Case scrut arms mdef -> do
     emit (Note "CASE_SCRUT")
-    compileToX0 jh tags arity depth env scrut
+    compileToX0 arity depth env scrut
     emit (Note "EVAL_SCRUT")
-    emitCall "L_evala" (jhEvala jh)
+    emitCall "L_evala" jhEvala
     -- Without a default the arms cover all the constructors,
     -- so the last arm needs no test: it is what is left.
     let (tested, untested) =
@@ -1128,7 +1149,7 @@ compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr
         compileArm (PCon k nn pvars, rhs) = do
           emit (Note ("ARM C_" ++ show k ++ "_" ++ show nn ++ " " ++ unwords pvars))
           let pEnv = [ (pv, Slot (depth + nn - 1 - j) False) | (pv, j) <- zip pvars [0 ..] ]
-          compileTail jh tags selfLoop arity (depth + nn) (pEnv ++ env) rhs
+          compileTail selfLoop arity (depth + nn) (pEnv ++ env) rhs
     when (not (null tested)) $
       emitInsns [ubfxW rX10 rX0 13 11]          -- the constructor number
     when (isJust mdef) $
@@ -1142,35 +1163,35 @@ compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr
       Just defRhs -> do
         emit (Note "CASE_DEFAULT")
         emitInsns [addStackW rX11]
-        compileTail jh tags selfLoop arity depth env defRhs
-      Nothing | null arms -> emitJump "L_evala_top" (jhEvalaTop jh)  -- no alternatives, cannot happen
+        compileTail selfLoop arity depth env defRhs
+      Nothing | null arms -> emitJump "L_evala_top" jhEvalaTop  -- no alternatives, cannot happen
               | otherwise -> return ()
     mapM_ compileArm untested
     mapM_ (\ (arm, lbl) -> emit (Label lbl) >> compileArm arm) (zip tested armLbls)
   Let1 x e b
     | isIntExpr e && isStrictIn x b -> do
         emit (Note ("LET1_STRICT_INT " ++ x))
-        env1 <- evalToUnboxedInt jh tags arity depth env e
+        env1 <- evalToUnboxedInt arity depth env e
         emitInsns [stpCS rX0]
-        emitAlloc1 jh
+        emitAlloc1
         emitInsns
           [ ldpCS rX0
           , strOff rDintTag rX1 0
           , strOff rX0 rX1 8
           , pushReg rX1
           ]
-        compileTail jh tags selfLoop arity (depth + 1) ((x, DirectSlot depth True) : env1) b
+        compileTail selfLoop arity (depth + 1) ((x, DirectSlot depth True) : env1) b
   Let1 x e b -> do
     emit (Note ("LET1 " ++ x))
-    compileToX0 jh tags arity depth env e
+    compileToX0 arity depth env e
     emitInsns [pushReg rX0]
-    compileTail jh tags selfLoop arity (depth + 1) ((x, DirectSlot depth False) : env) b
+    compileTail selfLoop arity (depth + 1) ((x, DirectSlot depth False) : env) b
   App (App (Lit (LPrim "seq")) x) y -> do
-    env1 <- evalSeqArg jh tags arity depth env x
-    compileTail jh tags selfLoop arity depth env1 y
+    env1 <- evalSeqArg arity depth env x
+    compileTail selfLoop arity depth env1 y
   App (App (Lit (LPrim op)) _) _
     | isIntArithOp op -> do
-        _ <- evalToUnboxedInt jh tags arity depth env expr
+        _ <- evalToUnboxedInt arity depth env expr
         emit (Note ("RETURN_DINT (pop=" ++ show (depth + arity) ++ ")"))
         emitInsns
           [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
@@ -1179,10 +1200,10 @@ compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr
           , strOff rX0 rX9 8
           , movReg rX0 rX9
           ]
-        emitJump "L_evala_ret" (jhEvalaRet jh)
+        emitJump "L_evala_ret" jhEvalaRet
   App (Lit (LPrim op)) _
     | isIntUnaryOp op -> do
-        _ <- evalToUnboxedInt jh tags arity depth env expr
+        _ <- evalToUnboxedInt arity depth env expr
         emit (Note ("RETURN_DINT (pop=" ++ show (depth + arity) ++ ")"))
         emitInsns
           [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
@@ -1191,7 +1212,7 @@ compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr
           , strOff rX0 rX9 8
           , movReg rX0 rX9
           ]
-        emitJump "L_evala_ret" (jhEvalaRet jh)
+        emitJump "L_evala_ret" jhEvalaRet
   App _ _
     | Just (self, origArity, lLoop) <- selfLoop
     , (Var v, args) <- peelApps expr
@@ -1202,7 +1223,7 @@ compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr
         noteDepth (depth + origArity)
         -- Evaluate all new arguments onto stack (GC-safe), then store into param slots.
         mapM_ (\ (i, a) -> do
-          compileToX0 jh tags arity (depth + i) env a
+          compileToX0 arity (depth + i) env a
           emitInsns [pushReg rX0]) (zip [0 ..] args)
         let loopDepth = 2 + origArity
             curDepth  = depth + origArity
@@ -1213,10 +1234,10 @@ compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr
         emitInsns [addImm rStackPtr rStackPtr ((curDepth - loopDepth) * 8)]
         emit (BLabel lLoop)
   App _ _ -> do
-    compileTailAppToX0 jh tags arity depth env expr
-    emitJump "L_evala_top" (jhEvalaTop jh)
+    compileTailAppToX0 arity depth env expr
+    emitJump "L_evala_top" jhEvalaTop
   _ -> do
-    compileToX0 jh tags arity depth env expr
+    compileToX0 arity depth env expr
     emit (Note ("SETIND_REDEX (pop=" ++ show (depth + arity) ++ ")"))
     emitInsns
       [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
@@ -1224,19 +1245,24 @@ compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr
       , strOff rDindTag rX9 0
       , strOff rX0 rX9 8
       ]
-    emitJump "L_evala_top" (jhEvalaTop jh)
+    emitJump "L_evala_top" jhEvalaTop
 
-compileFun :: JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Maybe String -> Exp -> Maybe ([AsmItem], [Word32], [DisasmLine], Int, [AnyType])
-compileFun jh tags baseEnv selfName expr =
+compileFun :: Ctx -> Env -> Maybe String -> Exp -> ([AsmItem], [Word32], [DisasmLine], Int, [AnyType])
+compileFun cx baseEnv selfName expr =
   let (params, body) = peelLams expr
       arity = length params
       useSelfLoop = hasTailSelfCall selfName arity body
       -- The self loop prologue pushes self and the arguments, 1 + arity words,
       -- and then keeps the redex and self below the arguments,
       -- so its depth 2 + arity is 2 words below the entry stack pointer.
-      initState =
-        if useSelfLoop then CGState 0 [] 0 [] [] 1 (1 + arity) (- arity)
-                       else CGState 0 [] 0 [] [] 0 0 0
+      initState = CGState
+        { cgNextLbl = 0, cgRefs = [], cgNRefs = 0, cgCode = [], cgStubs = []
+        , cgSelfSlot  = if useSelfLoop then 1 else 0
+        , cgMaxPush   = if useSelfLoop then 1 + arity else 0
+        , cgDepthBase = if useSelfLoop then - arity else 0
+        , cgHelpers = jh, cgTags = cxTags cx
+        }
+      jh = cxHelpers cx
       CG genClean = do
         lRet <- freshLbl
         when (arity > 0) $ do
@@ -1277,18 +1303,18 @@ compileFun jh tags baseEnv selfName expr =
               , Note "JIT_YIELD"
               ] ++ callAbs "L_jit_yield" (jhJitYield jh)
                 ++ [BLabel lLoopBody]
-            compileTail jh tags (Just (self, arity, lLoop)) 0 (2 + arity) envLoop body
+            compileTail (Just (self, arity, lLoop)) 0 (2 + arity) envLoop body
           else do
             let env0 = maybe [] (\ v -> [(v, DirectSlot 0 True)]) selfName
                     ++ [ (p, Param i False) | (p, i) <- zip params [0 ..] ]
                     ++ baseEnv
             emit (Note "PUSH_SELF_ENTRY")
             emitInsns [pushReg rX0]
-            compileTail jh tags Nothing arity 1 env0 body
+            compileTail Nothing arity 1 env0 body
         when (arity > 0) $ do
           emit (Label lRet)
           emit (Note "UNDERFLOW_RET")
-          emitJump "L_evala_ret" (jhEvalaRet jh)
+          emitJump "L_evala_ret" jhEvalaRet
       (_, st) = genClean initState
       -- The code pushes on the pointer stack without checking for overflow,
       -- so check that there is room for all the pushes on entry.
@@ -1309,7 +1335,7 @@ compileFun jh tags baseEnv selfName expr =
       items = stackCheck ++ reverse (cgCode st) ++ reverse (cgStubs st) ++ stackErr
       (insns, disasm) = assemble items
       refs  = reverse (cgRefs st)
-  in Just (items, insns, disasm, arity, refs)
+  in (items, insns, disasm, arity, refs)
 
 freeVars :: [String] -> Exp -> [String]
 freeVars outerBound = nub . go []
@@ -1328,8 +1354,8 @@ freeVars outerBound = nub . go []
     go _ _ = []
 
 -- Lambda-lift inner Lams and non-tail Case/Let1 expressions into helper D_JIT nodes.
-liftBody :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Int -> [String] -> Exp -> IO (Exp, [(String, EnvEntry)], Int)
-liftBody diag jh tags baseEnv nextId bound expr = liftTail baseEnv nextId bound expr
+liftBody :: Ctx -> Env -> Int -> [String] -> Exp -> IO (Exp, Env, Int)
+liftBody cx baseEnv nextId bound expr = liftTail baseEnv nextId bound expr
   where
     liftTail env n bnd e = case e of
       Case scrut arms md -> do
@@ -1379,14 +1405,14 @@ liftBody diag jh tags baseEnv nextId bound expr = liftTail baseEnv nextId bound 
           recCall = foldl App (Var hName) (map Var fvs)
           d' = substVar v recCall d
           lifted = foldr Lam d' fvs
-      (hVal, n1) <- compileLiftedFun diag jh tags env (n + 1) (Just hName) Nothing lifted
+      (hVal, n1) <- compileLiftedFun cx env (n + 1) (Just hName) Nothing lifted
       return (foldl App (Var hName) (map Var fvs), (hName, RefVal hVal) : env, n1)
 
     liftToHelper env n bnd e = do
       let fvs = freeVars bnd e
           lifted = foldr Lam e fvs
           hName = "__jit_lift_" ++ show n
-      (hVal, n1) <- compileLiftedFun diag jh tags env (n + 1) Nothing Nothing lifted
+      (hVal, n1) <- compileLiftedFun cx env (n + 1) Nothing Nothing lifted
       return (foldl App (Var hName) (map Var fvs), (hName, RefVal hVal) : env, n1)
 
 substVar :: String -> Exp -> Exp -> Exp
@@ -1408,29 +1434,27 @@ substVar v repl = go
     go (Array es)            = Array (map go es)
     go e                     = e
 
-compileLiftedFun :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Int -> Maybe String -> Maybe AnyType -> Exp -> IO (AnyType, Int)
-compileLiftedFun diag jh tags baseEnv nextId selfName mOrig expr = do
+compileLiftedFun :: Ctx -> Env -> Int -> Maybe String -> Maybe AnyType -> Exp -> IO (AnyType, Int)
+compileLiftedFun cx baseEnv nextId selfName mOrig expr = do
   let (params, body) = peelLams expr
       bound0 = maybeToList selfName ++ params
-  (body', extEnv, nextId') <- liftBody diag jh tags baseEnv nextId bound0 body
+  (body', extEnv, nextId') <- liftBody cx baseEnv nextId bound0 body
   let liftedExpr = foldr Lam body' params
-  case compileFun jh tags extEnv selfName liftedExpr of
-    Just (items, insns, disasm, arity, refs) -> do
-      when diag $ do
-        putStrLn $ "=== JIT" ++ maybe "" (" " ++) selfName ++ " arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
-        putStrLn "-- IR / Little Assembly --"
-        putStr (ppLittleAsm items)
-        putStrLn "-- ARM64 Machine Code --"
-        putStr (ppDisasm disasm)
-      arr <- mkRefsArray refs
-      val <- withArray insns $ \ p ->
-        primMkJit p (length insns * 4) arity arr mOrig
-      return (val, nextId')
-    Nothing -> error "Mhs.Compile.compileLiftedFun: impossible"
+      (items, insns, disasm, arity, refs) = compileFun cx extEnv selfName liftedExpr
+  when (cxDiag cx) $ do
+    putStrLn $ "=== JIT" ++ maybe "" (" " ++) selfName ++ " arity=" ++ show arity ++ " ninsns=" ++ show (length insns) ++ " nrefs=" ++ show (length refs) ++ " ==="
+    putStrLn "-- IR / Little Assembly --"
+    putStr (ppLittleAsm items)
+    putStrLn "-- ARM64 Machine Code --"
+    putStr (ppDisasm disasm)
+  arr <- mkRefsArray refs
+  val <- withArray insns $ \ p ->
+    primMkJit p (length insns * 4) arity arr mOrig
+  return (val, nextId')
 
-compileDef :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> String -> Exp -> IO AnyType
-compileDef diag jh tags env name expr =
-  fst <$> compileLiftedFun diag jh tags env 0 (Just name) Nothing expr
+compileDef :: Ctx -> Env -> String -> Exp -> IO AnyType
+compileDef cx env name expr =
+  fst <$> compileLiftedFun cx env 0 (Just name) Nothing expr
 
 mkJitStub :: JitHelpers -> IO (Ptr (), AnyType)
 mkJitStub jh = do
@@ -1440,13 +1464,13 @@ mkJitStub jh = do
   withArray insns $ \ p ->
     primMkJitStub p (length insns * 4)
 
-compileDefs :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> [(String, Exp)] -> IO [(String, EnvEntry)]
-compileDefs _ _ _ env [] = return env
-compileDefs diag jh tags env defs = do
-  phs <- mapM (\ _ -> mkJitStub jh) defs
+compileDefs :: Ctx -> Env -> [(String, Exp)] -> IO Env
+compileDefs _ env [] = return env
+compileDefs cx env defs = do
+  phs <- mapM (\ _ -> mkJitStub (cxHelpers cx)) defs
   let env' = zipWith (\ (v, _) (_, p) -> (v, RefVal p)) defs phs ++ env
   zipWithM_ (\ (v, d) (ptr, _) -> do
-    val <- compileDef diag jh tags env' v d
+    val <- compileDef cx env' v d
     primSetJitRef ptr val) defs phs
   return env'
 
@@ -1470,16 +1494,17 @@ compileWith diag x = do
           let (rawProg, refs) = extractionProg ex
               Prog defs e = decompile rawProg
           tags <- getTagTable
+          let cx = Ctx { cxDiag = diag, cxHelpers = jh, cxTags = tags }
           refEnv <- mapM (\ (nm, p) -> do v <- primPtrToNode p; return (nm, RefVal v)) refs
           let (selfName, expr, otherDefs) = case e of
                 Var v | Just d <- lookup v defs -> (Just v, d, filter ((/= v) . fst) defs)
                 Let [(v, d)] (Var v') | v == v' -> (Just v, d, defs)
                 _ -> (Nothing, e, defs)
-          baseEnv <- compileDefs diag jh tags refEnv otherDefs
+          baseEnv <- compileDefs cx refEnv otherDefs
           let (params, _) = peelLams expr
           res <- if null params
                    then return x
-                   else unsafeCoerce . fst <$> compileLiftedFun diag jh tags baseEnv 0 selfName (Just (unsafeCoerce x)) expr
+                   else unsafeCoerce . fst <$> compileLiftedFun cx baseEnv 0 selfName (Just (unsafeCoerce x)) expr
           nodeAddr x `seq` return res
 
 -- | Compile a function to native ARM64 machine code.
