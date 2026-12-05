@@ -38,6 +38,7 @@ import qualified Prelude(); import MiniPrelude
 import Primitives(_isWindows)
 import Data.Char(isAsciiLower, isAsciiUpper, toLower, toUpper)
 import Data.List(breakEnd, dropWhileEnd, isSuffixOf, singleton, stripSuffix, uncons, unsnoc)
+import Data.Maybe(fromMaybe)
 
 infixr 7  <.>, -<.>
 infixr 5  </>
@@ -140,7 +141,7 @@ hasExtension :: FilePath -> Bool
 hasExtension = any isExtSeparator . takeFileName
 
 isExtensionOf :: String -> FilePath -> Bool
-isExtensionOf ext = \fp -> case uncons ext of
+isExtensionOf ext fp = case uncons ext of
   Just (x, _)
     | x == '.' -> isSuffixOf ext . takeExtensions $ fp
   _ -> isSuffixOf (extSeparator `cons` ext) . takeExtensions $ fp
@@ -247,7 +248,7 @@ splitFileName_ :: FilePath -> (String, String)
 splitFileName_ fp
   | isWindows
   , null dirSlash
-  = maybe (mempty, fp) id (readDriveLetter fp)
+  = fromMaybe (mempty, fp) (readDriveLetter fp)
   | isWindows
   = case uncons2 dirSlash of
     Just (s1, s2, bs')
