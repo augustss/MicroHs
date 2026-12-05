@@ -251,6 +251,15 @@ ldrOff rt rn off
       )
   | otherwise = error ("Mhs.Compile.ldrOff: out of range " ++ show off)
 
+-- Load with an unscaled, possibly negative, offset.
+ldurOff :: Reg -> Reg -> Int -> AsmInsn
+ldurOff rt rn off
+  | off >= -256 && off < 256 =
+      ( 0xF8400000 .|. ((fromIntegral off .&. 0x1FF) `shiftL` 12) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rt
+      , "ldur " ++ regX rt ++ ", [" ++ regX rn ++ ", #" ++ show off ++ "]"
+      )
+  | otherwise = error ("Mhs.Compile.ldurOff: out of range " ++ show off)
+
 strOff :: Reg -> Reg -> Int -> AsmInsn
 strOff rt rn off
   | off >= 0 && off `mod` 8 == 0 && off <= 32760 =
@@ -667,10 +676,22 @@ evalSeqArg jh tags arity depth env x = case x of
         | Just (Slot _ True) <- lookup v env -> return env
         | Just (DirectSlot _ True) <- lookup v env -> return env
         | Just (DirectSlot s False) <- lookup v env -> do
+            -- Evaluate the variable and update its slot with the value.
+            -- For a constructor with fields, or a PAP, L_evala returns just the head in x0
+            -- and leaves the spine on the stack; then the value is the outermost cell
+            -- of the spine, i.e., the cell just below the stack pointer before the call.
             emit (Note ("SEQ_DIRECT " ++ v))
+            lNoSpine <- freshLbl
             emitInsns [ldrOff rX0 rStackPtr ((depth - 1 - s) * 8)]
-            emitInsns (stpCS rStackPtr : movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2, ldpCS rStackPtr])
-            emitInsns [strOff rX0 rStackPtr ((depth - 1 - s) * 8)]
+            emitInsns (stpCS rStackPtr : movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2, ldpCS rX9])
+            emitMany
+              [ Insn (cmpReg rStackPtr rX9)
+              , BCondLabel condEQ lNoSpine
+              , Insn (ldurOff rX0 rX9 (-8))
+              , Label lNoSpine
+              , Insn (movReg rStackPtr rX9)
+              , Insn (strOff rX0 rStackPtr ((depth - 1 - s) * 8))
+              ]
             return (markEvaluated v env)
   _ -> do
     emit (Note "SEQ_ARG")

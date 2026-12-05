@@ -61,6 +61,16 @@ pickFun b x = case b of
 spin :: Int -> Int
 spin n = seq n (spin (n + 1))
 
+-- seq of a shared variable (a Let1) whose value is a constructor with fields.
+letSeq :: Int -> Int
+letSeq n = let xs = replicate n n in xs `seq` (length xs + sum xs)
+
+-- seq of a list parameter in a self loop.
+loopSeq :: [Int] -> Int -> Int
+loopSeq xs n = case n of
+  0 -> seq xs (length xs)
+  _ -> seq xs (loopSeq xs (n - 1))
+
 main :: IO ()
 main = do
   mjh <- getJitHelpers
@@ -77,6 +87,8 @@ main = do
   print (nfibI 10)
   print (nfibO 10)
   print (nfibD dictInt 10)
+  print (letSeq 3)
+  print (loopSeq [1, 2, 3] 3)
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -88,6 +100,8 @@ main = do
   pickFun' <- compileIO pickFun
   nfibI' <- compileIO nfibI
   nfibO' <- compileIO nfibO
+  letSeq' <- compileIO letSeq
+  loopSeq' <- compileIO loopSeq
   print (foo' (+ 1) 39)
   print (nfib' 10)
   print (nfibLet' 10)
@@ -98,6 +112,8 @@ main = do
   print (nfibI' 10)
   let nfibD' Dict = nfibO'
   print (nfibD' dictInt 10)
+  print (letSeq' 3)
+  print (loopSeq' [1, 2, 3] 3)
   let nfibP = compile nfib
       nfibA = compileAfter 3 nfib
       addA  = compileAfter 2 addToAll
