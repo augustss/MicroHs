@@ -103,12 +103,12 @@ rX9  = 9
 rX10 = 10
 rX11 = 11
 
-rRstk, rStackPtr, rBumpPtr, rBumpEnd, rGlobSlice, rDintTag, rDindTag, rLR :: Reg
+rRstk, rStackPtr, rGlobSlice, rBumpPtr, rBumpEnd, rDintTag, rDindTag, rLR :: Reg
 rRstk      = 19
 rStackPtr  = 20
+rGlobSlice = 22
 rBumpPtr   = 23
 rBumpEnd   = 24
-rGlobSlice = 26
 rDintTag   = 27
 rDindTag   = 28
 rLR        = 30

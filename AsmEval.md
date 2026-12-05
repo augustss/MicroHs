@@ -126,9 +126,9 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
 ## 10. Compile / JIT Design & Open Issues
 
 - **Runtime & Haskell skeleton:**
-  - `D_JIT` (`TAG_D_JIT`, `uarg.uujit`) points to a writable C-heap `struct jit_desc` (`jd_code`, `jd_size`, `jd_next`, `jd_marked`, `jd_arity`, `jd_nrefs`, `jd_refs[]`) tracked on `all_jits` and `munmap`ped during GC sweep.
+  - `D_JIT` (`TAG_D_JIT`, `uarg.uujit`) points to a writable C-heap `struct jit_desc` (`jd_code`, `jd_size`, `jd_next`, `jd_marked`, `jd_arity`, `jd_nrefs`, `jd_orig`, `jd_refs[]`, with `ASM_JIT_DESC_REFS = 48`) tracked on `all_jits` and `munmap`ped during GC sweep.
   - Code is mapped per function with `mmap(..., PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT)` + `sys_icache_invalidate` + `mprotect(..., PROT_READ | PROT_EXEC)` (W^X).
-  - `evala_jit_helpers` in `.data` exports `L_evala`, `L_evala_top`, `L_evala_ret`, `L_evala_gobool`, `L_evala_yield`, `L_bump_refill_asm`, and `L_alloc1_slow` via `IO.jithelpers`; `IO.numtags` exposes `T_LAST_TAG` for building the primop tag table via `Mhs.Extract.tagName`; `IO.mkjit` constructs `D_JIT` nodes; `Mhs.Compile.compile :: a -> IO a` checks `IO.jithelpers /= nullPtr` and drives `Mhs.Reflect`.
+  - `evala_jit_helpers` in `.data` exports `L_evala`, `L_evala_top`, `L_evala_ret`, `L_evala_gobool`, `L_evala_yield`, `L_bump_refill_asm`, `L_alloc1_slow`, and `L_jit_yield` via `IO.jithelpers`; `IO.numtags` exposes `T_LAST_TAG` for building the primop tag table via `Mhs.Extract.tagName`; `IO.mkjit` constructs `D_JIT` nodes (taking `Maybe a` for `jd_orig`). `Mhs.Compile` exports `compileIO :: a -> IO a`, `compile :: a -> a` (`unsafePerformIO . compileIO`), `compileDiag :: a -> IO a`, and `compileAfter :: Int -> (a -> b) -> (a -> b)` (which runs the original function for `n` calls before JIT-compiling once via an `IORef`, falling back to `f` when `IO.jithelpers == nullPtr`).
   - **Initial combinator-style codegen baseline (`Mhs.Compile`):** Compiles reflected `Lam`/`Case`/`App`/`Con`/`Lit` graphs without unboxing or batched allocation (allocating each `AP` via `ALLOC1` and using `rstack_ptr` for intermediate GC safety):
     - `nfib 36`: `951 ms → 577 ms` (**1.65x faster**, `-39.3%` CPU time, `getCPUTime`).
     - `sumTree (mkTree 22)`: `180 ms → 117 ms` (**1.54x faster**, `-35.0%` CPU time, `getCPUTime`).
@@ -140,7 +140,7 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
     - Batched `ALLOC_BLOCK` (single `rbump_end - rbump_ptr >= k * 16` check) with out-of-line `SLOW_BLOCK` `ALLOC1` fallback.
     - Lambda-lifting (`liftBody`) of inner `Lam`, non-tail `Case`/`Let1`, and recursive `Let` bindings into helper `D_JIT` nodes.
     - Special-cased `seq` (`evalSeqArg`) and bottom-up `Let1` strictness (`isStrictIn` + `isIntExpr` -> `LET1_STRICT_INT` direct unboxed compute + `D_INT` box).
-    - Direct self-tail-call loops (`SELF_LOOP_PROLOGUE` + `SELF_TAIL_CALL` -> `b lLoop`, with `cgSelfSlot` tracking `self`), avoiding `AP` allocation and `L_evala_top` dispatch on saturated tail self-calls.
+    - Direct self-tail-call loops (`SELF_LOOP_PROLOGUE` + `SELF_TAIL_CALL` -> `b lLoop`, with `cgSelfSlot` tracking `self`), avoiding `AP` allocation and `L_evala_top` dispatch on saturated tail self-calls. Each `lLoop` entry decrements `rglob_slice_w` (`w22`) and branches to a cold `lYield` stub (`L_jit_yield`: `EV_SAVE; bl yield; EV_LOAD; ret`) when `<= 0` so tight native loops remain preemptible.
   - **Measured benchmarks (warmed up, Apple Silicon, `+RTS -H80M -RTS`):**
     - `Mhs.WordMap.insert` (`100k`): `16 ms` compile, `392 ms → 94 ms` (**4.17x**).
     - `Mhs.WordMap.lookup` (`1M`): `4 ms` compile, `1,098 ms → 255 ms` (**4.31x**).
@@ -157,9 +157,10 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
   - **Polymorphic / dictionary-passing calls (`nfibO`, `nfibD`):** `extract` currently stops at the `Cycle` on polymorphic recursive cores, leaving the inner loop uncompiled; extracting/specializing cyclic helpers or dictionary-applied cores would close that gap.
 - **Tail-call vs. sub-evaluation helpers:**
   - `L_op_D_JIT` enters `jd_code` via `br x2` inside an active `L_evala` frame. JIT code must use `bl L_evala` for strict sub-evaluations that return to JIT code, and `br L_evala_top` (or `br L_evala_ret`) for tail calls so the C stack (`sp`) stays balanced.
-- **Preserving source for `reflect` / `extract` / serialization:**
-  - `struct jit_desc` should store a `NODEPTR jd_orig` (marked by `mark()`, or `NIL` if synthesized without source) pointing to the original combinator/`AP` graph.
-  - This lets `Mhs.Extract`, `Mhs.Reflect`, `printrec` serialization, and C-evaluator fallback inspect or run the original graph without decoding machine code. Trade-off: `jd_orig` keeps the original `AP` graph alive as long as the `D_JIT` node is live; if heap retention matters later, a compact serialized combinator `ByteString` or `NIL` can be used instead.
+- **Preserving source for serialization (`jd_orig` + `T_COMPILE`):**
+  - `struct jit_desc` stores `NODEPTR jd_orig` (marked by GC `mark()`, or `NIL_NODEPTR` for lifted helper stubs / `mkjitstub`), passed via `Maybe a` to `IO.mkjit`.
+  - `find_sharing` traverses `jd_orig`, and `printrec` serializes `D_JIT` as `(compile <orig>)` (prefix) / `compile <orig>@` (postfix) using the `"compile"` (`T_COMPILE`, arity 1) primop. Currently `T_COMPILE` reduces as `CHKARG1; GOIND(x);` (identity), and can trigger RTS JIT compilation once JITting moves into the runtime.
+  - Trade-off: `jd_orig` keeps the original `AP` graph alive as long as the `D_JIT` node is live; `Mhs.Extract`/`Mhs.Reflect` could also inspect `jd_orig` if needed later.
 - **Secondary unboxed entry point for basic-value functions:**
   - Functions that take/return basic unboxed values (`Int`, `Int64`, `Double`, `Word`, `Bool` — e.g., `nfib`) can expose a second entry point in `jit_desc` that accepts unboxed arguments in registers and returns the unboxed result in a register (`x0` / `d0`), avoiding `D_INT`/`D_DBL` node allocation and `L_evala` unwind overhead on known/recursive calls.
   - Considerations for this fast entry point:
