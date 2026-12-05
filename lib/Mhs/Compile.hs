@@ -58,6 +58,7 @@ data JitHelpers = JitHelpers
   , jhBumpRefillAsm :: Ptr ()
   , jhAlloc1Slow    :: Ptr ()
   , jhJitYield      :: Ptr ()
+  , jhStackErr      :: Ptr ()
   } deriving (Show)
 
 jitHelpers :: IO (Ptr ())
@@ -71,7 +72,7 @@ getJitHelpers = do
     else do
       let ws = sizeOf p
           at i = peekByteOff p (i * ws)
-      Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5 <*> at 6 <*> at 7)
+      Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5 <*> at 6 <*> at 7 <*> at 8)
 
 mkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
 mkJit code bytes arity arr = primMkJit code bytes arity arr Nothing
@@ -103,9 +104,10 @@ rX9  = 9
 rX10 = 10
 rX11 = 11
 
-rRstk, rStackPtr, rGlobSlice, rBumpPtr, rBumpEnd, rDintTag, rDindTag, rLR :: Reg
+rRstk, rStackPtr, rStackLimit, rGlobSlice, rBumpPtr, rBumpEnd, rDintTag, rDindTag, rLR :: Reg
 rRstk      = 19
 rStackPtr  = 20
+rStackLimit = 21
 rGlobSlice = 22
 rBumpPtr   = 23
 rBumpEnd   = 24
@@ -212,6 +214,14 @@ addStackW rm =
   ( 0x8B204000 .|. (fromIntegral rm `shiftL` 16) .|. (3 `shiftL` 10) .|. (fromIntegral rStackPtr `shiftL` 5) .|. fromIntegral rStackPtr
   , "add " ++ regX rStackPtr ++ ", " ++ regX rStackPtr ++ ", " ++ regW rm ++ ", uxtw #3"
   )
+
+subImm :: Reg -> Reg -> Int -> AsmInsn
+subImm rd rn imm
+  | imm >= 0 && imm < 4096 =
+      ( 0xD1000000 .|. (fromIntegral imm `shiftL` 10) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+      , "sub " ++ regX rd ++ ", " ++ regX rn ++ ", #" ++ show imm
+      )
+  | otherwise = error "Mhs.Compile.subImm: out of range"
 
 cmpImm64 :: Reg -> Int -> AsmInsn
 cmpImm64 rn imm
@@ -443,12 +453,14 @@ data EnvEntry
   | RefVal AnyType      -- compiled top-level def from Prog defs
 
 data CGState = CGState
-  { cgNextLbl  :: Int
-  , cgRefs     :: [AnyType]
-  , cgNRefs    :: Int
-  , cgCode     :: [AsmItem]
-  , cgStubs    :: [AsmItem]
-  , cgSelfSlot :: Int
+  { cgNextLbl   :: Int
+  , cgRefs      :: [AnyType]
+  , cgNRefs     :: Int
+  , cgCode      :: [AsmItem]
+  , cgStubs     :: [AsmItem]
+  , cgSelfSlot  :: Int
+  , cgMaxPush   :: Int        -- most words pushed below the stack pointer at entry
+  , cgDepthBase :: Int        -- words below the entry stack pointer = depth + cgDepthBase
   }
 
 newtype CG a = CG (CGState -> (a, CGState))
@@ -483,6 +495,11 @@ emitInsns ws = emitMany (map Insn ws)
 
 emitStubs :: [AsmItem] -> CG ()
 emitStubs its = CG $ \ s -> ((), s { cgStubs = reverse its ++ cgStubs s })
+
+-- Record that the stack holds depth slots (in the depth numbering of the code generator).
+-- The function prologue checks that there is room for the deepest one.
+noteDepth :: Int -> CG ()
+noteDepth depth = CG $ \ s -> ((), s { cgMaxPush = max (cgMaxPush s) (depth + cgDepthBase s) })
 
 addRef :: AnyType -> CG Int
 addRef v = CG $ \ s ->
@@ -886,7 +903,7 @@ captureCG (CG m) = CG $ \ s ->
   in (items, s1 { cgCode = cgCode s })
 
 compileExpr :: JitHelpers -> [(String, Int)] -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
-compileExpr jh tags arity depth env expr = case expr of
+compileExpr jh tags arity depth env expr = noteDepth (depth + 1) >> case expr of
   Var v -> compileVar depth env v
   Con k n -> do
     emit (Note ("PUSH_CON C_" ++ show k ++ "_" ++ show n))
@@ -1017,7 +1034,7 @@ hasTailSelfCall (Just self) arity e0 = go e0
     go _                = False
 
 compileTail :: JitHelpers -> [(String, Int)] -> Maybe (String, Int, LabelId) -> Int -> Int -> [(String, EnvEntry)] -> Exp -> CG ()
-compileTail jh tags selfLoop arity depth env expr = case expr of
+compileTail jh tags selfLoop arity depth env expr = noteDepth depth >> case expr of
   Case (App (App (Lit (LPrim op)) a) b) arms Nothing
     | Just cond <- intCmpCond op
     , Just (_, falseRhs) <- findArm 0 arms
@@ -1119,6 +1136,7 @@ compileTail jh tags selfLoop arity depth env expr = case expr of
     , length args == origArity
     , Just (DirectSlot 1 True) <- lookup self env -> do
         emit (Note ("SELF_TAIL_CALL " ++ self))
+        noteDepth (depth + origArity)
         -- Evaluate all new arguments onto stack (GC-safe), then store into param slots.
         mapM_ (\ (i, a) -> do
           compileToX0 jh tags arity (depth + i) env a
@@ -1150,7 +1168,12 @@ compileFun diag jh tags baseEnv selfName expr =
   let (params, body) = peelLams expr
       arity = length params
       useSelfLoop = hasTailSelfCall selfName arity body
-      initState = CGState 0 [] 0 [] [] (if useSelfLoop then 1 else 0)
+      -- The self loop prologue pushes self and the arguments, 1 + arity words,
+      -- and then keeps the redex and self below the arguments,
+      -- so its depth 2 + arity is 2 words below the entry stack pointer.
+      initState =
+        if useSelfLoop then CGState 0 [] 0 [] [] 1 (1 + arity) (- arity)
+                       else CGState 0 [] 0 [] [] 0 0 0
       CG genClean = do
         lRet <- freshLbl
         when (arity > 0) $ do
@@ -1204,7 +1227,24 @@ compileFun diag jh tags baseEnv selfName expr =
           emit (Note "UNDERFLOW_RET")
           emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
       (_, st) = genClean initState
-      items = reverse (cgCode st) ++ reverse (cgStubs st)
+      -- The code pushes on the pointer stack without checking for overflow,
+      -- so check that there is room for all the pushes on entry.
+      -- Like L_evala, which checks rstack_ptr > rstack_limit before each push.
+      lStackErr = cgNextLbl st
+      pushBytes = cgMaxPush st * 8
+      stackCheck =
+        [ Note ("CHECK_STACK " ++ show (cgMaxPush st)) ] ++
+        map Insn (if pushBytes < 4096 then [subImm rX8 rStackPtr pushBytes]
+                  else movImm64 rX9 (fromIntegral pushBytes) ++ [subReg rX8 rStackPtr rX9]) ++
+        [ Insn (cmpReg rX8 rStackLimit)
+        , BCondLabel condLO lStackErr
+        ]
+      stackErr =
+        [ Label lStackErr
+        , Note "STACK_OVERFLOW"
+        , BAbsPtr "L_evala_stackerr" (jhStackErr jh)
+        ]
+      items = stackCheck ++ reverse (cgCode st) ++ reverse (cgStubs st) ++ stackErr
       (insns, disasm) = assemble diag items
       refs  = reverse (cgRefs st)
   in Just (items, insns, disasm, arity, refs)

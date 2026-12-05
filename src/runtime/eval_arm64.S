@@ -1856,5 +1856,6 @@ SYM(evala_jit_helpers):
     .quad L_bump_refill_asm
     .quad L_alloc1_slow
     .quad L_jit_yield
+    .quad L_evala_stackerr
 
 #endif /* HAS_ASM && __aarch64__ */
