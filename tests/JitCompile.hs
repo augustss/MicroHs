@@ -5,6 +5,7 @@ import Data.Word
 import Foreign.Marshal.Array
 import Foreign.Ptr
 import Mhs.Compile
+import System.IO.Serialize(writeSerialized, readSerialized)
 import Primitives(IOArray, AnyType, primArrAlloc)
 import System.Mem(performGC)
 import Unsafe.Coerce(unsafeCoerce)
@@ -98,4 +99,7 @@ main = do
   print (nfibP 10)
   print (map nfibA [10, 10, 10, 10, 10])
   print (map (addA 10) [[1], [2], [3], [4]])
+  writeSerialized "jit.tmp" nfib'
+  nfibSer <- readSerialized "jit.tmp" :: IO (Int -> Int)
+  print (nfibSer 10)
 

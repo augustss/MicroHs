@@ -28,7 +28,7 @@ import Unsafe.Coerce(unsafeCoerce)
 import Mhs.Extract(Cell, Comb(..), NodePtr(..), encodeNodePtr, extract, extractionProg, nodeAddr, tagName)
 import Mhs.Reflect(Exp(..), Literal(..), Pat(..), Prog(..), decompile)
 
-primMkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
+primMkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> Maybe a -> IO a
 primMkJit = _primitive "IO.mkjit"
 
 primJitHelpers :: IO (Ptr ())
@@ -73,7 +73,7 @@ getJitHelpers = do
       Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5 <*> at 6)
 
 mkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
-mkJit = primMkJit
+mkJit code bytes arity arr = primMkJit code bytes arity arr Nothing
 
 getTagTable :: IO [(String, Int)]
 getTagTable = do
@@ -493,7 +493,7 @@ emitLoadRefTo reg desc depth idx = do
   emitInsns
     [ ldrOff reg rStackPtr ((depth - 1 - selfSlot) * 8)
     , ldrOff reg reg 8                       -- struct jit_desc *
-    , ldrOff reg reg (40 + idx * 8)          -- jd_refs[idx]
+    , ldrOff reg reg (48 + idx * 8)          -- jd_refs[idx]
     ]
 
 emitLoadRef :: String -> Int -> Int -> CG ()
@@ -1235,14 +1235,14 @@ liftBody diag jh tags baseEnv nextId bound expr = liftTail baseEnv nextId bound 
           recCall = foldl App (Var hName) (map Var fvs)
           d' = substVar v recCall d
           lifted = foldr Lam d' fvs
-      (hVal, n1) <- compileLiftedFun diag jh tags env (n + 1) (Just hName) lifted
+      (hVal, n1) <- compileLiftedFun diag jh tags env (n + 1) (Just hName) Nothing lifted
       return (foldl App (Var hName) (map Var fvs), (hName, RefVal hVal) : env, n1)
 
     liftToHelper env n bnd e = do
       let fvs = freeVars bnd e
           lifted = foldr Lam e fvs
           hName = "__jit_lift_" ++ show n
-      (hVal, n1) <- compileLiftedFun diag jh tags env (n + 1) Nothing lifted
+      (hVal, n1) <- compileLiftedFun diag jh tags env (n + 1) Nothing Nothing lifted
       return (foldl App (Var hName) (map Var fvs), (hName, RefVal hVal) : env, n1)
 
 substVar :: String -> Exp -> Exp -> Exp
@@ -1264,8 +1264,8 @@ substVar v repl = go
     go (Array es)            = Array (map go es)
     go e                     = e
 
-compileLiftedFun :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Int -> Maybe String -> Exp -> IO (AnyType, Int)
-compileLiftedFun diag jh tags baseEnv nextId selfName expr = do
+compileLiftedFun :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Int -> Maybe String -> Maybe AnyType -> Exp -> IO (AnyType, Int)
+compileLiftedFun diag jh tags baseEnv nextId selfName mOrig expr = do
   let (params, body) = peelLams expr
       bound0 = maybeToList selfName ++ params
   (body', extEnv, nextId') <- liftBody diag jh tags baseEnv nextId bound0 body
@@ -1280,17 +1280,17 @@ compileLiftedFun diag jh tags baseEnv nextId selfName expr = do
         putStr (ppDisasm disasm)
       arr <- mkRefsArray refs
       val <- withArray insns $ \ p ->
-        mkJit p (length insns * 4) arity arr
+        primMkJit p (length insns * 4) arity arr mOrig
       return (val, nextId')
     Nothing -> error "Mhs.Compile.compileLiftedFun: impossible"
 
 compileDef :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> String -> Exp -> IO AnyType
 compileDef diag jh tags env name expr =
-  fst <$> compileLiftedFun diag jh tags env 0 (Just name) expr
+  fst <$> compileLiftedFun diag jh tags env 0 (Just name) Nothing expr
 
 mkJitStub :: JitHelpers -> IO (Ptr (), AnyType)
 mkJitStub jh = do
-  let insns = [ 0xF9401420 ] -- ldr x0, [x1, #40] (jd_refs[0])
+  let insns = [ 0xF9401820 ] -- ldr x0, [x1, #48] (jd_refs[0])
            ++ map fst (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvalaTop jh))))
            ++ [ fst (brReg rX2) ]
   withArray insns $ \ p ->
@@ -1335,7 +1335,7 @@ compileWith diag x = do
           let (params, _) = peelLams expr
           res <- if null params
                    then return x
-                   else unsafeCoerce . fst <$> compileLiftedFun diag jh tags baseEnv 0 selfName expr
+                   else unsafeCoerce . fst <$> compileLiftedFun diag jh tags baseEnv 0 selfName (Just (unsafeCoerce x)) expr
           nodeAddr x `seq` return res
 
 -- | Compile a function to native ARM64 machine code.
