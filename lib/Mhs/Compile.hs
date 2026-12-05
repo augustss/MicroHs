@@ -1361,7 +1361,11 @@ compileAfter n f = unsafePerformIO $ do
         writeIORef r (Left (k - 1))
         return f
       Left _ -> do
-        c <- compileIO f
+        writeIORef r (Right f)
+        mjh <- getJitHelpers
+        c <- case mjh of
+          Nothing -> return f
+          Just _  -> compileIO f
         writeIORef r (Right c)
         return c
     return (g x)
