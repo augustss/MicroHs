@@ -4,6 +4,8 @@ import Data.Constraint
 import Data.Word
 import Foreign.Marshal.Array
 import Foreign.Ptr
+import Control.Concurrent(forkIO, killThread, threadDelay)
+import Control.Exception(evaluate)
 import Mhs.Compile
 import System.IO.Serialize(writeSerialized, readSerialized)
 import Primitives(IOArray, AnyType, primArrAlloc)
@@ -56,6 +58,9 @@ pickFun b x = case b of
   True  -> (x +)
   False -> (x -)
 
+spin :: Int -> Int
+spin n = seq n (spin (n + 1))
+
 main :: IO ()
 main = do
   mjh <- getJitHelpers
@@ -102,4 +107,9 @@ main = do
   writeSerialized "jit.tmp" nfib'
   nfibSer <- readSerialized "jit.tmp" :: IO (Int -> Int)
   print (nfibSer 10)
+  spin' <- compileIO spin
+  tid <- forkIO (evaluate (spin' 0) >> return ())
+  threadDelay 10000
+  killThread tid
+  putStrLn "preempted"
 

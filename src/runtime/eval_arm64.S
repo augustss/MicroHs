@@ -1471,6 +1471,14 @@ L_evala_yield:
     ldp  rn, xzr, [sp], #16
     b    L_evala_unwind
 
+L_jit_yield:
+    stp  x30, xzr, [sp, #-16]!
+    EV_SAVE
+    bl   SYM(yield)
+    EV_LOAD
+    ldp  x30, xzr, [sp], #16
+    ret
+
 L_evala_primop:
     /* evalprimop(n=x0, tag=w1, stk=rstk) -> (pr.n=x0, pr.next=w1) */
     EV_SAVE
@@ -1847,5 +1855,6 @@ SYM(evala_jit_helpers):
     .quad L_evala_yield
     .quad L_bump_refill_asm
     .quad L_alloc1_slow
+    .quad L_jit_yield
 
 #endif /* HAS_ASM && __aarch64__ */

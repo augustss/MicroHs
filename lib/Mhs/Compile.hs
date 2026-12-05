@@ -57,6 +57,7 @@ data JitHelpers = JitHelpers
   , jhEvalaYield    :: Ptr ()
   , jhBumpRefillAsm :: Ptr ()
   , jhAlloc1Slow    :: Ptr ()
+  , jhJitYield      :: Ptr ()
   } deriving (Show)
 
 jitHelpers :: IO (Ptr ())
@@ -70,7 +71,7 @@ getJitHelpers = do
     else do
       let ws = sizeOf p
           at i = peekByteOff p (i * ws)
-      Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5 <*> at 6)
+      Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5 <*> at 6 <*> at 7)
 
 mkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
 mkJit code bytes arity arr = primMkJit code bytes arity arr Nothing
@@ -102,14 +103,15 @@ rX9  = 9
 rX10 = 10
 rX11 = 11
 
-rRstk, rStackPtr, rBumpPtr, rBumpEnd, rDintTag, rDindTag, rLR :: Reg
-rRstk     = 19
-rStackPtr = 20
-rBumpPtr  = 23
-rBumpEnd  = 24
-rDintTag  = 27
-rDindTag  = 28
-rLR       = 30
+rRstk, rStackPtr, rBumpPtr, rBumpEnd, rGlobSlice, rDintTag, rDindTag, rLR :: Reg
+rRstk      = 19
+rStackPtr  = 20
+rBumpPtr   = 23
+rBumpEnd   = 24
+rGlobSlice = 26
+rDintTag   = 27
+rDindTag   = 28
+rLR        = 30
 
 hex16 :: Word32 -> String
 hex16 w = "0x" ++ showHex w ""
@@ -226,6 +228,14 @@ cmpImm32 rn imm
       , "cmp " ++ regW rn ++ ", #" ++ show imm
       )
   | otherwise = error "Mhs.Compile.cmpImm32: out of range"
+
+subsImm32 :: Reg -> Reg -> Int -> AsmInsn
+subsImm32 rd rn imm
+  | imm >= 0 && imm < 4096 =
+      ( 0x71000000 .|. (fromIntegral imm `shiftL` 10) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+      , "subs " ++ regW rd ++ ", " ++ regW rn ++ ", #" ++ show imm
+      )
+  | otherwise = error "Mhs.Compile.subsImm32: out of range"
 
 cmpReg :: Reg -> Reg -> AsmInsn
 cmpReg rn rm =
@@ -1149,6 +1159,17 @@ compileFun diag jh tags baseEnv selfName expr =
                 emitInsns [ldrOff rX8 rStackPtr srcOff, strOff rX8 rStackPtr dstOff]) [0 .. arity]
               emitInsns [addImm rStackPtr rStackPtr ((arity - 1) * 8)]
             emit (Label lLoop)
+            lLoopBody <- freshLbl
+            lYield <- freshLbl
+            emit (Note "SLICE_CHECK")
+            emitInsns [subsImm32 rGlobSlice rGlobSlice 1]
+            emit (BCondLabel condLE lYield)
+            emit (Label lLoopBody)
+            emitStubs $
+              [ Label lYield
+              , Note "JIT_YIELD"
+              ] ++ map Insn (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhJitYield jh))) ++ [blrReg rX2])
+                ++ [BLabel lLoopBody]
             compileTail jh tags (Just (self, arity, lLoop)) 0 (2 + arity) envLoop body
           else do
             let env0 = maybe [] (\ v -> [(v, DirectSlot 0 True)]) selfName
