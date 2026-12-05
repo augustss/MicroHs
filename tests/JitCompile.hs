@@ -1,5 +1,6 @@
 module JitCompile(main) where
 import Data.Bits
+import Data.Constraint
 import Data.Word
 import Foreign.Marshal.Array
 import Foreign.Ptr
@@ -13,6 +14,18 @@ foo f x = f (f (f x))
 
 nfib :: Int -> Int
 nfib n = if n < 2 then 1 else nfib (n - 1) + nfib (n - 2) + 1
+
+nfibI :: Integer -> Integer
+nfibI n = if n < 2 then 1 else nfibI (n - 1) + nfibI (n - 2) + 1
+
+nfibO :: (Num a, Ord a) => a -> a
+nfibO n = if n < 2 then 1 else nfibO (n - 1) + nfibO (n - 2) + 1
+
+nfibD :: Dict (Num a, Ord a) -> a -> a
+nfibD Dict = nfibO
+
+dictInt :: Dict (Num Int, Ord Int)
+dictInt = Dict
 
 nfibLet :: Int -> Int
 nfibLet n =
@@ -42,15 +55,6 @@ pickFun b x = case b of
   True  -> \ y -> x + y
   False -> \ y -> x - y
 
-movImm64 :: Word8 -> Word64 -> [Word32]
-movImm64 reg w =
-  [ 0xD2800000 .|. (fromIntegral ((w `shiftR`  0) .&. 0xFFFF) `shiftL` 5) .|. r
-  , 0xF2A00000 .|. (fromIntegral ((w `shiftR` 16) .&. 0xFFFF) `shiftL` 5) .|. r
-  , 0xF2C00000 .|. (fromIntegral ((w `shiftR` 32) .&. 0xFFFF) `shiftL` 5) .|. r
-  , 0xF2E00000 .|. (fromIntegral ((w `shiftR` 48) .&. 0xFFFF) `shiftL` 5) .|. r
-  ]
-  where r = fromIntegral reg
-
 main :: IO ()
 main = do
   mjh <- getJitHelpers
@@ -64,6 +68,9 @@ main = do
   print (addToAll 10 [1, 2, 3])
   print (nonTailCase (Just 5) + nonTailCase Nothing)
   print (pickFun True 10 3 + pickFun False 10 3)
+  print (nfibI 10)
+  print (nfibO 10)
+  print (nfibD dictInt 10)
 
   foo' <- compile foo
   nfib' <- compile nfib
@@ -73,6 +80,8 @@ main = do
   addToAll' <- compile addToAll
   nonTailCase' <- compile nonTailCase
   pickFun' <- compile pickFun
+  nfibI' <- compile nfibI
+  nfibO' <- compile nfibO
   print (foo' (+ 1) 39)
   print (nfib' 10)
   print (nfibLet' 10)
@@ -80,24 +89,7 @@ main = do
   print (addToAll' 10 [1, 2, 3])
   print (nonTailCase' (Just 5) + nonTailCase' Nothing)
   print (pickFun' True 10 3 + pickFun' False 10 3)
+  print (nfibI' 10)
+  let nfibD' Dict = nfibO'
+  print (nfibD' dictInt 10)
 
-  v <- compile (42 :: Int)
-  print v
-  case mjh of
-    Nothing -> putStrLn "no helpers"
-    Just jh -> do
-      let thunk :: Int
-          thunk = sum [1 .. 10] + 68  -- 55 + 68 = 123
-      refs <- primArrAlloc 1 (unsafeCoerce thunk :: AnyType) :: IO (IOArray AnyType)
-      let insns :: [Word32]
-          insns =
-            [ 0xF9401420  -- ldr x0, [x1, #40] (jd_refs[0])
-            ]
-            ++ movImm64 2 (fromIntegral (ptrToWordPtr (jhEvalaTop jh)))
-            ++ [ 0xD61F0040 ] -- br x2
-      jitVal <- withArray insns $ \p ->
-        mkJit p (length insns * 4) 0 refs :: IO Int
-      performGC
-      print jitVal
-      performGC
-      putStrLn "done"

@@ -8042,9 +8042,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       CHECK(2);
       const char *name = (const char *)evalptr(STKARG(0));
       GCCHECK(3);
-      NODEPTR n = ffiNode(name);
+      NODEPTR fn = ffiNode(name);
       POPN(2);
-      GOPAIR(n);
+      GOPAIR(fn);
     }
   case T_IO_PTRTONODE:
     {
