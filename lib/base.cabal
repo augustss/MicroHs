@@ -204,6 +204,7 @@ library base
         System.Environment
         System.Environment.Blank
         System.Exit
+        System.FilePath
         System.IO
         System.IO.FD
         System.IO.Error

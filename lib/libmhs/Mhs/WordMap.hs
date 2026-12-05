@@ -6,7 +6,6 @@ module Mhs.WordMap(
   ) where
 import qualified Prelude(); import MiniPrelude hiding(lookup)
 import Data.Bits((.&.), unsafeShiftR)
-import Data.Word(Word)
 
 data WordMap a
   = Empty
