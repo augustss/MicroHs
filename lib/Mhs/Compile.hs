@@ -2,7 +2,9 @@
 -- See LICENSE file for full license.
 module Mhs.Compile
   ( compile
+  , compileIO
   , compileDiag
+  , compileAfter
   , mkJit
   , jitHelpers
   , JitHelpers(..)
@@ -11,6 +13,7 @@ module Mhs.Compile
 import qualified Prelude(); import MiniPrelude
 import Control.Monad(when)
 import Data.Bits((.|.), (.&.), shiftL, shiftR)
+import Data.IORef(newIORef, readIORef, writeIORef)
 import Data.List(nub)
 import Data.Maybe(isJust, maybeToList)
 import Data.Word(Word8, Word32, Word64)
@@ -20,6 +23,7 @@ import Foreign.Ptr(Ptr, nullPtr, ptrToWordPtr)
 import Foreign.Storable(peekByteOff, sizeOf)
 import Numeric(showHex)
 import Primitives(IOArray, AnyType, primArrAlloc, primArrWrite)
+import System.IO.Unsafe(unsafePerformIO)
 import Unsafe.Coerce(unsafeCoerce)
 import Mhs.Extract(Cell, Comb(..), NodePtr(..), encodeNodePtr, extract, extractionProg, nodeAddr, tagName)
 import Mhs.Reflect(Exp(..), Literal(..), Pat(..), Prog(..), decompile)
@@ -1337,9 +1341,31 @@ compileWith diag x = do
 -- | Compile a function to native ARM64 machine code.
 -- Returns a compiled version of the function, or the value itself if not a function,
 -- or errors out if JIT compilation is unavailable or fails.
-compile :: forall a . a -> IO a
-compile = compileWith False
+compileIO :: forall a . a -> IO a
+compileIO = compileWith False
 
--- | Like 'compile', but prints the intermediate assembly IR and ARM64 disassembly.
+-- | Pure wrapper around 'compileIO' using 'unsafePerformIO'.
+compile :: forall a . a -> a
+compile = unsafePerformIO . compileIO
+
+-- | Behave like the original function for @n@ calls, then JIT-compile it
+-- and switch to the compiled version for subsequent calls.
+compileAfter :: forall a b . Int -> (a -> b) -> (a -> b)
+compileAfter n f = unsafePerformIO $ do
+  r <- newIORef (Left n :: Either Int (a -> b))
+  return $ \ x -> unsafePerformIO $ do
+    st <- readIORef r
+    g <- case st of
+      Right c -> return c
+      Left k | k > 0 -> do
+        writeIORef r (Left (k - 1))
+        return f
+      Left _ -> do
+        c <- compileIO f
+        writeIORef r (Right c)
+        return c
+    return (g x)
+
+-- | Like 'compileIO', but prints the intermediate assembly IR and ARM64 disassembly.
 compileDiag :: forall a . a -> IO a
 compileDiag = compileWith True

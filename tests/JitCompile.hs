@@ -72,16 +72,16 @@ main = do
   print (nfibO 10)
   print (nfibD dictInt 10)
 
-  foo' <- compile foo
-  nfib' <- compile nfib
-  nfibLet' <- compile nfibLet
-  mkTree' <- compile mkTree
-  sumTree' <- compile sumTree
-  addToAll' <- compile addToAll
-  nonTailCase' <- compile nonTailCase
-  pickFun' <- compile pickFun
-  nfibI' <- compile nfibI
-  nfibO' <- compile nfibO
+  foo' <- compileIO foo
+  nfib' <- compileIO nfib
+  nfibLet' <- compileIO nfibLet
+  mkTree' <- compileIO mkTree
+  sumTree' <- compileIO sumTree
+  addToAll' <- compileIO addToAll
+  nonTailCase' <- compileIO nonTailCase
+  pickFun' <- compileIO pickFun
+  nfibI' <- compileIO nfibI
+  nfibO' <- compileIO nfibO
   print (foo' (+ 1) 39)
   print (nfib' 10)
   print (nfibLet' 10)
@@ -92,4 +92,10 @@ main = do
   print (nfibI' 10)
   let nfibD' Dict = nfibO'
   print (nfibD' dictInt 10)
+  let nfibP = compile nfib
+      nfibA = compileAfter 3 nfib
+      addA  = compileAfter 2 addToAll
+  print (nfibP 10)
+  print (map nfibA [10, 10, 10, 10, 10])
+  print (map (addA 10) [[1], [2], [3], [4]])
 
