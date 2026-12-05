@@ -144,6 +144,10 @@ char *get_executable_path(void) { return NULL; }
 #define MKDIR mkdir
 #endif
 
+#if !defined(RMDIR)
+#define RMDIR rmdir
+#endif
+
 #if WANT_LZ77
 size_t lz77d(uint8_t *src, size_t srclen, uint8_t **bufp);
 size_t lz77c(uint8_t *src, size_t srclen, uint8_t **bufp);
@@ -9841,6 +9845,9 @@ from_t mhs_getcwd(int s) { return mhs_from_Ptr(s, 2, getcwd(mhs_to_Ptr(s, 0), mh
 from_t mhs_get_permissions(int s) { return mhs_from_Int(s, 1, get_permissions(mhs_to_Ptr(s, 0))); }
 from_t mhs_set_permissions(int s) { return mhs_from_Int(s, 2, set_permissions(mhs_to_Ptr(s, 0), mhs_to_Int(s, 1))); }
 from_t mhs_get_file_size(int s) { return mhs_from_Int64(s, 1, get_file_size(mhs_to_Ptr(s, 0))); }
+from_t mhs_rmdir(int s) { return mhs_from_Int(s, 1, RMDIR(mhs_to_Ptr(s, 0))); }
+from_t mhs_rename_path(int s) { return mhs_from_Int(s, 3, rename_path(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1), mhs_to_Int(s, 2))); }
+from_t mhs_canon_path(int s) { return mhs_from_Ptr(s, 1, canon_path(mhs_to_Ptr(s, 0))); }
 #endif  /* WANT_DIR */
 from_t mhs_getcpu(int s) { GETCPUTIME(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1)); return mhs_from_Unit(s, 2); }
 #if WANT_ENV
@@ -10225,6 +10232,9 @@ const struct ffi_entry ffi_table[] = {
   { "set_permissions", 2, mhs_set_permissions},
   { "get_permissions", 1, mhs_get_permissions},
   { "get_file_size", 1, mhs_get_file_size},
+  { "rmdir", 1, mhs_rmdir},
+  { "rename_path", 3, mhs_rename_path},
+  { "canon_path", 1, mhs_canon_path},
 #endif  /* WANT_DIR */
   { "getcpu", 2, mhs_getcpu},
   { "want_gmp", 0, mhs_want_gmp},
