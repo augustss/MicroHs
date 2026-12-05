@@ -43,7 +43,7 @@ sumTree (Leaf x)   = x
 sumTree (Node l r) = sumTree l + sumTree r
 
 addToAll :: Int -> [Int] -> [Int]
-addToAll k xs = map (\ x -> k + x) xs
+addToAll k = map (k +)
 
 nonTailCase :: Maybe Int -> Int
 nonTailCase mx = 10 + case mx of
@@ -52,8 +52,8 @@ nonTailCase mx = 10 + case mx of
 
 pickFun :: Bool -> Int -> Int -> Int
 pickFun b x = case b of
-  True  -> \ y -> x + y
-  False -> \ y -> x - y
+  True  -> (x +)
+  False -> (x -)
 
 main :: IO ()
 main = do

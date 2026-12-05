@@ -9,8 +9,10 @@ module Mhs.Compile
   , getJitHelpers
   ) where
 import qualified Prelude(); import MiniPrelude
+import Control.Monad(when)
 import Data.Bits((.|.), (.&.), shiftL, shiftR)
 import Data.List(nub)
+import Data.Maybe(isJust, maybeToList)
 import Data.Word(Word8, Word32, Word64)
 import Foreign.C.String(CString, withCString)
 import Foreign.Marshal.Array(withArray)
@@ -380,8 +382,8 @@ assemble diag items = (words32, disasm)
       BCondLabel c l  -> [DInsn (pc * 4) (bCondRel c (findLabel l - pc)) ("b." ++ condName c ++ " L" ++ show l)]
       BAbsPtr nm p    ->
         let ins = movImm64 rX2 (fromIntegral (ptrToWordPtr p)) ++ [brReg rX2]
-            ann (k, (w, s)) = DInsn ((pc + k) * 4) w (if k == 4 then s ++ " ; " ++ nm else s)
-        in map ann (zip [0 ..] ins)
+            ann k (w, s) = DInsn ((pc + k) * 4) w (if k == 4 then s ++ " ; " ++ nm else s)
+        in zipWith ann [0 ..] ins
       Note _          -> []
 
     disasm  = if diag then concatMap resolve (zip offs items) else []
@@ -628,13 +630,13 @@ isStrictIn x = go
     go (Var v) = v == x
     go (App (App (Lit (LPrim "seq")) a) b) = go a || go b
     go (App (App (Lit (LPrim op)) a) b)
-      | isIntArithOp op || maybe False (const True) (intCmpCond op) = go a || go b
+      | isIntArithOp op || isJust (intCmpCond op) = go a || go b
     go (App (Lit (LPrim op)) a)
       | isIntUnaryOp op = go a
     go (App f _) = go f
     go (Case scrut arms mdef) =
       go scrut ||
-      ((not (null arms) || maybe False (const True) mdef) &&
+      ((not (null arms) || isJust mdef) &&
        all (\ (PCon _ _ pvs, rhs) -> x `notElem` pvs && go rhs) arms &&
        maybe True go mdef)
     go (Let1 v rhs body) =
@@ -907,9 +909,8 @@ compileTailAppToX0 jh tags arity depth env expr@(App f a) =
         case a of
           App _ _ -> emitInsns [addImm rX9 rBumpPtr (nextA * 16)]
           _       -> loadLeafTo rX9 tags depth env a
-        if k > 0
-          then emitInsns [addImm rBumpPtr rBumpPtr (k * 16)]
-          else return ()
+        when (k > 0) $
+          emitInsns [addImm rBumpPtr rBumpPtr (k * 16)]
         emit (Note ("OVERWRITE_REDEX (pop=" ++ show (depth + arity - 1) ++ ")"))
         emitInsns
           [ ldrOff rX10 rStackPtr ((depth + arity - 1) * 8)
@@ -1014,7 +1015,7 @@ compileTail jh tags selfLoop arity depth env expr = case expr of
     emit (Note "EVAL_SCRUT")
     emitInsns (movImm64 rX2 (fromIntegral (ptrToWordPtr (jhEvala jh))) ++ [blrReg rX2])
     emitInsns [ubfxW rX10 rX0 13 11, lsrW rX11 rX0 24]
-    armLbls <- mapM (\ _ -> freshLbl) arms
+    armLbls <- mapM (const freshLbl) arms
     mapM_ (\ ((PCon k _ _, _), lbl) -> do
       emit (Note ("CASE_MATCH tag=" ++ show k ++ " -> L" ++ show lbl))
       emitInsns [cmpImm32 rX10 k]
@@ -1117,12 +1118,10 @@ compileFun diag jh tags baseEnv selfName expr =
       initState = CGState 0 [] 0 [] [] (if useSelfLoop then 1 else 0)
       CG genClean = do
         lRet <- freshLbl
-        if arity > 0
-          then do
-            emit (Note ("CHECK_ARITY " ++ show arity))
-            emitInsns [subReg rX8 rRstk rStackPtr, cmpImm64 rX8 (arity * 8)]
-            emit (BCondLabel condLT lRet)
-          else return ()
+        when (arity > 0) $ do
+          emit (Note ("CHECK_ARITY " ++ show arity))
+          emitInsns [subReg rX8 rRstk rStackPtr, cmpImm64 rX8 (arity * 8)]
+          emit (BCondLabel condLT lRet)
         if useSelfLoop
           then do
             lLoop <- freshLbl
@@ -1137,16 +1136,14 @@ compileFun diag jh tags baseEnv selfName expr =
               , ldrOff rX8 rX8 8
               , pushReg rX8
               ]) [0 .. arity - 1]
-            if arity > 1
-              then do
-                -- Stack top->bottom: a_{arity-1}..a_0, self, AP_0..AP_{arity-2}, redex.
-                -- Shift (a_{arity-1}..a_0, self) down by (arity - 1) slots over AP_0..AP_{arity-2}.
-                mapM_ (\ k -> do
-                  let srcOff = (arity - k) * 8
-                      dstOff = (2 * arity - 1 - k) * 8
-                  emitInsns [ldrOff rX8 rStackPtr srcOff, strOff rX8 rStackPtr dstOff]) [0 .. arity]
-                emitInsns [addImm rStackPtr rStackPtr ((arity - 1) * 8)]
-              else return ()
+            when (arity > 1) $ do
+              -- Stack top->bottom: a_{arity-1}..a_0, self, AP_0..AP_{arity-2}, redex.
+              -- Shift (a_{arity-1}..a_0, self) down by (arity - 1) slots over AP_0..AP_{arity-2}.
+              mapM_ (\ k -> do
+                let srcOff = (arity - k) * 8
+                    dstOff = (2 * arity - 1 - k) * 8
+                emitInsns [ldrOff rX8 rStackPtr srcOff, strOff rX8 rStackPtr dstOff]) [0 .. arity]
+              emitInsns [addImm rStackPtr rStackPtr ((arity - 1) * 8)]
             emit (Label lLoop)
             compileTail jh tags (Just (self, arity, lLoop)) 0 (2 + arity) envLoop body
           else do
@@ -1156,12 +1153,10 @@ compileFun diag jh tags baseEnv selfName expr =
             emit (Note "PUSH_SELF_ENTRY")
             emitInsns [pushReg rX0]
             compileTail jh tags Nothing arity 1 env0 body
-        if arity > 0
-          then do
-            emit (Label lRet)
-            emit (Note "UNDERFLOW_RET")
-            emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
-          else return ()
+        when (arity > 0) $ do
+          emit (Label lRet)
+          emit (Note "UNDERFLOW_RET")
+          emit (BAbsPtr "L_evala_ret" (jhEvalaRet jh))
       (_, st) = genClean initState
       items = reverse (cgCode st) ++ reverse (cgStubs st)
       (insns, disasm) = assemble diag items
@@ -1268,7 +1263,7 @@ substVar v repl = go
 compileLiftedFun :: Bool -> JitHelpers -> [(String, Int)] -> [(String, EnvEntry)] -> Int -> Maybe String -> Exp -> IO (AnyType, Int)
 compileLiftedFun diag jh tags baseEnv nextId selfName expr = do
   let (params, body) = peelLams expr
-      bound0 = maybe [] (:[]) selfName ++ params
+      bound0 = maybeToList selfName ++ params
   (body', extEnv, nextId') <- liftBody diag jh tags baseEnv nextId bound0 body
   let liftedExpr = foldr Lam body' params
   case compileFun diag jh tags extEnv selfName liftedExpr of
