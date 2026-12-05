@@ -2,6 +2,7 @@
 -- See LICENSE file for full license.
 module MicroHs.Compile(
   compileCacheTop,
+  compileModuleCached,
   compileModuleP,
   compileToCombinators,
   compileInteractive,

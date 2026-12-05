@@ -8,16 +8,17 @@ import MicroHs.CompileCache
 import MicroHs.Desugar(LDef)
 import MicroHs.Error(mhsError, errLoc, formatMhsError)
 import MicroHs.Exp(Exp(Var))
-import MicroHs.Expr(showEType, EModule(..), EDef(..), Expr(EVar))
+import MicroHs.Expr(showEType, EModule(..), EDef(..), Expr(EVar, EForall, EApp), EType, EConstraint, Constr(..), IdKind(..), idKindIdent, ImpType(..), getImplies)
 import MicroHs.Flags
-import MicroHs.Ident(mkIdent, Ident, unIdent, isIdentChar, {-SLoc(..),-} slocIdent, isNoSLoc, unQualString)
+import MicroHs.Ident(mkIdent, Ident, unIdent, isIdentChar, {-SLoc(..),-} slocIdent, isNoSLoc, unQualString, showIdent, unQualIdent, isOperChar, dummyIdent)
+import qualified MicroHs.IdentMap as M
 import MicroHs.List
 import MicroHs.Parse
 import MicroHs.StateIO
 import MicroHs.SymTab(Entry(..), stEmpty, stKeysGlbU, stLookup)
 import MicroHs.Translate
-import MicroHs.TCMonad(TCState(..), tcStateToXTCState)
-import MicroHs.TypeCheck(TModule(..), Symbols)
+import MicroHs.TCMonad(TCState(..), tcStateToXTCState, ClassInfo(..))
+import MicroHs.TypeCheck(TModule(..), Symbols, GlobTables(..), TypeExport(..), ValueExport(..), isInstId)
 import MicroHs.Version
 import Unsafe.Coerce
 import System.Console.SimpleReadline
@@ -239,6 +240,10 @@ commands =
     )
   , ("kind TYPE   show kind of TYPE", \ line -> do
       showKind line
+      return True
+    )
+  , ("browse MOD  show what module MOD exports", \ line -> do
+      browse line
       return True
     )
   , ("main ARGS   run main with arguments", \ line -> do
@@ -536,6 +541,113 @@ showKind line = do
         Right (Entry _ t) -> putStrLnI $ showEType t
         _ -> error "showKind"
     Left  e -> err e
+
+-- Show what a module exports, like ghci's :browse, with unqualified names.
+-- A module that has not been loaded is compiled (or loaded from its package),
+-- and kept in the cache, but it is not imported.
+browse :: String -> I ()
+browse line =
+  case words line of
+    [m] -> do
+      flags <- gets isFlags
+      cash <- gets isCache
+      res <- trySIO $ liftIO $ do
+        ((tm, _, _), ch) <- runStateIO (compileModuleCached flags ImpNormal (mkIdent m)) cash
+        let ls = browseModule (getCacheTables ch) tm
+        _ <- evaluate (length (concat ls))   -- any error happens here, inside trySIO
+        return (ls, ch)
+      case res of
+        Left e -> err e
+        Right (ls, ch) -> do
+          modify $ \ is -> is{ isCache = ch }
+          mapM_ putStrLnI ls
+    _ -> putStrLnI "Usage: :browse MODULE"
+
+-- The exported types, with their constructors or methods, then the other exported values.
+-- Types are shown without their top level foralls, like ghci does.
+browseModule :: GlobTables -> TModule a -> [String]
+browseModule g tm =
+  concatMap browseType (tTypeExps tm) ++
+  [ showName i ++ " :: " ++ showEType (plainType t)
+  | ValueExport i (Entry _ t) <- tValueExps tm
+  , i `notElem` assocs, not (isInstId i), not (isInternal i) ]
+  where
+    -- Generated names, like field getters, look like get$.T.f
+    isInternal i =
+      case showIdent i of
+        c:cs -> not (isOperChar c) && '$' `elem` cs
+        _    -> False
+    -- Constructors, fields, and methods, which are shown with their type.
+    assocs = [ i | TypeExport _ _ vs <- tTypeExps tm, ValueExport i _ <- vs ]
+    browseType (TypeExport i (Entry e k) vs) =
+      let exported = [ v | ValueExport v _ <- vs ]
+          isExported = (`elem` exported) . unQualIdent
+          hdr kw vks = kw ++ " " ++ unwords (showName i : map (showIdent . idKindIdent) vks)
+      in  case e of
+            EVar qi | Just (ClassInfo vks sups _ ms _) <- M.lookup qi (gClassTable g) ->
+              let ms' = [ (m, t) | (m, t) <- ms, isExported m ]
+              in  (hdr ("class" ++ showContext sups) vks ++ (if null ms' then "" else " where")) :
+                  [ "  " ++ showName (unQualIdent m) ++ " :: " ++ showEType (methodType t) | (m, t) <- ms' ]
+            EVar qi | Just (EForall _ vks t) <- M.lookup qi (gSynTable g) ->
+              [hdr "type" vks ++ " = " ++ showEType t]
+            EVar qi | Just d <- M.lookup qi (gDataTable g) ->
+              case d of
+                Data (_, vks) cs _ ->
+                  [hdr "data" vks ++ showConstrs [ c | c@(Constr _ _ ci _ _) <- cs, isExported ci ]]
+                Newtype (_, vks) c@(Constr _ _ ci _ _) _ ->
+                  [hdr "newtype" vks ++ showConstrs [ c | isExported ci ]]
+                _ -> [hdr "data" [] ++ " :: " ++ showEType k]
+            _ -> [hdr "data" [] ++ " :: " ++ showEType k]
+    -- Only the exported constructors are shown.
+    showConstrs [] = ""
+    showConstrs cs = " = " ++ intercalate " | " (map showConstr cs)
+    showConstr (Constr _ _ c True (Left [st1, st2])) =
+      unwords [showSType (any isOp) st1, showIdent c, showSType (any isOp) st2]
+    showConstr (Constr _ _ c _ (Left sts)) = unwords (showName c : map (showSType ((> 1) . length)) sts)
+    showConstr (Constr _ _ c _ (Right fs)) =
+      showName c ++ " { " ++ intercalate ", " [ showName f ++ " :: " ++ showSType (const False) st | (f, st) <- fs ] ++ " }"
+    -- Show a constructor argument, with parentheses if its top level words need them.
+    -- An argument of a prefix constructor needs them if it has more than one word,
+    -- and an argument of an infix constructor if it has an operator (like ->).
+    showSType needParens (strict, t) =
+      let str = showEType (plainType t)
+      in  (if strict then "!" else "") ++
+          (if needParens (topWords str) then "(" ++ str ++ ")" else str)
+    isOp (c:_) = isOperChar c
+    isOp _     = False
+    -- The words of a type that are not inside brackets.
+    topWords = go (0::Int) ""
+      where go _ w [] = word w []
+            go n w (c:cs) | c `elem` "([" = go (n+1) (c:w) cs
+                          | c `elem` ")]" = go (n-1) (c:w) cs
+                          | c == ' ' && n == 0 = word w (go n "" cs)
+                          | otherwise = go n (c:w) cs
+            word w ws = if null w then ws else reverse w : ws
+    -- A method type is forall vs . C vs => t, and t is shown.
+    methodType :: EType -> EType
+    methodType (EForall _ _ t) = methodType t
+    methodType t | Just (_, t') <- getImplies t = plainType t'
+                 | otherwise = plainType t
+    showContext :: [EConstraint] -> String
+    showContext []  = ""
+    showContext [c] = " " ++ showEType c ++ " =>"
+    showContext cs  = " (" ++ intercalate ", " (map showEType cs) ++ ") =>"
+    showName n =
+      case showIdent n of
+        s@(c:_) | isOperChar c -> "(" ++ s ++ ")"
+        s -> s
+
+-- Remove the foralls at the top of a type, also after a context,
+-- and the kinds in the remaining foralls.
+plainType :: EType -> EType
+plainType = noKinds . strip
+  where
+    strip (EForall _ _ t) = strip t
+    strip t@(EApp f t') | Just _ <- getImplies t = EApp f (strip t')
+    strip t = t
+    noKinds (EForall q vks t) = EForall q [ IdKind i (EVar dummyIdent) | IdKind i _ <- vks ] (noKinds t)
+    noKinds (EApp f a) = EApp (noKinds f) (noKinds a)
+    noKinds t = t
 
 runMain :: String -> I ()
 runMain line = oneline $ "System.IO.PrintOrRun._withArgs " ++ show (words line) ++ " main"
