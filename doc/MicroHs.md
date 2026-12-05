@@ -500,6 +500,7 @@ Commands can be abbreviated to any unique prefix, e.g., `:t` for `:type`.
 | `:defs` | Show the current definitions |
 | `:type EXPR` | Show the type of `EXPR` |
 | `:kind TYPE` | Show the kind of `TYPE` |
+| `:browse MOD` | Show what module `MOD` exports, with unqualified names |
 | `:main ARGS` | Run `main` with the given arguments |
 | `:save [FILE]` | Save the current definitions to a file |
 | `:edit [FILE]` | Edit a file, or the location of the last error, and then reload |

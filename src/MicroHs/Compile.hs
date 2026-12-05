@@ -2,6 +2,7 @@
 -- See LICENSE file for full license.
 module MicroHs.Compile(
   compileCacheTop,
+  compileModuleCached,
   compileModuleP,
   compileToCombinators,
   compileInteractive,
@@ -150,7 +151,13 @@ compileModuleCached flags impt mn = do
   case lookupCache mn cash of
     Nothing ->
       case impt of
-        ImpBoot -> compileBootModule flags mn
+        ImpBoot ->
+          case lookupBoot mn cash of
+            Just tm -> do
+              when (verbosityGT flags 1) $
+                putStrLnInd $ "importing cached boot " ++ showIdent mn
+              return (tm, noSymbols, 0)
+            Nothing -> compileBootModule flags mn
         ImpNormal -> do
           when (verbosityGT flags 1) $ do
             ms <- gets getWorking
@@ -213,9 +220,9 @@ compileModule flags impt mn pathfn file = do
     liftIO $ putStrLn $ "parsing: " ++ pathfn
   let pmdl@(EModule mnn _ _) = parseDie pTop pathfn file
   -- Remember the module under the name from the parsed file.
-  modify $ case impt of
-             ImpNormal -> addWorking mnn
-             ImpBoot   -> addBoot    mnn
+  -- A boot module is remembered when it has been compiled, see below.
+  when (impt == ImpNormal) $
+    modify $ addWorking mnn
   t2 <- liftIO (seq pmdl getTimeMilli)
   dumpIf flags Dparse $
     liftIO $ putStrLn $ "parsed:\n" ++ prettyShow pmdl
@@ -241,7 +248,7 @@ compileModule flags impt mn pathfn file = do
 
   case impt of
     ImpNormal -> modify $ workToDone (cmdl, map snd imported, chksum)
-    ImpBoot   -> return ()
+    ImpBoot   -> modify $ addBoot cmdl
   -- It is possible to do a GC with reductions (System.Mem.performGCWithReduction)
   -- here, after the first module has been compiled.  By then many CAFs and partial
   -- applications in the compiler have been evaluated, and the GC simplifies them.

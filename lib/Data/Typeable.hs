@@ -15,7 +15,6 @@ module Data.Typeable (
   --
   Proxy(..),
   --
-  TypeRep,
   rnfTypeRep,
   showsTypeRep,
   mkFunTy,
