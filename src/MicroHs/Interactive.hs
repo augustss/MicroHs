@@ -563,15 +563,17 @@ browse line =
           mapM_ putStrLnI ls
     _ -> putStrLnI "Usage: :browse MODULE"
 
--- The exported types, with their constructors or methods, then the other exported values.
+-- The exported types, with their constructors or methods, then the other exported values,
+-- sorted by name.
 -- Types are shown without their top level foralls, like ghci does.
 browseModule :: GlobTables -> TModule a -> [String]
 browseModule g tm =
   concatMap browseType (tTypeExps tm) ++
   [ showName i ++ " :: " ++ showEType (plainType t)
-  | ValueExport i (Entry _ t) <- tValueExps tm
+  | ValueExport i (Entry _ t) <- sortBy byName (tValueExps tm)
   , i `notElem` assocs, not (isInstId i), not (isInternal i) ]
   where
+    byName (ValueExport i _) (ValueExport j _) = compare (showIdent i) (showIdent j)
     -- Generated names, like field getters, look like get$.T.f
     isInternal i =
       case showIdent i of
