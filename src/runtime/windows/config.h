@@ -54,6 +54,11 @@
 #define WANT_DIR 1
 
 /*
+ * Include file modification and access times
+ */
+#define WANT_FILE_TIME 1
+
+/*
  * This is Windows
  */
 #define ISWINDOWS 1

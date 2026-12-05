@@ -395,3 +395,33 @@ get_FILE_size(FILE *f)
 #endif  /* WANT_STDIO */
 
 #endif  /* defined(WANT_DIR) */
+
+#if WANT_FILE_TIME
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <time.h>
+
+/* The time of the last modification of a file, -1 on error */
+time_t
+get_file_mtime(const char *path)
+{
+  struct _stat64 st;
+
+  if (_stat64(path, &st) < 0) {
+    return -1;
+  }
+  return (time_t)st.st_mtime;
+}
+
+/* The time of the last access of a file, -1 on error */
+time_t
+get_file_atime(const char *path)
+{
+  struct _stat64 st;
+
+  if (_stat64(path, &st) < 0) {
+    return -1;
+  }
+  return (time_t)st.st_atime;
+}
+#endif  /* WANT_FILE_TIME */

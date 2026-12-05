@@ -380,6 +380,7 @@ runtimeFFI = [
   "get_executable_path",
   "setenv", "unsetenv",
   "set_permissions", "get_permissions", "get_file_size",
+  "get_file_mtime", "get_file_atime",
   "rmdir", "rename_path", "canon_path",
   "F_SETFL", "O_NONBLOCK", "SOL_SOCKET", "SO_DEBUG", "SO_ERROR", "SO_REUSEADDR", "SO_TYPE",
   "accept", "bind", "close", "connect", "fcntl", "getsockopt", "listen", "recv", "send", "setsockopt", "socket"
