@@ -168,22 +168,31 @@ hGetLine h = loop ""
 getLine :: IO String
 getLine = hGetLine stdin
 
+hPutCharRaw :: Handle -> Char -> IO ()
+hPutCharRaw h c
+  | i `primIntAnd` 0x1ff800 == 0xd800 = ioErrH h InvalidArgument "hPutChar: surrogate"
+  | otherwise = withHandleAny h $ c_putb i
+  where i = ord c
+
+hPutStrRaw :: Handle -> String -> IO ()
+hPutStrRaw h = mapM_ (hPutCharRaw h)
+
 writeFile :: FilePath -> String -> IO ()
 writeFile p s = do
   h <- openFile p WriteMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 writeBinaryFile :: FilePath -> String -> IO ()
 writeBinaryFile p s = do
   h <- openBinaryFile p WriteMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 appendFile :: FilePath -> String -> IO ()
 appendFile p s = do
   h <- openFile p AppendMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 {-
@@ -213,22 +222,28 @@ readBinaryFile p = do
 
 -- Lazy hGetContents
 hGetContents :: Handle -> IO String
-hGetContents h = modifyHandleState h $ \ m -> do
-  unless (m == HRead || m == HReadWrite) (error "Bad Handle mode")
+hGetContents h = do
+  modifyHandleState h $ \ m -> do
+    unless (m == HRead || m == HReadWrite) (error "Bad Handle mode")
+    return (HSemiClosed, ())
+  hGetContentsRaw h
+
+hGetContentsRaw :: Handle -> IO String
+hGetContentsRaw h =
   withHandleAny h $ \ p -> do
     c <- c_getb p
     if c == (-1::Int) then do
-      -- EOF, so close the handle (unless stdin), leaving it HSemiClosed
-      -- so an explicit hClose is still a no-op.
+      -- EOF, so close the handle (unless stdin).
+      -- The handle state is already HSemiClosed.
       unless (h == stdin) $ do
         killHandle h
         c_closeb p
-      return (HSemiClosed, "")
+      return ""
     else if c `primIntAnd` 0x1ff800 == 0xd800 then
       ioErrH h InvalidArgument "hGetContents: surrogate"
     else do
-      cs <- unsafeInterleaveIO (hGetContents h)
-      return (m, chr c : cs)
+      cs <- unsafeInterleaveIO (hGetContentsRaw h)
+      return (chr c : cs)
 
 getContents :: IO String
 getContents = hGetContents stdin
