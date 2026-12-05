@@ -96,6 +96,25 @@ copyRTS flags = do
   time "mkdir eData" $ mkdir flags mData
   time "copy mhs.conf" $ copy flags "mhs.conf" (mData </> "mhs.conf")
   time "copyDir" $ copyDir flags rts (mData </> rts)
+  time "compileEval" $ compileEval flags (mData </> rts)
+
+-- Compile the installed runtime, eval.c, to eval.o next to it.  mhs links
+-- with eval.o instead of compiling eval.c, which takes a while, when eval.o
+-- is newer than eval.c, the target is the default one, and there are no
+-- extra C flags (see mainCompileC in MicroHs.Main).  So it is only made
+-- when installing for the default target.  An old eval.o is removed first,
+-- since copyDir may have made it look newer than eval.c.
+compileEval :: Flags -> FilePath -> IO ()
+compileEval flags rts = do
+  let evalO = rts </> "eval.o"
+      ccf = cconf flags
+  old <- doesFileExist evalO
+  when old $ do
+    msg flags $ "rm " ++ evalO
+    unless (dryRun flags) $ removeFile evalO
+  when (target flags == target defaultFlags) $
+    cc flags [get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
+              "-c", rts </> "eval.c", getD ccf "-o" "cobj" ++ evalO]
 
 copyBase :: Flags -> IO ()
 copyBase flags = do
