@@ -13,6 +13,8 @@ module Mhs.Compile
 import qualified Prelude(); import MiniPrelude
 import Control.Monad(when)
 import Data.Bits((.|.), (.&.), shiftL, shiftR, xor)
+import Data.Double(castDoubleToWord64)
+import Data.Float(castFloatToWord32)
 import Data.IORef(newIORef, readIORef, writeIORef)
 import Data.List(nub)
 import Data.Maybe(isJust, maybeToList)
@@ -25,7 +27,7 @@ import Numeric(showHex)
 import Primitives(IOArray, AnyType, primArrAlloc, primArrWrite)
 import System.IO.Unsafe(unsafePerformIO)
 import Unsafe.Coerce(unsafeCoerce)
-import Mhs.Extract(Cell, Comb(..), Info(jitDescRefs), NodePtr(..), encodeNodePtr, extract, extractionProg, info, nodeAddr, tagName)
+import Mhs.Extract(Cell, Comb(..), Info(jitDescRefs, dInt, dDbl, dFlt32), NodePtr(..), encodeNodePtr, extract, extractionProg, info, nodeAddr, tagName)
 import Mhs.Reflect(Exp(..), Literal(..), Pat(..), Prog(..), decompile)
 
 primMkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> Maybe a -> IO a
@@ -228,6 +230,55 @@ mvnReg rd rm =
   , "mvn " ++ regX rd ++ ", " ++ regX rm
   )
 
+-- Floating point instructions, for a Double (the d registers) or a Float
+-- (the s registers).  A floating point register is given by its number.
+regF :: UTy -> Reg -> String
+regF UFloat r = 's' : show r
+regF _      r = 'd' : show r
+
+-- The ftype field.
+fpType :: UTy -> Word32
+fpType UFloat = 0x00000000
+fpType _      = 0x00400000
+
+-- fmov dd, xn (or fmov sd, wn)
+fmovToFP :: UTy -> Reg -> Reg -> AsmInsn
+fmovToFP t fd rn =
+  ( (if t == UFloat then 0x1E270000 else 0x9E670000) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral fd
+  , "fmov " ++ regF t fd ++ ", " ++ (if t == UFloat then regW rn else regX rn)
+  )
+
+-- fmov xd, dn (or fmov wd, sn, which clears the upper half of xd)
+fmovFromFP :: UTy -> Reg -> Reg -> AsmInsn
+fmovFromFP t rd fn =
+  ( (if t == UFloat then 0x1E260000 else 0x9E660000) .|. (fromIntegral fn `shiftL` 5) .|. fromIntegral rd
+  , "fmov " ++ (if t == UFloat then regW rd else regX rd) ++ ", " ++ regF t fn
+  )
+
+fpArith :: String -> Word32 -> UTy -> Reg -> Reg -> Reg -> AsmInsn
+fpArith mnem opc t fd fn fm =
+  ( 0x1E200000 .|. fpType t .|. opc .|. (fromIntegral fm `shiftL` 16) .|. (fromIntegral fn `shiftL` 5) .|. fromIntegral fd
+  , mnem ++ " " ++ regF t fd ++ ", " ++ regF t fn ++ ", " ++ regF t fm
+  )
+
+faddF, fsubF, fmulF, fdivF :: UTy -> Reg -> Reg -> Reg -> AsmInsn
+faddF = fpArith "fadd" 0x2800
+fsubF = fpArith "fsub" 0x3800
+fmulF = fpArith "fmul" 0x0800
+fdivF = fpArith "fdiv" 0x1800
+
+fnegF :: UTy -> Reg -> Reg -> AsmInsn
+fnegF t fd fn =
+  ( 0x1E214000 .|. fpType t .|. (fromIntegral fn `shiftL` 5) .|. fromIntegral fd
+  , "fneg " ++ regF t fd ++ ", " ++ regF t fn
+  )
+
+fcmpF :: UTy -> Reg -> Reg -> AsmInsn
+fcmpF t fn fm =
+  ( 0x1E202000 .|. fpType t .|. (fromIntegral fm `shiftL` 16) .|. (fromIntegral fn `shiftL` 5)
+  , "fcmp " ++ regF t fn ++ ", " ++ regF t fm
+  )
+
 addImm :: Reg -> Reg -> Int -> AsmInsn
 addImm rd rn imm
   | imm >= 0 && imm < 4096 =
@@ -365,11 +416,12 @@ bRel off = 0x14000000 .|. (fromIntegral off .&. 0x03FFFFFF)
 bCondRel :: Word32 -> Int -> Word32
 bCondRel cond off = 0x54000000 .|. ((fromIntegral off .&. 0x7FFFF) `shiftL` 5) .|. cond
 
-condEQ, condNE, condHS, condLO, condHI, condLS, condGE, condLT, condGT, condLE :: Word32
+condEQ, condNE, condHS, condLO, condMI, condHI, condLS, condGE, condLT, condGT, condLE :: Word32
 condEQ = 0
 condNE = 1
 condHS = 2
 condLO = 3
+condMI = 4
 condHI = 8
 condLS = 9
 condGE = 10
@@ -383,6 +435,7 @@ condName c
   | c == condNE = "ne"
   | c == condHS = "hs"
   | c == condLO = "lo"
+  | c == condMI = "mi"
   | c == condHI = "hi"
   | c == condLS = "ls"
   | c == condGE = "ge"
@@ -630,6 +683,16 @@ emitAlloc1 = do
     , BLabel lBack
     ]
 
+-- Put the unboxed value in x0, of type t, in a new value node, and push it.
+emitBoxX0 :: UTy -> CG ()
+emitBoxX0 t = do
+  emit (Note ("BOX_D" ++ uTyName t))
+  emitInsns [stpCS rX0]
+  emitAlloc1
+  emitInsns [ldpCS rX0]
+  emitMany (storeUnboxed t rX1 0)
+  emitInsns [pushReg rX1]
+
 loadVarTo :: Reg -> Int -> Env -> String -> CG ()
 loadVarTo reg depth env v = case lookup v env of
   Just (DirectSlot s _) -> do
@@ -677,45 +740,166 @@ loadLeafTo reg depth env expr = case expr of
   Lit (LInteger i) -> addRef (unsafeCoerce i) >>= emitLoadRefTo reg (show i) depth
   _ -> error ("Mhs.Compile: unsupported expression in non-tail position: " ++ show expr)
 
-isIntArithOp :: String -> Bool
-isIntArithOp op = op `elem` ["+", "-", "*", "u+", "u-", "u*", "and", "or", "xor", "shl", "shr", "ashr"]
+-----------------------------------------------------------------------------
+-- Unboxed values
 
-isIntUnaryOp :: String -> Bool
-isIntUnaryOp op = op `elem` ["neg", "uneg", "inv"]
+-- The types of unboxed values.  An unboxed value is kept in an X register:
+-- an Int as it is, a Double as its bits, and a Float as its bits in the low
+-- half.  A Word or a Char is like an Int, and uses the same primitives,
+-- except for the unsigned ones.
+data UTy = UInt | UDouble | UFloat
+  deriving (Eq)
 
-intCmpCond :: String -> Maybe Word32
-intCmpCond op = case op of
-  "<"   -> Just condLT
-  "<="  -> Just condLE
-  ">"   -> Just condGT
-  ">="  -> Just condGE
-  "=="  -> Just condEQ
-  "/="  -> Just condNE
-  "u<"  -> Just condLO
-  "u<=" -> Just condLS
-  "u>"  -> Just condHI
-  "u>=" -> Just condHS
+-- For the notes.
+uTyName :: UTy -> String
+uTyName UInt    = "INT"
+uTyName UDouble = "DBL"
+uTyName UFloat  = "FLT"
+
+-- The tag word of a value node of the type.
+valueTag :: UTy -> Word64
+valueTag t = fromIntegral (encodeNodePtr (ValueTag (d info)))
+  where d = case t of
+              UInt    -> dInt
+              UDouble -> dDbl
+              UFloat  -> dFlt32
+
+-- Store the unboxed value in x0, of type t, as a value node at off(rb).
+-- An Int has its tag in a register, the others use x10.
+storeUnboxed :: UTy -> Reg -> Int -> [AsmItem]
+storeUnboxed t rb off =
+  tagStore ++ [Insn (strOff rX0 rb (off + 8))]
+  where
+    tagStore = case t of
+      UInt -> [Insn (strOff rDintTag rb off)]
+      _    -> [LoadImm rX10 (valueTag t) ("D_" ++ uTyName t), Insn (strOff rX10 rb off)]
+
+-- The type and the unboxed value of a literal.
+unboxedLit :: Literal -> Maybe (UTy, Word64)
+unboxedLit (LInt n)    = Just (UInt, fromIntegral n)
+unboxedLit (LDouble d) = Just (UDouble, castDoubleToWord64 d)
+unboxedLit (LFloat f)  = Just (UFloat, fromIntegral (castFloatToWord32 f))
+unboxedLit _           = Nothing
+
+showUnboxedLit :: Literal -> String
+showUnboxedLit (LInt n)    = show n
+showUnboxedLit (LDouble d) = show d
+showUnboxedLit (LFloat f)  = show f
+showUnboxedLit l           = show l
+
+-- A binary arithmetic primitive: the type of the operands and the result,
+-- and the code for x0 := x8 op x0.
+-- These cannot fail, so they can be computed before they are needed.
+arith2 :: String -> Maybe (UTy, [AsmInsn])
+arith2 op = case op of
+  "+"    -> int addReg
+  "u+"   -> int addReg
+  "-"    -> int subReg
+  "u-"   -> int subReg
+  "*"    -> int mulReg
+  "u*"   -> int mulReg
+  "and"  -> int andReg
+  "or"   -> int orReg
+  "xor"  -> int xorReg
+  "shl"  -> int lslReg
+  "shr"  -> int lsrReg
+  "ashr" -> int asrReg
+  "d+"   -> fp UDouble faddF
+  "d-"   -> fp UDouble fsubF
+  "d*"   -> fp UDouble fmulF
+  "d/"   -> fp UDouble fdivF
+  "f+"   -> fp UFloat faddF
+  "f-"   -> fp UFloat fsubF
+  "f*"   -> fp UFloat fmulF
+  "f/"   -> fp UFloat fdivF
+  _      -> Nothing
+  where
+    int f  = Just (UInt, [f rX0 rX8 rX0])
+    fp t f = Just (t, [fmovToFP t 0 rX8, fmovToFP t 1 rX0, f t 0 0 1, fmovFromFP t rX0 0])
+
+-- A unary arithmetic primitive: the type, and the code for x0 := op x0.
+arith1 :: String -> Maybe (UTy, [AsmInsn])
+arith1 op = case op of
+  "neg"  -> int negReg
+  "uneg" -> int negReg
+  "inv"  -> int mvnReg
+  "dneg" -> fp UDouble
+  "fneg" -> fp UFloat
+  _      -> Nothing
+  where
+    int f = Just (UInt, [f rX0 rX0])
+    fp t  = Just (t, [fmovToFP t 0 rX0, fnegF t 0 0, fmovFromFP t rX0 0])
+
+-- A comparison primitive: the type of the operands, and the condition that
+-- holds after comparing them with compareRegs.
+-- After an fcmp, eq, mi, ls, gt, and ge are false when an operand is a NaN,
+-- and ne is true, as for the C comparisons in the runtime.  (lt and le are
+-- true for a NaN, so < and <= use mi and ls.)
+compareOp :: String -> Maybe (UTy, Word32)
+compareOp op = case op of
+  "<"   -> int condLT
+  "<="  -> int condLE
+  ">"   -> int condGT
+  ">="  -> int condGE
+  "=="  -> int condEQ
+  "/="  -> int condNE
+  "u<"  -> int condLO
+  "u<=" -> int condLS
+  "u>"  -> int condHI
+  "u>=" -> int condHS
+  "d<"  -> Just (UDouble, condMI)
+  "d<=" -> Just (UDouble, condLS)
+  "d>"  -> Just (UDouble, condGT)
+  "d>=" -> Just (UDouble, condGE)
+  "d==" -> Just (UDouble, condEQ)
+  "d/=" -> Just (UDouble, condNE)
+  "f<"  -> Just (UFloat, condMI)
+  "f<=" -> Just (UFloat, condLS)
+  "f>"  -> Just (UFloat, condGT)
+  "f>=" -> Just (UFloat, condGE)
+  "f==" -> Just (UFloat, condEQ)
+  "f/=" -> Just (UFloat, condNE)
   _     -> Nothing
+  where
+    int c = Just (UInt, c)
 
-isStrictSafeInt :: Env -> Exp -> Bool
-isStrictSafeInt _   (Lit (LInt _)) = True
-isStrictSafeInt env (Var v) = case lookup v env of
+-- Compare the unboxed values in two registers.
+compareRegs :: UTy -> Reg -> Reg -> [AsmInsn]
+compareRegs UInt rn rm = [cmpReg rn rm]
+compareRegs t    rn rm = [fmovToFP t 0 rn, fmovToFP t 1 rm, fcmpF t 0 1]
+
+-- The type of an expression that evalToUnboxed computes itself,
+-- i.e., a literal or arithmetic.
+unboxedTy :: Exp -> Maybe UTy
+unboxedTy (Lit l)                          = fst <$> unboxedLit l
+unboxedTy (App (App (Lit (LPrim op)) _) _) = fst <$> arith2 op
+unboxedTy (App (Lit (LPrim op)) _)         = fst <$> arith1 op
+unboxedTy _                                = Nothing
+
+-- True if the unboxed value of the expression can be computed without
+-- evaluating anything: it is a literal, an evaluated variable, or arithmetic
+-- on such.
+isStrictSafe :: Env -> Exp -> Bool
+isStrictSafe _   (Lit l) = isJust (unboxedLit l)
+isStrictSafe env (Var v) = case lookup v env of
   Just (Param _ ev)      -> ev
   Just (Slot _ ev)       -> ev
   Just (DirectSlot _ ev) -> ev
   _                      -> False
-isStrictSafeInt env (App (App (Lit (LPrim op)) a) b)
-  | isIntArithOp op = isStrictSafeInt env a && isStrictSafeInt env b
-isStrictSafeInt env (App (Lit (LPrim op)) a)
-  | isIntUnaryOp op = isStrictSafeInt env a
-isStrictSafeInt _ _ = False
+isStrictSafe env (App (App (Lit (LPrim op)) a) b)
+  | isJust (arith2 op) = isStrictSafe env a && isStrictSafe env b
+isStrictSafe env (App (Lit (LPrim op)) a)
+  | isJust (arith1 op) = isStrictSafe env a
+isStrictSafe _ _ = False
 
-isBoxedSafeIntArith :: Env -> Exp -> Bool
-isBoxedSafeIntArith env (App (App (Lit (LPrim op)) a) b) =
-  isIntArithOp op && isStrictSafeInt env a && isStrictSafeInt env b
-isBoxedSafeIntArith env (App (Lit (LPrim op)) a) =
-  isIntUnaryOp op && isStrictSafeInt env a
-isBoxedSafeIntArith _ _ = False
+-- Arithmetic that can be computed now, and stored as a value node instead of
+-- building its application.
+isBoxedSafeArith :: Env -> Exp -> Bool
+isBoxedSafeArith env (App (App (Lit (LPrim op)) a) b) =
+  isJust (arith2 op) && isStrictSafe env a && isStrictSafe env b
+isBoxedSafeArith env (App (Lit (LPrim op)) a) =
+  isJust (arith1 op) && isStrictSafe env a
+isBoxedSafeArith _ _ = False
 
 markEvaluated :: String -> Env -> Env
 markEvaluated v = map upd
@@ -725,14 +909,6 @@ markEvaluated v = map upd
     upd (k, DirectSlot s _) | k == v = (k, DirectSlot s True)
     upd kv                           = kv
 
--- Evaluate an Int expression to an unboxed Int64 in rX0, updating env with
--- any variables that became known-evaluated.
-isIntExpr :: Exp -> Bool
-isIntExpr (Lit (LInt _))                 = True
-isIntExpr (App (App (Lit (LPrim op)) _) _) = isIntArithOp op
-isIntExpr (App (Lit (LPrim op)) _)       = isIntUnaryOp op
-isIntExpr _                              = False
-
 -- Conservative bottom-up strictness check: True if evaluating the expression
 -- to WHNF is guaranteed to evaluate @x@ to WHNF on every execution path.
 isStrictIn :: String -> Exp -> Bool
@@ -741,9 +917,9 @@ isStrictIn x = go
     go (Var v) = v == x
     go (App (App (Lit (LPrim "seq")) a) b) = go a || go b
     go (App (App (Lit (LPrim op)) a) b)
-      | isIntArithOp op || isJust (intCmpCond op) = go a || go b
+      | isJust (arith2 op) || isJust (compareOp op) = go a || go b
     go (App (Lit (LPrim op)) a)
-      | isIntUnaryOp op = go a
+      | isJust (arith1 op) = go a
     go (App f _) = go f
     go (Case scrut arms mdef) =
       go scrut ||
@@ -758,7 +934,7 @@ isStrictIn x = go
 
 evalSeqArg :: Int -> Int -> Env -> Exp -> CG Env
 evalSeqArg arity depth env x = case x of
-  Lit (LInt _) -> return env
+  Lit l | isJust (unboxedLit l) -> return env
   Lit (LPrim _) -> return env
   Var v | Just (Param _ True) <- lookup v env -> return env
         | Just (Slot _ True) <- lookup v env -> return env
@@ -791,14 +967,17 @@ evalSeqArg arity depth env x = case x of
     emitInsns [ldpCS rStackPtr]
     return env
 
-evalToUnboxedInt :: Int -> Int -> Env -> Exp -> CG Env
-evalToUnboxedInt arity depth env expr = case expr of
+-- Evaluate an expression to its unboxed value in x0, see UTy, and return env
+-- updated with the variables that became known to be evaluated.
+-- The value of a variable is the payload of its value node, whatever its type.
+evalToUnboxed :: Int -> Int -> Env -> Exp -> CG Env
+evalToUnboxed arity depth env expr = case expr of
   App (App (Lit (LPrim "seq")) x) y -> do
     env1 <- evalSeqArg arity depth env x
-    evalToUnboxedInt arity depth env1 y
-  Lit (LInt n) -> do
-    emit (Note ("INT_IMM " ++ show n))
-    emit (LoadImm rX0 (fromIntegral n) "")
+    evalToUnboxed arity depth env1 y
+  Lit l | Just (t, w) <- unboxedLit l -> do
+    emit (Note (uTyName t ++ "_IMM " ++ showUnboxedLit l))
+    emit (LoadImm rX0 w "")
     return env
   Var v -> case lookup v env of
     Just (Param i True) -> do
@@ -864,35 +1043,18 @@ evalToUnboxedInt arity depth env expr = case expr of
       emitCall "L_evala" jhEvala
       emitInsns [ldrOff rX0 rX0 8]
       return env
-  App (App (Lit (LPrim op)) a) b | isIntArithOp op -> do
-    env1 <- evalToUnboxedInt arity depth env a
+  App (App (Lit (LPrim op)) a) b | Just (t, code) <- arith2 op -> do
+    env1 <- evalToUnboxed arity depth env a
     emitInsns [stpCS rX0]
-    env2 <- evalToUnboxedInt arity depth env1 b
+    env2 <- evalToUnboxed arity depth env1 b
     emitInsns [ldpCS rX8]
-    emit (Note ("INT_" ++ op))
-    emitInsns $ case op of
-      "+"    -> [addReg rX0 rX8 rX0]
-      "u+"   -> [addReg rX0 rX8 rX0]
-      "-"    -> [subReg rX0 rX8 rX0]
-      "u-"   -> [subReg rX0 rX8 rX0]
-      "*"    -> [mulReg rX0 rX8 rX0]
-      "u*"   -> [mulReg rX0 rX8 rX0]
-      "and"  -> [andReg rX0 rX8 rX0]
-      "or"   -> [orReg  rX0 rX8 rX0]
-      "xor"  -> [xorReg rX0 rX8 rX0]
-      "shl"  -> [lslReg rX0 rX8 rX0]
-      "shr"  -> [lsrReg rX0 rX8 rX0]
-      "ashr" -> [asrReg rX0 rX8 rX0]
-      _      -> []
+    emit (Note (uTyName t ++ "_" ++ op))
+    emitInsns code
     return env2
-  App (Lit (LPrim op)) a | isIntUnaryOp op -> do
-    env1 <- evalToUnboxedInt arity depth env a
-    emit (Note ("INT_" ++ op))
-    emitInsns $ case op of
-      "neg"  -> [negReg rX0 rX0]
-      "uneg" -> [negReg rX0 rX0]
-      "inv"  -> [mvnReg rX0 rX0]
-      _      -> []
+  App (Lit (LPrim op)) a | Just (t, code) <- arith1 op -> do
+    env1 <- evalToUnboxed arity depth env a
+    emit (Note (uTyName t ++ "_" ++ op))
+    emitInsns code
     return env1
   _ -> do
     compileToX0 arity depth env expr
@@ -903,19 +1065,16 @@ evalToUnboxedInt arity depth env expr = case expr of
 
 countApps :: Env -> Exp -> Int
 countApps env e
-  | isBoxedSafeIntArith env e = 1
-countApps env (App f a)       = 1 + countApps env f + countApps env a
-countApps _ _                 = 0
+  | isBoxedSafeArith env e = 1
+countApps env (App f a)    = 1 + countApps env f + countApps env a
+countApps _ _              = 0
 
 compileFastApp :: Int -> Int -> Env -> Int -> Exp -> CG Int
 compileFastApp arity depth env myIdx e
-  | isBoxedSafeIntArith env e = do
-      _ <- evalToUnboxedInt arity depth env e
-      emit (Note ("STORE_DINT #" ++ show myIdx))
-      emitInsns
-        [ strOff rDintTag rBumpPtr (myIdx * 16)
-        , strOff rX0 rBumpPtr (myIdx * 16 + 8)
-        ]
+  | isBoxedSafeArith env e, Just t <- unboxedTy e = do
+      _ <- evalToUnboxed arity depth env e
+      emit (Note ("STORE_D" ++ uTyName t ++ " #" ++ show myIdx))
+      emitMany (storeUnboxed t rBumpPtr (myIdx * 16))
       return (myIdx + 1)
 compileFastApp arity depth env myIdx (App f a) = do
   next1 <- case f of
@@ -997,17 +1156,9 @@ compileExpr arity depth env expr = noteDepth (depth + 1) >> case expr of
   Lit (LInt64 i)  -> addRef (unsafeCoerce i) >>= emitLoadRef (show i) depth
   Lit (LInteger i)-> addRef (unsafeCoerce i) >>= emitLoadRef (show i) depth
   App f a
-    | isBoxedSafeIntArith env expr -> do
-        _ <- evalToUnboxedInt arity depth env expr
-        emit (Note "BOX_DINT")
-        emitInsns [stpCS rX0]
-        emitAlloc1
-        emitInsns
-          [ ldpCS rX0
-          , strOff rDintTag rX1 0
-          , strOff rX0 rX1 8
-          , pushReg rX1
-          ]
+    | isBoxedSafeArith env expr, Just t <- unboxedTy expr -> do
+        _ <- evalToUnboxed arity depth env expr
+        emitBoxX0 t
     | otherwise -> do
         compileExpr arity depth env f
         compileExpr arity (depth + 1) env a
@@ -1107,22 +1258,35 @@ hasTailSelfCall (Just self) arity e0 = go e0
       _             -> False
     go _                = False
 
+-- Return arithmetic of type t: overwrite the redex with the value node.
+compileReturnUnboxed :: UTy -> Int -> Int -> Env -> Exp -> CG ()
+compileReturnUnboxed t arity depth env expr = do
+  _ <- evalToUnboxed arity depth env expr
+  emit (Note ("RETURN_D" ++ uTyName t ++ " (pop=" ++ show (depth + arity) ++ ")"))
+  emitInsns
+    [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
+    , addImm rStackPtr rStackPtr ((depth + arity) * 8)
+    ]
+  emitMany (storeUnboxed t rX9 0)
+  emitInsns [movReg rX0 rX9]
+  emitJump "L_evala_ret" jhEvalaRet
+
 compileTail :: Maybe (String, Int, LabelId) -> Int -> Int -> Env -> Exp -> CG ()
 compileTail selfLoop arity depth env expr = noteDepth depth >> case expr of
   Case (App (App (Lit (LPrim op)) a) b) arms Nothing
-    | Just cond <- intCmpCond op
+    | Just (t, cond) <- compareOp op
     , Just falseRhs <- findArm 0 arms
     , Just trueRhs  <- findArm 1 arms -> do
-        emit (Note ("INT_CMP " ++ op))
-        env1 <- evalToUnboxedInt arity depth env a
+        emit (Note (uTyName t ++ "_CMP " ++ op))
+        env1 <- evalToUnboxed arity depth env a
         env2 <- case b of
-          Lit (LInt n) | n >= 0 && n < 4096 -> do
+          Lit (LInt n) | t == UInt, n >= 0 && n < 4096 -> do
             emitInsns [cmpImm64 rX0 n]
             return env1
           _ -> do
             emitInsns [stpCS rX0]
-            env' <- evalToUnboxedInt arity depth env1 b
-            emitInsns [ldpCS rX8, cmpReg rX8 rX0]
+            env' <- evalToUnboxed arity depth env1 b
+            emitInsns (ldpCS rX8 : compareRegs t rX8 rX0)
             return env'
         lTrue <- freshLbl
         emit (BCondLabel cond lTrue)
@@ -1169,17 +1333,10 @@ compileTail selfLoop arity depth env expr = noteDepth depth >> case expr of
     mapM_ compileArm untested
     mapM_ (\ (arm, lbl) -> emit (Label lbl) >> compileArm arm) (zip tested armLbls)
   Let1 x e b
-    | isIntExpr e && isStrictIn x b -> do
-        emit (Note ("LET1_STRICT_INT " ++ x))
-        env1 <- evalToUnboxedInt arity depth env e
-        emitInsns [stpCS rX0]
-        emitAlloc1
-        emitInsns
-          [ ldpCS rX0
-          , strOff rDintTag rX1 0
-          , strOff rX0 rX1 8
-          , pushReg rX1
-          ]
+    | Just t <- unboxedTy e, isStrictIn x b -> do
+        emit (Note ("LET1_STRICT_" ++ uTyName t ++ " " ++ x))
+        env1 <- evalToUnboxed arity depth env e
+        emitBoxX0 t
         compileTail selfLoop arity (depth + 1) ((x, DirectSlot depth True) : env1) b
   Let1 x e b -> do
     emit (Note ("LET1 " ++ x))
@@ -1190,29 +1347,9 @@ compileTail selfLoop arity depth env expr = noteDepth depth >> case expr of
     env1 <- evalSeqArg arity depth env x
     compileTail selfLoop arity depth env1 y
   App (App (Lit (LPrim op)) _) _
-    | isIntArithOp op -> do
-        _ <- evalToUnboxedInt arity depth env expr
-        emit (Note ("RETURN_DINT (pop=" ++ show (depth + arity) ++ ")"))
-        emitInsns
-          [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
-          , addImm rStackPtr rStackPtr ((depth + arity) * 8)
-          , strOff rDintTag rX9 0
-          , strOff rX0 rX9 8
-          , movReg rX0 rX9
-          ]
-        emitJump "L_evala_ret" jhEvalaRet
+    | Just (t, _) <- arith2 op -> compileReturnUnboxed t arity depth env expr
   App (Lit (LPrim op)) _
-    | isIntUnaryOp op -> do
-        _ <- evalToUnboxedInt arity depth env expr
-        emit (Note ("RETURN_DINT (pop=" ++ show (depth + arity) ++ ")"))
-        emitInsns
-          [ ldrOff rX9 rStackPtr ((depth + arity - 1) * 8)
-          , addImm rStackPtr rStackPtr ((depth + arity) * 8)
-          , strOff rDintTag rX9 0
-          , strOff rX0 rX9 8
-          , movReg rX0 rX9
-          ]
-        emitJump "L_evala_ret" jhEvalaRet
+    | Just (t, _) <- arith1 op -> compileReturnUnboxed t arity depth env expr
   App _ _
     | Just (self, origArity, lLoop) <- selfLoop
     , (Var v, args) <- peelApps expr

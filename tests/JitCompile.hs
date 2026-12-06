@@ -72,6 +72,36 @@ loopSeq xs n = case n of
   0 -> seq xs (length xs)
   _ -> seq xs (loopSeq xs (n - 1))
 
+-- Double and Float arithmetic and comparisons.
+nfibDbl :: Double -> Double
+nfibDbl n = if n < 2 then 1 else nfibDbl (n - 1) + nfibDbl (n - 2) + 1
+
+sumFlt :: Float -> Float -> Float
+sumFlt acc x = if x <= 0 then acc else sumFlt (acc + x * 0.5) (x - 1)
+
+arithDbl :: Double -> Double -> Double
+arithDbl x y = let z = x * y - x / y in if z > 0 then negate z + 1 else z
+
+arithFlt :: Float -> Float -> Float
+arithFlt x y = let z = x * y - x / y in if z > 0 then negate z + 1 else z
+
+-- Each comparison that is True sets a bit.  With a NaN only /= is True.
+cmpDbl :: Double -> Double -> Int
+cmpDbl x y =
+  (if x < y then 1 else 0) + (if x <= y then 2 else 0) + (if x > y then 4 else 0) +
+  (if x >= y then 8 else 0) + (if x == y then 16 else 0) + (if x /= y then 32 else 0)
+
+cmpFlt :: Float -> Float -> Int
+cmpFlt x y =
+  (if x < y then 1 else 0) + (if x <= y then 2 else 0) + (if x > y then 4 else 0) +
+  (if x >= y then 8 else 0) + (if x == y then 16 else 0) + (if x /= y then 32 else 0)
+
+dblPairs :: [(Double, Double)]
+dblPairs = [(1, 2), (2, 1), (2, 2), (nan, 1), (1, nan)] where nan = 0 / 0
+
+fltPairs :: [(Float, Float)]
+fltPairs = [(1, 2), (2, 1), (2, 2), (nan, 1), (1, nan)] where nan = 0 / 0
+
 main :: IO ()
 main = do
   mjh <- getJitHelpers
@@ -90,6 +120,9 @@ main = do
   print (nfibD dictInt 10)
   print (letSeq 3)
   print (loopSeq [1, 2, 3] 3)
+  print (nfibDbl 10, sumFlt 0 10)
+  print (arithDbl 3 2, arithDbl 1 2, arithFlt 3 2, arithFlt 1 2)
+  print (map (uncurry cmpDbl) dblPairs, map (uncurry cmpFlt) fltPairs)
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -103,6 +136,12 @@ main = do
   nfibO' <- compileIO nfibO
   letSeq' <- compileIO letSeq
   loopSeq' <- compileIO loopSeq
+  nfibDbl' <- compileIO nfibDbl
+  sumFlt' <- compileIO sumFlt
+  arithDbl' <- compileIO arithDbl
+  arithFlt' <- compileIO arithFlt
+  cmpDbl' <- compileIO cmpDbl
+  cmpFlt' <- compileIO cmpFlt
   print (foo' (+ 1) 39)
   print (nfib' 10)
   print (nfibLet' 10)
@@ -115,6 +154,9 @@ main = do
   print (nfibD' dictInt 10)
   print (letSeq' 3)
   print (loopSeq' [1, 2, 3] 3)
+  print (nfibDbl' 10, sumFlt' 0 10)
+  print (arithDbl' 3 2, arithDbl' 1 2, arithFlt' 3 2, arithFlt' 1 2)
+  print (map (uncurry cmpDbl') dblPairs, map (uncurry cmpFlt') fltPairs)
   let nfibP = compile nfib
       nfibA = compileAfter 3 nfib
       addA  = compileAfter 2 addToAll
