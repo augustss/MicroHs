@@ -4,7 +4,7 @@
 module MicroHs.TypeCheck(
   typeCheck,
   TModule(..), showTModule,
-  GlobTables, emptyGlobTables, mergeGlobTables, deleteModuleGlobTables,
+  GlobTables(..), emptyGlobTables, mergeGlobTables, deleteModuleGlobTables,
   impossible, impossibleShow,
   mkClassConstructor,
   mkSuperSel,
@@ -21,7 +21,6 @@ import Control.Applicative
 import Control.Monad
 import qualified Data.ByteString.Char8 as BS
 import Data.Char
-import Data.Function
 import Data.List
 import Data.Maybe
 import MicroHs.Builtin
@@ -34,7 +33,7 @@ import MicroHs.Flags
 import MicroHs.Graph
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
-import qualified Mhs.IntMap as IM
+import qualified Mhs.WordMap as WM
 import MicroHs.List
 import MicroHs.Names
 import MicroHs.Lex(readInt)
@@ -154,11 +153,23 @@ typeCheck flags globs impt aimps (EModule mn exps defs) =
            ctbl  = classTable tcs
            dflts = M.fromList $ filter ((`elem` ds) . fst) $ M.toList $ defaults tcs
                  where ds = [ tyQIdent $ expLookup ti (typeTable tcs) | ExpDefault ti <- exps ]
-         in  ( tModule mn (nubBy ((==) `on` fst) (concat fexps)) (concat texps) (concat vexps) dflts tds
+         in  ( tModule mn (nubFixDefs (concat fexps)) (concat texps) (concat vexps) dflts tds
              , GlobTables { gSynTable = sexps, gDataTable = dexps, gClassTable = ctbl, gInstInfo = iexps }
              , (typeTable tcs, valueTable tcs)
              , tcs
              )
+
+-- Keep the first fixity of each identifier, in order.
+-- Same as nubBy ((==) `on` fst), which is quadratic, and the list has the
+-- fixities of all the imported modules.
+nubFixDefs :: [FixDef] -> [FixDef]
+nubFixDefs = go M.empty
+  where
+    go _ [] = []
+    go seen (d@(i, _) : ds) =
+      case M.lookup i seen of
+        Just _  -> go seen ds
+        Nothing -> d : go (M.insert i () seen) ds
 
 -- A hack to force evaluation of errors.
 -- This should be redone to all happen in the T monad.
@@ -372,7 +383,7 @@ mkTCState mdlName globs mdls =
           dataTable = gDataTable globs,
           valueTable = foldr (uncurry stInsertGlbA) allValues primValues,
           assocTable = allAssocs,
-          uvarSubst = IM.empty,
+          uvarSubst = WM.empty,
           tcMode = TCExpr,
           classTable = gClassTable globs,
           ctxTables = (gInstInfo globs, [], [], []),
@@ -410,7 +421,7 @@ eqInstDict (InstDict e _) (InstDict e' _) = eqExpr e e'
 
 -- Identifier should only be seen with it's qualified name.
 isInstId :: Ident -> Bool
-isInstId i = (instPrefix ++ uniqIdentSep) `isPrefixOf` unIdent i
+isInstId = isPrefixIdent (instPrefix ++ uniqIdentSep)
 
 mkInstId :: SLoc -> EType -> Ident
 mkInstId loc ct = mkIdentSLoc loc $ instPrefix ++ uniqIdentSep ++ clsTy
@@ -453,7 +464,7 @@ addInstTable ics = do
       -- [u ..] is not portable between 64 and 32 bit since it uses
       -- maxBound::Int which will differ between them.
       -- XXX Using a function in InstInfo is not ideal.
-      zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks [u .. 100000000::Int]
+      zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks [u .. 100000000::Word]
 
     mkInstInfo :: InstDictC -> T (Ident, InstInfo)
     mkInstInfo (e, iks, ctx, ct, fds) = do
@@ -669,10 +680,10 @@ sArrow = tArrow
 
 setUVar :: TRef -> EType -> T ()
 setUVar r1 (EUVar r2) | r1 <= r2 = error "setUVar"
-setUVar i t = modify $ \ ts -> ts{ uvarSubst = IM.insert i t (uvarSubst ts) }
+setUVar i t = modify $ \ ts -> ts{ uvarSubst = WM.insert i t (uvarSubst ts) }
 
-getUVar :: Int -> T (Maybe EType)
-getUVar i = gets (IM.lookup i . uvarSubst)
+getUVar :: TRef -> T (Maybe EType)
+getUVar i = gets (WM.lookup i . uvarSubst)
 
 munify :: HasCallStack =>
           SLoc -> Expected -> EType -> T ()
@@ -893,7 +904,7 @@ niceTypes2 a b = do
     [a', b'] -> return (a', b')
     _        -> impossible
 
-uvarsOf :: EType -> [Int]
+uvarsOf :: EType -> [TRef]
 uvarsOf (EUVar i) = [i]
 uvarsOf (EApp f a) = uvarsOf f ++ uvarsOf a
 uvarsOf (EForall _ _ t) = uvarsOf t
@@ -902,7 +913,7 @@ uvarsOf _ = []
 
 -- Reset unification map
 tcReset :: T ()
-tcReset = modify $ \ ts -> ts{ uvarSubst = IM.empty }
+tcReset = modify $ \ ts -> ts{ uvarSubst = WM.empty }
 
 newUVar :: T EType
 newUVar = EUVar <$> newUniq
@@ -1919,7 +1930,7 @@ instance Show Expected where
   show (Check t) = "(Check " ++ showExpr t ++ ")"
 -}
 instance Pretty Expected where
-  pPrintPrec l _ (Infer r) = parens $ text "Infer" <+> pPrint0 l r
+  pPrintPrec _ _ (Infer r) = parens $ text "Infer" <+> text (show r)
   pPrintPrec l _ (Check t) = parens $ text "Check" <+> pPrint0 l t
 
 
@@ -1954,7 +1965,7 @@ tGetRefType :: HasCallStack =>
                TRef -> T EType
 tGetRefType ref = do
   m <- gets uvarSubst
-  case IM.lookup ref m of
+  case WM.lookup ref m of
     Nothing -> return (EUVar ref)
     Just t  -> return t
 
@@ -1963,8 +1974,8 @@ tSetRefType :: HasCallStack =>
                SLoc -> TRef -> EType -> T ()
 tSetRefType loc ref t = do
   m <- gets uvarSubst
-  case IM.lookup ref m of
-    Nothing -> putUvarSubst (IM.insert ref t m)
+  case WM.lookup ref m of
+    Nothing -> putUvarSubst (WM.insert ref t m)
     Just tt -> unify loc tt t
 
 -- Get the type of an already set Expected
@@ -2436,7 +2447,7 @@ tcExprApFn mt fn atfn aargs = do
         -- have more type information.  See tests/Eq1.hs.
         -- But instSigma may transform the input expression, so we have to be careful.
         let etmp = EUVar ugly
-            ugly = -1::Int
+            ugly = maxBound :: Word
         etmp' <- instSigma loc etmp rt mt
 
         let arg (ArgExpr e t) = do
@@ -2551,7 +2562,7 @@ patBindPrefix :: String
 patBindPrefix = "pb"
 
 isPatBindVar :: Ident -> Bool
-isPatBindVar = isPrefixOf (patBindPrefix ++ uniqIdentSep) . unIdent
+isPatBindVar = isPrefixIdent (patBindPrefix ++ uniqIdentSep)
 
 getAts :: EPat -> ([Ident], EPat)
 getAts (EAt x p) = (x:xs, p') where (xs, p') = getAts p
@@ -3191,7 +3202,7 @@ tcBindGrp' bs = do
         else do
 --        traceM $ "tcBindGrp: u=" ++ show u ++ " xts=" ++ show xts ++ " ts'=" ++ show ts' ++ " cs=" ++ show cs
 --        sub <- gets uvarSubst
---        traceM $ "  subst=" ++ show (IM.toList sub)
+--        traceM $ "  subst=" ++ show (WM.toList sub)
         -- Compute actual type signatures.
         -- Pattern bindings are treated specially.  A binding
         --   let (x, y) = foo z
@@ -4167,7 +4178,7 @@ combineTySubsts = combs []
 getBestMatches :: [(Int, (Expr, [EConstraint], [Improve]))] -> [(Expr, [EConstraint], [Improve])]
 getBestMatches [] = []
 getBestMatches ams =
-  let isDictArg (EVar i) = (adictPrefix ++ uniqIdentSep) `isPrefixOf` unIdent i
+  let isDictArg (EVar i) = isPrefixIdent (adictPrefix ++ uniqIdentSep) i
       isDictArg _ = True
       (args, insts) = partition (\ (_, (ei, _, _)) -> isDictArg ei) ams
       pick ms =

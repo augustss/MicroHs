@@ -1,0 +1,121 @@
+{
+  "name": "mhs-lsp",
+  "displayName": "MicroHs",
+  "description": "Diagnostics, hover, go to definition, and completion for Haskell with MicroHs, using mhs-lsp, and running programs with mhs",
+  "version": "0.3.0",
+  "publisher": "microhs",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/augustss/MicroHs"
+  },
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:haskell"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "haskell",
+        "aliases": [
+          "Haskell",
+          "haskell"
+        ],
+        "extensions": [
+          ".hs",
+          ".hs-boot"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "mhs-lsp.restart",
+        "title": "Restart Language Server",
+        "category": "MicroHs"
+      },
+      {
+        "command": "mhs-lsp.run",
+        "title": "Run",
+        "category": "MicroHs",
+        "icon": "$(play)"
+      }
+    ],
+    "configuration": {
+      "title": "MicroHs",
+      "properties": {
+        "mhs-lsp.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The `mhs-lsp` program. When empty, `~/.mcabal/bin/mhs-lsp` is used if it exists, and otherwise `mhs-lsp` from the `PATH`."
+        },
+        "mhs-lsp.compilerPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The `mhs` program that **MicroHs: Run** uses. When empty, `~/.mcabal/bin/mhs` is used if it exists, and otherwise `mhs` from the `PATH`."
+        },
+        "mhs-lsp.checkOnChange": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Check a file after every edit, not only when it is opened or saved (`--on-change`). The server checks one file at a time, so this can lag on large modules."
+        },
+        "mhs-lsp.librarySources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Directories with the sources of packages, for go to definition of library names (`--lib-source`). For `base`, the `lib` directory of a MicroHs checkout of the same version, e.g., `~/MicroHs/lib`."
+        },
+        "mhs-lsp.arguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "More arguments for `mhs-lsp`, e.g., `-iPATH` to add to the module search path, or `-v` to log checks in the output channel."
+        },
+        "mhs-lsp.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Show the messages between VS Code and mhs-lsp in the output channel."
+        }
+      }
+    },
+    "taskDefinitions": [
+      {
+        "type": "mhs",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The Haskell file to run, relative to its source directory"
+          }
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "package": "vsce package --skip-license"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^4.1.1"
+  }
+}

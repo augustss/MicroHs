@@ -4,7 +4,7 @@
 module MicroHs.Ident(
   Line, Col,
   Ident,
-  mkIdent, unIdent, isIdent,
+  mkIdent, unIdent, isIdent, isPrefixIdent,
   qualIdent, showIdent, setSLocIdent,
   ppIdent,
   mkIdentSLoc,
@@ -25,6 +25,7 @@ module MicroHs.Ident(
   ) where
 import qualified Prelude(); import MHSPrelude hiding(head)
 import Data.Char
+import Data.List(isPrefixOf)
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import MicroHs.List(dropEnd)
 
@@ -131,6 +132,11 @@ ppIdent (Ident _ i) = text $ unpack i
 -- See the note on Z, B', and C'B in MicroHs.Abstract.
 isIdent :: String -> Ident -> Bool
 isIdent s = (\ t (Ident _ i) -> t == i) (pack s)
+
+-- Test if an identifier starts with the given string.
+-- This uses the String isPrefixOf, since the Hugs Data.Text has no isPrefixOf.
+isPrefixIdent :: String -> Ident -> Bool
+isPrefixIdent s (Ident _ i) = s `isPrefixOf` unpack i
 
 qualIdent :: HasCallStack =>
              Ident -> Ident -> Ident

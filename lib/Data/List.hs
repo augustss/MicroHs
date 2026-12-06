@@ -2,10 +2,10 @@
 -- See LICENSE file for full license.
 module Data.List(
   module Data.List_Type,
-  (++), head, last, tail, init, uncons, unsnoc, singleton, null, length,
+  {-(++),-} head, last, tail, init, uncons, unsnoc, singleton, null, length,
   map, reverse, intersperse, intercalate, transpose, subsequences, permutations,
   foldl, foldl', foldl1, foldl1', foldr, foldr', foldr1, foldr1',
-  concat, concatMap, and, or, any, all, sum, product, maximum, minimum,
+  concat, {-concatMap,-} and, or, any, all, sum, product, maximum, minimum,
   scanl, scanl', scanl1, scanr, scanr1,
   mapAccumL, mapAccumR,
   iterate, iterate', repeat, replicate, cycle,

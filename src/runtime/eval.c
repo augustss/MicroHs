@@ -68,7 +68,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #endif  /* WANT_DIR */
-#if WANT_TIME
+#if WANT_TIME || WANT_FILE_TIME
 #include <time.h>
 #endif
 #if WANT_GMP
@@ -142,6 +142,10 @@ char *get_executable_path(void) { return NULL; }
 
 #if !defined(MKDIR)
 #define MKDIR mkdir
+#endif
+
+#if !defined(RMDIR)
+#define RMDIR rmdir
 #endif
 
 #if WANT_LZ77
@@ -9626,7 +9630,7 @@ MHS_FROM(mhs_from_CLLong, SETINT, long long);
 MHS_FROM(mhs_from_CULLong, SETINT, unsigned long long);
 #endif
 MHS_FROM(mhs_from_CSize, SETINT, size_t);
-#if WANT_TIME
+#if WANT_TIME || WANT_FILE_TIME
 MHS_FROM(mhs_from_CTime, SETINT, time_t);
 #endif
 // MHS_FROM(mhs_from_CSSize, SETINT, ssize_t);
@@ -9889,7 +9893,14 @@ from_t mhs_getcwd(int s) { return mhs_from_Ptr(s, 2, getcwd(mhs_to_Ptr(s, 0), mh
 from_t mhs_get_permissions(int s) { return mhs_from_Int(s, 1, get_permissions(mhs_to_Ptr(s, 0))); }
 from_t mhs_set_permissions(int s) { return mhs_from_Int(s, 2, set_permissions(mhs_to_Ptr(s, 0), mhs_to_Int(s, 1))); }
 from_t mhs_get_file_size(int s) { return mhs_from_Int64(s, 1, get_file_size(mhs_to_Ptr(s, 0))); }
+from_t mhs_rmdir(int s) { return mhs_from_Int(s, 1, RMDIR(mhs_to_Ptr(s, 0))); }
+from_t mhs_rename_path(int s) { return mhs_from_Int(s, 3, rename_path(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1), mhs_to_Int(s, 2))); }
+from_t mhs_canon_path(int s) { return mhs_from_Ptr(s, 1, canon_path(mhs_to_Ptr(s, 0))); }
 #endif  /* WANT_DIR */
+#if WANT_FILE_TIME
+from_t mhs_get_file_mtime(int s) { return mhs_from_CTime(s, 1, get_file_mtime(mhs_to_Ptr(s, 0))); }
+from_t mhs_get_file_atime(int s) { return mhs_from_CTime(s, 1, get_file_atime(mhs_to_Ptr(s, 0))); }
+#endif  /* WANT_FILE_TIME */
 from_t mhs_getcpu(int s) { GETCPUTIME(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1)); return mhs_from_Unit(s, 2); }
 #if WANT_ENV
 from_t mhs_getenv(int s) { return mhs_from_Ptr(s, 1, getenv(mhs_to_Ptr(s, 0))); }
@@ -10274,7 +10285,14 @@ const struct ffi_entry ffi_table[] = {
   { "set_permissions", 2, mhs_set_permissions},
   { "get_permissions", 1, mhs_get_permissions},
   { "get_file_size", 1, mhs_get_file_size},
+  { "rmdir", 1, mhs_rmdir},
+  { "rename_path", 3, mhs_rename_path},
+  { "canon_path", 1, mhs_canon_path},
 #endif  /* WANT_DIR */
+#if WANT_FILE_TIME
+  { "get_file_mtime", 1, mhs_get_file_mtime},
+  { "get_file_atime", 1, mhs_get_file_atime},
+#endif  /* WANT_FILE_TIME */
   { "getcpu", 2, mhs_getcpu},
   { "want_gmp", 0, mhs_want_gmp},
   { "want_imath", 0, mhs_want_imath},

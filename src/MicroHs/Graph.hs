@@ -15,8 +15,8 @@ module MicroHs.Graph (
 import qualified Prelude(); import MHSPrelude
 import Data.List
 import Data.Maybe
-import qualified MicroHs.IntSet as IS
-import qualified Mhs.IntMap as IM
+import qualified MicroHs.WordSet as WS
+import qualified Mhs.WordMap as WM
 import MicroHs.List
 
 data Tree a = Node a [Tree a]
@@ -61,27 +61,27 @@ stronglyConnCompR le edges0
   where
     (graph, vertex_fn) = graphFromEdges le edges0
     forest             = scc graph
-    mentions_itself v = v `elem` (graph IM.! v)
+    mentions_itself v = v `elem` (graph WM.! v)
     decode (Node v []) | mentions_itself v = CyclicSCC [vertex_fn v]
                        | otherwise         = AcyclicSCC (vertex_fn v)
     decode other = CyclicSCC (dec other [])
                  where
                    dec (Node v ts) vs = vertex_fn v : foldr dec vs ts
 
-type Vertex = Int
-type Graph  = IM.IntMap [Vertex]
+type Vertex = Word
+type Graph  = WM.WordMap [Vertex]
 type Edge   = (Vertex, Vertex)
 
 vertices :: Graph -> [Vertex]
-vertices  = IM.keys
+vertices  = WM.keys
 
 edges  :: Graph -> [Edge]
-edges g = [ (v, w) | v <- vertices g, w <- g IM.! v ]
+edges g = [ (v, w) | v <- vertices g, w <- g WM.! v ]
 
 buildG :: [Vertex] -> [Edge] -> Graph
 buildG vs es =
-  let mt = IM.fromList (map (\ x -> (x, [])) vs)
-  in  foldr (\ (v, w) -> IM.insertWith (++) v [w]) mt es
+  let mt = WM.fromList (map (\ x -> (x, [])) vs)
+  in  foldr (\ (v, w) -> WM.insertWith (++) v [w]) mt es
 
 transposeG  :: Graph -> Graph
 transposeG g = buildG (vertices g) (reverseE g)
@@ -95,15 +95,15 @@ graphFromEdges
         -> [(node, key, [key])]
         -> (Graph, Vertex -> (node, key, [key]))
 graphFromEdges le edges0
-  = (graph, (vertex_map IM.!))
+  = (graph, (vertex_map WM.!))
   where
     lek (_,k1,_) (_,k2,_) = le k1 k2
 
-    max_v           = length edges0 - 1
+    max_v           = fromIntegral (length edges0) - 1 :: Word
     sorted_edges    = sortLE lek edges0
-    edges1          = zip [0..] sorted_edges
+    edges1          = zip [0 :: Word ..] sorted_edges
 
-    key_map         = IM.fromList [(v, k)                      | (v, (_,    k, _ )) <- edges1]
+    key_map         = WM.fromList [(v, k) | (v, (_, k, _)) <- edges1]
 
     -- key_vertex :: key -> Maybe Vertex
     --  returns Nothing for non-interesting vertices
@@ -115,30 +115,32 @@ graphFromEdges le edges0
                          if k `le` m then
                            if m `le` k then
                              Just mid
+                           else if mid == 0 then
+                             Nothing
                            else
                              findVertex a (mid - 1)
                          else
                            findVertex (mid + 1) b
                        where
                          mid = a + (b - a) `quot` 2
-                         m = key_map IM.! mid
+                         m = key_map WM.! mid
 
-    graph           = IM.fromList [(v, mapMaybe key_vertex ks) | (v, (_,    _, ks)) <- edges1]
-    vertex_map      = IM.fromList edges1
+    graph           = WM.fromList [(v, mapMaybe key_vertex ks) | (v, (_, _, ks)) <- edges1]
+    vertex_map      = WM.fromList edges1
 
 dff   :: Graph -> [Tree Vertex]
 dff g = dfs g (vertices g)
 
 dfs :: Graph -> [Vertex] -> Forest Vertex
-dfs g vs0 = snd $ go IS.empty vs0
+dfs g vs0 = snd $ go WS.empty vs0
   where
-    go :: IS.IntSet -> [Vertex] -> (IS.IntSet, Forest Vertex)
+    go :: WS.WordSet -> [Vertex] -> (WS.WordSet, Forest Vertex)
     go done [] = (done, [])
     go done (v:vs) =
-      if IS.member v done
+      if WS.member v done
       then go done vs
       else
-        let (done', as) = go (IS.insert v done) (g IM.! v)
+        let (done', as) = go (WS.insert v done) (g WM.! v)
             (done'', bs) = go done' vs
         in  (done'', Node v as : bs)
 

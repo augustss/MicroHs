@@ -159,7 +159,7 @@ import Mhs.UArr
 import Mhs.Print
 import Mhs.Reflect
 import Mhs.Extract
-import Mhs.IntMap
+import Mhs.WordMap
 import Mhs.Text.ParserComb
 import Mhs.Text.PrettyPrint.HughesPJLite
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
@@ -172,6 +172,7 @@ import System.Directory
 import System.Environment
 import System.Environment.Blank
 import System.Exit
+import System.FilePath
 import System.IO
 import System.IO.Base
 import System.IO_Handle

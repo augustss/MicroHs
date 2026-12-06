@@ -407,7 +407,7 @@ mainCompile flags mn = do
       h <- openBinaryFile outFile WriteMode
       h' <- if base64 flags then do addBase64 h else return h
       h'' <- if compress flags then do hPutChar h' 'z'; addLZMA h' else return h'
-      hPutStr h'' outData
+      BS.hPutStr h'' (BS.pack outData)
       when (outFile `hasTheExtension` ".combffi") $ do
         -- add FFI info
         hPutStrLn h'' "\n#####FFI"
@@ -451,6 +451,23 @@ mainCompileC flags pkgs infile = do
       cpps = concatMap (\ a -> "'" ++ a ++ "' ") (cppArgs flags)  -- Use all CPP args from the command line
       rtdir = dir ++ "/src/runtime"
   sect <- findSection flags
+  -- Installing compiles eval.c to eval.o, for the default target (see Tools/Install.hs).
+  -- Use it if it is not older than eval.c, and no flags could make it differ from compiling eval.c.
+  -- Same age counts, since the times are in seconds and installing with, e.g., ghcup copies
+  -- both files at the same time.
+  -- (cArgs also has the extra C files from the command line, they do not matter.)
+  let evalC = rtdir </> "eval.c"
+      evalO = rtdir </> "eval.o"
+      sameFlags = target flags == target defaultFlags && null (cppArgs flags) &&
+                  not (any ("-" `isPrefixOf`) (cArgs flags))
+  hasEvalO <- if sameFlags then doesFileExist evalO else return False
+  evalFile <-
+    if hasEvalO then do
+      tc <- getModificationTime evalC
+      to <- getModificationTime evalO
+      return $ if to >= tc then evalO else evalC
+    else
+      return evalC
   let vjs = getSectionKey sect "js" ""
       jsFs = pkgJs ++ jsFiles flags
       jsOpts = if null vjs then [] else concatMap (\ f -> [vjs, f]) jsFs
@@ -475,7 +492,7 @@ mainCompileC flags pkgs infile = do
                        jsOpts ++
                        map (++ "/*.c") cDirs' ++
                       [ rtdir </> "main.c" | not (noLink flags) ] ++
-                      [ rtdir </> "eval.c",
+                      [ evalFile,
                         infile,
                         vcclibs,
                         vcout ++ outFile

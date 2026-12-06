@@ -500,6 +500,7 @@ Commands can be abbreviated to any unique prefix, e.g., `:t` for `:type`.
 | `:defs` | Show the current definitions |
 | `:type EXPR` | Show the type of `EXPR` |
 | `:kind TYPE` | Show the kind of `TYPE` |
+| `:browse MOD` | Show what module `MOD` exports, with unqualified names |
 | `:main ARGS` | Run `main` with the given arguments |
 | `:save [FILE]` | Save the current definitions to a file |
 | `:edit [FILE]` | Edit a file, or the location of the last error, and then reload |
@@ -543,6 +544,30 @@ The input line can be edited with Emacs-like keys:
 During an incremental search (Ctrl-R), typed characters extend the search string, Ctrl-R finds the next older match, Backspace undoes the last step, and Ctrl-G aborts the search. Any other key accepts the found line and then performs its usual action.
 
 All input lines are saved in `~/.mhsi`, which is read at startup so the history persists between sessions.
+
+## Language server
+
+`mhs-lsp` is a language server, using the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/), that lets an editor use the compiler.  `make install` installs it in `~/.mcabal/bin`.  It gives
+* error messages, when a file is opened or saved,
+* the type of a name when the mouse hovers over it,
+* go to definition,
+* completion of names.
+
+Types, definitions, and completion work for the top level names that are in scope (defined in the module or imported), but not for local variables.  The compiler stops at the first error, so there is at most one error message per file.
+
+The server talks to the editor over standard input and output.  It finds modules and packages the way `mhs` does.  The source directory of each file the editor opens is added to the module search path; for a module `A.B.C` in `/x/y/A/B/C.hs` that is `/x/y`.  Imported modules are read from disk, so changes in an imported module are seen when it is saved.
+
+The flags are:
+* `--on-change` check a file after every edit, not only when it is opened or saved
+* `-v` log each check, and its time, on standard error
+* `-iPATH` add `PATH` to the module search path
+* `-aPATH` add `PATH` to the package search path
+* `-CR[PATH]` start from a saved [compilation cache](#compilation-cache)
+* `--lib-source=PATH` add `PATH` to the directories with package sources
+
+The installed packages have no sources, so going to the definition of a library name only works with `--lib-source`.  For `base`, give it the `lib` directory of a MicroHs checkout of the same version; for a package from Hackage, the directory of its `.cabal` file.  The flag may be repeated, and `PATH` may have several directories separated by `:`.
+
+There is a VS Code extension in [`src/LSP/vscode`](../src/LSP/vscode/README.md).  It also puts a **Run** link above `main`, which runs the program with `mhs -r`.  VS Code only starts the extension in a trusted folder, not in Restricted Mode.  For other editors, configure `mhs-lsp` as the language server for Haskell; [`src/LSP/README.md`](../src/LSP/README.md) shows how for Neovim, Helix, and Emacs, and describes how the server works.
 
 ## Targets
 

@@ -1,42 +1,30 @@
 -- Copyright 2023 Lennart Augustsson
 -- See LICENSE file for full license.
-module Mhs.IntMap(
-  IntMap,
+module Mhs.WordMap(
+  WordMap,
   empty, lookup, insert, fromList, toList, insertWith, (!), keys
   ) where
 import qualified Prelude(); import MiniPrelude hiding(lookup)
+import Data.Bits
 
-data IntMap a
+data WordMap a
   = Empty
-  | Leaf Int a
-  | Node (IntMap a) (IntMap a) (IntMap a) (IntMap a)
+  | Leaf Word a
+  | Node (WordMap a) (WordMap a) (WordMap a) (WordMap a)
   --Xderiving (Show)
-instance Show a => Show (IntMap a) where
+instance Show a => Show (WordMap a) where
   showsPrec p m = showParen (p > 0) $ showsPrec 10 (toList m)
 
-{-
--- This works for y>0
-divModX :: Int -> Int -> (Int, Int)
-divModX x y =
-  let
-    q = quot x y
-    r = rem x y
-  in
-    if x >= 0 || r == 0 then
-      (q, r)
-    else
-      (q - 1, r + y)
--}
+div4 :: Word -> Word
+div4 i = i `unsafeShiftR` 2
 
-div4 :: Int -> Int
-div4 i = {-if i < 0 then error "div4" else-} i `quot` 4
-mod4 :: Int -> Int
-mod4 i = {-if i < 0 then error "mod4" else-} i `rem` 4
+mod4 :: Word -> Word
+mod4 i = i .&. 3
 
-empty :: forall a . IntMap a
+empty :: forall a . WordMap a
 empty = Empty
 
-lookup :: forall a . Int -> IntMap a -> Maybe a
+lookup :: forall a . Word -> WordMap a -> Maybe a
 lookup k am =
   case am of
     Empty -> Nothing
@@ -50,14 +38,14 @@ lookup k am =
          else if 2 == m then lookup d m2
          else                lookup d m3
 
-insert :: forall a . Int -> a -> IntMap a -> IntMap a
+insert :: forall a . Word -> a -> WordMap a -> WordMap a
 insert = insertWith const
 
-fromList :: forall a . [(Int, a)] -> IntMap a
+fromList :: forall a . [(Word, a)] -> WordMap a
 fromList = foldr (uncurry insert) empty
 
 -- XXX There must be a better way
-toList :: forall a . IntMap a -> [(Int, a)]
+toList :: forall a . WordMap a -> [(Word, a)]
 toList am =
   let
     f o (k, a) = (k*4 + o, a)
@@ -71,21 +59,21 @@ toList am =
         map (f 2) (toList m2) `merge`
         map (f 3) (toList m3)
 
-merge :: forall a . [(Int, a)] -> [(Int, a)] -> [(Int, a)]
+merge :: forall a . [(Word, a)] -> [(Word, a)] -> [(Word, a)]
 merge [] ys = ys
 merge xs [] = xs
 merge xxs@(xa@(x,_):xs) yys@(yb@(y,_):ys) = if x < y then xa : merge xs yys else yb : merge xxs ys
 
-keys :: forall a . IntMap a -> [Int]
+keys :: forall a . WordMap a -> [Word]
 keys = map fst . toList
 
-(!) :: forall a . IntMap a -> Int -> a
+(!) :: forall a . WordMap a -> Word -> a
 (!) m k =
   case lookup k m of
     Just i -> i
-    Nothing -> error "Mhs.IntMap.!"
+    Nothing -> error "Mhs.WordMap.!"
 
-insertWith :: forall a . (a -> a -> a) -> Int -> a -> IntMap a -> IntMap a
+insertWith :: forall a . (a -> a -> a) -> Word -> a -> WordMap a -> WordMap a
 insertWith comb ak a =
   let
     ins k am =
@@ -106,8 +94,8 @@ insertWith comb ak a =
              else                Node m0 m1 m2 (ins d m3)
   in ins ak
 
-single :: Int -> a -> IntMap a
-single k a = --insert k a $ Node Empty Empty Empty Empty
+single :: Word -> a -> WordMap a
+single k a =
   let
     m = mod4 k
     d = div4 k

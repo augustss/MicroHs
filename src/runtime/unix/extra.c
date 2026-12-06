@@ -400,6 +400,19 @@ get_file_size(const char *path)
   return st.st_size;
 }
 
+char *
+canon_path(const char *path)
+{
+  return realpath(path, NULL);
+}
+
+int
+rename_path(const char *old, const char *new, int replace)
+{
+  (void)replace;
+  return rename(old, new);
+}
+
 int64_t
 get_fd_size(int fd)
 {
@@ -424,3 +437,33 @@ get_FILE_size(FILE *f)
 #endif  /* WANT_STDIO */
 
 #endif  /* WANT_DIR */
+
+#if WANT_FILE_TIME
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <time.h>
+
+/* The time of the last modification of a file, -1 on error */
+time_t
+get_file_mtime(const char *path)
+{
+  struct stat st;
+
+  if (stat(path, &st) < 0) {
+    return -1;
+  }
+  return st.st_mtime;
+}
+
+/* The time of the last access of a file, -1 on error */
+time_t
+get_file_atime(const char *path)
+{
+  struct stat st;
+
+  if (stat(path, &st) < 0) {
+    return -1;
+  }
+  return st.st_atime;
+}
+#endif  /* WANT_FILE_TIME */

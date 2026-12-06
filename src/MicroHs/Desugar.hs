@@ -167,7 +167,9 @@ dsBinds ads ret =
     avs = concatMap allVarsBind ads
     pvs = newVars "$p" avs
     mvs = newVars "$m" avs
-    ds = concat $ zipWith dsBind pvs ads
+    -- Only a pattern binding uses its identifier from pvs, and each one
+    -- costs a pass over avs, so they are only made when needed.
+    ds = concat $ zipWithLS dsBind pvs ads
     node ie@(i, e) = (ie, i, freeVars e)
     gr = map node $ checkDup ds
     asccs = stronglyConnComp gr
@@ -201,11 +203,11 @@ dsBinds ads ret =
 -- to where the variables it uses are bound.  That shares the dictionary
 -- without building it once for every use.
 isDictBind :: EBind -> Bool
-isDictBind (Fcn i [Eqn [] (EAlts [([], ae)] [])]) = dictPrefixDollar `isPrefixOf` unIdent i && dict ae
+isDictBind (Fcn i [Eqn [] (EAlts [([], ae)] [])]) = isPrefixIdent dictPrefixDollar i && dict ae
   where dict (EVar _) = True
         dict (EApp f e) = dfun f && dict e
         dict _ = False
-        dfun (EVar s) = "$super" `isInfixOf` unIdent s || "inst$" `isPrefixOf` unIdent s
+        dfun (EVar s) = "$super" `isInfixOf` unIdent s || isPrefixIdent "inst$" s
         dfun (EApp f e) = dfun f && dict e
         dfun (ELam _ [Eqn [ETuple _] (EAlts [([], EVar _)] [])]) = True
         dfun _ = False
@@ -334,11 +336,23 @@ dsPat apat =
     ELazy b pat -> ELazy b (dsPat pat)
     _ -> impossible
 
+-- The identifiers s1, s2, ... that are not in is.
+-- Only the identifiers that start with s can be one of them, so the others
+-- are dropped first.  Otherwise each new identifier is compared with all
+-- of is, which is quadratic when there are many, as in dsBinds.
 newVars :: String -> [Ident] -> [Ident]
-newVars s is = deleteAllsBy (==) [ mkIdent (s ++ show i) | i <- [1::Int ..] ] is
+newVars s is = deleteAllsBy (==) [ mkIdent (s ++ show i) | i <- [1::Int ..] ] (filter (isPrefixIdent s) is)
 
 newVar :: [Ident] -> Ident
 newVar = head . newVars "$v"
+
+-- Like zipWith, but lazy in the first list: its spine is only evaluated
+-- as far as the elements that are used.  The first list must be at least
+-- as long as the second.
+-- XXX This should be moved to a module with list functions.
+zipWithLS :: forall a b c . (a -> b -> c) -> [a] -> [b] -> [c]
+zipWithLS _ _ [] = []
+zipWithLS f ~(x : xs) (y : ys) = f x y : zipWithLS f xs ys
 
 showLDefs :: [LDef] -> String
 showLDefs = unlines . map showLDef
