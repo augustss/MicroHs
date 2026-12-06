@@ -61,6 +61,8 @@ data JitHelpers = JitHelpers
   , jhAlloc1Slow    :: Ptr ()
   , jhJitYield      :: Ptr ()
   , jhStackErr      :: Ptr ()
+  , jhRaiseDiv0     :: Ptr ()
+  , jhRaiseOvf      :: Ptr ()
   } deriving (Show)
 
 jitHelpers :: IO (Ptr ())
@@ -74,7 +76,8 @@ getJitHelpers = do
     else do
       let ws = sizeOf p
           at i = peekByteOff p (i * ws)
-      Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5 <*> at 6 <*> at 7 <*> at 8)
+      Just <$> (JitHelpers <$> at 0 <*> at 1 <*> at 2 <*> at 3 <*> at 4 <*> at 5 <*> at 6 <*> at 7 <*> at 8
+                           <*> at 9 <*> at 10)
 
 mkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> IO a
 mkJit code bytes arity arr = primMkJit code bytes arity arr Nothing
@@ -180,6 +183,25 @@ mulReg :: Reg -> Reg -> Reg -> AsmInsn
 mulReg rd rn rm =
   ( 0x9B007C00 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
   , "mul " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+sdivReg :: Reg -> Reg -> Reg -> AsmInsn
+sdivReg rd rn rm =
+  ( 0x9AC00C00 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "sdiv " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+udivReg :: Reg -> Reg -> Reg -> AsmInsn
+udivReg rd rn rm =
+  ( 0x9AC00800 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "udiv " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm
+  )
+
+-- msub rd, rn, rm, ra: rd := ra - rn * rm
+msubReg :: Reg -> Reg -> Reg -> Reg -> AsmInsn
+msubReg rd rn rm ra =
+  ( 0x9B008000 .|. (fromIntegral rm `shiftL` 16) .|. (fromIntegral ra `shiftL` 10) .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral rd
+  , "msub " ++ regX rd ++ ", " ++ regX rn ++ ", " ++ regX rm ++ ", " ++ regX ra
   )
 
 andReg :: Reg -> Reg -> Reg -> AsmInsn
@@ -308,6 +330,14 @@ cmpImm64 rn imm
       , "cmp " ++ regX rn ++ ", #" ++ show imm
       )
   | otherwise = error "Mhs.Compile.cmpImm64: out of range"
+
+cmnImm64 :: Reg -> Int -> AsmInsn
+cmnImm64 rn imm
+  | imm >= 0 && imm < 4096 =
+      ( 0xB100001F .|. (fromIntegral imm `shiftL` 10) .|. (fromIntegral rn `shiftL` 5)
+      , "cmn " ++ regX rn ++ ", #" ++ show imm
+      )
+  | otherwise = error "Mhs.Compile.cmnImm64: out of range"
 
 cmpImm32 :: Reg -> Int -> AsmInsn
 cmpImm32 rn imm
@@ -837,6 +867,63 @@ arith2 op = case op of
     int t f = Just (t, [f rX0 rX8 rX0])
     fp t f  = Just (t, [fmovToFP t 0 rX8, fmovToFP t 1 rX0, f t 0 0 1, fmovFromFP t rX0 0])
 
+-- Division, which can fail: quot and rem raise an exception when dividing by
+-- 0, and the signed quot also when the result overflows (minBound by -1).
+-- So they are only computed when the value is needed (see isStrictSafe).
+data DivOp = SQuot | SRem | UQuot | URem
+
+divOp :: String -> Maybe (UTy, DivOp)
+divOp op = case op of
+  "quot"   -> Just (UInt, SQuot)
+  "rem"    -> Just (UInt, SRem)
+  "uquot"  -> Just (UInt, UQuot)
+  "urem"   -> Just (UInt, URem)
+  "Iquot"  -> Just (UInt64, SQuot)
+  "Irem"   -> Just (UInt64, SRem)
+  "Iuquot" -> Just (UInt64, UQuot)
+  "Iurem"  -> Just (UInt64, URem)
+  _        -> Nothing
+
+-- x0 := x8 `op` x0, or raise an exception.
+-- The rem by -1 needs no test: sdiv gives -x8 (minBound for minBound),
+-- so the msub gives 0, as the runtime does.
+emitDiv :: DivOp -> CG ()
+emitDiv op = do
+  lDiv0 <- freshLbl
+  emitMany [Insn (cmpImm64 rX0 0), BCondLabel condEQ lDiv0]
+  emitRaiseStub lDiv0 "DIVIDE_BY_ZERO" "L_evala_raise_div0" jhRaiseDiv0
+  case op of
+    SQuot -> do
+      lOvf <- freshLbl
+      lDiv <- freshLbl
+      emitMany
+        [ Insn (cmnImm64 rX0 1)
+        , BCondLabel condNE lDiv
+        , LoadImm rX9 0x8000000000000000 "minBound"
+        , Insn (cmpReg rX8 rX9)
+        , BCondLabel condEQ lOvf
+        , Label lDiv
+        , Insn (sdivReg rX0 rX8 rX0)
+        ]
+      emitRaiseStub lOvf "OVERFLOW" "L_evala_raise_ovf" jhRaiseOvf
+    SRem  -> emitInsns [sdivReg rX9 rX8 rX0, msubReg rX0 rX9 rX0 rX8]
+    UQuot -> emitInsns [udivReg rX0 rX8 rX0]
+    URem  -> emitInsns [udivReg rX9 rX8 rX0, msubReg rX0 rX9 rX0 rX8]
+
+-- A cold stub at the label that raises an exception.
+emitRaiseStub :: LabelId -> String -> String -> (JitHelpers -> Ptr ()) -> CG ()
+emitRaiseStub lbl note nm helper = do
+  jh <- getHelpers
+  emitStubs ([Label lbl, Note note] ++ jumpAbs nm (helper jh))
+
+-- All the binary arithmetic primitives: the type, and the code for
+-- x0 := x8 op x0.
+arithOp2 :: String -> Maybe (UTy, CG ())
+arithOp2 op
+  | Just (t, code) <- arith2 op = Just (t, emitInsns code)
+  | Just (t, d) <- divOp op     = Just (t, emitDiv d)
+  | otherwise                   = Nothing
+
 -- A unary arithmetic primitive: the type, and the code for x0 := op x0.
 arith1 :: String -> Maybe (UTy, [AsmInsn])
 arith1 op = case op of
@@ -904,13 +991,14 @@ compareRegs t rn rm
 -- i.e., a literal or arithmetic.
 unboxedTy :: Exp -> Maybe UTy
 unboxedTy (Lit l)                          = fst <$> unboxedLit l
-unboxedTy (App (App (Lit (LPrim op)) _) _) = fst <$> arith2 op
+unboxedTy (App (App (Lit (LPrim op)) _) _) = fst <$> arithOp2 op
 unboxedTy (App (Lit (LPrim op)) _)         = fst <$> arith1 op
 unboxedTy _                                = Nothing
 
 -- True if the unboxed value of the expression can be computed without
 -- evaluating anything: it is a literal, an evaluated variable, or arithmetic
--- on such.
+-- on such.  Not division, which can fail, and so must not be computed before
+-- it is needed.
 isStrictSafe :: Env -> Exp -> Bool
 isStrictSafe _   (Lit l) = isJust (unboxedLit l)
 isStrictSafe env (Var v) = case lookup v env of
@@ -949,7 +1037,7 @@ isStrictIn x = go
     go (Var v) = v == x
     go (App (App (Lit (LPrim "seq")) a) b) = go a || go b
     go (App (App (Lit (LPrim op)) a) b)
-      | isJust (arith2 op) || isJust (compareOp op) = go a || go b
+      | isJust (arithOp2 op) || isJust (compareOp op) = go a || go b
     go (App (Lit (LPrim op)) a)
       | isJust (arith1 op) = go a
     go (App f _) = go f
@@ -1075,13 +1163,13 @@ evalToUnboxed arity depth env expr = case expr of
       emitCall "L_evala" jhEvala
       emitInsns [ldrOff rX0 rX0 8]
       return env
-  App (App (Lit (LPrim op)) a) b | Just (t, code) <- arith2 op -> do
+  App (App (Lit (LPrim op)) a) b | Just (t, code) <- arithOp2 op -> do
     env1 <- evalToUnboxed arity depth env a
     emitInsns [stpCS rX0]
     env2 <- evalToUnboxed arity depth env1 b
     emitInsns [ldpCS rX8]
     emit (Note (uTyName t ++ "_" ++ op))
-    emitInsns code
+    code
     return env2
   App (Lit (LPrim op)) a | Just (t, code) <- arith1 op -> do
     env1 <- evalToUnboxed arity depth env a
@@ -1379,7 +1467,7 @@ compileTail selfLoop arity depth env expr = noteDepth depth >> case expr of
     env1 <- evalSeqArg arity depth env x
     compileTail selfLoop arity depth env1 y
   App (App (Lit (LPrim op)) _) _
-    | Just (t, _) <- arith2 op -> compileReturnUnboxed t arity depth env expr
+    | Just (t, _) <- arithOp2 op -> compileReturnUnboxed t arity depth env expr
   App (Lit (LPrim op)) _
     | Just (t, _) <- arith1 op -> compileReturnUnboxed t arity depth env expr
   App _ _

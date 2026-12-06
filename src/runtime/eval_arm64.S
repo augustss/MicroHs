@@ -1857,5 +1857,7 @@ SYM(evala_jit_helpers):
     .quad L_alloc1_slow
     .quad L_jit_yield
     .quad L_evala_stackerr
+    .quad L_evala_raise_div0
+    .quad L_evala_raise_ovf
 
 #endif /* HAS_ASM && __aarch64__ */

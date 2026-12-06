@@ -6,7 +6,7 @@ import Data.Word
 import Foreign.Marshal.Array
 import Foreign.Ptr
 import Control.Concurrent(forkIO, killThread, threadDelay)
-import Control.Exception(evaluate)
+import Control.Exception(ArithException, evaluate, try)
 import Control.Monad(void)
 import Mhs.Compile
 import System.IO.Serialize(writeSerialized, readSerialized)
@@ -133,6 +133,39 @@ i64Pairs = [(1, 2), (2, 1), (2, 2), (-1, 1), (1, -1)]
 w64Pairs :: [(Word64, Word64)]
 w64Pairs = [(1, 2), (2, 1), (2, 2), (maxBound, 1), (1, maxBound)]
 
+-- quot and rem, which raise an exception for division by 0,
+-- and quot also for minBound by -1 (but rem by -1 is 0).
+divInt :: Int -> Int -> Int
+divInt x y = quot x y * 1000 + rem x y
+
+remInt :: Int -> Int -> Int
+remInt x y = rem x y + 1
+
+divWord :: Word -> Word -> Word
+divWord x y = quot x y * 1000 + rem x y
+
+divI64 :: Int64 -> Int64 -> Int64
+divI64 x y = quot x y * 1000 + rem x y
+
+remI64 :: Int64 -> Int64 -> Int64
+remI64 x y = rem x y + 1
+
+divW64 :: Word64 -> Word64 -> Word64
+divW64 x y = quot x y * 1000 + rem x y
+
+tryArith :: a -> IO (Either ArithException a)
+tryArith x = try (evaluate x)
+
+testDivs :: (Int -> Int -> Int) -> (Int -> Int -> Int) -> (Word -> Word -> Word) ->
+            (Int64 -> Int64 -> Int64) -> (Int64 -> Int64 -> Int64) -> (Word64 -> Word64 -> Word64) -> IO ()
+testDivs dI rI dW dI64 rI64 dW64 = do
+  mapM (tryArith . uncurry dI) [(7, 2), (-7, 2), (7, -2), (7, 0), (minBound, -1), (minBound, 1)] >>= print
+  mapM (tryArith . uncurry rI) [(minBound, -1), (7, -1), (-7, 2), (7, 0)] >>= print
+  mapM (tryArith . uncurry dW) [(7, 2), (maxBound, 3), (7, 0)] >>= print
+  mapM (tryArith . uncurry dI64) [(7, 2), (-7, 2), (7, -2), (7, 0), (minBound, -1), (minBound, 1)] >>= print
+  mapM (tryArith . uncurry rI64) [(minBound, -1), (7, -1), (-7, 2), (7, 0)] >>= print
+  mapM (tryArith . uncurry dW64) [(7, 2), (maxBound, 3), (7, 0)] >>= print
+
 main :: IO ()
 main = do
   mjh <- getJitHelpers
@@ -156,6 +189,7 @@ main = do
   print (map (uncurry cmpDbl) dblPairs, map (uncurry cmpFlt) fltPairs)
   print (nfibI64 10, arithI64 3 5, arithI64 (-3) 5, arithW64 3 5, arithW64 1 0)
   print (map (uncurry cmpI64) i64Pairs, map (uncurry cmpW64) w64Pairs)
+  testDivs divInt remInt divWord divI64 remI64 divW64
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -180,6 +214,12 @@ main = do
   arithW64' <- compileIO arithW64
   cmpI64' <- compileIO cmpI64
   cmpW64' <- compileIO cmpW64
+  divInt' <- compileIO divInt
+  remInt' <- compileIO remInt
+  divWord' <- compileIO divWord
+  divI64' <- compileIO divI64
+  remI64' <- compileIO remI64
+  divW64' <- compileIO divW64
   print (foo' (+ 1) 39)
   print (nfib' 10)
   print (nfibLet' 10)
@@ -197,6 +237,7 @@ main = do
   print (map (uncurry cmpDbl') dblPairs, map (uncurry cmpFlt') fltPairs)
   print (nfibI64' 10, arithI64' 3 5, arithI64' (-3) 5, arithW64' 3 5, arithW64' 1 0)
   print (map (uncurry cmpI64') i64Pairs, map (uncurry cmpW64') w64Pairs)
+  testDivs divInt' remInt' divWord' divI64' remI64' divW64'
   let nfibP = compile nfib
       nfibA = compileAfter 3 nfib
       addA  = compileAfter 2 addToAll
