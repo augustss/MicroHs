@@ -555,7 +555,7 @@ All input lines are saved in `~/.mhsi`, which is read at startup so the history 
 
 Types, definitions, and completion work for the top level names that are in scope (defined in the module or imported), but not for local variables.  The compiler stops at the first error, so there is at most one error message per file.
 
-The server talks to the editor over standard input and output.  It finds modules and packages the way `mhs` does.  The source directory of each file the editor opens is added to the module search path; for a module `A.B.C` in `/x/y/A/B/C.hs` that is `/x/y`.  Imported modules are read from disk, so changes in an imported module are seen when it is saved.
+The server talks to the editor over standard input and output.  It finds modules and packages the way `mhs` does.  The source directory of each file the editor opens is added to the module search path; for a module `A.B.C` in `/x/y/A/B/C.hs` that is `/x/y`.  So are the `hs-source-dirs` of its package, as `mhs` gets them (`impl(mhs)` is true), from the nearest `.cabal` file in the directory of the file or above it.  Imported modules are read from disk, so changes in an imported module are seen when it is saved.
 
 The flags are:
 * `--on-change` check a file after every edit, not only when it is opened or saved

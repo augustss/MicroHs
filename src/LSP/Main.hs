@@ -26,6 +26,7 @@ import MicroHs.Compile(Cache, getPaths, mhsVersion)
 import MicroHs.Flags(Flags(..), defaultFlags)
 import MicroHs.Ident(SLoc(..), isOperChar)
 import MicroHs.List(splitColonPath)
+import LSP.Cabal
 import LSP.Check
 import LSP.JSON
 import LSP.Position
@@ -48,7 +49,7 @@ data Server = Server {
   sOpts     :: Options,
   sCache    :: Cache,
   sDocs     :: [(String, Doc)],  -- open documents, by URI
-  sRoots    :: [FilePath],       -- source roots of the documents seen so far
+  sRoots    :: [FilePath],       -- source roots of the documents seen so far, and the source directories of their packages
   sShutdown :: Bool
   }
 
@@ -107,6 +108,9 @@ logMsg ref level msg = do
 -- The compiler flags, with the source roots of all documents.
 allFlags :: Server -> Flags
 allFlags s = let f = optFlags (sOpts s) in f{ srcPaths = sRoots s ++ srcPaths f }
+
+addRoots :: [FilePath] -> [FilePath] -> [FilePath]
+addRoots rs new = rs ++ (nub new \\ rs)
 
 tryAll :: IO a -> IO (Either SomeException a)
 tryAll = try
@@ -226,7 +230,9 @@ checkDoc ref uri = do
   case lookup uri (sDocs s) of
     Just doc | ".hs" `isSuffixOf` file -> do
       t0 <- getTimeMilli
-      res <- checkModule (allFlags s) (sCache s) file (docText doc)
+      -- A module of a package can import from all the source directories of the package.
+      proj <- cabalSourceDirs file
+      res <- checkModule (allFlags s{ sRoots = addRoots (sRoots s) proj }) (sCache s) file (docText doc)
       t1 <- getTimeMilli
       logMsg ref 1 $ "checked " ++ file ++ " in " ++ show (t1 - t0) ++ "ms, " ++ show (length (resDiags res)) ++ " errors"
       let openFiles = [ uriToPath u | (u, _) <- sDocs s ]
@@ -236,7 +242,7 @@ checkDoc ref uri = do
           elsewhere = nub [ diagFile d | d <- diags, diagFile d /= file, diagFile d `notElem` openFiles ]
           others = map pathToUri elsewhere
           gone = docOthers doc \\ others
-          roots = maybe (sRoots s) (\ r -> if r `elem` sRoots s then sRoots s else sRoots s ++ [r]) (resRoot res)
+          roots = addRoots (sRoots s) (maybeToList (resRoot res) ++ proj)
           doc' = doc{ docSyms = resSymbols res <|> docSyms doc, docOthers = others }
       modifyIORef ref (\ s' -> (updateDoc uri (const doc') s'){ sCache = resCache res, sRoots = roots })
       publish uri (map (diagJSON (docText doc)) here)
