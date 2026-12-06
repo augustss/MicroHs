@@ -76,7 +76,7 @@ checkModule flags0 cache0 file text = do
         Just (m, e) -> return (Result cache2 (Just root) (importDiags file m e) Nothing)
         Nothing -> do
           r <- try $ do
-            ((((dmdl, syms, _, _, _), _), _)) <- runStateIO (compileModuleP flags ImpNormal amdl) cache2
+            (((dmdl, syms, _, _, _), _), _) <- runStateIO (compileModuleP flags ImpNormal amdl) cache2
             -- Type checking is lazy, so force everything to get the errors here.
             _ <- evaluate (compileToCombinators dmdl)
             return syms
@@ -104,7 +104,7 @@ invalidate mn cache
 sourceRoot :: FilePath -> String -> FilePath
 sourceRoot file mname =
   let dir = takeDirectory file
-      quals = reverse (init (splitDots mname))
+      quals = drop 1 (reverse (splitDots mname))
       rdirs = reverse (splitDirectories dir)
   in  if quals `isPrefixOf` rdirs then joinPath (reverse (drop (length quals) rdirs)) else dir
   where

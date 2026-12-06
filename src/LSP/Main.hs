@@ -10,6 +10,9 @@
 module LSP.Main(main) where
 import Control.Applicative
 import Control.Exception
+import Control.Monad(when)
+import Data.Char(isAsciiUpper)
+import Data.Either(fromRight)
 import Data.IORef
 import Data.List
 import Data.Maybe
@@ -94,11 +97,9 @@ decodeArgs o (a : as) =
 logMsg :: IORef Server -> Int -> String -> IO ()
 logMsg ref level msg = do
   v <- optVerbose . sOpts <$> readIORef ref
-  if level <= v then do
+  when (level <= v) $ do
     hPutStrLn stderr ("mhs-lsp: " ++ msg)
     hFlush stderr
-  else
-    return ()
 
 -- The compiler flags, with the source roots of all documents.
 allFlags :: Server -> Flags
@@ -192,7 +193,7 @@ notification ref m params =
         Just cs@(_ : _) | Just text <- field "text" (last cs) >>= getString -> do
           modifyIORef ref (updateDoc uri (\ d -> d{ docText = text }))
           onChange <- optOnChange . sOpts <$> readIORef ref
-          if onChange then checkDoc ref uri else return ()
+          when onChange $ checkDoc ref uri
         _ -> return ()
     "textDocument/didSave" -> do
       -- A file changed on disk: drop what depends on it from the cache, and check every open document,
@@ -277,7 +278,7 @@ range l1 c1 l2 c2 = JObject [("start", pos l1 c1), ("end", pos l2 c2)]
 readFileSafe :: FilePath -> IO String
 readFileSafe f = do
   r <- tryAll (do s <- readFile f; length s `seq` return s)
-  return (either (const "") id r)
+  return (fromRight "" r)
 
 ----------------------------------------------------------------
 -- Hover, definition, completion
@@ -354,7 +355,7 @@ completion ref params = withPosition ref params $ \ doc _ line i -> do
         JObject [ ("label", JString s)
                 , ("kind", JInt (case sp of
                                    SType -> 22                                  -- Struct
-                                   SValue | (c : _) <- s, c >= 'A' && c <= 'Z' -> 4  -- Constructor
+                                   SValue | (c : _) <- s, isAsciiUpper c -> 4        -- Constructor
                                           | otherwise -> 3))                    -- Function
                 , ("detail", JString (showType t)) ]
   return $ JObject [ ("isIncomplete", JBool (length cands > maxItems))

@@ -64,11 +64,9 @@ readBytes h = go []
       where o = ord c
 
 tryAny :: IO a -> IO (Maybe a)
-tryAny io = do
-  r <- try io
-  case r of
-    Left e -> const (return Nothing) (e :: SomeException)
-    Right a -> return (Just a)
+tryAny io = either ignore Just <$> try io
+  where ignore :: SomeException -> Maybe a
+        ignore _ = Nothing
 
 -- | Write one message.  The rendered JSON is ASCII, so the
 -- number of characters is the number of bytes.

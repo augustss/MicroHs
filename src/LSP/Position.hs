@@ -98,9 +98,7 @@ prefixAt line i =
 
 uriToPath :: String -> FilePath
 uriToPath u =
-  case stripPrefix "file://" u of
-    Just p  -> unescape p
-    Nothing -> u
+  maybe u unescape (stripPrefix "file://" u)
   where
     unescape s@('%' : _) =
       case pctBytes s of
