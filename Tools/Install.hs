@@ -286,7 +286,12 @@ copyDir flags src dst = do
   let one file = do
         d <- doesDirectoryExist (src </> file)
         (if d then copyDir else copy) flags' (src </> file) (dst </> file)
-  mapM_ one =<< listDirectory src
+  mapM_ one . filter (not . editorJunk) =<< listDirectory src
+
+-- Files that editors leave behind: Emacs backups (foo~), auto-saves (#foo#),
+-- and locks (.#foo, a link to nowhere).
+editorJunk :: FilePath -> Bool
+editorJunk f = "~" `isSuffixOf` f || ("#" `isPrefixOf` f && "#" `isSuffixOf` f) || ".#" `isPrefixOf` f
 
 splitOn :: String -> String -> [String]
 splitOn d = loop []
