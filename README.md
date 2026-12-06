@@ -13,7 +13,7 @@ git clone --depth=1 https://github.com/augustss/MicroHs.git
 cd MicroHs
 make install
 ```
-This installs `mhs`, `cpphs`, and `mcabal` (for installing packages) in `~/.mcabal/bin`, together with the compiled `base` package. Add `~/.mcabal/bin` to your `PATH`.
+This installs `mhs`, `cpphs`, and `mcabal` (for installing packages) in `~/.mcabal/bin`, together with the compiled `base` package. Add `~/.mcabal/bin` to your `PATH`. It also installs `mhs-lsp`, a [language server](doc/MicroHs.md#language-server) that gives editors like VS Code error messages, types on hover, go to definition, and completion.
 
 On Windows, make sure `cl` is in the path and use `nmake -f Makefile.windows install`.
 

@@ -1,0 +1,4 @@
+node_modules/
+*.vsix
+# The top .gitignore ignores *.js
+!*.js
