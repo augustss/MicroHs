@@ -139,3 +139,76 @@ executable mhs
     hs-source-dirs:    mhs src
     build-depends:     base         >= 0.1 && < 99.9,
 
+-- A minimal language server, see src/LSP/README.md
+executable mhs-lsp
+  default-language:    Haskell2010
+  ghc-options:         -Wall -Wno-unrecognised-warning-flags -Wno-x-partial
+                       -fwrite-ide-info -Wno-deprecations
+                       -main-is LSP.Main
+  main-is:             LSP/Main.hs
+  default-extensions:  ScopedTypeVariables TypeSynonymInstances MultiParamTypeClasses FlexibleInstances FlexibleContexts
+  other-modules:       LSP.Check
+                       LSP.JSON
+                       LSP.Position
+                       LSP.Transport
+                       MicroHs.Abstract
+                       MicroHs.Builtin
+                       MicroHs.Compile
+                       MicroHs.CompileCache
+                       MicroHs.Config
+                       MicroHs.Deriving
+                       MicroHs.Desugar
+                       MicroHs.EncodeData
+                       MicroHs.Embed
+                       MicroHs.Error
+                       MicroHs.Exp
+                       MicroHs.Expr
+                       MicroHs.Flags
+                       MicroHs.Fixity
+                       MicroHs.Graph
+                       MicroHs.Ident
+                       MicroHs.IdentMap
+                       MicroHs.Lex
+                       MicroHs.List
+                       MicroHs.Names
+                       MicroHs.Package
+                       MicroHs.Parse
+                       MicroHs.State
+                       MicroHs.StateIO
+                       MicroHs.SymTab
+                       MicroHs.TCMonad
+                       MicroHs.TypeCheck
+                       MicroHs.Version
+                       MicroHs.WordSet
+                       Mhs.Text.ParserComb
+                       Mhs.Text.PrettyPrint.HughesPJLite
+                       Mhs.Text.PrettyPrint.HughesPJLiteClass
+                       Data.Double
+                       Data.Integer
+                       MHSPrelude
+                       MiniPrelude
+                       System.IO.MD5
+                       System.IO.Serialize
+                       System.IO.TimeMilli
+                       Mhs.WordMap
+
+  if impl(ghc)
+    hs-source-dirs:    ghc src lib/libmhs
+    build-depends:     base         >= 4.10 && < 4.29,
+                       bytestring   >= 0.5 && < 0.20,
+                       deepseq      >= 1.1 && < 1.8,
+                       filepath     >= 1.1 && < 1.8,
+                       time         >= 1.9 && < 1.20,
+                       process      >= 1.6 && < 1.10,
+                       directory    >= 1.2 && < 1.6,
+                       text         >= 2.0 && < 2.5,
+                       array        >= 0.5 && < 0.6
+    include-dirs:      src/runtime src/runtime/unix
+
+  if impl(hugs)
+    hs-source-dirs:    hugs src lib/libmhs
+
+  if impl(mhs)
+    hs-source-dirs:    mhs src
+    build-depends:     base         >= 0.1 && < 99.9,
+

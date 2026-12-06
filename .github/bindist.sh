@@ -7,6 +7,7 @@
 # with its sha256 next to it.  If TAG is given, it must be vVERSION.
 # The test removes $MCABAL, unpacks the tarball in bindist-test/inst, and
 # compiles and runs Example.hs in bindist-test/work, unless $NOCOMPILE is set.
+# Then it checks that mhs-lsp reports a type error in a small module.
 set -eu
 
 platform="$1"
@@ -41,4 +42,13 @@ if [ -z "${NOCOMPILE:-}" ]; then
   cd bindist-test/work
   ../inst/bin/mhs Example -oEx
   ./Ex
+  # An LSP session: the messages are ASCII, so the length in characters is the Content-Length.
+  lsp() { printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"; }
+  {
+    lsp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'
+    lsp '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://'"$PWD"'/Lsp.hs","languageId":"haskell","version":1,"text":"main :: IO ()\nmain = putStrLn True\n"}}}'
+    lsp '{"jsonrpc":"2.0","id":2,"method":"shutdown"}'
+    lsp '{"jsonrpc":"2.0","method":"exit"}'
+  } | ../inst/bin/mhs-lsp > lsp.out
+  grep -q 'type mismatch' lsp.out
 fi

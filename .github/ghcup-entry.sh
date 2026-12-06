@@ -43,7 +43,7 @@ spec() {
   echo "                  dataRules:"
   echo "                    - installPattern: [\"mhs-*/**\"]"
   echo "                  exeSymLinked:"
-  for b in mhs mcabal cpphs; do
+  for b in mhs mcabal cpphs mhs-lsp; do
     case $b in
       cpphs) link=cpphs-mhs;;
       *)     link=$b;;

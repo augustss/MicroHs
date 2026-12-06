@@ -65,7 +65,7 @@ instBin :: Flags -> IO ()
 instBin flags = do
   let mCabal = instDir flags
       mcabalBin = mCabal </> "bin"
-      exes = ["mhs", "cpphs", "mcabal", "tester"]
+      exes = ["mhs", "cpphs", "mcabal", "tester", "mhs-lsp"]
   mkdir flags "bin"
   mapM_ (buildBin flags) exes
   mkdir flags mcabalBin

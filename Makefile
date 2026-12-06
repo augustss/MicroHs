@@ -153,6 +153,10 @@ generated/tester.c:	bin/mhs Tools/Tester.hs
 	@mkdir -p generated
 	bin/mhs -z $(MHSINC) -iTools Tester -ogenerated/tester.c
 
+generated/mhs-lsp.c:	bin/mhs src/*/*.hs $(LIBMHS)
+	@mkdir -p generated
+	bin/mhs -z $(MHSINC) LSP.Main -ogenerated/mhs-lsp.c
+
 ghcgen:	bin/gmhs src/*/*.hs lib/*.hs lib/*/*.hs lib/*/*/*.hs $(LIBMHS)
 	bin/gmhs $(MHSINC) $(MAINMODULE) -ogenerated/mhs.c
 
@@ -351,6 +355,7 @@ preparedist:	newmhsz bootstrapcpphs
 	$(MAKE) generated/mcabal.c
 	$(MAKE) generated/install.c
 	$(MAKE) generated/tester.c
+	$(MAKE) generated/mhs-lsp.c
 	$(MAKE) generated/mhseval.js
 	$(MAKE) generated/base.pkg
 
@@ -367,6 +372,7 @@ installmsg:
 	@echo '*    mhs     - MicroHs compiler'
 	@echo '*    cpphs   - C preprocessor'
 	@echo '*    mcabal  - cabal for MicroHs'
+	@echo '*    mhs-lsp - language server'
 	@echo '*  Libraries:'
 	@echo '*    base (bytestring, deepseq, directory, hashable, text, stm)'
 	@echo '*  Configuration (in $(MDATA)):'
