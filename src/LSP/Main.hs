@@ -34,6 +34,7 @@ import LSP.Transport
 data Options = Options {
   optOnChange :: Bool,     -- check on every edit, not only on open and save
   optVerbose  :: Int,      -- how much to log on stderr
+  optSources  :: [FilePath], -- where to look for the sources of packages
   optFlags    :: Flags     -- compiler flags
   }
 
@@ -52,7 +53,7 @@ data Server = Server {
   }
 
 usage :: String
-usage = "Usage: mhs-lsp [--on-change] [-v] [-iPATH] [-aPATH] [-CR[PATH]]"
+usage = "Usage: mhs-lsp [--on-change] [-v] [-iPATH] [-aPATH] [-CR[PATH]] [--lib-source=PATH]"
 
 main :: IO ()
 main = do
@@ -65,7 +66,7 @@ main = do
   let flags0 = defaultFlags{ mhsdir = mhsDir
                            , srcPaths = filter (/= ".") srcs
                            , pkgPaths = maybe [] splitColonPath (envPkg <|> mpkg) }
-  case decodeArgs (Options False 0 flags0) args of
+  case decodeArgs (Options False 0 [] flags0) args of
     Left msg -> do
       hPutStrLn stderr msg
       exitWith (ExitFailure 2)
@@ -80,6 +81,8 @@ main = do
 
 decodeArgs :: Options -> [String] -> Either String Options
 decodeArgs o [] = Right o
+decodeArgs o (a : as)
+  | Just s <- stripPrefix "--lib-source=" a = decodeArgs o{ optSources = optSources o ++ splitColonPath s } as
 decodeArgs o (a : as) =
   case a of
     "--on-change"   -> decodeArgs o{ optOnChange = True } as
@@ -319,20 +322,33 @@ definition :: IORef Server -> JSON -> IO JSON
 definition ref params = withPosition ref params $ \ doc _ line i ->
   case (docSyms doc, identAt line i) of
     (Just syms, Just (name, _, _)) -> do
-      locs <- mapM (location ref) (mapMaybe infoDef (lookupInfo syms name))
+      locs <- mapM (definedAt ref) (lookupInfo syms name)
       return $ case catMaybes locs of
                  []  -> JNull
                  [l] -> l
                  ls  -> JArray ls
     _ -> return JNull
 
--- An LSP Location for an SLoc, if the file can be found.
--- Modules from packages have the file names they had when the package was built.
-location :: IORef Server -> SLoc -> IO (Maybe JSON)
-location ref (SLoc f l c) = do
+-- An LSP Location for where a name was defined, if the file can be found.
+-- A module from a package has the file name it had when the package was built,
+-- relative to the directory it was built in, e.g., ./Data/List.hs for base,
+-- which is built in lib.  Look for it in the sources installed with the
+-- package, in DIR/packages/base-VERSION/src, and in the --lib-source directories.
+definedAt :: IORef Server -> Info -> IO (Maybe JSON)
+definedAt ref i =
+  case infoDef i of
+    Nothing -> return Nothing
+    Just loc@(SLoc f _ _) -> do
+      s <- readIORef ref
+      let dirs = case modulePackage (sCache s) (infoModule i) of
+                   Just pkg -> (dropExtension pkg </> "src") : optSources (sOpts s)
+                   Nothing  -> "" : mhsdir (optFlags (sOpts s)) : sRoots s
+      location ref (if isAbsolute f then [f] else [ normalise (d </> f) | d <- dirs ]) loc
+
+-- An LSP Location for an SLoc in the first of the files that exists.
+location :: IORef Server -> [FilePath] -> SLoc -> IO (Maybe JSON)
+location ref cands (SLoc _ l c) = do
   s <- readIORef ref
-  let cands | isAbsolute f = [f]
-            | otherwise    = f : map (</> f) (mhsdir (optFlags (sOpts s)) : sRoots s)
   found <- filterM' doesFileExist cands
   case found of
     [] -> return Nothing

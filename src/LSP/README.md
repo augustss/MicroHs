@@ -11,8 +11,8 @@ What it does:
   that module and at the `import` line.
 * **Hover** shows the type and the definition site of a top level name in
   scope (`area`, `L.sortOn`, `|>`, `Shape`).
-* **Go to definition** for the same names, also into `lib/` when the
-  sources are there.
+* **Go to definition** for the same names, also into the libraries when
+  their sources can be found (see `--lib-source` below).
 * **Completion** of top level names in scope, with their types.
 
 Local variables are not known to hover, definition, or completion; see below.
@@ -64,7 +64,18 @@ Flags:
     -iPATH        add to the module search path (-i clears it)
     -aPATH        add to the package search path (-a clears it)
     -CR[PATH]     start from a saved compilation cache (.mhscache)
+    --lib-source=PATH
+                  add to the directories with package sources (may be repeated)
     --stdio       ignored; many clients pass it
+
+The installed packages have no sources, so go to definition of a library
+name needs `--lib-source`.  A package records each module's file relative to
+the directory it was built in, e.g., `./Data/List.hs` for `base`, which is
+built in `lib`.  The server looks for that file in the package's own
+`packages/NAME-VERSION/src` directory, if there is one, and then in each
+`--lib-source` directory.  For `base`, give the `lib` directory of a MicroHs
+checkout of the same version.  For a package from Hackage, give the directory
+of its `.cabal` file.
 
 ## Editors
 
@@ -118,7 +129,9 @@ changed, and checks every open file again.
 Hover, definition, and completion look names up in the `Symbols` (type and
 value tables) from the last successful check of the file.  These are the same
 tables that `:type` and `:find` use in mhsi.  The definition site is the
-`SLoc` of the qualified identifier in the symbol table entry.
+`SLoc` of the qualified identifier in the symbol table entry.  For a name from
+a package, the package is found from the module name, and the file is looked
+for in the package's sources, as described for `--lib-source`.
 
 ## Limitations
 

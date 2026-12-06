@@ -42,6 +42,7 @@ does the same for the file in the editor.
 | `mhs-lsp.path` | the server program; default `~/.mcabal/bin/mhs-lsp` if it exists, else `mhs-lsp` from the `PATH` |
 | `mhs-lsp.compilerPath` | the `mhs` program for running; default `~/.mcabal/bin/mhs` if it exists, else `mhs` from the `PATH` |
 | `mhs-lsp.checkOnChange` | check after every edit, not only on open and save |
+| `mhs-lsp.librarySources` | directories with library sources, for go to definition of library names, e.g., `["~/MicroHs/lib"]` for `base` (a checkout of the same version) |
 | `mhs-lsp.arguments` | more arguments, e.g., `["-isrc"]`, or `["-v"]` to log checks |
 | `mhs-lsp.trace.server` | show the LSP messages in the output channel |
 

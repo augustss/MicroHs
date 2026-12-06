@@ -2,7 +2,7 @@
   "name": "mhs-lsp",
   "displayName": "MicroHs",
   "description": "Diagnostics, hover, go to definition, and completion for Haskell with MicroHs, using mhs-lsp, and running programs with mhs",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "microhs",
   "license": "Apache-2.0",
   "repository": {
@@ -65,6 +65,14 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Check a file after every edit, not only when it is opened or saved (`--on-change`). The server checks one file at a time, so this can lag on large modules."
+        },
+        "mhs-lsp.librarySources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Directories with the sources of packages, for go to definition of library names (`--lib-source`). For `base`, the `lib` directory of a MicroHs checkout of the same version, e.g., `~/MicroHs/lib`."
         },
         "mhs-lsp.arguments": {
           "type": "array",

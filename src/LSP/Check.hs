@@ -10,6 +10,7 @@ module LSP.Check(
   validate,
   checkModule,
   lookupInfo,
+  modulePackage,
   completions,
   showType,
   ) where
@@ -19,12 +20,13 @@ import Data.Maybe
 import System.FilePath
 import MicroHs.Compile(Cache, compileModuleCached, compileModuleP, compileToCombinators,
                        addPreludeImport, validateCache, getCached, loadEmbedded, deleteFromCache)
-import MicroHs.CompileCache(lookupCache, getImportDeps)
+import MicroHs.CompileCache(lookupCache, getImportDeps, getPathPkgs)
 import MicroHs.Error(MhsError, errLoc, formatMhsError)
 import MicroHs.Expr(EModule(..), EDef(Import), ImportSpec(..), ImpType(..), Expr(EVar, ECon, EApp, EForall), EType,
                     IdKind(..), conIdent, showEType, getImplies)
 import MicroHs.Flags(Flags(..))
-import MicroHs.Ident(Ident, SLoc(..), mkIdent, unIdent, slocIdent, isNoSLoc, isHiddenIdent, isIdentChar, dummyIdent)
+import MicroHs.Ident(Ident, SLoc(..), mkIdent, unIdent, slocIdent, isNoSLoc, isHiddenIdent, isIdentChar, dummyIdent, qualOf)
+import MicroHs.Package(packageModules)
 import MicroHs.Parse(parse, pTop)
 import MicroHs.StateIO(execStateIO, runStateIO)
 import MicroHs.SymTab(Entry(..), STLookup(..), stLookupST, stKeysGlbU)
@@ -153,6 +155,7 @@ data Space = SValue | SType
 data Info = Info {
   infoSpace :: Space,
   infoQName :: String,       -- the qualified name
+  infoModule :: String,      -- the module it was defined in
   infoType  :: EType,        -- the type of a value, the kind of a type
   infoDef   :: Maybe SLoc    -- where it was defined
   }
@@ -168,7 +171,13 @@ lookupInfo (tys, vals) name =
     info sp (Entry e t) =
       let mi = entryIdent e
           loc = slocIdent <$> mi
-      in  Info sp (maybe name unIdent mi) t (if maybe True isNoSLoc loc then Nothing else loc)
+      in  Info sp (maybe name unIdent mi) (maybe "" (unIdent . qualOf) mi) t
+               (if maybe True isNoSLoc loc then Nothing else loc)
+
+-- | The file of the package a module was loaded from, if it came from one.
+modulePackage :: Cache -> String -> Maybe FilePath
+modulePackage cache m =
+  listToMaybe [ fp | (fp, pkg) <- getPathPkgs cache, mkIdent m `elem` packageModules pkg ]
 
 entryIdent :: Expr -> Maybe Ident
 entryIdent (EVar i) = Just i

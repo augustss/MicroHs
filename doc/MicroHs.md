@@ -563,6 +563,9 @@ The flags are:
 * `-iPATH` add `PATH` to the module search path
 * `-aPATH` add `PATH` to the package search path
 * `-CR[PATH]` start from a saved [compilation cache](#compilation-cache)
+* `--lib-source=PATH` add `PATH` to the directories with package sources
+
+The installed packages have no sources, so going to the definition of a library name only works with `--lib-source`.  For `base`, give it the `lib` directory of a MicroHs checkout of the same version; for a package from Hackage, the directory of its `.cabal` file.  The flag may be repeated, and `PATH` may have several directories separated by `:`.
 
 There is a VS Code extension in [`src/LSP/vscode`](../src/LSP/vscode/README.md).  It also puts a **Run** link above `main`, which runs the program with `mhs -r`.  VS Code only starts the extension in a trusted folder, not in Restricted Mode.  For other editors, configure `mhs-lsp` as the language server for Haskell; [`src/LSP/README.md`](../src/LSP/README.md) shows how for Neovim, Helix, and Emacs, and describes how the server works.
 

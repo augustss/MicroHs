@@ -11,12 +11,16 @@ const { mainLine, runTarget } = require('./run');
 
 let client;
 
+function expandHome(file) {
+  return file.replace(/^~(?=$|[\\/])/, os.homedir());
+}
+
 // A program given by a setting, or else the installed one in ~/.mcabal/bin,
 // or else the one in the PATH.
 function findProgram(setting, name) {
   const exe = process.platform === 'win32' ? name + '.exe' : name;
   if (setting) {
-    return setting.replace(/^~(?=$|[\\/])/, os.homedir());
+    return expandHome(setting);
   }
   const installed = path.join(os.homedir(), '.mcabal', 'bin', exe);
   return fs.existsSync(installed) ? installed : exe;
@@ -27,6 +31,9 @@ function serverCommand() {
   const cfg = vscode.workspace.getConfiguration('mhs-lsp');
   const command = findProgram(cfg.get('path', ''), 'mhs-lsp');
   const args = [...cfg.get('arguments', [])];
+  for (const dir of cfg.get('librarySources', [])) {
+    args.push('--lib-source=' + expandHome(dir));
+  }
   if (cfg.get('checkOnChange', false) && !args.includes('--on-change')) {
     args.push('--on-change');
   }
@@ -117,7 +124,7 @@ async function activate(context) {
     vscode.commands.registerCommand('mhs-lsp.run', run),
     vscode.languages.registerCodeLensProvider({ scheme: 'file', language: 'haskell' }, runLenses),
     vscode.workspace.onDidChangeConfiguration(e => {
-      if (['path', 'arguments', 'checkOnChange'].some(k => e.affectsConfiguration('mhs-lsp.' + k))) {
+      if (['path', 'arguments', 'checkOnChange', 'librarySources'].some(k => e.affectsConfiguration('mhs-lsp.' + k))) {
         restart();
       }
     }));
