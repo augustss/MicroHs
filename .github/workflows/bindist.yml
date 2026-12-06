@@ -1,6 +1,7 @@
 name: MicroHs binary distribution
 # Build binary distributions (e.g., for ghcup) when a version tag is pushed,
-# and attach them to the GitHub release for the tag.
+# and attach them to the GitHub release for the tag, together with the
+# entry for ghcup's metadata, see .github/ghcup-entry.sh.
 # A distribution is the contents of ~/.mcabal after 'make install',
 # see .github/bindist.sh.
 # Running the workflow by hand builds the distributions without releasing them.
@@ -143,6 +144,15 @@ jobs:
       with:
         path: dist
         merge-multiple: true
+
+    # The entry to add to ghcup's metadata for the release, see the script.
+    - name: make ghcup metadata entry
+      run: |
+        VERSION="${BINDIST_TAG#v}"
+        sh .github/ghcup-entry.sh "$VERSION" \
+          "https://github.com/$GITHUB_REPOSITORY/releases/download/$BINDIST_TAG" dist \
+          > "dist/mhs-$VERSION-ghcup.yaml"
+        cat "dist/mhs-$VERSION-ghcup.yaml"
 
     # Create the release if there is none for the tag, with the release
     # notes from RELEASE-<tag>.md when there is such a file.
