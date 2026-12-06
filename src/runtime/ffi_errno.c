@@ -300,105 +300,105 @@
 #define EXDEV -1
 #endif
 
-from_t mhs_E2BIG(int s) { return mhs_from_CInt(s, 0, E2BIG); }
-from_t mhs_EACCES(int s) { return mhs_from_CInt(s, 0, EACCES); }
-from_t mhs_EADDRINUSE(int s) { return mhs_from_CInt(s, 0, EADDRINUSE); }
-from_t mhs_EADDRNOTAVAIL(int s) { return mhs_from_CInt(s, 0, EADDRNOTAVAIL); }
-from_t mhs_EADV(int s) { return mhs_from_CInt(s, 0, EADV); }
-from_t mhs_EAFNOSUPPORT(int s) { return mhs_from_CInt(s, 0, EAFNOSUPPORT); }
-from_t mhs_EAGAIN(int s) { return mhs_from_CInt(s, 0, EAGAIN); }
-from_t mhs_EALREADY(int s) { return mhs_from_CInt(s, 0, EALREADY); }
-from_t mhs_EBADF(int s) { return mhs_from_CInt(s, 0, EBADF); }
-from_t mhs_EBADMSG(int s) { return mhs_from_CInt(s, 0, EBADMSG); }
-from_t mhs_EBADRPC(int s) { return mhs_from_CInt(s, 0, EBADRPC); }
-from_t mhs_EBUSY(int s) { return mhs_from_CInt(s, 0, EBUSY); }
-from_t mhs_ECHILD(int s) { return mhs_from_CInt(s, 0, ECHILD); }
-from_t mhs_ECOMM(int s) { return mhs_from_CInt(s, 0, ECOMM); }
-from_t mhs_ECONNABORTED(int s) { return mhs_from_CInt(s, 0, ECONNABORTED); }
-from_t mhs_ECONNREFUSED(int s) { return mhs_from_CInt(s, 0, ECONNREFUSED); }
-from_t mhs_ECONNRESET(int s) { return mhs_from_CInt(s, 0, ECONNRESET); }
-from_t mhs_EDEADLK(int s) { return mhs_from_CInt(s, 0, EDEADLK); }
-from_t mhs_EDESTADDRREQ(int s) { return mhs_from_CInt(s, 0, EDESTADDRREQ); }
-from_t mhs_EDIRTY(int s) { return mhs_from_CInt(s, 0, EDIRTY); }
-from_t mhs_EDOM(int s) { return mhs_from_CInt(s, 0, EDOM); }
-from_t mhs_EDQUOT(int s) { return mhs_from_CInt(s, 0, EDQUOT); }
-from_t mhs_EEXIST(int s) { return mhs_from_CInt(s, 0, EEXIST); }
-from_t mhs_EFAULT(int s) { return mhs_from_CInt(s, 0, EFAULT); }
-from_t mhs_EFBIG(int s) { return mhs_from_CInt(s, 0, EFBIG); }
-from_t mhs_EFTYPE(int s) { return mhs_from_CInt(s, 0, EFTYPE); }
-from_t mhs_EHOSTDOWN(int s) { return mhs_from_CInt(s, 0, EHOSTDOWN); }
-from_t mhs_EHOSTUNREACH(int s) { return mhs_from_CInt(s, 0, EHOSTUNREACH); }
-from_t mhs_EIDRM(int s) { return mhs_from_CInt(s, 0, EIDRM); }
-from_t mhs_EILSEQ(int s) { return mhs_from_CInt(s, 0, EILSEQ); }
-from_t mhs_EINPROGRESS(int s) { return mhs_from_CInt(s, 0, EINPROGRESS); }
-from_t mhs_EINTR(int s) { return mhs_from_CInt(s, 0, EINTR); }
-from_t mhs_EINVAL(int s) { return mhs_from_CInt(s, 0, EINVAL); }
-from_t mhs_EIO(int s) { return mhs_from_CInt(s, 0, EIO); }
-from_t mhs_EISCONN(int s) { return mhs_from_CInt(s, 0, EISCONN); }
-from_t mhs_EISDIR(int s) { return mhs_from_CInt(s, 0, EISDIR); }
-from_t mhs_ELOOP(int s) { return mhs_from_CInt(s, 0, ELOOP); }
-from_t mhs_EMFILE(int s) { return mhs_from_CInt(s, 0, EMFILE); }
-from_t mhs_EMLINK(int s) { return mhs_from_CInt(s, 0, EMLINK); }
-from_t mhs_EMSGSIZE(int s) { return mhs_from_CInt(s, 0, EMSGSIZE); }
-from_t mhs_EMULTIHOP(int s) { return mhs_from_CInt(s, 0, EMULTIHOP); }
-from_t mhs_ENAMETOOLONG(int s) { return mhs_from_CInt(s, 0, ENAMETOOLONG); }
-from_t mhs_ENETDOWN(int s) { return mhs_from_CInt(s, 0, ENETDOWN); }
-from_t mhs_ENETRESET(int s) { return mhs_from_CInt(s, 0, ENETRESET); }
-from_t mhs_ENETUNREACH(int s) { return mhs_from_CInt(s, 0, ENETUNREACH); }
-from_t mhs_ENFILE(int s) { return mhs_from_CInt(s, 0, ENFILE); }
-from_t mhs_ENOBUFS(int s) { return mhs_from_CInt(s, 0, ENOBUFS); }
-from_t mhs_ENODATA(int s) { return mhs_from_CInt(s, 0, ENODATA); }
-from_t mhs_ENODEV(int s) { return mhs_from_CInt(s, 0, ENODEV); }
-from_t mhs_ENOENT(int s) { return mhs_from_CInt(s, 0, ENOENT); }
-from_t mhs_ENOEXEC(int s) { return mhs_from_CInt(s, 0, ENOEXEC); }
-from_t mhs_ENOLCK(int s) { return mhs_from_CInt(s, 0, ENOLCK); }
-from_t mhs_ENOLINK(int s) { return mhs_from_CInt(s, 0, ENOLINK); }
-from_t mhs_ENOMEM(int s) { return mhs_from_CInt(s, 0, ENOMEM); }
-from_t mhs_ENOMSG(int s) { return mhs_from_CInt(s, 0, ENOMSG); }
-from_t mhs_ENONET(int s) { return mhs_from_CInt(s, 0, ENONET); }
-from_t mhs_ENOPROTOOPT(int s) { return mhs_from_CInt(s, 0, ENOPROTOOPT); }
-from_t mhs_ENOSPC(int s) { return mhs_from_CInt(s, 0, ENOSPC); }
-from_t mhs_ENOSR(int s) { return mhs_from_CInt(s, 0, ENOSR); }
-from_t mhs_ENOSTR(int s) { return mhs_from_CInt(s, 0, ENOSTR); }
-from_t mhs_ENOSYS(int s) { return mhs_from_CInt(s, 0, ENOSYS); }
-from_t mhs_ENOTBLK(int s) { return mhs_from_CInt(s, 0, ENOTBLK); }
-from_t mhs_ENOTCONN(int s) { return mhs_from_CInt(s, 0, ENOTCONN); }
-from_t mhs_ENOTDIR(int s) { return mhs_from_CInt(s, 0, ENOTDIR); }
-from_t mhs_ENOTEMPTY(int s) { return mhs_from_CInt(s, 0, ENOTEMPTY); }
-from_t mhs_ENOTSOCK(int s) { return mhs_from_CInt(s, 0, ENOTSOCK); }
-from_t mhs_ENOTSUP(int s) { return mhs_from_CInt(s, 0, ENOTSUP); }
-from_t mhs_ENOTTY(int s) { return mhs_from_CInt(s, 0, ENOTTY); }
-from_t mhs_ENXIO(int s) { return mhs_from_CInt(s, 0, ENXIO); }
-from_t mhs_EOPNOTSUPP(int s) { return mhs_from_CInt(s, 0, EOPNOTSUPP); }
-from_t mhs_EPERM(int s) { return mhs_from_CInt(s, 0, EPERM); }
-from_t mhs_EPFNOSUPPORT(int s) { return mhs_from_CInt(s, 0, EPFNOSUPPORT); }
-from_t mhs_EPIPE(int s) { return mhs_from_CInt(s, 0, EPIPE); }
-from_t mhs_EPROCLIM(int s) { return mhs_from_CInt(s, 0, EPROCLIM); }
-from_t mhs_EPROCUNAVAIL(int s) { return mhs_from_CInt(s, 0, EPROCUNAVAIL); }
-from_t mhs_EPROGMISMATCH(int s) { return mhs_from_CInt(s, 0, EPROGMISMATCH); }
-from_t mhs_EPROGUNAVAIL(int s) { return mhs_from_CInt(s, 0, EPROGUNAVAIL); }
-from_t mhs_EPROTO(int s) { return mhs_from_CInt(s, 0, EPROTO); }
-from_t mhs_EPROTONOSUPPORT(int s) { return mhs_from_CInt(s, 0, EPROTONOSUPPORT); }
-from_t mhs_EPROTOTYPE(int s) { return mhs_from_CInt(s, 0, EPROTOTYPE); }
-from_t mhs_ERANGE(int s) { return mhs_from_CInt(s, 0, ERANGE); }
-from_t mhs_EREMCHG(int s) { return mhs_from_CInt(s, 0, EREMCHG); }
-from_t mhs_EREMOTE(int s) { return mhs_from_CInt(s, 0, EREMOTE); }
-from_t mhs_EROFS(int s) { return mhs_from_CInt(s, 0, EROFS); }
-from_t mhs_ERPCMISMATCH(int s) { return mhs_from_CInt(s, 0, ERPCMISMATCH); }
-from_t mhs_ERREMOTE(int s) { return mhs_from_CInt(s, 0, ERREMOTE); }
-from_t mhs_ESHUTDOWN(int s) { return mhs_from_CInt(s, 0, ESHUTDOWN); }
-from_t mhs_ESOCKTNOSUPPORT(int s) { return mhs_from_CInt(s, 0, ESOCKTNOSUPPORT); }
-from_t mhs_ESPIPE(int s) { return mhs_from_CInt(s, 0, ESPIPE); }
-from_t mhs_ESRCH(int s) { return mhs_from_CInt(s, 0, ESRCH); }
-from_t mhs_ESRMNT(int s) { return mhs_from_CInt(s, 0, ESRMNT); }
-from_t mhs_ESTALE(int s) { return mhs_from_CInt(s, 0, ESTALE); }
-from_t mhs_ETIME(int s) { return mhs_from_CInt(s, 0, ETIME); }
-from_t mhs_ETIMEDOUT(int s) { return mhs_from_CInt(s, 0, ETIMEDOUT); }
-from_t mhs_ETOOMANYREFS(int s) { return mhs_from_CInt(s, 0, ETOOMANYREFS); }
-from_t mhs_ETXTBSY(int s) { return mhs_from_CInt(s, 0, ETXTBSY); }
-from_t mhs_EUSERS(int s) { return mhs_from_CInt(s, 0, EUSERS); }
-from_t mhs_EWOULDBLOCK(int s) { return mhs_from_CInt(s, 0, EWOULDBLOCK); }
-from_t mhs_EXDEV(int s) { return mhs_from_CInt(s, 0, EXDEV); }
+from_t mhs_E2BIG(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, E2BIG); }
+from_t mhs_EACCES(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EACCES); }
+from_t mhs_EADDRINUSE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EADDRINUSE); }
+from_t mhs_EADDRNOTAVAIL(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EADDRNOTAVAIL); }
+from_t mhs_EADV(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EADV); }
+from_t mhs_EAFNOSUPPORT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EAFNOSUPPORT); }
+from_t mhs_EAGAIN(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EAGAIN); }
+from_t mhs_EALREADY(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EALREADY); }
+from_t mhs_EBADF(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EBADF); }
+from_t mhs_EBADMSG(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EBADMSG); }
+from_t mhs_EBADRPC(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EBADRPC); }
+from_t mhs_EBUSY(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EBUSY); }
+from_t mhs_ECHILD(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ECHILD); }
+from_t mhs_ECOMM(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ECOMM); }
+from_t mhs_ECONNABORTED(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ECONNABORTED); }
+from_t mhs_ECONNREFUSED(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ECONNREFUSED); }
+from_t mhs_ECONNRESET(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ECONNRESET); }
+from_t mhs_EDEADLK(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EDEADLK); }
+from_t mhs_EDESTADDRREQ(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EDESTADDRREQ); }
+from_t mhs_EDIRTY(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EDIRTY); }
+from_t mhs_EDOM(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EDOM); }
+from_t mhs_EDQUOT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EDQUOT); }
+from_t mhs_EEXIST(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EEXIST); }
+from_t mhs_EFAULT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EFAULT); }
+from_t mhs_EFBIG(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EFBIG); }
+from_t mhs_EFTYPE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EFTYPE); }
+from_t mhs_EHOSTDOWN(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EHOSTDOWN); }
+from_t mhs_EHOSTUNREACH(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EHOSTUNREACH); }
+from_t mhs_EIDRM(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EIDRM); }
+from_t mhs_EILSEQ(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EILSEQ); }
+from_t mhs_EINPROGRESS(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EINPROGRESS); }
+from_t mhs_EINTR(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EINTR); }
+from_t mhs_EINVAL(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EINVAL); }
+from_t mhs_EIO(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EIO); }
+from_t mhs_EISCONN(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EISCONN); }
+from_t mhs_EISDIR(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EISDIR); }
+from_t mhs_ELOOP(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ELOOP); }
+from_t mhs_EMFILE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EMFILE); }
+from_t mhs_EMLINK(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EMLINK); }
+from_t mhs_EMSGSIZE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EMSGSIZE); }
+from_t mhs_EMULTIHOP(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EMULTIHOP); }
+from_t mhs_ENAMETOOLONG(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENAMETOOLONG); }
+from_t mhs_ENETDOWN(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENETDOWN); }
+from_t mhs_ENETRESET(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENETRESET); }
+from_t mhs_ENETUNREACH(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENETUNREACH); }
+from_t mhs_ENFILE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENFILE); }
+from_t mhs_ENOBUFS(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOBUFS); }
+from_t mhs_ENODATA(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENODATA); }
+from_t mhs_ENODEV(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENODEV); }
+from_t mhs_ENOENT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOENT); }
+from_t mhs_ENOEXEC(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOEXEC); }
+from_t mhs_ENOLCK(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOLCK); }
+from_t mhs_ENOLINK(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOLINK); }
+from_t mhs_ENOMEM(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOMEM); }
+from_t mhs_ENOMSG(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOMSG); }
+from_t mhs_ENONET(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENONET); }
+from_t mhs_ENOPROTOOPT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOPROTOOPT); }
+from_t mhs_ENOSPC(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOSPC); }
+from_t mhs_ENOSR(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOSR); }
+from_t mhs_ENOSTR(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOSTR); }
+from_t mhs_ENOSYS(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOSYS); }
+from_t mhs_ENOTBLK(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOTBLK); }
+from_t mhs_ENOTCONN(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOTCONN); }
+from_t mhs_ENOTDIR(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOTDIR); }
+from_t mhs_ENOTEMPTY(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOTEMPTY); }
+from_t mhs_ENOTSOCK(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOTSOCK); }
+from_t mhs_ENOTSUP(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOTSUP); }
+from_t mhs_ENOTTY(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENOTTY); }
+from_t mhs_ENXIO(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ENXIO); }
+from_t mhs_EOPNOTSUPP(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EOPNOTSUPP); }
+from_t mhs_EPERM(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPERM); }
+from_t mhs_EPFNOSUPPORT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPFNOSUPPORT); }
+from_t mhs_EPIPE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPIPE); }
+from_t mhs_EPROCLIM(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPROCLIM); }
+from_t mhs_EPROCUNAVAIL(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPROCUNAVAIL); }
+from_t mhs_EPROGMISMATCH(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPROGMISMATCH); }
+from_t mhs_EPROGUNAVAIL(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPROGUNAVAIL); }
+from_t mhs_EPROTO(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPROTO); }
+from_t mhs_EPROTONOSUPPORT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPROTONOSUPPORT); }
+from_t mhs_EPROTOTYPE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EPROTOTYPE); }
+from_t mhs_ERANGE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ERANGE); }
+from_t mhs_EREMCHG(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EREMCHG); }
+from_t mhs_EREMOTE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EREMOTE); }
+from_t mhs_EROFS(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EROFS); }
+from_t mhs_ERPCMISMATCH(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ERPCMISMATCH); }
+from_t mhs_ERREMOTE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ERREMOTE); }
+from_t mhs_ESHUTDOWN(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ESHUTDOWN); }
+from_t mhs_ESOCKTNOSUPPORT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ESOCKTNOSUPPORT); }
+from_t mhs_ESPIPE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ESPIPE); }
+from_t mhs_ESRCH(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ESRCH); }
+from_t mhs_ESRMNT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ESRMNT); }
+from_t mhs_ESTALE(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ESTALE); }
+from_t mhs_ETIME(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ETIME); }
+from_t mhs_ETIMEDOUT(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ETIMEDOUT); }
+from_t mhs_ETOOMANYREFS(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ETOOMANYREFS); }
+from_t mhs_ETXTBSY(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, ETXTBSY); }
+from_t mhs_EUSERS(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EUSERS); }
+from_t mhs_EWOULDBLOCK(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EWOULDBLOCK); }
+from_t mhs_EXDEV(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 0, EXDEV); }
 
-from_t mhs_addr_errno(int s) { return mhs_from_Ptr(s, 0, &errno); }
-from_t mhs_strerror_r(int s) { return mhs_from_CInt(s, 3, strerror_r(mhs_to_CInt(s, 0), mhs_to_Ptr(s, 1), mhs_to_CSize(s, 2))); }
+from_t mhs_addr_errno(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 0, &errno); }
+from_t mhs_strerror_r(struct engine *eng, int s) { return mhs_from_CInt(eng, s, 3, strerror_r(mhs_to_CInt(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_CSize(eng, s, 2))); }

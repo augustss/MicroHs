@@ -80,20 +80,21 @@ mkExportWrapper no (_, n, CType t, js) = unlines $
   let (as, ior) = getArrows t
       r = checkIO ior
       outT = expTypeName js r
-      arg k a = "  mhs_from_" ++ expTypeHsName js a ++ "(ffe_alloc(), 0, _x" ++ show k ++ "); ffe_apply();"
-      eval = if eqEType r ior then "ffe_eval()" else "ffe_exec()"
+      arg k a = "  mhs_from_" ++ expTypeHsName js a ++ "(eng, ffe_alloc(eng), 0, _x" ++ show k ++ "); ffe_apply(eng);"
+      eval = if eqEType r ior then "ffe_eval(eng)" else "ffe_exec(eng)"
   in  [(if js then "EMSCRIPTEN_KEEPALIVE " else "") ++ mkExportSig js n as ior ++ " {",
-       "  gc_check(" ++ show (2 * length as + 4) ++ ");",
-       "  ffe_push(xffe_table[" ++ show no ++ "].ffe_value);" ]
+       "  struct engine *eng = ffe_engine();",
+       "  gc_check(eng, " ++ show (2 * length as + 4) ++ ");",
+       "  ffe_push(eng, xffe_table[" ++ show no ++ "].ffe_value);" ]
       ++ zipWith arg [1::Int ..] as ++
       if isUnit r then
         [ "  (void)" ++ eval ++ ";",
-          "  ffe_pop();",
+          "  ffe_pop(eng);",
           "}"
         ]
        else
-        [ "  " ++ outT ++ " _res = mhs_to_" ++ expTypeHsName js r ++ "(" ++ eval ++ ", -1);",
-          "  ffe_pop();",
+        [ "  " ++ outT ++ " _res = mhs_to_" ++ expTypeHsName js r ++ "(eng, " ++ eval ++ ", -1);",
+          "  ffe_pop(eng);",
           "  return _res;",
           "}"
         ]
@@ -113,7 +114,7 @@ mkEntry (ImpDynamic,           f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t
 mkEntry _ = undefined
 
 mkMhsFun :: String -> String -> String
-mkMhsFun fn body = "from_t mhs_" ++ fn ++ "(int s) { " ++ body ++ "; }"
+mkMhsFun fn body = "from_t mhs_" ++ fn ++ "(struct engine *eng, int s) { " ++ body ++ "; }"
 
 checkIO :: EType -> EType
 checkIO iot =
@@ -130,13 +131,13 @@ isUnit (EVar unit) = unit == identUnit
 isUnit _ = False
 
 mkRet :: HasCallStack => EType -> Int -> String -> String
-mkRet t n call = "mhs_from_" ++ cTypeHsName t ++ "(s, " ++ show n ++ ", " ++ call ++ ")"
+mkRet t n call = "mhs_from_" ++ cTypeHsName t ++ "(eng, s, " ++ show n ++ ", " ++ call ++ ")"
 
 mkArg :: EType -> Int -> String
-mkArg t i = "mhs_to_" ++ cTypeHsName t ++ "(s, " ++ show i ++ ")"
+mkArg t i = "mhs_to_" ++ cTypeHsName t ++ "(eng, s, " ++ show i ++ ")"
 
 mkJSArg :: EType -> Int -> String
-mkJSArg t i = "mhs_to_" ++ jsTypeName t ++ "(s, " ++ show i ++ ")"
+mkJSArg t i = "mhs_to_" ++ jsTypeName t ++ "(eng, s, " ++ show i ++ ")"
 
 mkHdr :: (ImpEnt, String, EType, IdentModule) -> String
 mkHdr (ImpStatic _ IPtr fn, f, iot, _) =
@@ -157,7 +158,7 @@ mkHdr (ImpStatic _ IFunc fn, f, t, _) =
       call = fn ++ "(" ++ intercalate ", " (zipWith mkArg as [0..]) ++ ")"
       fcall =
         if isUnit r then
-          call ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
+          call ++ "; return mhs_from_Unit(eng, s, " ++ show len ++ ")"
         else
           "return " ++ mkRet r len call
   in  mkMhsFun f fcall
@@ -168,7 +169,7 @@ mkHdr (ImpStatic _ IValue val, f, t, _) =
       call = expandArgs t len (\ i -> mkArg (as !! i) i) val
       fcall =
         if isUnit r then
-          call ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
+          call ++ "; return mhs_from_Unit(eng, s, " ++ show len ++ ")"
         else
           "return " ++ mkRet r len call
   in  mkMhsFun f fcall
@@ -184,7 +185,7 @@ mkHdr (ImpJS s, f, ty, _) =
              "({ " ++ expandArgs ty n (\ i -> '$' : show i) s ++ " }" ++ args ++ ")"  -- EM_ASM counts from $0
       fcall =
         if isUnit rt then
-          call ++ "; return mhs_from_Unit(s, " ++ show n ++ ")"
+          call ++ "; return mhs_from_Unit(eng, s, " ++ show n ++ ")"
         else
           "return " ++ mkRet rt n call
   in  mkMhsFun f fcall
@@ -205,7 +206,7 @@ mkHdr (ImpDynamic, f, t, _) =
       call = "((" ++ cfun ++ ")" ++ mkArg fpt 0 ++ ")(" ++ intercalate ", " (zipWith mkArg (map repType as) [1..]) ++ ")"
       fcall =
         if isUnit r then
-          call ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
+          call ++ "; return mhs_from_Unit(eng, s, " ++ show len ++ ")"
         else
           "return " ++ mkRet (repType r) len call
   in  mkMhsFun f fcall
