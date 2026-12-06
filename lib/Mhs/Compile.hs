@@ -129,6 +129,13 @@ movReg rd rm =
   , "mov " ++ regX rd ++ ", " ++ regX rm
   )
 
+-- mov wd, wm, which clears the upper half of xd
+movRegW :: Reg -> Reg -> AsmInsn
+movRegW rd rm =
+  ( 0x2A0003E0 .|. (fromIntegral rm `shiftL` 16) .|. fromIntegral rd
+  , "mov " ++ regW rd ++ ", " ++ regW rm
+  )
+
 -- Build a constant with as few instructions as possible: a movz (or a movn, when
 -- most halfwords are 0xffff) for one halfword, and a movk for each other halfword
 -- that the movz (movn) did not get right.
@@ -293,6 +300,27 @@ fnegF :: UTy -> Reg -> Reg -> AsmInsn
 fnegF t fd fn =
   ( 0x1E214000 .|. fpType t .|. (fromIntegral fn `shiftL` 5) .|. fromIntegral fd
   , "fneg " ++ regF t fd ++ ", " ++ regF t fn
+  )
+
+-- scvtf (or ucvtf) fd, xn: from a signed (or unsigned) 64 bit integer
+cvtfF :: Bool -> UTy -> Reg -> Reg -> AsmInsn
+cvtfF signed t fd rn =
+  ( (if signed then 0x9E220000 else 0x9E230000) .|. fpType t .|. (fromIntegral rn `shiftL` 5) .|. fromIntegral fd
+  , (if signed then "scvtf " else "ucvtf ") ++ regF t fd ++ ", " ++ regX rn
+  )
+
+-- fcvtzs xd, fn: to a 64 bit integer, rounding towards 0
+fcvtzsF :: UTy -> Reg -> Reg -> AsmInsn
+fcvtzsF t rd fn =
+  ( 0x9E380000 .|. fpType t .|. (fromIntegral fn `shiftL` 5) .|. fromIntegral rd
+  , "fcvtzs " ++ regX rd ++ ", " ++ regF t fn
+  )
+
+-- fcvt fd, fn: to type t from the other floating point type
+fcvtF :: UTy -> Reg -> Reg -> AsmInsn
+fcvtF t fd fn =
+  ( (if t == UFloat then 0x1E624000 else 0x1E22C000) .|. (fromIntegral fn `shiftL` 5) .|. fromIntegral fd
+  , "fcvt " ++ regF t fd ++ ", " ++ regF (if t == UFloat then UDouble else UFloat) fn
   )
 
 fcmpF :: UTy -> Reg -> Reg -> AsmInsn
@@ -775,8 +803,10 @@ loadLeafTo reg depth env expr = case expr of
 
 -- The types of unboxed values.  An unboxed value is kept in an X register:
 -- an Int or an Int64 as it is, a Double as its bits, and a Float as its bits
--- in the low half.  A Word or a Char is like an Int, and uses the same
--- primitives, except for the unsigned ones; a Word64 is like an Int64.
+-- in the low half.  The upper half of a Float is undefined, as it is in a
+-- Float value node made by the runtime, which only sets the low half.
+-- A Word or a Char is like an Int, and uses the same primitives, except for
+-- the unsigned ones; a Word64 is like an Int64.
 -- An Int64 is computed like an Int, but its value node has its own tag.
 data UTy = UInt | UInt64 | UDouble | UFloat
   deriving (Eq)
@@ -924,21 +954,45 @@ arithOp2 op
   | Just (t, d) <- divOp op     = Just (t, emitDiv d)
   | otherwise                   = Nothing
 
--- A unary arithmetic primitive: the type, and the code for x0 := op x0.
+-- A unary arithmetic primitive or a conversion: the type of the result, and
+-- the code for x0 := op x0.  (The code for the operand does not depend on
+-- its type.)  The conversions do what the C casts in the runtime do;
+-- e.g., fcvtzs, which is what (value_t) on a double compiles to.
 arith1 :: String -> Maybe (UTy, [AsmInsn])
 arith1 op = case op of
-  "neg"   -> int UInt negReg
-  "uneg"  -> int UInt negReg
-  "inv"   -> int UInt mvnReg
-  "Ineg"  -> int UInt64 negReg
-  "Iuneg" -> int UInt64 negReg
-  "Iinv"  -> int UInt64 mvnReg
-  "dneg"  -> fp UDouble
-  "fneg"  -> fp UFloat
-  _       -> Nothing
+  "neg"     -> int UInt negReg
+  "uneg"    -> int UInt negReg
+  "inv"     -> int UInt mvnReg
+  "Ineg"    -> int UInt64 negReg
+  "Iuneg"   -> int UInt64 negReg
+  "Iinv"    -> int UInt64 mvnReg
+  "dneg"    -> fp UDouble
+  "fneg"    -> fp UFloat
+  "itod"    -> fromInt True UDouble
+  "utod"    -> fromInt False UDouble
+  "Itod"    -> fromInt True UDouble
+  "itof"    -> fromInt True UFloat
+  "utof"    -> fromInt False UFloat
+  "Itof"    -> fromInt True UFloat
+  "dtoi"    -> toInt UDouble
+  "ftoi"    -> toInt UFloat
+  "dtof"    -> fpToFp UDouble UFloat
+  "ftod"    -> fpToFp UFloat UDouble
+  "itoI"    -> Just (UInt64, [])   -- the same bits, as another type
+  "utoU"    -> Just (UInt64, [])
+  "Itoi"    -> Just (UInt, [])
+  "Utou"    -> Just (UInt, [])
+  "toDbl"   -> Just (UDouble, [])  -- the raw bit casts
+  "fromDbl" -> Just (UInt64, [])
+  "toFlt"   -> Just (UFloat, [])
+  "fromFlt" -> Just (UInt, [movRegW rX0 rX0])  -- the upper half of a Float is undefined
+  _         -> Nothing
   where
     int t f = Just (t, [f rX0 rX0])
     fp t  = Just (t, [fmovToFP t 0 rX0, fnegF t 0 0, fmovFromFP t rX0 0])
+    fromInt signed t = Just (t, [cvtfF signed t 0 rX0, fmovFromFP t rX0 0])
+    toInt t = Just (UInt, [fmovToFP t 0 rX0, fcvtzsF t rX0 0])
+    fpToFp f t = Just (t, [fmovToFP f 0 rX0, fcvtF t 0 0, fmovFromFP t rX0 0])
 
 -- A comparison primitive: the type of the operands, and the condition that
 -- holds after comparing them with compareRegs.

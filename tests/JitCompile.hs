@@ -10,7 +10,12 @@ import Control.Exception(ArithException, evaluate, try)
 import Control.Monad(void)
 import Mhs.Compile
 import System.IO.Serialize(writeSerialized, readSerialized)
-import Primitives(IOArray, AnyType, primArrAlloc)
+import Primitives(IOArray, AnyType, primArrAlloc,
+                  primDoubleFromInt, primDoubleFromWord, primDoubleFromInt64, primDoubleToInt,
+                  primFloatFromInt, primFloatFromWord, primFloatFromInt64, primFloatToInt,
+                  primFloatToDouble, primDoubleToFloat,
+                  primIntToInt64, primInt64ToInt, primWordToWord64, primWord64ToWord,
+                  primWord64ToDoubleRaw, primWord64FromDoubleRaw, primWordToFloatRaw, primWordFromFloatRaw)
 import System.Mem(performGC)
 import Unsafe.Coerce(unsafeCoerce)
 
@@ -153,6 +158,53 @@ remI64 x y = rem x y + 1
 divW64 :: Word64 -> Word64 -> Word64
 divW64 x y = quot x y * 1000 + rem x y
 
+-- The arithmetic conversions.
+convD :: Int -> Word -> Int64 -> Float -> Double
+convD i w l f = primDoubleFromInt i + primDoubleFromWord w + primDoubleFromInt64 l * 2 + primFloatToDouble f * 4
+
+convF :: Int -> Word -> Int64 -> Double -> Float
+convF i w l d = primFloatFromInt i + primFloatFromWord w + primFloatFromInt64 l * 2 + primDoubleToFloat d * 4
+
+-- Out of range values (and NaN) give what the C casts in the runtime give.
+convI :: Double -> Float -> Int
+convI d f = primDoubleToInt d + primFloatToInt f * 3
+
+convI64 :: Int -> Word -> Int64 -> Word64 -> (Int64, Word64, Int, Word)
+convI64 i w l u =
+  (primIntToInt64 i * 3, primWordToWord64 w * 3, primInt64ToInt l * 3, primWord64ToWord u * 3)
+
+testConvs :: (Int -> Word -> Int64 -> Float -> Double) -> (Int -> Word -> Int64 -> Double -> Float) ->
+             (Double -> Float -> Int) -> IO ()
+testConvs cD cF cI = do
+  print [cD 1 2 3 0.5, cD (-1) maxBound (-3) 1.5e10, cD minBound 0 minBound (-0.25)]
+  print [cF 1 2 3 0.5, cF (-1) maxBound (-3) 1.5e10, cF minBound 0 minBound (-0.25)]
+  print [cI 1.9 2.9, cI (-1.9) (-2.9), cI 1e30 0, cI (-1e30) 0, cI (0 / 0) 0, cI 0 (0 / 0), cI 0 1e30]
+
+-- The raw bit casts.
+bitsD :: Double -> Word64
+bitsD d = primWord64FromDoubleRaw (d * 2) + 1
+
+fromBitsD :: Word64 -> Double
+fromBitsD w = primWord64ToDoubleRaw (w + 1) * 2
+
+bitsF :: Float -> Word
+bitsF f = primWordFromFloatRaw (f * 2) + 1
+
+fromBitsF :: Word -> Float
+fromBitsF w = primWordToFloatRaw (w + 1) * 2
+
+-- The upper half of the payload of a Float value node is undefined,
+-- and primWordFromFloatRaw only uses the lower half.  testRaw makes
+-- such Floats from Words with unsafeCoerce.
+rawF :: Float -> Word
+rawF f = primWordFromFloatRaw f + 1
+
+testRaw :: (Double -> Word64) -> (Word64 -> Double) -> (Float -> Word) -> (Word -> Float) -> (Float -> Word) -> IO ()
+testRaw bD fD bF fF rF = do
+  print (map bD [1.5, -1.5], map fD [0x3FEFFFFFFFFFFFFF, 0xBFF7FFFFFFFFFFFF])
+  print (map bF [1.5, -1.5], map fF [0x3F7FFFFF, 0xFFFFFFFF3F7FFFFF])
+  print (map (rF . unsafeCoerce) [0x140400000 :: Word, 0x1C0400000])
+
 tryArith :: a -> IO (Either ArithException a)
 tryArith x = try (evaluate x)
 
@@ -190,6 +242,9 @@ main = do
   print (nfibI64 10, arithI64 3 5, arithI64 (-3) 5, arithW64 3 5, arithW64 1 0)
   print (map (uncurry cmpI64) i64Pairs, map (uncurry cmpW64) w64Pairs)
   testDivs divInt remInt divWord divI64 remI64 divW64
+  testConvs convD convF convI
+  print (convI64 (-5) maxBound minBound maxBound)
+  testRaw bitsD fromBitsD bitsF fromBitsF rawF
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -220,6 +275,15 @@ main = do
   divI64' <- compileIO divI64
   remI64' <- compileIO remI64
   divW64' <- compileIO divW64
+  convD' <- compileIO convD
+  convF' <- compileIO convF
+  convI' <- compileIO convI
+  convI64' <- compileIO convI64
+  bitsD' <- compileIO bitsD
+  fromBitsD' <- compileIO fromBitsD
+  bitsF' <- compileIO bitsF
+  fromBitsF' <- compileIO fromBitsF
+  rawF' <- compileIO rawF
   print (foo' (+ 1) 39)
   print (nfib' 10)
   print (nfibLet' 10)
@@ -238,6 +302,9 @@ main = do
   print (nfibI64' 10, arithI64' 3 5, arithI64' (-3) 5, arithW64' 3 5, arithW64' 1 0)
   print (map (uncurry cmpI64') i64Pairs, map (uncurry cmpW64') w64Pairs)
   testDivs divInt' remInt' divWord' divI64' remI64' divW64'
+  testConvs convD' convF' convI'
+  print (convI64' (-5) maxBound minBound maxBound)
+  testRaw bitsD' fromBitsD' bitsF' fromBitsF' rawF'
   let nfibP = compile nfib
       nfibA = compileAfter 3 nfib
       addA  = compileAfter 2 addToAll
