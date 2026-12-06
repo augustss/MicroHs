@@ -452,7 +452,9 @@ mainCompileC flags pkgs infile = do
       rtdir = dir ++ "/src/runtime"
   sect <- findSection flags
   -- Installing compiles eval.c to eval.o, for the default target (see Tools/Install.hs).
-  -- Use it if it is newer than eval.c, and no flags could make it differ from compiling eval.c.
+  -- Use it if it is not older than eval.c, and no flags could make it differ from compiling eval.c.
+  -- Same age counts, since the times are in seconds and installing with, e.g., ghcup copies
+  -- both files at the same time.
   -- (cArgs also has the extra C files from the command line, they do not matter.)
   let evalC = rtdir </> "eval.c"
       evalO = rtdir </> "eval.o"
@@ -463,7 +465,7 @@ mainCompileC flags pkgs infile = do
     if hasEvalO then do
       tc <- getModificationTime evalC
       to <- getModificationTime evalO
-      return $ if to > tc then evalO else evalC
+      return $ if to >= tc then evalO else evalC
     else
       return evalC
   let vjs = getSectionKey sect "js" ""
