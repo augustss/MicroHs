@@ -203,11 +203,11 @@ dsBinds ads ret =
 -- to where the variables it uses are bound.  That shares the dictionary
 -- without building it once for every use.
 isDictBind :: EBind -> Bool
-isDictBind (Fcn i [Eqn [] (EAlts [([], ae)] [])]) = dictPrefixDollar `isPrefixOf` unIdent i && dict ae
+isDictBind (Fcn i [Eqn [] (EAlts [([], ae)] [])]) = isPrefixIdent dictPrefixDollar i && dict ae
   where dict (EVar _) = True
         dict (EApp f e) = dfun f && dict e
         dict _ = False
-        dfun (EVar s) = "$super" `isInfixOf` unIdent s || "inst$" `isPrefixOf` unIdent s
+        dfun (EVar s) = "$super" `isInfixOf` unIdent s || isPrefixIdent "inst$" s
         dfun (EApp f e) = dfun f && dict e
         dfun (ELam _ [Eqn [ETuple _] (EAlts [([], EVar _)] [])]) = True
         dfun _ = False

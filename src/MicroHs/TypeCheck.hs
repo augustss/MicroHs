@@ -421,7 +421,7 @@ eqInstDict (InstDict e _) (InstDict e' _) = eqExpr e e'
 
 -- Identifier should only be seen with it's qualified name.
 isInstId :: Ident -> Bool
-isInstId i = (instPrefix ++ uniqIdentSep) `isPrefixOf` unIdent i
+isInstId = isPrefixIdent (instPrefix ++ uniqIdentSep)
 
 mkInstId :: SLoc -> EType -> Ident
 mkInstId loc ct = mkIdentSLoc loc $ instPrefix ++ uniqIdentSep ++ clsTy
@@ -2562,7 +2562,7 @@ patBindPrefix :: String
 patBindPrefix = "pb"
 
 isPatBindVar :: Ident -> Bool
-isPatBindVar = isPrefixOf (patBindPrefix ++ uniqIdentSep) . unIdent
+isPatBindVar = isPrefixIdent (patBindPrefix ++ uniqIdentSep)
 
 getAts :: EPat -> ([Ident], EPat)
 getAts (EAt x p) = (x:xs, p') where (xs, p') = getAts p
@@ -4178,7 +4178,7 @@ combineTySubsts = combs []
 getBestMatches :: [(Int, (Expr, [EConstraint], [Improve]))] -> [(Expr, [EConstraint], [Improve])]
 getBestMatches [] = []
 getBestMatches ams =
-  let isDictArg (EVar i) = (adictPrefix ++ uniqIdentSep) `isPrefixOf` unIdent i
+  let isDictArg (EVar i) = isPrefixIdent (adictPrefix ++ uniqIdentSep) i
       isDictArg _ = True
       (args, insts) = partition (\ (_, (ei, _, _)) -> isDictArg ei) ams
       pick ms =
