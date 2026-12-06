@@ -59,6 +59,13 @@
 #define WANT_FILE_TIME 1
 
 /*
+ * errno related stuff
+ * MSVC has strerror_s instead of strerror_r, with the arguments in another order.
+ */
+#define WANT_ERRNO 1
+#define strerror_r(errnum, buf, len) strerror_s((buf), (len), (errnum))
+
+/*
  * This is Windows
  */
 #define ISWINDOWS 1
