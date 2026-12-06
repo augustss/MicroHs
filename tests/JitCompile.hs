@@ -6,6 +6,7 @@ import Foreign.Marshal.Array
 import Foreign.Ptr
 import Control.Concurrent(forkIO, killThread, threadDelay)
 import Control.Exception(evaluate)
+import Control.Monad(void)
 import Mhs.Compile
 import System.IO.Serialize(writeSerialized, readSerialized)
 import Primitives(IOArray, AnyType, primArrAlloc)
@@ -124,7 +125,7 @@ main = do
   nfibSer <- readSerialized "jit.tmp" :: IO (Int -> Int)
   print (nfibSer 10)
   spin' <- compileIO spin
-  tid <- forkIO (evaluate (spin' 0) >> return ())
+  tid <- forkIO (void (evaluate (spin' 0)))
   threadDelay 10000
   killThread tid
   putStrLn "preempted"
