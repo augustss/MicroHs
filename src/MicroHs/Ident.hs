@@ -25,10 +25,11 @@ module MicroHs.Ident(
   ) where
 import qualified Prelude(); import MHSPrelude hiding(head)
 import Data.Char
+import Data.List(isPrefixOf)
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import MicroHs.List(dropEnd)
 
-import Data.Text(Text, pack, unpack, append, head, cons, isPrefixOf)
+import Data.Text(Text, pack, unpack, append, head, cons)
 
 {-
 -- Uncomment this section, and comment out the two lines above
@@ -133,9 +134,9 @@ isIdent :: String -> Ident -> Bool
 isIdent s = (\ t (Ident _ i) -> t == i) (pack s)
 
 -- Test if an identifier starts with the given string.
--- The pack is outside the lambda, as in isIdent.
+-- This uses the String isPrefixOf, since the Hugs Data.Text has no isPrefixOf.
 isPrefixIdent :: String -> Ident -> Bool
-isPrefixIdent s = (\ t (Ident _ i) -> t `isPrefixOf` i) (pack s)
+isPrefixIdent s (Ident _ i) = s `isPrefixOf` unpack i
 
 qualIdent :: HasCallStack =>
              Ident -> Ident -> Ident
