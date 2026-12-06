@@ -135,7 +135,7 @@ isIdent s = (\ t (Ident _ i) -> t == i) (pack s)
 -- Test if an identifier starts with the given string.
 -- The pack is outside the lambda, as in isIdent.
 isPrefixIdent :: String -> Ident -> Bool
-isPrefixIdent s = (\ t (Ident _ i) -> isPrefixOf t i) (pack s)
+isPrefixIdent s = (\ t (Ident _ i) -> t `isPrefixOf` i) (pack s)
 
 qualIdent :: HasCallStack =>
              Ident -> Ident -> Ident
