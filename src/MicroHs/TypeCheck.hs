@@ -21,7 +21,6 @@ import Control.Applicative
 import Control.Monad
 import qualified Data.ByteString.Char8 as BS
 import Data.Char
-import Data.Function
 import Data.List
 import Data.Maybe
 import MicroHs.Builtin
@@ -154,11 +153,23 @@ typeCheck flags globs impt aimps (EModule mn exps defs) =
            ctbl  = classTable tcs
            dflts = M.fromList $ filter ((`elem` ds) . fst) $ M.toList $ defaults tcs
                  where ds = [ tyQIdent $ expLookup ti (typeTable tcs) | ExpDefault ti <- exps ]
-         in  ( tModule mn (nubBy ((==) `on` fst) (concat fexps)) (concat texps) (concat vexps) dflts tds
+         in  ( tModule mn (nubFixDefs (concat fexps)) (concat texps) (concat vexps) dflts tds
              , GlobTables { gSynTable = sexps, gDataTable = dexps, gClassTable = ctbl, gInstInfo = iexps }
              , (typeTable tcs, valueTable tcs)
              , tcs
              )
+
+-- Keep the first fixity of each identifier, in order.
+-- Same as nubBy ((==) `on` fst), which is quadratic, and the list has the
+-- fixities of all the imported modules.
+nubFixDefs :: [FixDef] -> [FixDef]
+nubFixDefs = go M.empty
+  where
+    go _ [] = []
+    go seen (d@(i, _) : ds) =
+      case M.lookup i seen of
+        Just _  -> go seen ds
+        Nothing -> d : go (M.insert i () seen) ds
 
 -- A hack to force evaluation of errors.
 -- This should be redone to all happen in the T monad.
