@@ -1,6 +1,7 @@
 module JitCompile(main) where
 import Data.Bits
 import Data.Constraint
+import Data.Int(Int64)
 import Data.Word
 import Foreign.Marshal.Array
 import Foreign.Ptr
@@ -102,6 +103,36 @@ dblPairs = [(1, 2), (2, 1), (2, 2), (nan, 1), (1, nan)] where nan = 0 / 0
 fltPairs :: [(Float, Float)]
 fltPairs = [(1, 2), (2, 1), (2, 2), (nan, 1), (1, nan)] where nan = 0 / 0
 
+-- Int64 and Word64 arithmetic and comparisons.
+nfibI64 :: Int64 -> Int64
+nfibI64 n = if n < 2 then 1 else nfibI64 (n - 1) + nfibI64 (n - 2) + 1
+
+arithI64 :: Int64 -> Int64 -> Int64
+arithI64 x y =
+  let z = x * y - ((x .&. y) `xor` (x .|. y)) + unsafeShiftL x 3 - unsafeShiftR y 1
+  in  if z > 0 then negate z else complement z
+
+arithW64 :: Word64 -> Word64 -> Word64
+arithW64 x y =
+  let z = x * y - ((x .&. y) `xor` (x .|. y)) + unsafeShiftL x 3 - unsafeShiftR y 1
+  in  if z > 10 then negate z else complement z
+
+cmpI64 :: Int64 -> Int64 -> Int
+cmpI64 x y =
+  (if x < y then 1 else 0) + (if x <= y then 2 else 0) + (if x > y then 4 else 0) +
+  (if x >= y then 8 else 0) + (if x == y then 16 else 0) + (if x /= y then 32 else 0)
+
+cmpW64 :: Word64 -> Word64 -> Int
+cmpW64 x y =
+  (if x < y then 1 else 0) + (if x <= y then 2 else 0) + (if x > y then 4 else 0) +
+  (if x >= y then 8 else 0) + (if x == y then 16 else 0) + (if x /= y then 32 else 0)
+
+i64Pairs :: [(Int64, Int64)]
+i64Pairs = [(1, 2), (2, 1), (2, 2), (-1, 1), (1, -1)]
+
+w64Pairs :: [(Word64, Word64)]
+w64Pairs = [(1, 2), (2, 1), (2, 2), (maxBound, 1), (1, maxBound)]
+
 main :: IO ()
 main = do
   mjh <- getJitHelpers
@@ -123,6 +154,8 @@ main = do
   print (nfibDbl 10, sumFlt 0 10)
   print (arithDbl 3 2, arithDbl 1 2, arithFlt 3 2, arithFlt 1 2)
   print (map (uncurry cmpDbl) dblPairs, map (uncurry cmpFlt) fltPairs)
+  print (nfibI64 10, arithI64 3 5, arithI64 (-3) 5, arithW64 3 5, arithW64 1 0)
+  print (map (uncurry cmpI64) i64Pairs, map (uncurry cmpW64) w64Pairs)
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -142,6 +175,11 @@ main = do
   arithFlt' <- compileIO arithFlt
   cmpDbl' <- compileIO cmpDbl
   cmpFlt' <- compileIO cmpFlt
+  nfibI64' <- compileIO nfibI64
+  arithI64' <- compileIO arithI64
+  arithW64' <- compileIO arithW64
+  cmpI64' <- compileIO cmpI64
+  cmpW64' <- compileIO cmpW64
   print (foo' (+ 1) 39)
   print (nfib' 10)
   print (nfibLet' 10)
@@ -157,6 +195,8 @@ main = do
   print (nfibDbl' 10, sumFlt' 0 10)
   print (arithDbl' 3 2, arithDbl' 1 2, arithFlt' 3 2, arithFlt' 1 2)
   print (map (uncurry cmpDbl') dblPairs, map (uncurry cmpFlt') fltPairs)
+  print (nfibI64' 10, arithI64' 3 5, arithI64' (-3) 5, arithW64' 3 5, arithW64' 1 0)
+  print (map (uncurry cmpI64') i64Pairs, map (uncurry cmpW64') w64Pairs)
   let nfibP = compile nfib
       nfibA = compileAfter 3 nfib
       addA  = compileAfter 2 addToAll

@@ -27,7 +27,7 @@ import Numeric(showHex)
 import Primitives(IOArray, AnyType, primArrAlloc, primArrWrite)
 import System.IO.Unsafe(unsafePerformIO)
 import Unsafe.Coerce(unsafeCoerce)
-import Mhs.Extract(Cell, Comb(..), Info(jitDescRefs, dInt, dDbl, dFlt32), NodePtr(..), encodeNodePtr, extract, extractionProg, info, nodeAddr, tagName)
+import Mhs.Extract(Cell, Comb(..), Info(jitDescRefs, dInt, dInt64, dDbl, dFlt32), NodePtr(..), encodeNodePtr, extract, extractionProg, info, nodeAddr, tagName)
 import Mhs.Reflect(Exp(..), Literal(..), Pat(..), Prog(..), decompile)
 
 primMkJit :: forall a . Ptr Word32 -> Int -> Int -> IOArray AnyType -> Maybe a -> IO a
@@ -744,15 +744,20 @@ loadLeafTo reg depth env expr = case expr of
 -- Unboxed values
 
 -- The types of unboxed values.  An unboxed value is kept in an X register:
--- an Int as it is, a Double as its bits, and a Float as its bits in the low
--- half.  A Word or a Char is like an Int, and uses the same primitives,
--- except for the unsigned ones.
-data UTy = UInt | UDouble | UFloat
+-- an Int or an Int64 as it is, a Double as its bits, and a Float as its bits
+-- in the low half.  A Word or a Char is like an Int, and uses the same
+-- primitives, except for the unsigned ones; a Word64 is like an Int64.
+-- An Int64 is computed like an Int, but its value node has its own tag.
+data UTy = UInt | UInt64 | UDouble | UFloat
   deriving (Eq)
+
+isIntTy :: UTy -> Bool
+isIntTy t = t == UInt || t == UInt64
 
 -- For the notes.
 uTyName :: UTy -> String
 uTyName UInt    = "INT"
+uTyName UInt64  = "INT64"
 uTyName UDouble = "DBL"
 uTyName UFloat  = "FLT"
 
@@ -761,6 +766,7 @@ valueTag :: UTy -> Word64
 valueTag t = fromIntegral (encodeNodePtr (ValueTag (d info)))
   where d = case t of
               UInt    -> dInt
+              UInt64  -> dInt64
               UDouble -> dDbl
               UFloat  -> dFlt32
 
@@ -777,12 +783,14 @@ storeUnboxed t rb off =
 -- The type and the unboxed value of a literal.
 unboxedLit :: Literal -> Maybe (UTy, Word64)
 unboxedLit (LInt n)    = Just (UInt, fromIntegral n)
+unboxedLit (LInt64 n)  = Just (UInt64, fromIntegral n)
 unboxedLit (LDouble d) = Just (UDouble, castDoubleToWord64 d)
 unboxedLit (LFloat f)  = Just (UFloat, fromIntegral (castFloatToWord32 f))
 unboxedLit _           = Nothing
 
 showUnboxedLit :: Literal -> String
 showUnboxedLit (LInt n)    = show n
+showUnboxedLit (LInt64 n)  = show n
 showUnboxedLit (LDouble d) = show d
 showUnboxedLit (LFloat f)  = show f
 showUnboxedLit l           = show l
@@ -792,42 +800,57 @@ showUnboxedLit l           = show l
 -- These cannot fail, so they can be computed before they are needed.
 arith2 :: String -> Maybe (UTy, [AsmInsn])
 arith2 op = case op of
-  "+"    -> int addReg
-  "u+"   -> int addReg
-  "-"    -> int subReg
-  "u-"   -> int subReg
-  "*"    -> int mulReg
-  "u*"   -> int mulReg
-  "and"  -> int andReg
-  "or"   -> int orReg
-  "xor"  -> int xorReg
-  "shl"  -> int lslReg
-  "shr"  -> int lsrReg
-  "ashr" -> int asrReg
-  "d+"   -> fp UDouble faddF
-  "d-"   -> fp UDouble fsubF
-  "d*"   -> fp UDouble fmulF
-  "d/"   -> fp UDouble fdivF
-  "f+"   -> fp UFloat faddF
-  "f-"   -> fp UFloat fsubF
-  "f*"   -> fp UFloat fmulF
-  "f/"   -> fp UFloat fdivF
-  _      -> Nothing
+  "+"     -> int UInt addReg
+  "u+"    -> int UInt addReg
+  "-"     -> int UInt subReg
+  "u-"    -> int UInt subReg
+  "*"     -> int UInt mulReg
+  "u*"    -> int UInt mulReg
+  "and"   -> int UInt andReg
+  "or"    -> int UInt orReg
+  "xor"   -> int UInt xorReg
+  "shl"   -> int UInt lslReg
+  "shr"   -> int UInt lsrReg
+  "ashr"  -> int UInt asrReg
+  "I+"    -> int UInt64 addReg
+  "Iu+"   -> int UInt64 addReg
+  "I-"    -> int UInt64 subReg
+  "Iu-"   -> int UInt64 subReg
+  "I*"    -> int UInt64 mulReg
+  "Iu*"   -> int UInt64 mulReg
+  "Iand"  -> int UInt64 andReg
+  "Ior"   -> int UInt64 orReg
+  "Ixor"  -> int UInt64 xorReg
+  "Ishl"  -> int UInt64 lslReg    -- the shift count is an Int
+  "Ishr"  -> int UInt64 lsrReg
+  "Iashr" -> int UInt64 asrReg
+  "d+"    -> fp UDouble faddF
+  "d-"    -> fp UDouble fsubF
+  "d*"    -> fp UDouble fmulF
+  "d/"    -> fp UDouble fdivF
+  "f+"    -> fp UFloat faddF
+  "f-"    -> fp UFloat fsubF
+  "f*"    -> fp UFloat fmulF
+  "f/"    -> fp UFloat fdivF
+  _       -> Nothing
   where
-    int f  = Just (UInt, [f rX0 rX8 rX0])
-    fp t f = Just (t, [fmovToFP t 0 rX8, fmovToFP t 1 rX0, f t 0 0 1, fmovFromFP t rX0 0])
+    int t f = Just (t, [f rX0 rX8 rX0])
+    fp t f  = Just (t, [fmovToFP t 0 rX8, fmovToFP t 1 rX0, f t 0 0 1, fmovFromFP t rX0 0])
 
 -- A unary arithmetic primitive: the type, and the code for x0 := op x0.
 arith1 :: String -> Maybe (UTy, [AsmInsn])
 arith1 op = case op of
-  "neg"  -> int negReg
-  "uneg" -> int negReg
-  "inv"  -> int mvnReg
-  "dneg" -> fp UDouble
-  "fneg" -> fp UFloat
-  _      -> Nothing
+  "neg"   -> int UInt negReg
+  "uneg"  -> int UInt negReg
+  "inv"   -> int UInt mvnReg
+  "Ineg"  -> int UInt64 negReg
+  "Iuneg" -> int UInt64 negReg
+  "Iinv"  -> int UInt64 mvnReg
+  "dneg"  -> fp UDouble
+  "fneg"  -> fp UFloat
+  _       -> Nothing
   where
-    int f = Just (UInt, [f rX0 rX0])
+    int t f = Just (t, [f rX0 rX0])
     fp t  = Just (t, [fmovToFP t 0 rX0, fnegF t 0 0, fmovFromFP t rX0 0])
 
 -- A comparison primitive: the type of the operands, and the condition that
@@ -837,36 +860,45 @@ arith1 op = case op of
 -- true for a NaN, so < and <= use mi and ls.)
 compareOp :: String -> Maybe (UTy, Word32)
 compareOp op = case op of
-  "<"   -> int condLT
-  "<="  -> int condLE
-  ">"   -> int condGT
-  ">="  -> int condGE
-  "=="  -> int condEQ
-  "/="  -> int condNE
-  "u<"  -> int condLO
-  "u<=" -> int condLS
-  "u>"  -> int condHI
-  "u>=" -> int condHS
-  "d<"  -> Just (UDouble, condMI)
-  "d<=" -> Just (UDouble, condLS)
-  "d>"  -> Just (UDouble, condGT)
-  "d>=" -> Just (UDouble, condGE)
-  "d==" -> Just (UDouble, condEQ)
-  "d/=" -> Just (UDouble, condNE)
-  "f<"  -> Just (UFloat, condMI)
-  "f<=" -> Just (UFloat, condLS)
-  "f>"  -> Just (UFloat, condGT)
-  "f>=" -> Just (UFloat, condGE)
-  "f==" -> Just (UFloat, condEQ)
-  "f/=" -> Just (UFloat, condNE)
-  _     -> Nothing
-  where
-    int c = Just (UInt, c)
+  "<"    -> Just (UInt, condLT)
+  "<="   -> Just (UInt, condLE)
+  ">"    -> Just (UInt, condGT)
+  ">="   -> Just (UInt, condGE)
+  "=="   -> Just (UInt, condEQ)
+  "/="   -> Just (UInt, condNE)
+  "u<"   -> Just (UInt, condLO)
+  "u<="  -> Just (UInt, condLS)
+  "u>"   -> Just (UInt, condHI)
+  "u>="  -> Just (UInt, condHS)
+  "I<"   -> Just (UInt64, condLT)
+  "I<="  -> Just (UInt64, condLE)
+  "I>"   -> Just (UInt64, condGT)
+  "I>="  -> Just (UInt64, condGE)
+  "I=="  -> Just (UInt64, condEQ)
+  "I/="  -> Just (UInt64, condNE)
+  "Iu<"  -> Just (UInt64, condLO)
+  "Iu<=" -> Just (UInt64, condLS)
+  "Iu>"  -> Just (UInt64, condHI)
+  "Iu>=" -> Just (UInt64, condHS)
+  "d<"   -> Just (UDouble, condMI)
+  "d<="  -> Just (UDouble, condLS)
+  "d>"   -> Just (UDouble, condGT)
+  "d>="  -> Just (UDouble, condGE)
+  "d=="  -> Just (UDouble, condEQ)
+  "d/="  -> Just (UDouble, condNE)
+  "f<"   -> Just (UFloat, condMI)
+  "f<="  -> Just (UFloat, condLS)
+  "f>"   -> Just (UFloat, condGT)
+  "f>="  -> Just (UFloat, condGE)
+  "f=="  -> Just (UFloat, condEQ)
+  "f/="  -> Just (UFloat, condNE)
+  _      -> Nothing
 
 -- Compare the unboxed values in two registers.
 compareRegs :: UTy -> Reg -> Reg -> [AsmInsn]
-compareRegs UInt rn rm = [cmpReg rn rm]
-compareRegs t    rn rm = [fmovToFP t 0 rn, fmovToFP t 1 rm, fcmpF t 0 1]
+compareRegs t rn rm
+  | isIntTy t = [cmpReg rn rm]
+  | otherwise = [fmovToFP t 0 rn, fmovToFP t 1 rm, fcmpF t 0 1]
 
 -- The type of an expression that evalToUnboxed computes itself,
 -- i.e., a literal or arithmetic.
@@ -1280,8 +1312,8 @@ compileTail selfLoop arity depth env expr = noteDepth depth >> case expr of
         emit (Note (uTyName t ++ "_CMP " ++ op))
         env1 <- evalToUnboxed arity depth env a
         env2 <- case b of
-          Lit (LInt n) | t == UInt, n >= 0 && n < 4096 -> do
-            emitInsns [cmpImm64 rX0 n]
+          Lit l | isIntTy t, Just (_, w) <- unboxedLit l, w < 4096 -> do
+            emitInsns [cmpImm64 rX0 (fromIntegral w)]
             return env1
           _ -> do
             emitInsns [stpCS rX0]
