@@ -4,7 +4,7 @@
 module MicroHs.Ident(
   Line, Col,
   Ident,
-  mkIdent, unIdent, isIdent,
+  mkIdent, unIdent, isIdent, isPrefixIdent,
   qualIdent, showIdent, setSLocIdent,
   ppIdent,
   mkIdentSLoc,
@@ -28,7 +28,7 @@ import Data.Char
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import MicroHs.List(dropEnd)
 
-import Data.Text(Text, pack, unpack, append, head, cons)
+import Data.Text(Text, pack, unpack, append, head, cons, isPrefixOf)
 
 {-
 -- Uncomment this section, and comment out the two lines above
@@ -131,6 +131,11 @@ ppIdent (Ident _ i) = text $ unpack i
 -- See the note on Z, B', and C'B in MicroHs.Abstract.
 isIdent :: String -> Ident -> Bool
 isIdent s = (\ t (Ident _ i) -> t == i) (pack s)
+
+-- Test if an identifier starts with the given string.
+-- The pack is outside the lambda, as in isIdent.
+isPrefixIdent :: String -> Ident -> Bool
+isPrefixIdent s = (\ t (Ident _ i) -> isPrefixOf t i) (pack s)
 
 qualIdent :: HasCallStack =>
              Ident -> Ident -> Ident
