@@ -10,9 +10,11 @@ on:
     tags: [ "v*" ]
   workflow_dispatch:
 
+# The names of the variables have a prefix, since environment variables are
+# case insensitive on Windows, where MSVC sets, e.g., Platform.
 env:
   # The tag the version must agree with, if any.
-  TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  BINDIST_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
 
 jobs:
   bindist:
@@ -33,7 +35,7 @@ jobs:
             platform: x86_64-windows
     runs-on: ${{ matrix.os }}
     env:
-      PLATFORM: ${{ matrix.platform }}
+      BINDIST_PLATFORM: ${{ matrix.platform }}
       # Make the macOS binaries, and eval.o, usable on older macOS versions.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -50,7 +52,7 @@ jobs:
 
     - name: make tarball and test it
       if: runner.os != 'Windows'
-      run: sh .github/bindist.sh "$PLATFORM" "$TAG"
+      run: sh .github/bindist.sh "$BINDIST_PLATFORM" "$BINDIST_TAG"
 
     - name: nmake install
       if: runner.os == 'Windows'
@@ -61,7 +63,7 @@ jobs:
     - name: make tarball (Windows)
       if: runner.os == 'Windows'
       shell: bash
-      run: MCABAL="$(cygpath -u "$USERPROFILE")/.mcabal" NOCOMPILE=1 sh .github/bindist.sh "$PLATFORM" "$TAG"
+      run: MCABAL="$(cygpath -u "$USERPROFILE")/.mcabal" NOCOMPILE=1 sh .github/bindist.sh "$BINDIST_PLATFORM" "$BINDIST_TAG"
 
     - name: test tarball (Windows)
       if: runner.os == 'Windows'
@@ -100,14 +102,14 @@ jobs:
             platform: i386-linux
     runs-on: ${{ matrix.os }}
     env:
-      PLATFORM: ${{ matrix.platform }}
+      BINDIST_PLATFORM: ${{ matrix.platform }}
     steps:
     - name: checkout repo
       uses: actions/checkout@v4
 
     - name: make install, make tarball and test it (${{ matrix.image }}, ${{ matrix.arch }})
       run: |
-        docker run --rm --platform ${{ matrix.arch }} -v "$PWD:/src" -w /src -e PLATFORM -e TAG \
+        docker run --rm --platform ${{ matrix.arch }} -v "$PWD:/src" -w /src -e BINDIST_PLATFORM -e BINDIST_TAG \
           ${{ matrix.image }} sh -ec '
             if command -v apk > /dev/null; then
               apk add --no-cache build-base
@@ -116,7 +118,7 @@ jobs:
               apt-get install -y -qq --no-install-recommends gcc libc6-dev make
             fi
             make install
-            sh .github/bindist.sh "$PLATFORM" "$TAG"
+            sh .github/bindist.sh "$BINDIST_PLATFORM" "$BINDIST_TAG"
           '
 
     - name: upload tarball
@@ -148,12 +150,12 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        if ! gh release view "$TAG" > /dev/null 2>&1; then
-          if [ -f "RELEASE-$TAG.md" ]; then
-            NOTES=(--notes-file "RELEASE-$TAG.md")
+        if ! gh release view "$BINDIST_TAG" > /dev/null 2>&1; then
+          if [ -f "RELEASE-$BINDIST_TAG.md" ]; then
+            NOTES=(--notes-file "RELEASE-$BINDIST_TAG.md")
           else
-            NOTES=(--notes "MicroHs $TAG")
+            NOTES=(--notes "MicroHs $BINDIST_TAG")
           fi
-          gh release create "$TAG" --verify-tag --title "MicroHs $TAG" "${NOTES[@]}"
+          gh release create "$BINDIST_TAG" --verify-tag --title "MicroHs $BINDIST_TAG" "${NOTES[@]}"
         fi
-        gh release upload "$TAG" dist/* --clobber
+        gh release upload "$BINDIST_TAG" dist/* --clobber
