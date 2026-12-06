@@ -11,12 +11,12 @@ module Mhs.Compile
   , getJitHelpers
   ) where
 import qualified Prelude(); import MiniPrelude
-import Control.Monad(when)
+import Control.Monad(unless, when)
 import Data.Bits((.|.), (.&.), shiftL, shiftR, xor)
 import Data.Double(castDoubleToWord64)
 import Data.Float(castFloatToWord32)
 import Data.IORef(newIORef, readIORef, writeIORef)
-import Data.List(nub)
+import Data.List(elemIndex, nub)
 import Data.Maybe(isJust, maybeToList)
 import Data.Word(Word8, Word32, Word64)
 import Foreign.C.String(CString, withCString)
@@ -540,7 +540,7 @@ assemble items = (words32, disasm)
 
     pool = nub [ w | LoadImm _ w _ <- items, inPool w ]
     poolStart = total + total `mod` 2
-    poolAddr w = case lookup w (zip pool [0 ..]) of
+    poolAddr w = case elemIndex w pool of
       Just i  -> poolStart + 2 * i
       Nothing -> error "Mhs.Compile.assemble: not in the pool"
     poolComment w = comment (head ([ nm | LoadImm _ w' nm <- items, w' == w, not (null nm) ] ++ [""]))
@@ -1488,7 +1488,7 @@ compileTail selfLoop arity depth env expr = noteDepth depth >> case expr of
           emit (Note ("ARM C_" ++ show k ++ "_" ++ show nn ++ " " ++ unwords pvars))
           let pEnv = [ (pv, Slot (depth + nn - 1 - j) False) | (pv, j) <- zip pvars [0 ..] ]
           compileTail selfLoop arity (depth + nn) (pEnv ++ env) rhs
-    when (not (null tested)) $
+    unless (null tested) $
       emitInsns [ubfxW rX10 rX0 13 11]          -- the constructor number
     when (isJust mdef) $
       emitInsns [lsrW rX11 rX0 24]              -- the number of fields
