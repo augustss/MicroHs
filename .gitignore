@@ -18,7 +18,6 @@ dist-newstyle/
 dist/
 .mhsi
 .mhscache
-*.js
 *.wasm
 /tags
 .hpc/*

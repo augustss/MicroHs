@@ -330,8 +330,8 @@ nfibtest: bin/mhs bin/mhseval
 
 ######
 
-VERSION=0.17.6.1
-HVERSION=0,17,6,1
+VERSION=0.17.7.0
+HVERSION=0,17,7,0
 MCABAL=$(HOME)/.mcabal
 MCABALMHS=$(MCABAL)/mhs-$(VERSION)
 MDATA=$(MCABALMHS)/packages/mhs-$(VERSION)/data
