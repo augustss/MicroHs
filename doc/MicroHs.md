@@ -564,7 +564,7 @@ The flags are:
 * `-aPATH` add `PATH` to the package search path
 * `-CR[PATH]` start from a saved [compilation cache](#compilation-cache)
 
-There is a VS Code extension in [`src/LSP/vscode`](../src/LSP/vscode/README.md).  VS Code only starts it in a trusted folder, not in Restricted Mode.  For other editors, configure `mhs-lsp` as the language server for Haskell; [`src/LSP/README.md`](../src/LSP/README.md) shows how for Neovim, Helix, and Emacs, and describes how the server works.
+There is a VS Code extension in [`src/LSP/vscode`](../src/LSP/vscode/README.md).  It also puts a **Run** link above `main`, which runs the program with `mhs -r`.  VS Code only starts the extension in a trusted folder, not in Restricted Mode.  For other editors, configure `mhs-lsp` as the language server for Haskell; [`src/LSP/README.md`](../src/LSP/README.md) shows how for Neovim, Helix, and Emacs, and describes how the server works.
 
 ## Targets
 

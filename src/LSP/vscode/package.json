@@ -1,8 +1,8 @@
 {
   "name": "mhs-lsp",
   "displayName": "MicroHs",
-  "description": "Diagnostics, hover, go to definition, and completion for Haskell with MicroHs, using mhs-lsp",
-  "version": "0.1.0",
+  "description": "Diagnostics, hover, go to definition, and completion for Haskell with MicroHs, using mhs-lsp, and running programs with mhs",
+  "version": "0.2.0",
   "publisher": "microhs",
   "license": "Apache-2.0",
   "repository": {
@@ -40,6 +40,12 @@
         "command": "mhs-lsp.restart",
         "title": "Restart Language Server",
         "category": "MicroHs"
+      },
+      {
+        "command": "mhs-lsp.run",
+        "title": "Run",
+        "category": "MicroHs",
+        "icon": "$(play)"
       }
     ],
     "configuration": {
@@ -49,6 +55,11 @@
           "type": "string",
           "default": "",
           "markdownDescription": "The `mhs-lsp` program. When empty, `~/.mcabal/bin/mhs-lsp` is used if it exists, and otherwise `mhs-lsp` from the `PATH`."
+        },
+        "mhs-lsp.compilerPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The `mhs` program that **MicroHs: Run** uses. When empty, `~/.mcabal/bin/mhs` is used if it exists, and otherwise `mhs` from the `PATH`."
         },
         "mhs-lsp.checkOnChange": {
           "type": "boolean",
@@ -74,7 +85,21 @@
           "description": "Show the messages between VS Code and mhs-lsp in the output channel."
         }
       }
-    }
+    },
+    "taskDefinitions": [
+      {
+        "type": "mhs",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The Haskell file to run, relative to its source directory"
+          }
+        }
+      }
+    ]
   },
   "scripts": {
     "package": "vsce package --skip-license"
