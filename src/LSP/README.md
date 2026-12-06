@@ -92,7 +92,7 @@ Emacs (eglot):
 (add-to-list 'eglot-server-programs '(haskell-mode . ("mhs-lsp")))
 ```
 
-VS Code needs an extension to start a language server.
+VS Code: the extension in `vscode/`; see `vscode/README.md`.
 
 ## How it works
 
