@@ -1,0 +1,136 @@
+name: MicroHs binary distribution
+# Build binary distributions (e.g., for ghcup) when a version tag is pushed,
+# and attach them to the GitHub release for the tag.
+# A distribution is the contents of ~/.mcabal after 'make install'.
+# Running the workflow by hand builds the distributions without releasing them.
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+jobs:
+  bindist:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Older Ubuntu, so the binaries work with older glibc versions too.
+          - os: ubuntu-22.04
+            platform: x86_64-linux
+          - os: ubuntu-22.04-arm
+            platform: aarch64-linux
+          - os: macos-15
+            platform: aarch64-darwin
+          - os: macos-15-intel
+            platform: x86_64-darwin
+          - os: windows-latest
+            platform: x86_64-windows
+    runs-on: ${{ matrix.os }}
+    env:
+      # Make the macOS binaries, and eval.o, usable on older macOS versions.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+
+    - name: set up MSVC
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@v1
+
+    - name: make install
+      if: runner.os != 'Windows'
+      run: make install
+
+    - name: nmake install
+      if: runner.os == 'Windows'
+      run: nmake -f Makefile.windows install
+
+    # Only tar and checksums in bash: on Windows, Git Bash has its own link
+    # on the PATH before MSVC's link.exe, so C compilation happens elsewhere.
+    - name: make tarball
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" = Windows ]; then
+          MCABAL="$(cygpath -u "$USERPROFILE")/.mcabal"
+        else
+          MCABAL="$HOME/.mcabal"
+        fi
+        VERSION=$("$MCABAL/bin/mhs" --numeric-version | tr -d '\r')
+        if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+          echo "Tag $GITHUB_REF_NAME does not match mhs version $VERSION"
+          exit 1
+        fi
+        NAME="mhs-$VERSION-${{ matrix.platform }}"
+        mkdir dist
+        tar -C "$MCABAL" -czf "dist/$NAME.tar.gz" .
+        cd dist
+        if command -v sha256sum > /dev/null; then
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+        else
+          shasum -a 256 "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+        fi
+        cat "$NAME.tar.gz.sha256"
+        echo "NAME=$NAME" >> "$GITHUB_ENV"
+        echo "MCABAL=$MCABAL" >> "$GITHUB_ENV"
+
+    # Check that the unpacked distribution works somewhere else than ~/.mcabal.
+    - name: unpack tarball
+      shell: bash
+      run: |
+        rm -rf "$MCABAL"
+        mkdir -p bindist-test/inst bindist-test/work
+        tar -C bindist-test/inst -xzf "dist/$NAME.tar.gz"
+        cp Example.hs bindist-test/work
+
+    - name: test tarball
+      if: runner.os != 'Windows'
+      run: |
+        cd bindist-test/work
+        ../inst/bin/mhs Example -oEx
+        ./Ex
+
+    - name: test tarball (Windows)
+      if: runner.os == 'Windows'
+      shell: cmd
+      run: cd bindist-test\work && ..\inst\bin\mhs Example -oEx.exe && Ex.exe
+
+    - name: upload tarball
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.NAME }}
+        path: dist/
+        if-no-files-found: error
+
+  release:
+    needs: bindist
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+
+    - name: download tarballs
+      uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
+
+    # Create the release if there is none for the tag, with the release
+    # notes from RELEASE-<tag>.md when there is such a file.
+    - name: add tarballs to release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        if ! gh release view "$TAG" > /dev/null 2>&1; then
+          if [ -f "RELEASE-$TAG.md" ]; then
+            NOTES=(--notes-file "RELEASE-$TAG.md")
+          else
+            NOTES=(--notes "MicroHs $TAG")
+          fi
+          gh release create "$TAG" --verify-tag --title "MicroHs $TAG" "${NOTES[@]}"
+        fi
+        gh release upload "$TAG" dist/* --clobber
