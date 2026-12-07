@@ -269,6 +269,7 @@ Besides the usual modules, `base` has some modules that are specific to MicroHs:
 * `Mhs.Builtin` exports what the compiler refers to in the code it generates, e.g., in derived instances. It is imported automatically, qualified with a name that cannot be written in a program.
 * `Mhs.Print` has `cuprint` and `cprint`, which print the combinator graph of a value (see [Debugging](#debugging)).
 * `Mhs.IntMap` is a simple map from `Int`s that are not negative, `Mhs.Text.ParserComb` a parser combinator library, and `Mhs.Text.PrettyPrint.HughesPJLite` a pretty printer, with the class `Pretty` in `Mhs.Text.PrettyPrint.HughesPJLiteClass`. The compiler uses them too, see `lib/libmhs`.
+* `Mhs.CompileC` has `compile :: a -> a`, which compiles a function to machine code at run time (see [Compiling functions to machine code](#compiling-functions-to-machine-code)).
 * `Mhs.Reflect` turns a value, or a combinator file, back into lambda expressions. `Mhs.Extract` reads the graph directly (with the primitive `nodeAddr`), and extracts the code of a function, i.e., the partial applications in the graph of its value that make up the function.
 * `System.Compress` compresses and decompresses strings of bytes, e.g., `compressLZMA` and `decompressLZMA`.
 * `System.IO.MD5` computes MD5 checksums of strings, files, and handles.
@@ -632,6 +633,44 @@ Sampling costs nothing when it is off, and about 3% of the time when it is on (1
 * A threshold of 100. That is enough samples that a node is not hot by chance, and still few enough that the hottest nodes of a compile of the compiler get hot within the first 6% of the run.
 * Entries for nodes that are freed are dropped at every garbage collection, since their addresses are reused.
 
+### Compiling functions to machine code
+
+`compile` from `Mhs.CompileC` compiles a function to machine code, with the JIT compiler in the runtime:
+```haskell
+import Mhs.CompileC
+
+nfib :: Int -> Int
+nfib n = if n < 2 then 1 else nfib (n - 1) + nfib (n - 2) + 1
+
+main :: IO ()
+main = do
+  let nfib' = compile nfib
+  print (nfib' 30)
+```
+`compile f` is a function that does what `f` does. It is compiled when it is first used; `compileIO :: a -> IO a` compiles when the action is run.
+
+What is compiled is the function value as it is in the graph when it is compiled, i.e., a partial application and the partial applications it is made of (see [Sampling hot function nodes](#sampling-hot-function-nodes)). So `compile (f d)` compiles `f` for the dictionary `d`. Only what has been evaluated is code, so compile a function after it has been used, not before. The code calls the evaluator for what it does not contain: redexes (which is where `error` calls are), values that are not functions, and functions that are too far away (code for at most 4000 application nodes is compiled at a time).
+
+The JIT compiler is only in runtimes with the assembly evaluator, which for now is ARM64 on Unix (`WANT_JIT`, which follows `HAS_ASM`). In other runtimes `compile` returns its argument, and it does that everywhere for what is not a function and for what it cannot compile. A compiled function is [serialized](#serialization) as the function it was compiled from.
+
+`+RTS -dj -RTS` prints what is compiled: for each function its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
+```
+=== JIT self arity=1 ninsns=172 nrefs=1 ===
+\ x1 ->
+  case < x1 2 of
+    C_0_0 ->
+      + (+ (self (- x1 1)) (self (- x1 2))) 1
+    C_1_0 ->
+      1
+; CHECK_STACK 3 L14
+  0000: d1006288    sub x8, x20, #24
+  0004: eb15011f    cmp x8, x21
+  0008: 540013a3    b.lo L14
+; CHECK_ARITY 1 L0
+  000c: cb140268    sub x8, x19, x20
+...
+```
+
 ## Debugging
 
 * `Debug.Trace` has the usual `trace` functions.
@@ -651,6 +690,7 @@ Programs compiled with MicroHs, including `mhs` itself, take runtime flags betwe
 * `-T` print how many times each function was called, for a program compiled with `-T` (see [Profiling](#profiling)).
 * `-B` ring the bell on every garbage collection.
 * `-S[N[,T]]` sample the evaluation every `N` reductions (default 1000), and print the hottest function nodes when the program exits; a node is hot when it has been the function in `T` samples (default 100). Only in a runtime compiled with `WANT_SAMPLE` (see [Sampling hot function nodes](#sampling-hot-function-nodes)).
+* `-dj` print the code of each function that the JIT compiler compiles (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). Only in a runtime with the JIT compiler.
 * `-rFILE` read the combinators from `FILE` instead of `out.comb` (for `mhseval`).
 * `-oFILE` read the program, run a garbage collection, and write the resulting graph to `FILE`.
 

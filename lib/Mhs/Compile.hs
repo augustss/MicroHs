@@ -1811,11 +1811,22 @@ compileWith diag x = do
                 Var v | Just d <- lookup v defs -> (Just v, d, filter ((/= v) . fst) defs)
                 Let [(v, d)] (Var v') | v == v' -> (Just v, d, defs)
                 _ -> (Nothing, e, defs)
-          baseEnv <- compileDefs cx refEnv otherDefs
-          let (params, _) = peelLams expr
+              (params, _) = peelLams expr
+              -- The other definitions can also use the function itself, which then needs a stub too.
+              selfUsed = case selfName of
+                Just v  -> any (not . null . freeVars [v] . snd) otherDefs
+                Nothing -> False
           res <- if null params
                    then return x
-                   else unsafeCoerce . fst <$> compileLiftedFun cx baseEnv 0 selfName (Just (unsafeCoerce x)) expr
+                   else do
+                     mSelfStub <- if selfUsed then Just <$> mkJitStub jh else return Nothing
+                     let selfEnv = [ (v, RefVal p) | Just v <- [selfName], Just (_, p) <- [mSelfStub] ]
+                     baseEnv <- compileDefs cx (selfEnv ++ refEnv) otherDefs
+                     (val, _) <- compileLiftedFun cx baseEnv 0 selfName (Just (unsafeCoerce x)) expr
+                     case mSelfStub of
+                       Just (ptr, _) -> primSetJitRef ptr val
+                       Nothing       -> return ()
+                     return (unsafeCoerce val)
           nodeAddr x `seq` return res
 
 -- | Compile a function to native ARM64 machine code.

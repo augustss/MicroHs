@@ -73,6 +73,8 @@ extern void * const evala_jit_helpers[];
 /* Extracting the code of a function from the graph (extract.c), for the JIT,
  * which needs the assembly evaluator, and for the sampler. */
 #define WANT_EXTRACT (HAS_ASM || WANT_SAMPLE)
+/* The JIT compiler (jit.c), behind the compile primitive.  Its code runs in the assembly evaluator. */
+#define WANT_JIT HAS_ASM
 
 #if WANT_STDIO
 #include <stdio.h>
@@ -7040,6 +7042,10 @@ arity_virt(NODEPTR h)
 #include "extract.c"
 #endif  /* WANT_EXTRACT */
 
+#if WANT_JIT
+#include "jit.c"
+#endif  /* WANT_JIT */
+
 #if EXTRASANITY
 /* Is n in weak head normal form, i.e., would evaluating it do no reduction?
  * It is if it is a value (an Int, a ByteString, ...), a constructor applied to
@@ -8570,8 +8576,25 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #endif
 
   case T_COMPILE:
+#if WANT_JIT
+    {
+      /* compile f: f compiled to machine code, or just f if it cannot be compiled. */
+      CHECK(1);
+      (void)evali(STKARG(0));
+      /* There must be no GC during the compilation, so make sure there is
+       * room for the nodes it allocates. */
+      if (JC_MAX_NODES >= num_free)
+        gc();
+      x = STKARG(0);
+      if (JC_MAX_NODES < num_free)
+        x = jit_compile(x);
+      POPN(1);
+      GOIND(x);
+    }
+#else  /* WANT_JIT */
     CHKARG1;
     GOIND(x);
+#endif  /* WANT_JIT */
 
   default:
     ERR1("eval tag %s", TAGNAME(get_XTAG(n)));
@@ -9914,6 +9937,10 @@ MHS_INIT_ARGS(
           stack_size = memsize(&p[2]);
         else if (strncmp(p, "-r", 2) == 0)
           inname = &p[2];
+#if WANT_JIT
+        else if (strcmp(p, "-dj") == 0)
+          jit_debug = 1;
+#endif  /* WANT_JIT */
 #if WANT_SAMPLE
         else if (strncmp(p, "-S", 2) == 0) {
           /* -S[interval[,threshold]] */
@@ -9932,7 +9959,7 @@ MHS_INIT_ARGS(
           gcbell++;
 #endif  /* WANT_STDIO */
         else
-          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] -RTS] arg ...");
+          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-dj] -RTS] arg ...");
       }
     } else {
       if (strcmp(p, "+RTS") == 0) {

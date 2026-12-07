@@ -15,6 +15,7 @@ Serdes
 SerdesDescr
 Reflect
 Extract
+JitCompileC
 FullLaziness
 StringTest
 LargeGetLine
