@@ -36,9 +36,12 @@
  * call each other through the evaluator.  When such a node is not copied
  * after all, since it starts a cycle or is cut, the reference is to the
  * compiled code, and not to the graph it was compiled from.
- * Code without an original, i.e., a function that the lambda lifter made,
- * is a value.  The root is not looked through: a partial application of
- * compiled code is not a function to extract.
+ * That goes for a function that the lambda lifting made too: its original is
+ * the graph that jit.c makes for it.  Code without parameters is not a
+ * value but a redex, and is not looked through: it is a stub for a function
+ * that is used before it is compiled (see jit.c).  The root is not looked
+ * through: a partial application of compiled code is not a function to
+ * extract.
  *
  * Finding the cycles needs a depth first traversal, but cutting the copy at
  * the size limit in depth first order would spend it on whatever is first,
@@ -210,7 +213,8 @@ jx_visit(NODEPTR p)
    * of explicitly compiled code is the node itself, which can have been
    * compiled again by +RTS -j, and then it is an indirection to that code. */
   NODEPTR ref = p;
-  while (jx_through && !is_VIRT(p) && !is_AP(FUN(p)) && get_DATA_TAG(FUN(p)) == D_JIT && !is_NIL(JIT(p)->jd_orig))
+  while (jx_through && !is_VIRT(p) && !is_AP(FUN(p)) && get_DATA_TAG(FUN(p)) == D_JIT &&
+         JIT(p)->jd_arity > 0 && !is_NIL(JIT(p)->jd_orig))
     p = jx_skip_ind(JIT(p)->jd_orig);
   if (is_VIRT(p)) {
     o.leaf = p;

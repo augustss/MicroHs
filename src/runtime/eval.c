@@ -5841,6 +5841,14 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
   case D_JIT:
     if (is_NIL(JIT(n)->jd_orig))
       SER_ERR("serialize JIT unimplemented");
+    /* Code that was compiled from code is a stub for it (see jc_mkstub): just the code. */
+    n1 = JIT(n)->jd_orig;
+    while (!is_NIL(get_IND(n1)))
+      n1 = get_IND(n1);
+    if (get_XTAG(n1) == D_JIT) {
+      printrec(f, pb, n1, prefix);
+      break;
+    }
     if (prefix) {
       putb('(', f);
       putsb("compile", f);

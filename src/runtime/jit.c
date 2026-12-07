@@ -40,7 +40,7 @@
  * A compilation that fails leaves no trace, and compile returns its argument.
  */
 #define JC_LIMIT      4000      /* the most application nodes of a function, see extract.c */
-#define JC_MAX_NODES  4096      /* the most nodes a compilation allocates */
+#define JC_MAX_NODES  16384     /* the most nodes a compilation allocates: its functions, and the graphs of the lifted ones */
 #define JC_CHUNK      ((size_t)1 << 16)
 
 int jit_debug = 0;              /* +RTS -dj */
@@ -220,7 +220,7 @@ enum jc_ekind {
   JE_CON,                       /* a constructor: its node */
   JE_FFI,                       /* a foreign function: its node */
   JE_TICK,                      /* a tick: its node */
-  JE_CASE,                      /* case a of arms; _ -> b; there is no default if b is null */
+  JE_CASE,                      /* case a of arms; _ -> b; there is no default if b is null; node is its combinator */
   JE_LET1,                      /* let var = a in b, not recursive */
   JE_LETREC                     /* let var = a in var, recursive */
 };
@@ -396,7 +396,7 @@ struct jc_env {
   NODEPTR        ref;
 };
 
-struct jc_def { int var; struct jc_exp *exp; };
+struct jc_def { int var; struct jc_exp *exp; NODEPTR orig; };  /* orig is its node in the graph */
 
 static int *jc_uses;            /* the number of uses of each entry by the copies */
 
@@ -530,10 +530,10 @@ jc_prog(int *ndefs, struct jc_exp **body, struct jc_env **env)
   struct jc_def *defs = jc_alloc((size_t)(n + 2) * sizeof(struct jc_def));
   n = 0;
   if (recursive)
-    defs[n++] = (struct jc_def){ jc_entry_var(0), jc_entry_exp(0) };
+    defs[n++] = (struct jc_def){ jc_entry_var(0), jc_entry_exp(0), jx[0].orig };
   for (int i = 1; i < jx_n; i++)
     if (jc_shared(i))
-      defs[n++] = (struct jc_def){ jc_entry_var(i), jc_entry_exp(i) };
+      defs[n++] = (struct jc_def){ jc_entry_var(i), jc_entry_exp(i), jx[i].orig };
   *ndefs = n;
   *body = recursive ? jc_var(jc_entry_var(0)) : jc_entry_exp(0);
   int ty;
@@ -696,6 +696,7 @@ jc_dec(struct jc_exp *e)
         return jc_lams(vs, k, jc_dec(jc_app_vars(e, vs, k)));
       }
       struct jc_exp *c = jc_exp(JE_CASE);
+      c->node = h->node;
       c->narms = m;
       c->arms = jc_alloc((size_t)(m + 1) * sizeof(struct jc_arm));
       for (int j = 0; j < m; j++)
@@ -2759,6 +2760,7 @@ jc_subst(int v, struct jc_exp *repl, struct jc_exp *e)
     return jc_app(r, jc_subst(v, repl, e->b));
   case JE_CASE:
     r = jc_exp(JE_CASE);
+    r->node = e->node;
     r->a = jc_subst(v, repl, e->a);
     r->narms = e->narms;
     r->arms = jc_alloc((size_t)(e->narms + 1) * sizeof(struct jc_arm));
@@ -2780,6 +2782,161 @@ jc_subst(int v, struct jc_exp *repl, struct jc_exp *e)
   default:
     return e;
   }
+}
+
+/*****************************************************************************/
+/* The graph of a function that the lambda lifting makes.
+ *
+ * Compiled code has the graph that it was compiled from, jd_orig: it is what
+ * is serialized, since the code is not, and what the extraction of a
+ * function that uses the code looks through.  A lifted function is a piece
+ * of a lambda expression with its free variables as parameters, and no node
+ * of the graph is that function, since a graph has no variables.  So its
+ * graph is made here, by bracket abstraction, from the lambda expression
+ * that its code is generated from, the one that +RTS -dj prints.  Like the
+ * code, the graph refers to the code of the functions that were lifted out
+ * of it, and each of those has its own graph.
+ * This is MicroHs.Abstract with only the rules for K, I, B, C, S', and C'.
+ * The other combinators of the compiler make a graph smaller, and faster in
+ * the evaluator.  This graph is compiled again where it is read, and the
+ * evaluator only runs it where that cannot be done. */
+
+static struct jc_exp *
+jc_comb(enum node_tag t)
+{
+  return jc_leaf(mk_TAG(t));
+}
+
+static bool
+jc_is_comb(struct jc_exp *e, enum node_tag t)
+{
+  return e->kind == JE_PRIM && jc_tag(e) == t;
+}
+
+/* The x of c x, for the combinator c, or null. */
+static struct jc_exp *
+jc_comb_arg(struct jc_exp *e, enum node_tag t)
+{
+  return e->kind == JE_APP && jc_is_comb(e->a, t) ? e->b : 0;
+}
+
+static struct jc_exp *
+jc_app2(enum node_tag t, struct jc_exp *x, struct jc_exp *y)
+{
+  return jc_app(jc_app(jc_comb(t), x), y);
+}
+
+/* S f a, which is [x] (f0 a0) for f = [x] f0 and a = [x] a0, made smaller. */
+static struct jc_exp *
+jc_abs_app(struct jc_exp *f, struct jc_exp *a)
+{
+  struct jc_exp *kf = jc_comb_arg(f, T_K), *ka = jc_comb_arg(a, T_K);
+  if (jc_is_comb(f, T_K))
+    return jc_comb(T_I);                                    /* S K a           = I */
+  if (kf && ka)
+    return jc_app(jc_comb(T_K), jc_app(kf, ka));            /* S (K f) (K a)   = K (f a) */
+  if (kf && jc_is_comb(a, T_I))
+    return kf;                                              /* S (K f) I       = f */
+  if (kf)
+    return jc_is_comb(kf, T_I) ? a : jc_app2(T_B, kf, a);   /* S (K f) a       = B f a, and B I a = a */
+  struct jc_exp *p = f->kind == JE_APP ? jc_comb_arg(f->a, T_B) : 0; /* f = B p q */
+  if (ka)
+    return p ? jc_app(jc_app2(T_CC, p, f->b), ka)           /* S (B p q) (K a) = C' p q a */
+             : jc_app2(T_C, f, ka);                         /* S f (K a)       = C f a */
+  return p ? jc_app(jc_app2(T_SS, p, f->b), a)              /* S (B p q) a     = S' p q a */
+           : jc_app2(T_S, f, a);
+}
+
+/* [x] e, for an expression of applications. */
+static struct jc_exp *
+jc_abs(int x, struct jc_exp *e)
+{
+  if (e->kind == JE_VAR && e->var == x)
+    return jc_comb(T_I);
+  if (e->kind != JE_APP)
+    return jc_app(jc_comb(T_K), e);
+  struct jc_exp *f = jc_abs(x, e->a);
+  struct jc_exp *a = jc_abs(x, e->b);
+  /* Most of the time x is not in e.  Then it is K e, with e as it is. */
+  if (jc_comb_arg(f, T_K) == e->a && jc_comb_arg(a, T_K) == e->b)
+    return jc_app(jc_comb(T_K), e);
+  return jc_abs_app(f, a);
+}
+
+/* The expression as applications: without lambda, case, and let. */
+static struct jc_exp *
+jc_combs(struct jc_exp *e)
+{
+  struct jc_exp *r;
+  switch (e->kind) {
+  case JE_APP:
+    r = jc_combs(e->a);
+    return jc_app(r, jc_combs(e->b));
+  case JE_LAM:
+    return jc_abs(e->var, jc_combs(e->a));
+  case JE_LET1:
+    /* let v = a in b  is  (\ v -> b) a */
+    r = jc_abs(e->var, jc_combs(e->b));
+    return jc_app(r, jc_combs(e->a));
+  case JE_LETREC:
+    /* let v = a in v  is  Y (\ v -> a) */
+    return jc_app(jc_comb(T_Y), jc_abs(e->var, jc_combs(e->a)));
+  case JE_CASE:
+    /* The case combinator, the default if there is one, the arms, and the scrutinee. */
+    r = jc_leaf(e->node);
+    if (e->b)
+      r = jc_app(r, jc_combs(e->b));
+    for (int j = 0; j < e->narms; j++) {
+      struct jc_arm *arm = &e->arms[j];
+      struct jc_exp *f = jc_combs(arm->rhs);
+      for (int i = arm->n; i-- > 0; )
+        f = jc_abs(arm->vars[i], f);
+      r = jc_app(r, f);
+    }
+    return jc_app(r, jc_combs(e->a));
+  default:
+    return e;
+  }
+}
+
+/* The number of application nodes of the graph of the expression. */
+static int
+jc_graph_size(struct jc_exp *e)
+{
+  int n = 0;
+  for (; e->kind == JE_APP; e = e->a)
+    n += 1 + jc_graph_size(e->b);
+  return n;
+}
+
+/* The graph of an expression of applications.  A variable that is left is a
+ * reference: to a node of the extracted code, or to a lifted function. */
+static NODEPTR
+jc_graph_node(struct jc_env *env, struct jc_exp *e)
+{
+  if (e->kind == JE_APP) {
+    NODEPTR f = jc_graph_node(env, e->a);
+    NODEPTR a = jc_graph_node(env, e->b);
+    return new_ap(f, a);
+  }
+  if (e->kind == JE_VAR) {
+    struct jc_env *b = jc_lookup(env, e->var);
+    if (!b || b->kind != JN_REF)
+      jc_fail("a lifted function has a free variable");
+    return b->ref;
+  }
+  return e->node;
+}
+
+/* The graph of the function. */
+static NODEPTR
+jc_graph(struct jc_env *env, struct jc_exp *e)
+{
+  e = jc_combs(e);
+  jc_nodes += jc_graph_size(e);
+  if (jc_nodes > JC_MAX_NODES)
+    jc_fail("too many nodes");
+  return jc_graph_node(env, e);
 }
 
 static struct jc_exp *jc_lift_nontail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e);
@@ -2809,6 +2966,7 @@ jc_lift_tail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
   switch (e->kind) {
   case JE_CASE:
     r = jc_exp(JE_CASE);
+    r->node = e->node;
     r->a = jc_lift_nontail(st, bound, e->a);
     r->narms = e->narms;
     r->arms = jc_alloc((size_t)(e->narms + 1) * sizeof(struct jc_arm));
@@ -2858,7 +3016,8 @@ jc_lift_nontail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
 }
 
 /* Lambda lift and compile a function.  next_id is the number of the next
- * lifted function. */
+ * lifted function.  orig is the node that the function was extracted from;
+ * a lifted function has none, and gets a graph here. */
 static NODEPTR
 jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name)
 {
@@ -2879,14 +3038,26 @@ jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, str
   struct jc_lift st = { base_env, *next_id };
   body = jc_lift_tail(&st, bound, body);
   *next_id = st.n;
-  return jc_fun(st.env, self, jc_lams(params, arity, body), orig, name);
+  expr = jc_lams(params, arity, body);
+  if (is_NIL(orig)) {
+    /* A function that uses itself is let self = function in self, i.e., Y.
+     * (A graph with the cycle already in it, as Y makes it when it is run,
+     * is compiled to better code where it is read, since it has no redex
+     * for the code to call the evaluator for.  But +RTS -j did worse with
+     * it: at a threshold of 2 a compile of the compiler took 5% more
+     * instructions in 5 of 8 runs, and with Y in 1 of 8, as without the
+     * graphs.  Why is not known.) */
+    orig = jc_graph(st.env, self != JC_NOVAR ? jc_let(JE_LETREC, self, expr, 0) : expr);
+  }
+  return jc_fun(st.env, self, expr, orig, name);
 }
 
 /*****************************************************************************/
 /* Compiling the extracted code. */
 
 /* A function that is used before it is compiled, i.e., a definition, is a
- * stub that enters its reference 0, which is set when it is compiled. */
+ * stub that enters its reference 0, which is set when it is compiled.
+ * The function is also what the stub is compiled from. */
 static NODEPTR
 jc_mkstub(void)
 {
@@ -2956,13 +3127,13 @@ jc_compile(void)
     if (defs[i].var == self)
       continue;
     int id = 0;
-    NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, NIL_NODEPTR, defs[i].exp, defs[i].var);
-    JIT(stubs[i])->jd_refs[0] = fun;
+    NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, defs[i].orig, defs[i].exp, defs[i].var);
+    JIT(stubs[i])->jd_refs[0] = JIT(stubs[i])->jd_orig = fun;
   }
   int id = 0;
   NODEPTR res = jc_lifted_fun(env, &id, self, jx[0].orig, e, self);
   if (!is_NIL(self_stub))
-    JIT(self_stub)->jd_refs[0] = res;
+    JIT(self_stub)->jd_refs[0] = JIT(self_stub)->jd_orig = res;
   return res;
 }
 

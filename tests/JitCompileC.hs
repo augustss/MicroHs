@@ -248,6 +248,33 @@ data Box = Box Int
 againBox :: Box -> Int -> Int
 againBox (Box k) n = (k + gcNow n) * 1000 + k
 
+-- Functions that the lambda lifting takes functions out of: a lambda with
+-- and without free variables, a case and a let that are not in tail
+-- position, and a local loop.
+mkFun :: Int -> (Int -> Int, Int -> Int)
+mkFun k = (\ x -> x * k + 1, \ x -> x * 7 + 1)
+
+lazyCase :: Maybe Int -> Int -> (Int, Int)
+lazyCase m y = (case m of { Just a -> a + y; Nothing -> y * 2 }, y)
+
+data Color = Red | Green | Blue | Black | White
+
+lazyDefault :: Color -> Int -> (Int, Int)
+lazyDefault c y = (case c of { Green -> y + 1; Black -> y + 2; _ -> y * 3 }, y)
+
+lazyLet :: Int -> (Int -> Int, Int)
+lazyLet k = (\ x -> let t = x * k in t + t, k)
+
+sumFrom :: Int -> Int -> Int -> Int
+sumFrom n = go
+  where go acc i = if i > n then acc else go (acc + i) (i + 1)
+
+applyTwice :: (Int -> Int) -> Int -> Int
+applyTwice f x = f (f x)
+
+from9 :: (Int -> Int -> Int) -> Int -> Int
+from9 l acc = l acc 9
+
 tryArith :: a -> IO (Either ArithException a)
 tryArith x = try (evaluate x)
 
@@ -287,6 +314,8 @@ main = do
   testRaw bitsD fromBitsD bitsF fromBitsF rawF
   print (plus1 2, add3 1 2 3, inc3 1, mulAdd 2 3, spinTo 100 0)
   print (useBoth inc3 nfib (* 2) 1, twice add3 inc3 4, viaPap (add3 1 2) 5)
+  print (fst (mkFun 3) 4, snd (mkFun 3) 4, lazyCase (Just 1) 2, lazyCase Nothing 2, sumFrom 10 0 1)
+  print (lazyDefault Green 1, lazyDefault Black 1, lazyDefault Blue 2, fst (lazyLet 3) 4, applyTwice (+ 1) 1, from9 (+) 1)
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -384,6 +413,36 @@ main = do
   nfibSer <- readSerialized "JitCompileC.tmp" :: IO (Int -> Int)
   removeFile "JitCompileC.tmp"
   print (nfibSer 10)
+  -- A function that the lambda lifting made is not a node of the original,
+  -- and is serialized as a graph that is made for it.  Here: two lambdas,
+  -- cases that are not evaluated yet, a lambda with a let, and a local loop.
+  let mkFun' = compile mkFun
+      lazyCase' = compile lazyCase
+      lazyDefault' = compile lazyDefault
+      lazyLet' = compile lazyLet
+      sumFrom' = compile sumFrom
+      lam = fst (mkFun' 3)
+      lam0 = snd (mkFun' 3)
+      cas = (lazyCase' (Just 1) 2, lazyCase' Nothing 2)
+      def = (lazyDefault' Green 1, lazyDefault' Black 1, lazyDefault' Blue 2)
+      lamLet = fst (lazyLet' 3)
+      loop = sumFrom' 10
+      whnf3 (a, b, c) = a `seq` b `seq` c
+  lam `seq` lam0 `seq` fst cas `seq` snd cas `seq` whnf3 def `seq` lamLet `seq` loop `seq` return ()
+  writeSerialized "JitCompileC.tmp" ((lam, lam0), cas, def, lamLet, loop)
+  ((lamS, lam0S), casS, defS, lamLetS, loopS) <- readSerialized "JitCompileC.tmp"
+    :: IO ((Int -> Int, Int -> Int), ((Int, Int), (Int, Int)), ((Int, Int), (Int, Int), (Int, Int)), Int -> Int, Int -> Int -> Int)
+  removeFile "JitCompileC.tmp"
+  print (lamS 4, lam0S 4, casS, defS, lamLetS 4, loopS 0 1)
+  print (lam 4, lam0 4, cas, def, lamLet 4, loop 0 1)
+  -- A function that uses lifted functions.  It has the code of the one
+  -- without free variables in it.  A closure of one with free variables is
+  -- a partial application of code, which is a value, and is called.
+  let twiceLam = applyTwice lam
+      twiceLam0 = applyTwice lam0
+      twiceLoop = applyTwice (from9 loop)
+  print (twiceLam 5, twiceLam0 5, twiceLoop 7)  -- run, so they are evaluated
+  print (compile twiceLam 5, compile twiceLam0 5, compile twiceLoop 7)
   -- An argument that is used again after a GC.  The GC replaces the node of a
   -- small Int by an indirection to the shared one, and it does not redirect
   -- every pointer to it.
