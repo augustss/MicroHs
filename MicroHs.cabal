@@ -147,7 +147,8 @@ executable mhs-lsp
                        -main-is LSP.Main
   main-is:             LSP/Main.hs
   default-extensions:  ScopedTypeVariables TypeSynonymInstances MultiParamTypeClasses FlexibleInstances FlexibleContexts
-  other-modules:       LSP.Check
+  other-modules:       LSP.Cabal
+                       LSP.Check
                        LSP.JSON
                        LSP.Position
                        LSP.Transport

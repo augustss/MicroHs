@@ -44,12 +44,13 @@ main :: IO ()
 main = do
   (mhsDir, srcs, mpkg) <- getPaths
   args <- getArgs
+  let cargs = takeWhile (/= "--") args   -- the arguments after -- are for the program we run, see decodeArgs
   case () of
-    _ | "-h" `elem` args -> putStrLn usage
-    _ | "-?" `elem` args -> putStrLn usage
-    _ | "--help" `elem` args -> putStrLn longUsage
-    _ | "--version" `elem` args -> putStrLn $ "MicroHs, version " ++ mhsVersion ++ ", combinator file version " ++ combVersion
-    _ | "--numeric-version" `elem` args -> putStrLn mhsVersion
+    _ | "-h" `elem` cargs -> putStrLn usage
+    _ | "-?" `elem` cargs -> putStrLn usage
+    _ | "--help" `elem` cargs -> putStrLn longUsage
+    _ | "--version" `elem` cargs -> putStrLn $ "MicroHs, version " ++ mhsVersion ++ ", combinator file version " ++ combVersion
+    _ | "--numeric-version" `elem` cargs -> putStrLn mhsVersion
     _ -> do
       -- Flag decoding happens twice, because we need to decode the flags to know
       -- how to read the config file, but we also need the config file for the
@@ -83,7 +84,7 @@ mHSPKG :: String
 mHSPKG = "MHSPKG"
 
 usage :: String
-usage = "Usage: mhs [-h|?] [--help] [--version] [--numeric-version] [-v] [-q] [-l] [-s] [-r] [-C[R|W][PATH]] [-XCPP] [-DDEF] [-IPATH] [-T] [-z] [-b64] [-iPATH] [-oFILE] [-a[PATH]] [-L[FILE|PKG]] [-PPKG] [-Q PKG [DIR]] [-pFILE] [-tTARGET] [-optc OPTION] [-optl OPTION] [--interactive] [-eEXPR] [-ECMD] [-ddump-PASS] [--embed-packages PKG:...] [--embed-ffis PKG:...] [MODULENAME...|FILE]"
+usage = "Usage: mhs [-h|?] [--help] [--version] [--numeric-version] [-v] [-q] [-l] [-s] [-r] [-C[R|W][PATH]] [-XCPP] [-DDEF] [-IPATH] [-T] [-z] [-b64] [-iPATH] [-oFILE] [-a[PATH]] [-L[FILE|PKG]] [-PPKG] [-Q PKG [DIR]] [-pFILE] [-tTARGET] [-optc OPTION] [-optl OPTION] [--interactive] [-eEXPR] [-ECMD] [-ddump-PASS] [--embed-packages PKG:...] [--embed-ffis PKG:...] [MODULENAME...|FILE] [-- ARG...]"
 
 longUsage :: String
 longUsage = usage ++ "\nOptions:\n" ++ details
@@ -137,6 +138,7 @@ longUsage = usage ++ "\nOptions:\n" ++ details
       \--version          Print the version\n\
       \-XCPP              Run cpphs on source files\n\
       \-z                 Compress the combinator code\n\
+      \-- ARG...          End of the mhs arguments, pass ARG... to the program being run (with -r)\n\
       \"
 
 decodeArgs :: Flags -> [String] -> [String] -> (Flags, [String], [String])
