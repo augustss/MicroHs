@@ -1244,8 +1244,6 @@ static struct {
 
 #define BITS_PER_WORD (sizeof(bits_t) * 8)
 
-int want_gc_red = 0;
-
 NORETURN void
 memerr(void)
 {
@@ -1270,14 +1268,27 @@ struct mqueue {
 };
 
 /*
+ * The parameters of an engine: what the +RTS flags can set, and the program arguments.
+ * new_engine() is given the parameters, and the engine keeps a copy of them.
+ */
+struct engine_params {
+  heapoffs_t      heap_size;        /* number of heap cells, -H */
+  stackptr_t      stack_size;       /* number of stack slots, -K */
+  int             verbose;          /* how much to print, -v */
+  int             gcbell;           /* ring the bell at every GC, -B */
+  int             argc;             /* the program name and the program arguments, i.e., */
+  char          **argv;             /*   without the +RTS flags.  argv must stay around. */
+};
+
+/*
  * All the state of one evaluation engine.
- * Things that are the same for all engines (the tables of primitives,
- * flags from the command line, etc.) are ordinary globals.
+ * Things that are the same for all engines (the tables of primitives etc.) are ordinary globals.
  */
 struct engine {
+  struct engine_params params;      /* what the engine was created with */
+
   /* The heap */
   node           *cells;            /* All cells */
-  heapoffs_t      heap_size;        /* number of heap cells */
   heapoffs_t      heap_start;       /* first location in heap that needs GC */
   bits_t         *free_map;         /* 1 bit per node, 0=free, 1=used */
   heapoffs_t      free_map_nwords;
@@ -1292,9 +1303,9 @@ struct engine {
   NODEPTR        *stack_bot;        /* the empty stack_ptr; the first element is stack_bot[-1] */
   NODEPTR        *stack_ptr;        /* the top element */
   NODEPTR        *stack_limit;      /* PUSH fails when stack_ptr reaches this */
-  stackptr_t      stack_size;       /* number of stack slots */
 
   /* Things in the heap */
+  NODEPTR         prog;             /* the program, until run_engine() runs it, then NIL */
   NODEPTR         atptr;
   NODEPTR         intTable[HIGH_INT - LOW_INT];
   NODEPTR         spare_node;       /* an unused node in the heap, used in printrec */
@@ -1309,6 +1320,7 @@ struct engine {
 #endif  /* WANT_ARGS */
 
   /* Things outside the heap */
+  int             want_gc_red;      /* do reductions during GC */
   struct ioarray *array_root;       /* root of all allocated arrays, linked by next */
   struct final   *final_root;       /* root of all allocated foreign pointers, linked by next */
   struct weak_ptr *allweaks;        /* head of all weak pointers */
@@ -1385,25 +1397,27 @@ struct engine {
  * (see EV_SAVE below), and inside evali REG(f) is that local. */
 #define REG(f) (eng->f)
 
-/* The engine that a foreign export calls into: the one that was created last,
- * or the one that is doing a foreign call, when a foreign export is called back from it.
- * A foreign export is an ordinary C function, with no engine argument, so its
- * wrapper gets the engine with ffe_engine(), and passes it on.  The other functions
- * that C code calls with no engine (apply_sp, hs_*) also find it here.
- * The wrapper of a foreign import gets the engine as an argument. */
-struct engine *cur_engine;
+/* The program name and arguments of an engine that is given none. */
+static char *default_argv[] = { "<mhs_init>", 0 };
 
-struct engine *
-new_engine(void)
-{
-  struct engine *eng = calloc(1, sizeof *eng);
-  if (!eng)
-    memerr();
-  eng->num_thread_create = MAIN_THREAD;
-  eng->sp_capacity = 4;         /* initial size of stable pointer table */
-  cur_engine = eng;
-  return eng;
-}
+/* The parameters of an engine when no flags are given. */
+const struct engine_params default_engine_params = {
+  HEAP_CELLS,                   /* heap_size */
+  STACK_SIZE,                   /* stack_size */
+  0,                            /* verbose */
+  0,                            /* gcbell */
+  1, default_argv               /* argc, argv */
+};
+
+/* The first engine that was created, see new_engine().
+ * It is the only engine with foreign exports.  A foreign export is an ordinary
+ * C function, with no engine argument, so its wrapper gets the engine with
+ * ffe_engine(), and passes it on.  The other functions that C code calls with
+ * no engine (apply_sp, hs_*) also use this engine.
+ * The wrapper of a foreign import gets the engine as an argument.
+ * XXX So when a foreign import of another engine calls back to a foreign export,
+ * the export runs in this engine. */
+struct engine *glob_engine;
 
 /***************************************/
 
@@ -1682,10 +1696,6 @@ void pp(struct engine *eng, FILE*, NODEPTR);
 #define combGT              mk_CON(V_CONSTR, 2, 0)
 
 /*******************************/
-
-int verbose = 0;
-int gcbell = 0;
-
 
 #if WANT_SIGINT
 volatile bool has_sigint = false;
@@ -2743,7 +2753,7 @@ bump_refill_body(struct engine *eng)
   counter_t nf = eng->num_free;
   heapoffs_t i = eng->next_scan_index / BITS_PER_WORD;
   heapoffs_t nwords = eng->free_map_nwords;
-  heapoffs_t h_size = eng->heap_size;
+  heapoffs_t h_size = eng->params.heap_size;
   bits_t *fmap = eng->free_map;
   heapoffs_t pos;
   bits_t word, inv, mask;
@@ -3367,15 +3377,15 @@ init_nodes(struct engine *eng)
   size_t j;
   NODEPTR x;
 
-  eng->cells = mmalloc(eng->heap_size * sizeof(node));
-  eng->free_map_nwords = (eng->heap_size + BITS_PER_WORD - 1) / BITS_PER_WORD; /* bytes needed for free map */
+  eng->cells = mmalloc(eng->params.heap_size * sizeof(node));
+  eng->free_map_nwords = (eng->params.heap_size + BITS_PER_WORD - 1) / BITS_PER_WORD; /* bytes needed for free map */
   eng->free_map = mmalloc(eng->free_map_nwords * sizeof(bits_t));
 
   /* The permanent nodes are allocated from the start of the heap.
    * Afterwards heap_start is moved past them, so they are never GCed. */
   eng->heap_start = 0;
   mark_all_free(eng);
-  eng->num_free = eng->heap_size;
+  eng->num_free = eng->params.heap_size;
 
   /* Initialize node name array.
    * Go backwards, so that the first name of a tag wins, e.g., I and not its aliases ord and chr. */
@@ -3423,11 +3433,11 @@ init_nodes(struct engine *eng)
   /* The permanent nodes occupy [0 .. next_scan_index].
    * Round up heap_start to the next bitword boundary to avoid the permanent nodes. */
   eng->heap_start = (eng->next_scan_index + 1 + BITS_PER_WORD - 1) / BITS_PER_WORD * BITS_PER_WORD;
-  if (eng->heap_start >= eng->heap_size)
+  if (eng->heap_start >= eng->params.heap_size)
     ERR("heap too small");
   mark_all_free(eng);              /* also sets next_scan_index = heap_start */
 
-  eng->num_free = eng->heap_size - eng->heap_start;
+  eng->num_free = eng->params.heap_size - eng->heap_start;
 }
 
 
@@ -3785,7 +3795,7 @@ gc_reduce(struct engine *eng, NODEPTR n)
  * which bounds the extra stack to this limit plus the structure's depth.
  * The self-compile peaks around 20K slots, well below the default.
  */
-#define MARK_PFQ_MAXDEPTH ((stackptr_t)(eng->stack_size / 8))
+#define MARK_PFQ_MAXDEPTH ((stackptr_t)(eng->params.stack_size / 8))
 #endif
 
 static INLINE int
@@ -3828,11 +3838,11 @@ mark(struct engine *eng, NODEPTR *np)
   NODEPTR * const sp_limit = eng->stack_limit;
 #endif
   struct node * const h_cells = eng->cells;
-  struct node * const h_end = h_cells + eng->heap_size;
+  struct node * const h_end = h_cells + eng->params.heap_size;
   const heapoffs_t h_start = eng->heap_start;
   bits_t * const h_fmap = eng->free_map;
 #if GCRED
-  const int h_gc_red = want_gc_red;
+  const int h_gc_red = eng->want_gc_red;
 #endif
   counter_t marked = 0;
   NODEPTR n;
@@ -4038,7 +4048,7 @@ gc(struct engine *eng)
   eng->num_gc++;
   eng->num_marked = 0;
 #if WANT_STDIO
-  if (verbose > 1)
+  if (eng->params.verbose > 1)
     PRINT("gc mark\n");
 #endif
   eng->gc_mark_time -= GETTIMEMILLI();
@@ -4049,6 +4059,10 @@ gc(struct engine *eng)
   /* Mark everything reachable from the stack */
   for (sp = eng->stack_bot; sp > eng->stack_ptr; )
     mark(eng, --sp);
+
+  /* Mark the program, if it has not been run */
+  if (!is_NIL(eng->prog))
+    mark(eng, &eng->prog);
 
   /* Mark the labelled nodes of a parse in progress */
   mark_parse(eng);
@@ -4061,8 +4075,8 @@ gc(struct engine *eng)
     }
   }
 
-  /* Mark all FFI exports */
-  if (xffe_table) {
+  /* Mark all FFI exports, they belong to the first engine */
+  if (eng == glob_engine && xffe_table) {
     for(struct ffe_entry *f = xffe_table; f->ffe_name; f++) {
       mark(eng, (NODEPTR*)&f->ffe_value);
     }
@@ -4089,8 +4103,8 @@ gc(struct engine *eng)
 
   if (eng->num_marked > eng->max_num_marked)
     eng->max_num_marked = eng->num_marked;
-  eng->num_free = eng->heap_size - eng->heap_start - eng->num_marked;
-  if (eng->num_free < eng->heap_size / 50)
+  eng->num_free = eng->params.heap_size - eng->heap_start - eng->num_marked;
+  if (eng->num_free < eng->params.heap_size / 50)
     ERR("heap exhausted");
 
   eng->gc_scan_time -= GETTIMEMILLI();
@@ -4176,12 +4190,12 @@ gc(struct engine *eng)
   eng->gc_scan_time += GETTIMEMILLI();
 
 #if WANT_STDIO
-  if (verbose > 1) {
+  if (eng->params.verbose > 1) {
     PRINT("gc done, %"PRIcounter" free\n", eng->num_free);
     /*PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter" flip=%"PRIcounter"\n",
       red_a, red_k, red_i, red_int, red_flip);*/
   }
-  if (gcbell) {
+  if (eng->params.gcbell) {
     fputc('\007', stderr);      /* ring the bell */
     fflush(stderr);
   }
@@ -4189,7 +4203,7 @@ gc(struct engine *eng)
 
 #if 0
   /* For debugging only: mark all free cells */
-  for(int n = 0; n < eng->heap_size; n++) {
+  for(int n = 0; n < eng->params.heap_size; n++) {
     NODEPTR p;
     p.node_ptr = HEAPREF(n);
     if (!is_marked_used(eng, p)) {
@@ -5227,7 +5241,7 @@ find_sharing(struct engine *eng, counter_t *num_sharedp, struct print_bits *pb, 
   struct node *p = get_node_ptr(n);
   if (!p)
     return;
-  if (p < eng->cells || p >= eng->cells + eng->heap_size) abort();
+  if (p < eng->cells || p >= eng->cells + eng->params.heap_size) abort();
 
   //PRINT("find_sharing %p %llu ", n, LABEL(n));
   tag_t tag = get_XTAG(n);
@@ -7460,7 +7474,6 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GCCHECK(1);                 /* room for placeholder */
       funptr_t f = FFI_IX(a).ffi_fun;
       PUSH(mkPtr(eng, 0));             /* placeholder for result, protected from GC */
-      cur_engine = eng;           /* a foreign export that the C function calls finds the engine here */
       int k = f(eng, (int)STACK_INDEX(stk)); /* call FFI function, return number of arguments */
       if (k != arity) {
 #if WANT_STDIO
@@ -7633,10 +7646,10 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     CHECK(2);
     {
       int red = evalint(eng, STKARG(0));
-      int oldred = want_gc_red;
-      want_gc_red = red;
+      int oldred = eng->want_gc_red;
+      eng->want_gc_red = red;
       gc(eng);
-      want_gc_red = oldred;
+      eng->want_gc_red = oldred;
     }
     POPN(2);
     GOPAIRUNIT;
@@ -9066,8 +9079,6 @@ evali(struct engine *eng, NODEPTR an)
 #undef GCCHECK
 #define GCCHECK(n) eng_gc_check(eng, (n))
 
-static char *progname = "?";
-
 static const char *
 exn_msg(struct engine *eng, NODEPTR exn)
 {
@@ -9118,7 +9129,7 @@ die_exn(struct engine *eng, NODEPTR exn)
   } else if (strncmp(msg, "ExitFailure ", 12) == 0) {
     EXIT(atoi(msg + 12));
   } else {
-    fprintf(stderr, "\n%s: uncaught exception: %s\n", progname, msg);
+    fprintf(stderr, "\n%s: uncaught exception: %s\n", eng->params.argv[0], msg);
     EXIT(1);
   }
 #else  /* WANT_STDIO */
@@ -9148,120 +9159,94 @@ memsize(const char *p)
 extern const uint8_t *combexpr;
 extern const int combexprlen;
 
-#if WANT_TICK
-int dump_ticks = 0;
-#endif
-
-#if WANT_ARGS
-  #if WANT_STDIO
-  #define MHS_INIT_ARGS(eng, a,b,c,d) mhs_init_args(eng,a,b,c,d)
-  #else
-  #define MHS_INIT_ARGS(eng, a,b,c,d) mhs_init_args(eng,a,b)
-  #endif
-#else  /* WANT_ARGS */
-  #if WANT_STDIO
-  #define MHS_INIT_ARGS(eng, a,b,c,d) mhs_init_args(eng,c,d)
-  #else
-  #define MHS_INIT_ARGS(eng, a,b,c,d) mhs_init_args(eng)
-  #endif
-#endif  /* WANT_ARGS */
-
-NODEPTR
-MHS_INIT_ARGS(struct engine *eng, 
-              int argc, char **argv,
-              char **outnamep,
-              size_t *file_sizep
-)
+/*
+ * Open the code of the program: the code that is compiled into the binary,
+ * or else the file fn, if there is one.  Returns 0 if there is no code.
+ */
+static BFILE *
+open_code(const char *fn, size_t *sizep)
 {
-  NODEPTR prog;
-#if WANT_ARGS
-  char *inname = 0;
-  char **av;
-  char **gargv;
-  int gargc;
-  int inrts;
+  if (combexpr) {
+    /* The code is in memory, create a memory buffer BFILE */
+    *sizep = combexprlen;
+    return openb_rd_mem(combexpr, combexprlen);
+  }
+#if WANT_STDIO && WANT_ARGS
+  if (fn) {
+    /* Open a regular file */
+    FILE *f = fopen(fn, "rb");
+    if (!f)
+      ERR1("file not found %s", fn);
+    fseek(f, 0, SEEK_END);
+    *sizep = ftell(f);          /* find its size */
+    rewind(f);
+    return add_FILE(f);
+  }
 #endif
+  return 0;
+}
 
+/*
+ * Create an engine, and read the code of its program from bf.  This closes bf.
+ * Returns 0 if there is no bf.
+ * The first engine that is created becomes glob_engine.
+ */
+struct engine *
+new_engine(const struct engine_params *params, BFILE *bf)
+{
+  struct engine *eng;
+  bool first = glob_engine == 0;
+
+  if (!bf)
+    return 0;
+
+  if (first) {
+    /* Things that are done once, and not for every engine. */
 #if 0
-  /* MINGW doesn't do buffering right */
-  setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
-  setvbuf(stderr, NULL, _IONBF, BUFSIZ);
+    /* MINGW doesn't do buffering right */
+    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
+    setvbuf(stderr, NULL, _IONBF, BUFSIZ);
 #endif
 
 #ifdef INITIALIZATION
-  main_setup(); /* Do platform specific start-up. */
+    main_setup(); /* Do platform specific start-up. */
 #endif
 
 #ifdef CLOCK_INIT
-  CLOCK_INIT();
+    CLOCK_INIT();
 #endif
 
 #if WANT_SIGINT
-  {
-    (void)signal(SIGINT, handle_sigint);
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, SIGINT);
-    sigprocmask(SIG_UNBLOCK, &set, NULL);
-  }
-#endif
-
-  eng->heap_size = HEAP_CELLS;       /* number of heap cells */
-  eng->stack_size = STACK_SIZE;      /* number of stack slots */
-
-#if WANT_ARGS
-  progname = argv[0];
-  argc--, argv++;
-  gargv = argv;
-  for (av = argv, inrts = 0; argc--; argv++) {
-    char *p = *argv;
-    if (inrts) {
-      if (strcmp(p, "-RTS") == 0) {
-        inrts = 0;
-      } else {
-        if (strcmp(p, "-v") == 0)
-          verbose++;
-#if WANT_TICK
-        else if (strcmp(p, "-T") == 0)
-          dump_ticks = 1;
-#endif
-        else if (strncmp(p, "-H", 2) == 0)
-          eng->heap_size = memsize(&p[2]);
-        else if (strncmp(p, "-K", 2) == 0)
-          eng->stack_size = memsize(&p[2]);
-        else if (strncmp(p, "-r", 2) == 0)
-          inname = &p[2];
-#if WANT_STDIO
-        else if (strncmp(p, "-o", 2) == 0)
-          *outnamep = &p[2];
-        else if (strcmp(p, "-B") == 0)
-          gcbell++;
-#endif  /* WANT_STDIO */
-        else
-          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] -RTS] arg ...");
-      }
-    } else {
-      if (strcmp(p, "+RTS") == 0) {
-        inrts = 1;
-      } else {
-        *av++ = p;
-      }
+    {
+      (void)signal(SIGINT, handle_sigint);
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGINT);
+      sigprocmask(SIG_UNBLOCK, &set, NULL);
     }
-  }
-  gargc = av - gargv;
-
-  if (inname == 0)
-    inname = "out.comb";
 #endif
+  }
+
+  eng = calloc(1, sizeof *eng);
+  if (!eng)
+    memerr();
+  if (first)
+    glob_engine = eng;
+  eng->params = *params;
+  if (eng->params.argc < 1 || !eng->params.argv) {
+    eng->params.argc = default_engine_params.argc;
+    eng->params.argv = default_engine_params.argv;
+  }
+  eng->boot_time = GETTIMEMICRO();
+  eng->num_thread_create = MAIN_THREAD;
+  eng->sp_capacity = 4;         /* initial size of stable pointer table */
 
   init_nodes(eng);
-  NODEPTR *stack_area = mmalloc(sizeof(NODEPTR) * eng->stack_size);
-  eng->stack_bot = stack_area + eng->stack_size;   /* the stack grows down from here */
+  NODEPTR *stack_area = mmalloc(sizeof(NODEPTR) * eng->params.stack_size);
+  eng->stack_bot = stack_area + eng->params.stack_size;   /* the stack grows down from here */
   eng->stack_limit = stack_area + 1;
   CLEARSTK();
   init_stableptr(eng);
-
-  eng->num_reductions = 0;
 
 #if WANT_ARGS
   /* Initialize an IORef (i.e., single element IOArray
@@ -9273,10 +9258,9 @@ MHS_INIT_ARGS(struct engine *eng,
     NODEPTR n;
     /* No GC checks, the heap is empty. */
     n = mkNil();
-    for(int i = gargc-1; i >= 0; i--) {
-      n = mkCons(eng, mkStringC(eng, gargv[i]), n);
+    for(int i = eng->params.argc - 1; i >= 0; i--) {
+      n = mkCons(eng, mkStringC(eng, eng->params.argv[i]), n);
     }
-    n = mkCons(eng, mkStringC(eng, progname), n);
     eng->argarray = arr_alloc(eng, 1, n);      /* An IORef contains a single element array */
     eng->argarray->permanent = true;         /* never GC the arguments, because a T_IO_GETARGREF can reach argarray */
   }
@@ -9284,28 +9268,6 @@ MHS_INIT_ARGS(struct engine *eng,
 
   {
     /* Read the combinator code. */
-    BFILE *bf;
-    if (combexpr) {
-      /* The code is in memory, create a memore buffer BFILE */
-      bf = openb_rd_mem(combexpr, combexprlen);
-#if WANT_STDIO
-      *file_sizep = combexprlen;
-#endif
-    } else {
-#if WANT_STDIO & WANT_ARGS
-      /* Open a regular file */
-      FILE *f = fopen(inname, "rb");
-      if (!f)
-        ERR1("file not found %s", inname);
-      fseek(f, 0, SEEK_END);
-      *file_sizep = ftell(f);   /* find its size */
-      rewind(f);
-
-      bf = add_FILE(f);
-#else
-      ERR("no stdio");
-#endif
-    }
     int c = getb(bf);
 #if WANT_BASE64
     /* Compressed combinators start with a 'z', otherwise 'v' (for version) */
@@ -9327,67 +9289,213 @@ MHS_INIT_ARGS(struct engine *eng,
       /* put it back, we need it */
       ungetb(c, bf);
     }
-    prog = parse_top(eng, bf, xffe_table);
-    if (is_NIL(prog))
+    /* Only the first engine has the foreign exports, see glob_engine. */
+    eng->prog = parse_top(eng, bf, first ? xffe_table : 0);
+    if (is_NIL(eng->prog))
       ERR("deser failed");
     closeb(bf);
   }
 
   /* GC unused stuff, nice for -o */
-  PUSH(prog);
-  want_gc_red = 1;
+  eng->want_gc_red = 1;
   gc(eng);
-  gc(eng);                         /* this finds some more GC reductions */
-  want_gc_red = 0;              /* can be enabled, but it is rarely a win */
-  prog = POPTOP();
-  return prog;
+  gc(eng);                      /* this finds some more GC reductions */
+  eng->want_gc_red = 0;         /* can be enabled, but it is rarely a win */
+  return eng;
 }
 
+/* Run the program of an engine.  This can only be done once. */
+void
+run_engine(struct engine *eng)
+{
+  NODEPTR prog = eng->prog;
+
+  if (is_NIL(prog))
+    ERR("run_engine: no program");
+  /* The main thread has what is left of the program, so do not keep all of it alive here. */
+  eng->prog = NIL_NODEPTR;
+  start_exec(eng, prog);
+#if WANT_STDIO
+  /* Flush standard handles in case there is some BFILE buffering */
+  flushb((BFILE*)FORPTR(eng->comb_stdout)->payload.bs_array);
+  flushb((BFILE*)FORPTR(eng->comb_stderr)->payload.bs_array);
+#endif  /* WANT_STDIO */
+  gc(eng);                      /* Run finalizers */
+}
+
+/* What the +RTS flags set for mhs_main, besides the parameters of the engine. */
+struct main_flags {
+  char *inname;                 /* read the code from this file, -r */
+  char *outname;                /* write the code to this file, and exit, -o */
+  int   dump_ticks;             /* print the tick table, -T */
+};
+
+#if WANT_ARGS
+/*
+ * Decode the +RTS ... -RTS flags, and remove them from argv.
+ * What is left, i.e., the program name and its arguments, becomes the arguments in params.
+ * Returns the number of arguments that are left.
+ */
+static int
+decode_args(int argc, char **argv, struct engine_params *params, struct main_flags *mf)
+{
+  char **av;
+  int inrts = 0;
+
+  if (argc < 1)
+    return argc;
+  av = argv + 1;                /* keep the program name */
+  for (int i = 1; i < argc; i++) {
+    char *p = argv[i];
+    if (inrts) {
+      if (strcmp(p, "-RTS") == 0) {
+        inrts = 0;
+      } else {
+        if (strcmp(p, "-v") == 0)
+          params->verbose++;
+#if WANT_TICK
+        else if (strcmp(p, "-T") == 0)
+          mf->dump_ticks = 1;
+#endif
+        else if (strncmp(p, "-H", 2) == 0)
+          params->heap_size = memsize(&p[2]);
+        else if (strncmp(p, "-K", 2) == 0)
+          params->stack_size = memsize(&p[2]);
+        else if (strncmp(p, "-r", 2) == 0)
+          mf->inname = &p[2];
+#if WANT_STDIO
+        else if (strncmp(p, "-o", 2) == 0)
+          mf->outname = &p[2];
+        else if (strcmp(p, "-B") == 0)
+          params->gcbell++;
+#endif  /* WANT_STDIO */
+        else
+          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] -RTS] arg ...");
+      }
+    } else {
+      if (strcmp(p, "+RTS") == 0) {
+        inrts = 1;
+      } else {
+        *av++ = p;
+      }
+    }
+  }
+  if (av < argv + argc)
+    *av = 0;                    /* something was removed, so there is room for the terminator */
+  params->argc = (int)(av - argv);
+  params->argv = argv;
+  return params->argc;
+}
+#endif  /* WANT_ARGS */
+
+#if WANT_STDIO
+/* Print the statistics of a run, for -v. */
+static void
+print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter_t instrs)
+{
+  if (eng->params.verbose > 1) {
+    PRINT("node size=%"PRIheap", heap size bytes=%"PRIheap"\n", (heapoffs_t)NODE_SIZE, eng->params.heap_size * NODE_SIZE);
+  }
+  setlocale(LC_NUMERIC, "en_US");  /* Make %' work on platforms that support it */
+  PRINT("%"PCOMMA"15"PRIheap" combinator file size\n", (heapoffs_t)file_size);
+  PRINT("%"PCOMMA"15"PRIheap" cells at start\n", start_size);
+  PRINT("%"PCOMMA"15"PRIheap" cells heap size (%"PCOMMA""PRIheap" bytes)\n", eng->params.heap_size, eng->params.heap_size * NODE_SIZE);
+  PRINT("%"PCOMMA"15"PRIcounter" cells allocated (%"PCOMMA".1f Mbyte/s)\n", NUM_ALLOC, NUM_ALLOC * NODE_SIZE / ((double)eng->run_time / 1000) / 1000000);
+  PRINT("%"PCOMMA"15"PRIcounter" GCs\n", eng->num_gc);
+  PRINT("%"PCOMMA"15"PRIcounter" max cells used\n", eng->max_num_marked);
+  PRINT("%"PCOMMA"15"PRIcounter" reductions (%"PCOMMA".1f Mred/s)\n", eng->num_reductions, eng->num_reductions / ((double)eng->run_time / 1000) / 1000000);
+  PRINT("%"PCOMMA"15"PRIcounter" yields (%"PCOMMA""PRIcounter" resched)\n", eng->num_yield, eng->num_resched);
+  PRINT("%"PCOMMA"15"PRIcounter" array alloc\n", eng->num_arr_alloc);
+  PRINT("%"PCOMMA"15"PRIcounter" array free\n", eng->num_arr_free);
+  PRINT("%"PCOMMA"15"PRIcounter" foreign alloc\n", eng->num_fin_alloc);
+  PRINT("%"PCOMMA"15"PRIcounter" foreign free\n", eng->num_fin_free);
+  PRINT("%"PCOMMA"15"PRIcounter" bytestring alloc (max %"PCOMMA""PRIcounter")\n", eng->num_bs_alloc, eng->num_bs_alloc_max);
+  PRINT("%"PCOMMA"15"PRIcounter" bytestring alloc bytes (max %"PCOMMA""PRIcounter")\n", eng->num_bs_bytes, eng->num_bs_inuse_max);
+  PRINT("%"PCOMMA"15"PRIcounter" bytestring free\n", eng->num_bs_free);
+  PRINT("%"PCOMMA"15"PRIcounter" thread create\n", eng->num_thread_create-1);
+  PRINT("%"PCOMMA"15"PRIcounter" thread reap\n", eng->num_thread_reap);
+  PRINT("%"PCOMMA"15"PRIcounter" stableptr alloc\n", eng->num_stable_alloc);
+  PRINT("%"PCOMMA"15"PRIcounter" stableptr free\n", eng->num_stable_free);
+  PRINT("%"PCOMMA"15"PRIcounter" weakptr alloc\n", eng->num_new_weak);
+  PRINT("%"PCOMMA"15"PRIcounter" weakptr free\n", eng->num_gc_weak);
+  {
+    /* XXX temporary */
+    size_t bytes = max_case_arities * sizeof(struct case_arity);
+    for (uint32_t i = 0; i < num_case_arities; i++)
+      bytes += case_arities[i].m * (case_arities[i].tags ? 1 + sizeof(uint16_t) : 1);
+    PRINT("%"PCOMMA"15d case arity entries (%"PCOMMA"d bytes)\n", (int)num_case_arities, (int)bytes);
+  }
+#if MAXSTACKDEPTH
+  PRINT("%"PCOMMA"15d max stack depth\n", (int)eng->max_stack_depth);
+  PRINT("%"PCOMMA"15d max C stack depth\n", (int)eng->max_c_stack);
+#endif
+  // PRINT("%"PCOMMA"15d avg gc stack depth\n", (int)(gc_tot / num_gc));
+  // PRINT("%"PCOMMA"15"PRIcounter" max mark depth\n", max_mark_depth);
+  PRINT("%15.2fs total expired time\n", (double)eng->run_time / 1000);
+  PRINT("%15.2fs gc expired time = %3.1f%% (%.2fs mark + %.2fs scan)\n",
+        (double)(eng->gc_mark_time + eng->gc_scan_time) / 1000,
+        (double)(eng->gc_mark_time + eng->gc_scan_time) / (double)eng->run_time * 100,
+        (double)eng->gc_mark_time / 1000,
+        (double)eng->gc_scan_time / 1000);
+#if WANT_KPERF
+  if (instrs > 0) {
+    PRINT("%"PCOMMA"15"PRIcounter" instructions (%.1f instr/red)\n", instrs, (double)instrs / (double)eng->num_reductions);
+  }
+#endif  /* WANT_KPERF */
+#if GCRED
+  PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter", flip=%"PRIcounter","
+        " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter"\n",
+        eng->red_a, eng->red_k, eng->red_i, eng->red_int, eng->red_flip, eng->red_bi, eng->red_bxi, eng->red_ccbi, eng->red_cc, eng->red_cci, eng->red_ccbbcp);
+  PRINT(" special reductions B'=%"PRIcounter" K4=%"PRIcounter" K3=%"PRIcounter" K2=%"PRIcounter" C'B=%"PRIcounter", Z=%"PRIcounter", R=%"PRIcounter"\n",
+        eng->red_bb, eng->red_k4, eng->red_k3, eng->red_k2, eng->red_ccb, eng->red_z, eng->red_r);
+#endif
+}
+#endif  /* WANT_STDIO */
+
+/* Create the engine for a program that has its main in C, and only uses foreign exports. */
 void
 mhs_init(void)
 {
-  struct engine *eng = new_engine();
-  char *args[2] = { "<mhs_init>", 0 };
-  char *outname;
   size_t file_size;
-  (void)MHS_INIT_ARGS(eng, 1, args, &outname, &file_size);
+
+  if (!new_engine(&default_engine_params, open_code(0, &file_size)))
+    ERR("mhs_init: no code");
 }
 
 int
 mhs_main(int argc, char **argv)
 {
-  struct engine *eng = new_engine();
-  NODEPTR prog;
-  char *outname = 0;
+  struct engine_params params = default_engine_params;
+  struct main_flags mf = { "out.comb", 0, 0 };
+  struct engine *eng;
   size_t file_size = 0;
-#if WANT_KPERF
-  counter_t instrs;
-#endif  /* WANT_KPERF */
-  eng->boot_time = GETTIMEMICRO();
+  counter_t instrs = 0;         /* instructions executed, if they are counted */
 
-  prog = MHS_INIT_ARGS(eng, argc, argv, &outname, &file_size);
+#if WANT_ARGS
+  (void)decode_args(argc, argv, &params, &mf);
+#endif
+  eng = new_engine(&params, open_code(mf.inname, &file_size));
+  if (!eng)
+    ERR("no code");
 
 #if WANT_STDIO
   heapoffs_t start_size = eng->num_marked;
-  if (outname) {
+  if (mf.outname) {
     /* Save GCed file (smaller), and exit. */
-    FILE *out = fopen(outname, "wb");
+    FILE *out = fopen(mf.outname, "wb");
     if (!out)
-      ERR1("cannot open output file %s", outname);
+      ERR1("cannot open output file %s", mf.outname);
     struct BFILE *bf = add_FILE(out);
-    printb(eng, bf, prog, true);
+    printb(eng, bf, eng->prog, true);
     closeb(bf);
     EXIT(0);
   }
-  if (verbose > 2) {
-    pp(eng, stdout, prog);
+  if (eng->params.verbose > 2) {
+    pp(eng, stdout, eng->prog);
   }
 #endif
   eng->run_time -= GETTIMEMILLI();
 
-#if 0
-  topnode = &prog;
-#endif
 #if WANT_KPERF
   if (!start_kperf()) {
     // ERR("kperf init failed");
@@ -9396,81 +9504,21 @@ mhs_main(int argc, char **argv)
 #endif
   }
 #endif  /* WANT_KPERF */
-  start_exec(eng, prog);
-#if WANT_STDIO
-  /* Flush standard handles in case there is some BFILE buffering */
-  flushb((BFILE*)FORPTR(eng->comb_stdout)->payload.bs_array);
-  flushb((BFILE*)FORPTR(eng->comb_stderr)->payload.bs_array);
-#endif  /* WANT_STDIO */
-  gc(eng);                      /* Run finalizers */
+  run_engine(eng);
 #if WANT_KPERF
   instrs = end_kperf();
 #endif  /* WANT_KPERF */
   eng->run_time += GETTIMEMILLI();
 
 #if WANT_STDIO
-  if (verbose) {
-    if (verbose > 1) {
-      PRINT("node size=%"PRIheap", heap size bytes=%"PRIheap"\n", (heapoffs_t)NODE_SIZE, eng->heap_size * NODE_SIZE);
-    }
-    setlocale(LC_NUMERIC, "en_US");  /* Make %' work on platforms that support it */
-    PRINT("%"PCOMMA"15"PRIheap" combinator file size\n", (heapoffs_t)file_size);
-    PRINT("%"PCOMMA"15"PRIheap" cells at start\n", start_size);
-    PRINT("%"PCOMMA"15"PRIheap" cells heap size (%"PCOMMA""PRIheap" bytes)\n", eng->heap_size, eng->heap_size * NODE_SIZE);
-    PRINT("%"PCOMMA"15"PRIcounter" cells allocated (%"PCOMMA".1f Mbyte/s)\n", NUM_ALLOC, NUM_ALLOC * NODE_SIZE / ((double)eng->run_time / 1000) / 1000000);
-    PRINT("%"PCOMMA"15"PRIcounter" GCs\n", eng->num_gc);
-    PRINT("%"PCOMMA"15"PRIcounter" max cells used\n", eng->max_num_marked);
-    PRINT("%"PCOMMA"15"PRIcounter" reductions (%"PCOMMA".1f Mred/s)\n", eng->num_reductions, eng->num_reductions / ((double)eng->run_time / 1000) / 1000000);
-    PRINT("%"PCOMMA"15"PRIcounter" yields (%"PCOMMA""PRIcounter" resched)\n", eng->num_yield, eng->num_resched);
-    PRINT("%"PCOMMA"15"PRIcounter" array alloc\n", eng->num_arr_alloc);
-    PRINT("%"PCOMMA"15"PRIcounter" array free\n", eng->num_arr_free);
-    PRINT("%"PCOMMA"15"PRIcounter" foreign alloc\n", eng->num_fin_alloc);
-    PRINT("%"PCOMMA"15"PRIcounter" foreign free\n", eng->num_fin_free);
-    PRINT("%"PCOMMA"15"PRIcounter" bytestring alloc (max %"PCOMMA""PRIcounter")\n", eng->num_bs_alloc, eng->num_bs_alloc_max);
-    PRINT("%"PCOMMA"15"PRIcounter" bytestring alloc bytes (max %"PCOMMA""PRIcounter")\n", eng->num_bs_bytes, eng->num_bs_inuse_max);
-    PRINT("%"PCOMMA"15"PRIcounter" bytestring free\n", eng->num_bs_free);
-    PRINT("%"PCOMMA"15"PRIcounter" thread create\n", eng->num_thread_create-1);
-    PRINT("%"PCOMMA"15"PRIcounter" thread reap\n", eng->num_thread_reap);
-    PRINT("%"PCOMMA"15"PRIcounter" stableptr alloc\n", eng->num_stable_alloc);
-    PRINT("%"PCOMMA"15"PRIcounter" stableptr free\n", eng->num_stable_free);
-    PRINT("%"PCOMMA"15"PRIcounter" weakptr alloc\n", eng->num_new_weak);
-    PRINT("%"PCOMMA"15"PRIcounter" weakptr free\n", eng->num_gc_weak);
-    {
-      /* XXX temporary */
-      size_t bytes = max_case_arities * sizeof(struct case_arity);
-      for (uint32_t i = 0; i < num_case_arities; i++)
-        bytes += case_arities[i].m * (case_arities[i].tags ? 1 + sizeof(uint16_t) : 1);
-      PRINT("%"PCOMMA"15d case arity entries (%"PCOMMA"d bytes)\n", (int)num_case_arities, (int)bytes);
-    }
-#if MAXSTACKDEPTH
-    PRINT("%"PCOMMA"15d max stack depth\n", (int)eng->max_stack_depth);
-    PRINT("%"PCOMMA"15d max C stack depth\n", (int)eng->max_c_stack);
-#endif
-    // PRINT("%"PCOMMA"15d avg gc stack depth\n", (int)(gc_tot / num_gc));
-    // PRINT("%"PCOMMA"15"PRIcounter" max mark depth\n", max_mark_depth);
-    PRINT("%15.2fs total expired time\n", (double)eng->run_time / 1000);
-    PRINT("%15.2fs gc expired time = %3.1f%% (%.2fs mark + %.2fs scan)\n",
-          (double)(eng->gc_mark_time + eng->gc_scan_time) / 1000,
-          (double)(eng->gc_mark_time + eng->gc_scan_time) / (double)eng->run_time * 100,
-          (double)eng->gc_mark_time / 1000,
-          (double)eng->gc_scan_time / 1000);
-#if WANT_KPERF
-    if (instrs > 0) {
-      PRINT("%"PCOMMA"15"PRIcounter" instructions (%.1f instr/red)\n", instrs, (double)instrs / (double)eng->num_reductions);
-    }
-#endif  /* WANT_KPERF */
-#if GCRED
-    PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter", flip=%"PRIcounter","
-          " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter"\n",
-          eng->red_a, eng->red_k, eng->red_i, eng->red_int, eng->red_flip, eng->red_bi, eng->red_bxi, eng->red_ccbi, eng->red_cc, eng->red_cci, eng->red_ccbbcp);
-    PRINT(" special reductions B'=%"PRIcounter" K4=%"PRIcounter" K3=%"PRIcounter" K2=%"PRIcounter" C'B=%"PRIcounter", Z=%"PRIcounter", R=%"PRIcounter"\n",
-          eng->red_bb, eng->red_k4, eng->red_k3, eng->red_k2, eng->red_ccb, eng->red_z, eng->red_r);
-#endif
-  }
+  if (eng->params.verbose)
+    print_stats(eng, file_size, start_size, instrs);
+#else
+  (void)instrs;
 #endif  /* WANT_STDIO */
 
 #if WANT_TICK
-  if (dump_ticks) {
+  if (mf.dump_ticks) {
     dump_tick_table(eng, stdout);
   }
 #endif
@@ -9492,11 +9540,11 @@ mhs_main(int argc, char **argv)
 /***************************/
 /* Foreign export helpers  */
 
-/* The engine for the wrapper of a foreign export, see cur_engine. */
+/* The engine for the wrapper of a foreign export, see glob_engine. */
 struct engine *
 ffe_engine(void)
 {
-  return cur_engine;
+  return glob_engine;
 }
 
 /* The ffe_value in the C code is a struct node*, but it is really a NODEPTR,
@@ -9572,7 +9620,7 @@ ffe_exec(struct engine *eng)
 void *
 apply_sp(uvalue_t sp, void *arg)
 {
-  struct engine *eng = cur_engine;
+  struct engine *eng = glob_engine;
   GCCHECK(3);
   NODEPTR f = deref_stableptr(eng, sp);
   NODEPTR a = alloc_node(eng, D_PTR);
@@ -10470,10 +10518,23 @@ int num_ffi = sizeof(ffi_table) / sizeof(ffi_table[0]);
 /*******************************/
 /* HsFFI.h API */
 
+/* Create the engine, like mhs_init(), but with the +RTS flags decoded and removed from the arguments. */
 void
 hs_init(int *argc, char **argv[])
 {
-  (void)mhs_main(*argc, *argv);
+  struct engine_params params = default_engine_params;
+  size_t file_size;
+
+  if (glob_engine)
+    return;                     /* hs_init() may be called more than once */
+#if WANT_ARGS
+  if (argc && argv) {
+    struct main_flags mf = { 0, 0, 0 };  /* these flags are only for mhs_main */
+    *argc = decode_args(*argc, *argv, &params, &mf);
+  }
+#endif
+  if (!new_engine(&params, open_code(0, &file_size)))
+    ERR("hs_init: no code");
 }
 
 void
@@ -10492,14 +10553,14 @@ hs_set_argv(int argc, char *argv[])
 void
 hs_perform_gc(void)
 {
-  struct engine *eng = cur_engine;
+  struct engine *eng = glob_engine;
   gc(eng);
 }
 
 void
 hs_free_stable_ptr(void *sp)
 {
-  struct engine *eng = cur_engine;
+  struct engine *eng = glob_engine;
   free_stableptr(eng, (uvalue_t)sp);
 }
 
