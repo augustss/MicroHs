@@ -789,7 +789,7 @@ jc_pp(FILE *f, struct jc_exp *e, int prec)
     break;
   case JE_CASE:
     fprintf(f, "case ");
-    jc_pp(f, e->a, 0);
+    jc_pp(f, e->a, e->a->kind == JE_CASE || e->a->kind == JE_LET1);
     fprintf(f, " of {");
     for (int j = 0; j < e->narms; j++) {
       fprintf(f, "%s C_%d_%d", j ? ";" : "", e->arms[j].k, e->arms[j].n);
@@ -838,7 +838,7 @@ jc_pp_tail(FILE *f, struct jc_exp *e, int ind)
     break;
   case JE_CASE:
     fprintf(f, "case ");
-    jc_pp(f, e->a, 0);
+    jc_pp(f, e->a, e->a->kind == JE_CASE || e->a->kind == JE_LET1);
     fprintf(f, " of\n");
     for (int j = 0; j < e->narms; j++) {
       fprintf(f, "%*sC_%d_%d", ind + 2, "", e->arms[j].k, e->arms[j].n);
@@ -857,6 +857,11 @@ jc_pp_tail(FILE *f, struct jc_exp *e, int ind)
     jc_pp(f, e->a, 0);
     fprintf(f, " in\n");
     jc_pp_tail(f, e->b, ind);
+    break;
+  case JE_LETREC:
+    fprintf(f, "let rec %s =\n", jc_varname(e->var));
+    jc_pp_tail(f, e->a, ind + 2);
+    fprintf(f, "%*sin %s\n", ind, "", jc_varname(e->var));
     break;
   default:
     jc_pp(f, e, 0);
@@ -3095,6 +3100,15 @@ jc_compile(void)
   for (int i = 0; i < ndefs; i++)
     defs[i].exp = jc_dec(defs[i].exp);
   e = jc_dec(e);
+  if (jit_debug) {
+    /* What is compiled, before the lambda lifting makes functions of its parts. */
+    fprintf(stderr, "=== JIT decompiled ===\n");
+    for (int i = 0; i < ndefs; i++) {
+      fprintf(stderr, "%s =\n", jc_varname(defs[i].var));
+      jc_pp_tail(stderr, defs[i].exp, 2);
+    }
+    jc_pp_tail(stderr, e, 0);
+  }
 
   /* The function to compile: the body, or the definition that is the body. */
   int self = JC_NOVAR;

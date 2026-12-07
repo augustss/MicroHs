@@ -10416,6 +10416,9 @@ mhs_main(int argc, char **argv)
     PRINT("%"PCOMMA"15"PRIcounter" max cells used\n", max_num_marked);
     PRINT("%"PCOMMA"15"PRIcounter" reductions (%"PCOMMA".1f Mred/s)\n", num_reductions, num_reductions / ((double)run_time / 1000) / 1000000);
     PRINT("%"PCOMMA"15"PRIcounter" yields (%"PCOMMA""PRIcounter" resched)\n", num_yield, num_resched);
+#if WANT_JIT
+    PRINT("%"PCOMMA"15"PRIcounter" functions compiled (%"PCOMMA""PRIcounter" bytes of code)\n", num_jit_funs, jit_code_bytes);
+#endif  /* WANT_JIT */
     PRINT("%"PCOMMA"15"PRIcounter" array alloc\n", num_arr_alloc);
     PRINT("%"PCOMMA"15"PRIcounter" array free\n", num_arr_free);
     PRINT("%"PCOMMA"15"PRIcounter" foreign alloc\n", num_fin_alloc);

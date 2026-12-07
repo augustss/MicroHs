@@ -657,7 +657,7 @@ The JIT compiler is only in runtimes with the assembly evaluator, which for now 
 * Compiled code does not work well with threads, with `-j` or with `compile`. When a thread is rescheduled, e.g., at the end of its time slice, it starts again from its root when it gets to run. The interpreter loses nothing by that, but a compiled function that was running starts again from its entry. So when other threads take time slices, a compiled function that needs more than a time slice never finishes.
 * A function with ticks (see [Profiling](#profiling)) is not compiled, so the counts stay right.
 
-`+RTS -dj -RTS` prints what is compiled: for each function its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
+`+RTS -dj -RTS` prints what is compiled. First the lambda expression that the function was decompiled to, after `=== JIT decompiled ===`. The compiler makes functions of its own out of parts of it, e.g., out of a local function, and then comes each function that is compiled, with its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
 ```
 === JIT self arity=1 ninsns=172 nrefs=1 ===
 \ x1 ->
@@ -690,7 +690,7 @@ Programs compiled with MicroHs, including `mhs` itself, take runtime flags betwe
 
 * `-HSIZE` set the heap size to `SIZE` cells. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `50M`.
 * `-KSIZE` set the stack size to `SIZE` entries. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `300k`.
-* `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, and garbage collections. Can be repeated for more output.
+* `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, garbage collections, and functions compiled to machine code. Can be repeated for more output.
 * `-T` print how many times each function was called, for a program compiled with `-T` (see [Profiling](#profiling)).
 * `-B` ring the bell on every garbage collection.
 * `-S[N[,T]]` sample the evaluation about every `N` reductions (default 1000), and print the hottest function nodes when the program exits; a node is hot when it has been the function in `T` samples (default 20). Only in a runtime compiled with `WANT_SAMPLE` (see [Sampling hot function nodes](#sampling-hot-function-nodes)).
