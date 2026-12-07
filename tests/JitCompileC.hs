@@ -275,6 +275,16 @@ applyTwice f x = f (f x)
 from9 :: (Int -> Int -> Int) -> Int -> Int
 from9 l acc = l acc 9
 
+-- A case, a let, and a loop as the second argument of a seq.
+seqCase :: Int -> Maybe Int -> Int
+seqCase a m = a `seq` (case m of { Just b -> a + b; Nothing -> a * 2 })
+
+seqLet :: Int -> Int -> Int
+seqLet a b = a `seq` (let t = a * b in t + t)
+
+seqLoop :: Int -> Int -> Int
+seqLoop acc n = acc `seq` (let { n' = n - 1; acc' = acc + n } in if n' == 0 then acc' else seqLoop acc' n')
+
 tryArith :: a -> IO (Either ArithException a)
 tryArith x = try (evaluate x)
 
@@ -316,6 +326,7 @@ main = do
   print (useBoth inc3 nfib (* 2) 1, twice add3 inc3 4, viaPap (add3 1 2) 5)
   print (fst (mkFun 3) 4, snd (mkFun 3) 4, lazyCase (Just 1) 2, lazyCase Nothing 2, sumFrom 10 0 1)
   print (lazyDefault Green 1, lazyDefault Black 1, lazyDefault Blue 2, fst (lazyLet 3) 4, applyTwice (+ 1) 1, from9 (+) 1)
+  print (seqCase 3 (Just 4), seqCase 3 Nothing, seqLet 3 4, seqLoop 0 10)
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -443,6 +454,9 @@ main = do
       twiceLoop = applyTwice (from9 loop)
   print (twiceLam 5, twiceLam0 5, twiceLoop 7)  -- run, so they are evaluated
   print (compile twiceLam 5, compile twiceLam0 5, compile twiceLoop 7)
+  -- The second argument of a seq is in tail position: a case, a let, or a
+  -- loop there is code of the function, and not a function of its own.
+  print (compile seqCase 3 (Just 4), compile seqCase 3 Nothing, compile seqLet 3 4, compile seqLoop 0 10)
   -- An argument that is used again after a GC.  The GC replaces the node of a
   -- small Int by an indirection to the shared one, and it does not redirect
   -- every pointer to it.

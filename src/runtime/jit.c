@@ -2990,6 +2990,17 @@ jc_lift_tail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
   }
   case JE_LAM:
     return jc_lift_helper(st, bound, e);
+  case JE_APP: {
+    /* seq a b has b in tail position too (see jc_tail), so a case or a let
+     * there is not a function of its own. */
+    enum node_tag op;
+    struct jc_exp *a, *b;
+    if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
+      x = jc_lift_nontail(st, bound, a);
+      return jc_app(jc_app(e->a->a, x), jc_lift_tail(st, bound, b));
+    }
+    return jc_lift_nontail(st, bound, e);
+  }
   default:
     return jc_lift_nontail(st, bound, e);
   }
