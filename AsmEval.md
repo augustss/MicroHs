@@ -203,7 +203,7 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
 
     1011 nodes get hot. 805 are compiled, to 2318 functions with 1.32 MB of code, in 14 ms; 206 are not, nearly all because they are not functions. Without the install (the code thrown away) 2855 nodes get hot and compile to 19087 functions with 11 MB of code: when a function is code, the nodes inside it no longer show up in the samples.
 
-    Where the time goes with `-j` (the `sample` tool, 1 ms samples of the whole run, before the two changes below): 24% in compiled code, 64% in the evaluator, 12% in the GC. In 31% of the samples the evaluator is at a call of a compiled function (the `JIT` head in the `-S` report), and the hottest node that is not compiled has 0.3% of the samples. So what is left is not a few hot functions that are missed.
+    Where the time goes with `-j` (the `sample` tool, 1 ms samples of the whole run, by the function that is running): 21% in compiled code, 67% in the evaluator, 11.5% in the GC, 1% in the system. That is 1.7 s, 5.5 s and 1.0 s of the 8.3 s. Interpreted, with `-S`, it is 12.1 s, of which 1.4 s in the GC. The evaluator does 1.79G reductions with `-j` and 2.63G without. In 31% of the sampler's samples the evaluator is at a call of a compiled function (the `JIT` head in the `-S` report), and the hottest node that is not compiled has 0.3% of the samples. So what is left is not a few hot functions that are missed.
   - **Interval and threshold** (the same compile, best of 3):
 
     | `-j` | Time | Instructions | Nodes compiled | Code |
