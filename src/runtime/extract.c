@@ -6,7 +6,7 @@
  * its value that is code, i.e., the partial applications that make up the
  * function.  It is the input of the JIT.
  * This file is included by eval.c.  lib/Mhs/Extract.hs is the same algorithm
- * in Haskell; keep them in sync.
+ * in Haskell, except that it does not look through compiled code (see below).
  *
  * The graph is traversed depth first from the root, and the application
  * nodes that are code, i.e., partial applications, are copied into an array.
@@ -26,6 +26,19 @@
  * The array, with a hash table on the address (jx_lookup), is also the table
  * of visited nodes, so sharing is kept.  A cycle back to the root is a
  * reference to the root's copy, entry 0.
+ *
+ * Compiled code is looked through: where the traversal finds a D_JIT node,
+ * it goes on in the graph that the code was compiled from, jd_orig.  So a
+ * function has the functions that it uses in it, also the ones that were
+ * compiled before it.  That matters with +RTS -j, where a partial application
+ * inside a function often gets hot, and is compiled, before the function
+ * does: if its code were a value, the function would be a few pieces that
+ * call each other through the evaluator.  When such a node is not copied
+ * after all, since it starts a cycle or is cut, the reference is to the
+ * compiled code, and not to the graph it was compiled from.
+ * Code without an original, i.e., a function that the lambda lifter made,
+ * is a value.  The root is not looked through: a partial application of
+ * compiled code is not a function to extract.
  *
  * Finding the cycles needs a depth first traversal, but cutting the copy at
  * the size limit in depth first order would spend it on whatever is first,
@@ -54,6 +67,8 @@ struct jx_opnd {
 
 struct jx_entry {
   NODEPTR        orig;          /* the node it is a copy of, or refers to */
+  NODEPTR        ref;           /* the node as it was found: orig, or the compiled code
+                                 * that orig is the original of; only used by jx_extract */
   enum jx_kind   kind;
   bool           active;        /* being copied, i.e., on the traversal stack */
   bool           starts_cycle;  /* the traversal came back to it while it was active */
@@ -66,6 +81,7 @@ static int jx_copies;           /* the number of JX_COPY entries */
 static int jx_limit;            /* the size limit: the most JX_COPY entries in the result */
 static int jx_made;             /* the number of copies made, also dropped ones */
 static int jx_max_limit;        /* the limit that jx and jx_table are allocated for */
+static bool jx_through;         /* in the traversal: look through compiled code */
 
 /* Skip indirections. */
 static NODEPTR
@@ -83,11 +99,12 @@ static enum jx_kind
 jx_classify(NODEPTR p)
 {
   int d = 0;                    /* arguments so far */
+  bool pap = false;             /* a partial application of compiled code */
   NODEPTR n = p;
   for (;;) {
     if (is_VIRT(n)) {
       int a = arity_virt(n);
-      return a < 0 ? JX_DATA : d < a ? JX_COPY : JX_REDEX;
+      return a < 0 ? JX_DATA : d < a ? JX_COPY : pap ? JX_DATA : JX_REDEX;
     }
     NODEPTR f = FUN(n);
     if (is_AP(f)) {
@@ -99,8 +116,21 @@ jx_classify(NODEPTR p)
     case D_IND:      n = ARG(n); continue;
     case D_IO_CCALL: return d < FFI_IX(GETVALUE(n)).ffi_arity ? JX_COPY : JX_REDEX;
     case D_TICK:     return d < 1 ? JX_COPY : JX_REDEX;
-    /* Compiled code, or a partial application of it, is a value: there is nothing to copy. */
-    case D_JIT:      return d < (int)JIT(n)->jd_arity ? JX_DATA : JX_REDEX;
+    case D_JIT:
+      if (d >= (int)JIT(n)->jd_arity)
+        return pap ? JX_DATA : JX_REDEX;
+      /* Compiled code, or a partial application of it: a value.  Looked
+       * through, it is what it was compiled from, which is code to copy if
+       * that is a partial application too.  It need not be: the code has a
+       * parameter for every lambda of the function, and the head of the
+       * original can be a combinator that needs fewer arguments.  Then it
+       * stays a value.  Not looked through, there is nothing to copy. */
+      if (jx_through && !is_NIL(JIT(n)->jd_orig)) {
+        pap = true;
+        n = JIT(n)->jd_orig;
+        continue;
+      }
+      return JX_DATA;
     case D_BADDYN:   return JX_REDEX; /* evaluating it is an error */
     default:         return d == 0 ? JX_DATA : JX_REDEX; /* a value, or an error */
     }
@@ -176,6 +206,16 @@ jx_visit(NODEPTR p)
     o.leaf = p;
     return o;
   }
+  /* Look through compiled code, at what it was compiled from.  The original
+   * of explicitly compiled code is the node itself, which can have been
+   * compiled again by +RTS -j, and then it is an indirection to that code. */
+  NODEPTR ref = p;
+  while (jx_through && !is_VIRT(p) && !is_AP(FUN(p)) && get_DATA_TAG(FUN(p)) == D_JIT && !is_NIL(JIT(p)->jd_orig))
+    p = jx_skip_ind(JIT(p)->jd_orig);
+  if (is_VIRT(p)) {
+    o.leaf = p;
+    return o;
+  }
   int found = jx_lookup(p);
   if (found >= 0) {
     if (jx[found].active && found != 0)
@@ -205,7 +245,7 @@ jx_visit(NODEPTR p)
   if (k == JX_COPY && jx_made >= JX_EXPLORE * jx_limit)
     k = JX_CUT;
   int i = jx_n++;
-  jx[i] = (struct jx_entry){ .orig = p, .kind = k };
+  jx[i] = (struct jx_entry){ .orig = p, .ref = ref, .kind = k };
   jx_insert(p, i);
   o.index = i;
   if (k != JX_COPY)
@@ -226,7 +266,7 @@ jx_visit(NODEPTR p)
       if (jx[j].kind == JX_COPY)
         jx_copies--;
     jx_n = i + 1;
-    jx[i] = (struct jx_entry){ .orig = p, .kind = JX_CYCLE };
+    jx[i] = (struct jx_entry){ .orig = p, .ref = ref, .kind = JX_CYCLE };
   }
   return o;
 }
@@ -319,7 +359,13 @@ jx_extract(NODEPTR r, int limit)
   jx_n = 0;
   jx_copies = 0;
   jx_made = 0;
+  jx_through = true;
   (void)jx_visit(r);
+  jx_through = false;
   jx_select();
+  /* What is not copied is a reference to the node as it was found. */
+  for (int i = 1; i < jx_n; i++)
+    if (jx[i].kind != JX_COPY)
+      jx[i].orig = jx[i].ref;
   return true;
 }

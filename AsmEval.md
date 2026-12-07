@@ -194,58 +194,85 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
   - **Serialization:** `jd_orig` of the descriptor is a copy of the node as it was, so the code is written as `compile` applied to the original graph. Two limits. A function that the lambda lifter made has no graph, so a closure of one cannot be serialized (`serialize JIT unimplemented`), and the cache of the compiler has such closures: `mhs -CW` with `-j` fails with the exception `Serialize`. And in the original graph a recursive call is a pointer to the node, which now is the code, so after a load the function is compiled again with its recursive calls through the evaluator.
   - **Repeatable:** the sampler's table is hashed on the index of a node, not its address, so every run compiles the same nodes at the same points. (But one more character in the command line moves the nodes, and then other nodes are compiled.)
   - **The sample interval varies** (`sample_next`): the interval, give or take a quarter of it, from a fixed pseudo-random sequence. With a fixed interval the samples can be in step with a loop. The loop of `benchmarks/Loads/NumericIntegration.hs` takes 75 reductions, so an interval of 1000 only ever saw 3 points of it: 3 small pieces were compiled, the loop never was, and the program took 2.6 s instead of the interpreter's 1.4 s. Now it takes 0.9 s.
+  - **Compiled code is looked through** (`extract.c`): where the extraction of a function finds a `D_JIT` node, it goes on in the graph that the code was compiled from (`jd_orig`), so the function gets the code of what it uses in it, also of what was compiled before it. Before this, compiled code was a value to the extractor, and the function called it through the evaluator. That was what kept most of the time in the evaluator, and not the size limit. For the compile of the compiler with `-j`, before the change:
+
+    | What happened to the 1011 hot nodes | Nodes |
+    |---|---|
+    | compiled | 805 |
+    | not a function: a partial application of compiled code | 143 |
+    | not a function: a constructor with fields | 54 |
+    | nothing to compile: a partial application of a primitive (`IO.>>=`, `+`, ...) | 7 |
+    | a permanent node of the runtime | 2 |
+
+    | Where the extraction stopped | Places before | Nodes before | Places now | Nodes now |
+    |---|---|---|---|---|
+    | compiled code: the code, or a partial application or a call of it | 1209 | 442 | 229 | 71 |
+    | compiled code that starts a cycle | | | 131 | 50 |
+    | a constructor with fields | 312 | 53 | 464 | 104 |
+    | a constant (`INT`, `INT64`, `FORPTR`) | 183 | 56 | 540 | 112 |
+    | a redex of a combinator or a primitive | 467 | 69 | 950 | 144 |
+    | the start of a cycle, not compiled | 166 | 26 | 207 | 35 |
+    | the size limit, 4000 application nodes | 215 | 2 | 161 | 2 |
+    | the exploration limit, 16000 nodes visited | 30 | 3 | 98 | 10 |
+    | all | 2582 | | 2780 | |
+
+    ("Before" is for the 805 compiled nodes, "now" for the 798 that are compiled after the change, of 954 hot ones.) Before, more than half of the compiled nodes had 1 or 2 application nodes (351 and 177 of the 805; 247 of those were just a use of compiled code), and 442 of them stopped at compiled code. A function was compiled in pieces: whichever partial application inside it had its 100 samples first was compiled by itself, and then everything that contained it called it. Now the code of a hot node has 52 application nodes on average, before it had 25. The redexes are now mostly `U` (416), `B` (239), `C'B` (115) and `fromUTF8` (61): what had not been evaluated when the function was compiled.
+
+    A node that is found through compiled code but is not copied, since it starts a cycle or is cut, is a reference to the compiled code. A partial application of compiled code that is saturated for the head of the original (code with 3 parameters for `B + ...`) stays a value. A function that the lambda lifter made has no original, and is a value. The root is not looked through, so a hot partial application of compiled code is still "not a function" (94 nodes now). `Mhs.Extract` does not do this.
   - **Self-compile** (Apple Silicon, `MicroHs.Main` with the libraries, no cache, `/usr/bin/time -l`; the output is identical):
 
     | | Time | Instructions | Cycles |
     |---|---|---|---|
-    | interpreted | 11.6 s | 154.6G | 55.5G |
-    | `+RTS -j` | 8.3 s | 112.1G | 38.8G |
+    | interpreted | 12.1 s | 154.7G | 56.0G |
+    | `+RTS -j` | 6.5 s | 83.1G | 29.8G |
+    | `+RTS -j1000,20` | 5.1 s | 65.4G | 23.4G |
 
-    1011 nodes get hot. 805 are compiled, to 2318 functions with 1.32 MB of code, in 14 ms; 206 are not, nearly all because they are not functions. Without the install (the code thrown away) 2855 nodes get hot and compile to 19087 functions with 11 MB of code: when a function is code, the nodes inside it no longer show up in the samples.
+    (Before the look-through `-j` took 112.1G instructions and 38.8G cycles: 8.3 s, when the interpreted run took 11.6 s.) 954 nodes get hot. 798 are compiled, to 3492 functions with 2.11 MB of code, in 27 ms; 156 are not, nearly all because they are not functions. Without the install (the code thrown away) 2855 nodes get hot and compile to 19087 functions with 11 MB of code: when a function is code, the nodes inside it no longer show up in the samples.
 
-    Where the time goes with `-j` (the `sample` tool, 1 ms samples of the whole run, by the function that is running): 21% in compiled code, 67% in the evaluator, 11.5% in the GC, 1% in the system. That is 1.7 s, 5.5 s and 1.0 s of the 8.3 s. Interpreted, with `-S`, it is 12.1 s, of which 1.4 s in the GC. The evaluator does 1.79G reductions with `-j` and 2.63G without. In 31% of the sampler's samples the evaluator is at a call of a compiled function (the `JIT` head in the `-S` report), and the hottest node that is not compiled has 0.3% of the samples. So what is left is not a few hot functions that are missed.
+    Where the time goes with `-j` (the `sample` tool, 1 ms samples of the whole run, by the function that is running): 14% in compiled code, 75% in the evaluator, 9% in the GC, 2% in the system. That is 0.9 s, 4.8 s and 0.6 s of the 6.5 s. Interpreted, with `-S`, it is 12.1 s, of which 1.4 s in the GC. The evaluator does 1.41G reductions with `-j` and 2.63G without. In 13% of the sampler's samples the evaluator is at a call of a compiled function (the `JIT` head in the `-S` report; 31% before the look-through). What the evaluator still does is not analysed.
   - **Interval and threshold** (the same compile, best of 3):
 
     | `-j` | Time | Instructions | Nodes compiled | Code |
     |---|---|---|---|---|
-    | `1000,100` (the default) | 8.26 s | 112.1G | 805 | 1.3 MB |
-    | `1000,50` | 7.87 s | 107.4G | 1145 | 2.1 MB |
-    | `1000,20` | 7.63 s | 103.8G | 1678 | 3.0 MB |
-    | `1000,10` | 8.24 s | 113.8G | 2171 | 3.8 MB |
-    | `1000,5` | 8.82 s | 123.4G | 2462 | 4.4 MB |
-    | `1000,2` | 7.01 s | 95.9G | 2947 | 4.3 MB |
-    | `300,30` | 8.32 s | 109.5G | 2342 | 3.9 MB |
-    | `100,20` | 8.45 s | 111.4G | 2977 | 4.5 MB |
-    | `3000,30` | 8.57 s | 118.0G | 895 | 1.6 MB |
+    | `1000,100` (the default) | 6.48 s | 83.1G | 798 | 2.1 MB |
+    | `1000,50` | 5.80 s | 74.7G | 1300 | 4.7 MB |
+    | `1000,20` | 5.09 s | 65.5G | 1844 | 7.4 MB |
+    | `1000,10` | 5.10 s | 66.6G | 2394 | 11.9 MB |
+    | `1000,5` | 4.84 s | 63.7G | 2709 | 15.5 MB |
+    | `1000,2` | 4.47 s | 59.4G | 2844 | 14.2 MB |
+    | `300,30` | 5.13 s | 65.6G | 2554 | 10.6 MB |
+    | `100,20` | 5.21 s | 66.0G | 3196 | 17.8 MB |
+    | `3000,30` | 6.24 s | 81.1G | 863 | 2.5 MB |
 
-    There is no trend: 3 times the code is 15% better or 10% worse than the default. Which nodes are compiled matters more than how early or how many, and that is decided by where the samples happen to fall: a node inside a function can get hot before the function does, and is then code of its own. The defaults are unchanged.
-  - **The benchmarks of `benchmarks/Loads`** (seconds, best of 3, the same output in every case; "fixed" is the sampler before the interval varied):
+    A lower threshold is better now, down to about 20; below that there is little more, for twice the code. Before the look-through there was no trend (95.9G to 123.4G for the same settings): which node inside a function got hot first decided more than how early or how many. The defaults are unchanged.
+  - **The benchmarks of `benchmarks/Loads`** (seconds, best of 3, the same output in every case; "before" is before the look-through):
 
-    | | Interpreted | `-j`, fixed | `-j` |
-    |---|---|---|---|
-    | NFib | 0.27 | 0.17 | 0.05 |
-    | TightIntLoop | 0.56 | 0.02 | 0.03 |
-    | NumericIntegration | 1.40 | 2.62 | 0.91 |
-    | FibInteger | 4.38 | 4.17 | 4.12 |
-    | FibInt | 0.34 | 0.06 | 0.06 |
-    | FibTail | 3.25 | 0.16 | 0.30 |
-    | PrimesSieve | 0.23 | 0.20 | 0.20 |
-    | MergeSort | 0.58 | 0.31 | 0.28 |
-    | ExprEval | 0.22 | 0.12 | 0.09 |
-    | ForkJoin | 0.10 | 0.01 | 0.02 |
-    | ListFusion | 2.83 | 2.22 | 2.32 |
+    | | Interpreted | `-j`, before | `-j` | `-j1000,20` |
+    |---|---|---|---|---|
+    | NFib | 0.27 | 0.06 | 0.06 | 0.05 |
+    | TightIntLoop | 0.57 | 0.03 | 0.03 | 0.06 |
+    | NumericIntegration | 1.43 | 0.93 | 0.82 | 0.82 |
+    | FibInteger | 4.45 | 4.19 | 4.15 | 4.22 |
+    | FibInt | 0.34 | 0.06 | 0.06 | 0.06 |
+    | FibTail | 3.27 | 0.30 | 0.32 | 0.27 |
+    | PrimesSieve | 0.23 | 0.20 | 0.20 | 0.20 |
+    | MergeSort | 0.60 | 0.29 | 0.22 | 0.12 |
+    | ExprEval | 0.22 | 0.09 | 0.08 | 0.08 |
+    | ForkJoin | 0.10 | 0.02 | 0.02 | 0.03 |
+    | ListFusion | 2.88 | 2.35 | 2.22 | 2.19 |
   - **A bug in the compiled code, found by `-j`** (fixed, with a test in `tests/JitCompileC.hs`): the code evaluates an argument or a field once, puts the evaluated node in its cell, and later reads the unboxed value through the cell without an evaluation (`UNBOX_EVALED_ARG`, `UNBOX_EVALED_SLOT`). The GC replaces the node of a small `Int` by an indirection to the shared one, and does not redirect a cell whose node is already marked, so after a GC in the middle of the function the value that was read was a pointer. It made a compile of the compiler fail in `Mhs.WordMap.!`, at one setting of the sampler out of some 40 that were run. These two now follow indirections (3 more instructions). `Mhs.Compile` has the same bug.
-  - **Tests:** `tests/JitAuto.hs` is run with `+RTS -j10,2` by the test suite, so the compiler that compiles it runs with the JIT too. A runtime built with `-DJIT_DEFAULT=1` has `-j` on from the start, and `-DSAMPLE_INTERVAL=10 -DSAMPLE_THRESHOLD=2` then makes nearly everything code. With `bin/mhs` built like that, 128 of the 130 tests of `tests/all.tests` pass (each run by itself, with a cache from a normal `mhs`): all but `TextOps` and `Throw`. With the fixed sample interval it was 125; the other three depend on where the samples fall, and what made them fail is still there. None of the 5 is wrong code:
+  - **Tests:** `tests/JitAuto.hs` is run with `+RTS -j10,2` by the test suite, so the compiler that compiles it runs with the JIT too. A runtime built with `-DJIT_DEFAULT=1` has `-j` on from the start, and `-DSAMPLE_INTERVAL=10 -DSAMPLE_THRESHOLD=2` then makes nearly everything code. With `bin/mhs` built like that, 127 of the 130 tests of `tests/all.tests` pass (each run by itself, with a cache from a normal `mhs`): all but `Reflect`, `TextOps` and `Throw`. `MVar` and `ThrowToSync` have failed in earlier runs; they depend on where the samples fall, and what made them fail is still there. None of the 5 is wrong code:
     - `Reflect` prints the graph of functions, where code shows as `compile`.
     - `TextOps` and `Throw` have a compiled loop that needs more than a time slice while another thread is runnable (a forcing loop over a list of 100000, and the busy loop `delay`). It starts over at each slice and never finishes. This is the open problem below.
     - `MVar` has two threads that print, and a reschedule for an install comes in the middle of a `putStrLn`, so the lines mix differently.
     - `ThrowToSync` prints `Uncaught child exception: thread killed`. One extra reschedule does this, with nothing compiled, so it is a race in the runtime and not in the JIT: a thread gets a second `killThread` while `childHandler` handles the first, the second is raised when the handler's mask ends, there is no handler any more, and `start_exec` only knows the `ThreadKilled` of the runtime (an `Int`), not the one `killThread` throws.
-  - **Sanitizers:** the assembly evaluator, and so the JIT, is off in a build with a sanitizer (`ASM_HAVE_SANITIZER`). With that test taken out of `eval_asm_defs.h`, a build with `-fsanitize=address,undefined` runs `JitCompileC`, four of the benchmarks with `-j`, and the compile of the compiler with `-j` (12 s, the same output) with no report from the JIT or the GC. The only reports are the evaluator's conversions of `1e30` and a NaN to an `Int`, which `JitCompileC` does on purpose.
+  - **Sanitizers:** the assembly evaluator, and so the JIT, is off in a build with a sanitizer (`ASM_HAVE_SANITIZER`). With that test taken out of `eval_asm_defs.h`, a build with `-fsanitize=address,undefined` runs `JitCompileC`, four of the benchmarks with `-j`, and the compile of the compiler with `-j` and with `-j1000,10` (8 s and 7 s, the same output) with no report from the JIT or the GC. The only reports are the evaluator's conversions of `1e30` and a NaN to an `Int`, which `JitCompileC` does on purpose.
   - **Open:**
     - Compiled code and threads: with several threads a reschedule also happens at the end of every time slice, and a compiled function that needs more than a slice then never finishes (also with `compile`, without `-j`); if the lost thunk is an `unsafePerformIO`, its effects happen again.
     - Serialization of lifted functions.
-    - Calls between compiled functions go through the evaluator. This includes a node that got hot and was compiled before a function that contains it: to the extractor it is then a value, so the function calls it instead of containing it. How often that happens is not measured.
-    - Which node is compiled: the function, or a node inside it that got hot first (see the table of intervals and thresholds).
+    - Calls between compiled functions go through the evaluator: a recursive function that is used by another one, a lifted function, and a partial application of code that is hot by itself.
+    - A function that is compiled before all of it has been evaluated has redexes in it, and it calls the evaluator for them from then on.
+    - Many of the hot nodes are a few combinators of a function (213 of the 798 have 1 application node). They are compiled, and used until the function is.
     - A strict tail recursive loop in the evaluator leaves a chain of indirections that grows until the next GC, and the GC's mark follows it: in `NumericIntegration`, interpreted, the mark takes 0.38 s of the 1.45 s (11 GCs), although at most 12735 cells are in use. It follows 40 million indirections, in chains of up to 1.25 million. With a heap of 8M cells there are 53 GCs and the chains are up to 200 thousand long; it is the same 40 million, in 0.24 s. This is not the JIT, but the 2.6 s of the fixed interval above is this too: the same number of instructions as interpreted, and 1.5 s in the mark.
 - **Remaining / planned optimizations:**
   - **Faster FFI calls:** Today every `LFFI` (`D_IO_CCALL`) call allocates `AP`s and falls back through `L_evala_top` → `evali` → `D_IO_CCALL` → `ffitab` wrapper (`mhs_to_*`/`mhs_from_*`) → `IO.>>=`/`IO.return` (`P`), and `withForeignPtr` adds `fp2p` + `seq` + `IO.>>=` wrappers around arguments. Adding compact argument/return type signatures and the raw C function pointer to `ffitab` entries would let the JIT inline the wrapper directly—unboxing/extracting arguments into AAPCS64 registers, calling the C function directly, and consuming/boxing the return value without `evali`, `mhs_*` wrappers, or `IO.>>=`/`P` allocation.

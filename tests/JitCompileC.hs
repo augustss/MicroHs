@@ -71,8 +71,31 @@ pickFun b x = case b of
   True  -> (x +)
   False -> (x -)
 
-spin :: Int -> Int
-spin n = seq n (spin (n + 1))
+-- A loop that does not end, when m is negative.
+spinTo :: Int -> Int -> Int
+spinTo m n = if n == m then n else spinTo m (n + 1)
+
+plus1 :: Int -> Int
+plus1 = (+ 1)
+
+add3 :: Int -> Int -> Int -> Int
+add3 x y z = x + y * z
+
+inc3 :: Int -> Int
+inc3 x = x + 3
+
+mulAdd :: Int -> Int -> Int
+mulAdd k x = x * k + 1
+
+-- Functions that use other functions, which are compiled ones in the test.
+useBoth :: (Int -> Int) -> (Int -> Int) -> (Int -> Int) -> Int -> Int
+useBoth inc nf f x = f (inc x) + nf (inc 2)
+
+twice :: (Int -> Int -> Int -> Int) -> (Int -> Int) -> Int -> Int
+twice add inc x = add x x (inc x)
+
+viaPap :: (Int -> Int) -> Int -> Int
+viaPap p z = p z + 1
 
 -- seq of a shared variable (a Let1) whose value is a constructor with fields.
 letSeq :: Int -> Int
@@ -262,6 +285,8 @@ main = do
   testConvs convD convF convI
   print (convI64 (-5) maxBound minBound maxBound)
   testRaw bitsD fromBitsD bitsF fromBitsF rawF
+  print (plus1 2, add3 1 2 3, inc3 1, mulAdd 2 3, spinTo 100 0)
+  print (useBoth inc3 nfib (* 2) 1, twice add3 inc3 4, viaPap (add3 1 2) 5)
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -327,11 +352,28 @@ main = do
       sumP  = compile sumTree
   print (nfibP 10, sumP (mkTree 3), nfibP 12)
   -- Compiling something that is not a function, or is already compiled, gives it back.
-  print (compile (42 :: Int), compile "abc", compile (Just (3 :: Int)), compile nfib' 10, compile (+ (1 :: Int)) 2)
+  print (compile (42 :: Int), compile "abc", compile (Just (3 :: Int)), compile nfib' 10)
+  -- A section.
+  print (compile plus1 2)
+  -- A function that has not been run: its overloading is not resolved, so
+  -- the code has redexes for it, which it evaluates.  (All the other
+  -- functions here are run before they are compiled.)
+  print (compile (\ x y -> x * y + 1 :: Int) 3 4)
   -- A partial application of a compiled function.
-  let add3 = compile (\ x y z -> x + y * z :: Int)
-      add3' = compile (add3 1 2)
-  print (map (add3 1 2) [3, 4], map add3' [3, 4])
+  add3' <- compileIO add3
+  let add3p = compile (add3' 1 2)
+  print (map (add3' 1 2) [3, 4], map add3p [3, 4])
+  -- A function that uses compiled functions: it is compiled with what they
+  -- were compiled from in it, except for a recursive one, which it calls.
+  inc3' <- compileIO inc3
+  let useBothP = useBoth inc3' nfib'
+      twiceP = twice add3' inc3'
+      viaPapP = viaPap add3p
+  print (inc3' 1, useBothP (* 2) 1, twiceP 4, viaPapP 5)        -- run, so they are evaluated
+  let useBoth' = compile useBothP
+      twice' = compile twiceP
+      viaPap' = compile viaPapP
+  print (useBoth' (* 2) 1, twice' 4, useBoth' nfib' 7, viaPap' 5)
   -- Compiled code survives garbage collections, and so does what it refers to.
   performGC
   print (nfib' 15, sumTree' (mkTree' 6), length (addToAll' 1 [1 .. 10000]))
@@ -353,9 +395,10 @@ main = do
   print (seven + again' seven 1, [seven, again' seven 2, seven])
   print (eight + againBox' (Box eight) 1, [eight, againBox' (Box eight) 2, eight])
   -- Many compilations.
-  print (sum [ compile (\ x -> x * k + 1) 2 | k <- [1 .. 300 :: Int] ])
-  spin' <- compileIO spin
-  tid <- forkIO (void (evaluate (spin' 0)))
+  print (sum [ compile (mulAdd k) 2 | k <- [1 .. 300 :: Int] ])
+  -- A compiled loop is preempted.
+  spin' <- compileIO spinTo
+  tid <- forkIO (void (evaluate (spin' (-1) 0)))
   threadDelay 10000
   killThread tid
   putStrLn "preempted"
