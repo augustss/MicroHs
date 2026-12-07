@@ -129,6 +129,14 @@
 #endif
 
 /*
+ * Include the sampler for hot function nodes (+RTS -S).
+ * It costs nothing when it is not used.
+ */
+#if !defined(WANT_SAMPLE)
+#define WANT_SAMPLE 1
+#endif
+
+/*
  * Use CPU counters.
  * Only available on:
  *  - MacOS with M4 CPU

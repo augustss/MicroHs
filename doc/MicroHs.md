@@ -615,6 +615,23 @@ Only code compiled with `-T` has counters, so, e.g., functions from installed pa
 
 For overall numbers, use `+RTS -v -RTS`, which prints the number of reductions, allocated cells, garbage collections, etc. In interactive mode, `:set +s` shows the time, reductions, and allocated cells for each evaluation.
 
+### Sampling hot function nodes
+
+`+RTS -S -RTS` samples the evaluation, and prints the hottest function nodes of the graph when the program exits. It is the first step of a JIT compiler, which will compile the nodes that get hot; for now they are only reported. It needs no special compilation, but the runtime must have been compiled with `WANT_SAMPLE` (the default on Unix).
+
+In a combinator graph most functions only exist at run time: a function value is any partial application, e.g., an overloaded function applied to its dictionary. So what is sampled is function nodes in the graph, not definitions.
+
+Every `N` reductions (`-S[N]`, default 1000) the sampler looks at the spine of the node that is being evaluated. The application nodes inside the outermost one are the candidates: partial applications and their parts. The outermost node is not a candidate, since it is the redex, which is overwritten in place, e.g., by every iteration of a loop. Each candidate is counted by its address in a hash table. A node that is built for one call never shows up again, so only shared nodes get counts. Of the candidates that recur, the outermost one that is not a redex is taken to be the function, and gets a count as the outermost. (A redex is an expression whose value is a function, e.g., `C f g x` applied to `y`; it recurs while it is evaluated, but it is evaluated once, and the function is inside it.) When that count reaches the threshold (`-S[N,T]`, default 100), the node is hot.
+
+The report has the share of the samples that had a recurring candidate, the number of nodes that got hot, and the 30 nodes with the most hits: their hits, how often they were the outermost, their address, and the head of their spine. The 10 hottest nodes are also written to `mhs-sample-NN.comb` in the current directory, in the [combinator file format](COMB.md), which `hReflect` from `Mhs.Reflect` turns into lambda expressions.
+
+Sampling costs nothing when it is off, and about 3% of the time when it is on (1% more instructions, measured on a compile of the compiler): the evaluator already counts down the reductions of a thread's time slice, and with sampling it counts down a sample interval instead, and the time slice is as many of them as fit in it. The limits, and why:
+* One sample per 1000 reductions. Sampling every 10 reductions finds the same hot nodes at the same time, so coarse sampling is good enough.
+* A table with an entry per 256 cells of the heap, rounded up to a power of 2, i.e., 2^18 entries for the default heap. The recurring nodes are live, so the heap bounds how many there can be. A node that misses its slot decrements the count there, and takes the slot over when it reaches 0, so the slot keeps the node that is hit most. With 2^14 entries about 10% of the recurring nodes in the compiler were lost to collisions.
+* At most 32 nodes down a spine, to bound the cost of a sample.
+* A threshold of 100. That is enough samples that a node is not hot by chance, and still few enough that the hottest nodes of a compile of the compiler get hot within the first 6% of the run.
+* Entries for nodes that are freed are dropped at every garbage collection, since their addresses are reused.
+
 ## Debugging
 
 * `Debug.Trace` has the usual `trace` functions.
@@ -633,6 +650,7 @@ Programs compiled with MicroHs, including `mhs` itself, take runtime flags betwe
 * `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, and garbage collections. Can be repeated for more output.
 * `-T` print how many times each function was called, for a program compiled with `-T` (see [Profiling](#profiling)).
 * `-B` ring the bell on every garbage collection.
+* `-S[N[,T]]` sample the evaluation every `N` reductions (default 1000), and print the hottest function nodes when the program exits; a node is hot when it has been the function in `T` samples (default 100). Only in a runtime compiled with `WANT_SAMPLE` (see [Sampling hot function nodes](#sampling-hot-function-nodes)).
 * `-rFILE` read the combinators from `FILE` instead of `out.comb` (for `mhseval`).
 * `-oFILE` read the program, run a garbage collection, and write the resulting graph to `FILE`.
 
@@ -886,6 +904,7 @@ Some other macros control how the runtime works. These are set in `config.h`:
 * `INTTABLE` share the cells for small integers (from -10 to 255).
 * `SANITY` do some sanity checks during evaluation.
 * `STACKOVL` check for stack overflow.
+* `WANT_SAMPLE` include the sampler for hot function nodes, `+RTS -S` (see [Sampling hot function nodes](#sampling-hot-function-nodes)). It is on in `unix/config.h`.
 * `WANT_KPERF` make `+RTS -v` also print the number of instructions executed, using the CPU's performance counters. This only works on some CPUs, see the comment in `unix/config.h`.
 
 These have defaults, and can be set with `-D`, e.g., `mhs -optc -DMARK_PFQ=0 ...`:

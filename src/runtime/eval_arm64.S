@@ -1463,18 +1463,21 @@ L_op_T_BSCMP:
 /* =========================================================================
  * Cold C-call trampolines & error handlers
  * ========================================================================= */
+/* The slice ran out: slice_end(n) takes a sample of n, or yields. */
 L_evala_yield:
     stp  rn, xzr, [sp, #-16]!
     EV_SAVE
-    bl   SYM(yield)
+    bl   SYM(slice_end)                /* x0 is still rn */
     EV_LOAD
     ldp  rn, xzr, [sp], #16
     b    L_evala_unwind
 
+/* The same from the loop of a JIT function, where there is no node to sample. */
 L_jit_yield:
     stp  x30, xzr, [sp, #-16]!
     EV_SAVE
-    bl   SYM(yield)
+    mov  x0, #0                        /* NIL_NODEPTR */
+    bl   SYM(slice_end)
     EV_LOAD
     ldp  x30, xzr, [sp], #16
     ret

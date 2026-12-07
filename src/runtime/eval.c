@@ -49,6 +49,13 @@
 #define BUMP_ALLOC 1
 #endif
 
+#if !defined(WANT_SAMPLE)
+#define WANT_SAMPLE 0           /* sampling profiler for hot function nodes */
+#endif /* defined(WANT_SAMPLE) */
+#if WANT_SAMPLE && !WANT_STDIO
+#error "WANT_SAMPLE needs WANT_STDIO"
+#endif
+
 /* Assembly evaluator (eval_asm.S): resolves HAS_ASM from WANT_ASM and build config. */
 #include "eval_asm_defs.h"
 #if HAS_ASM
@@ -64,8 +71,8 @@ extern void * const evala_jit_helpers[];
 #endif
 
 /* Extracting the code of a function from the graph (extract.c), for the JIT,
- * which needs the assembly evaluator. */
-#define WANT_EXTRACT HAS_ASM
+ * which needs the assembly evaluator, and for the sampler. */
+#define WANT_EXTRACT (HAS_ASM || WANT_SAMPLE)
 
 #if WANT_STDIO
 #include <stdio.h>
@@ -1584,7 +1591,15 @@ struct mvar      *all_mvars = 0;   /* all mvars */
 jmp_buf          sched;             /* jump here to yield */
 counter_t        slice = SLICE;     /* normal time slice;
                                      * on an M4 Mac this is about 0.3ms */
-int glob_slice;
+int glob_slice;                     /* reductions left until slice_end() */
+#if WANT_SAMPLE
+counter_t sample_interval = 0;      /* reductions per sample (+RTS -S); 0 means no sampling */
+static counter_t sample_ticks;      /* samples in this time slice */
+/* What glob_slice counts down from: a time slice, or a sample interval when sampling. */
+#define SLICE_LEN (sample_interval ? sample_interval : slice)
+#else
+#define SLICE_LEN slice
+#endif
 
 NODEPTR          the_exn;       /* Used to propagate the exception for longjmp(sched, mt_raise) */
 
@@ -2179,6 +2194,9 @@ yield(void)
 {
   if (in_raise)                 /* don't context switch when we are dying */
     return;
+#if WANT_SAMPLE
+  sample_ticks = 0;             /* a new time slice */
+#endif
   COUNT(num_yield);
   runq.mq_head->mt_num_slices++;
   // XXX should check mt_thrown here
@@ -2205,7 +2223,7 @@ yield(void)
       dump_q("runq", runq);
     }
 #endif  /* THREAD_DEBUG */
-    glob_slice = slice;
+    glob_slice = SLICE_LEN;
     num_reductions += glob_slice-1;
     return;
   }
@@ -2221,6 +2239,39 @@ yield(void)
   }
 #endif  /* THREAD_DEBUG */
   resched(mt, ts_runnable);
+}
+
+#if WANT_SAMPLE
+static void sample_node(NODEPTR n);
+#endif
+
+/* The count down of glob_slice reached 0 while evaluating n, or in compiled
+ * code, and then n is NIL.  The evaluator calls this with stack_ptr saved.
+ * Without sampling this is the end of the time slice.  With sampling it is
+ * time for a sample, and the time slice ends when its reductions are used up. */
+void
+slice_end(NODEPTR n)
+{
+  /* The count down can be below 0, see T_IO_ATOMIC; count those reductions too. */
+  num_reductions -= glob_slice;
+  glob_slice = 0;
+#if WANT_SAMPLE
+  if (sample_interval && !in_raise) {
+    if (!is_NIL(n))
+      sample_node(n);
+    if (++sample_ticks * sample_interval < slice) {
+      /* yield() counts one reduction less than the count down, so this makes
+       * the number of reductions the same as without sampling. */
+      glob_slice = sample_interval;
+      num_reductions += glob_slice;
+      return;
+    }
+    sample_ticks = 0;
+  }
+#else
+  (void)n;
+#endif
+  yield();
 }
 
 struct mthread*
@@ -2739,6 +2790,186 @@ static INLINE int is_marked_used(NODEPTR n)
   return (free_map[i / BITS_PER_WORD] & (1ULL << (i % BITS_PER_WORD))) == 0;
 }
 
+#if WANT_SAMPLE
+/*
+ * Sampling profiler, to find hot function nodes, for a JIT.
+ * Every sample_interval reductions (+RTS -S[N] -RTS) look at the spine of
+ * the node that is being evaluated.  Evaluation continues after a
+ * reduction with the spine partly unwound, so the outer part of the spine
+ * may already be on the stack.  The application nodes strictly inside the
+ * outermost one are the candidates: partial applications, i.e., function
+ * values, and their parts.  The outermost node is not a candidate, since
+ * it is the redex (or an application of it), which is updated in place,
+ * e.g., by every iteration of a loop.
+ * Each candidate is counted in a hash table by its address.  A node that
+ * is built for one call never recurs, so only shared nodes get counts.
+ * The table is not a GC root; entries for freed nodes are dropped after
+ * every GC.
+ * The recurring nodes are live, so how many there can be depends on the
+ * size of the heap.  The table has an entry per SAMPLE_CELLS cells, rounded
+ * up to a power of 2, which is 2^18 entries for the default heap of 50M
+ * cells.  With 2^14 entries about 10% of the recurring nodes in the
+ * compiler were lost to collisions.
+ *
+ * Sampling costs nothing per reduction: the evaluator already counts down
+ * the reductions of a time slice, glob_slice.  With sampling the count down
+ * is a sample interval instead, and a slice is as many of them as fit in
+ * it, see slice_end.
+ */
+#define SAMPLE_INTERVAL   1000  /* the default number of reductions per sample */
+#define SAMPLE_THRESHOLD  100   /* the default number of samples as the outermost node before a node is hot */
+#define SAMPLE_CELLS      256   /* cells per entry of the table */
+#define SAMPLE_MIN_BITS   10    /* the smallest table */
+#define SAMPLE_MAX_DEPTH  32    /* how far down a spine to look */
+#define SAMPLE_REPORT     30    /* number of entries to report */
+#define SAMPLE_DUMP       10    /* number of entries to write to files */
+
+struct sample_entry {
+  NODEPTR   node;               /* NIL when empty */
+  counter_t count;              /* +1 on a hit, -1 on a miss; replaced at 0 */
+  counter_t hits;               /* number of hits since the node got the entry */
+  counter_t outer;              /* number of hits where it was the outermost hit in its spine */
+};
+struct sample_entry *sample_table;
+static uint32_t sample_table_bits;      /* the table has 2^sample_table_bits entries */
+#define SAMPLE_TABLE_SIZE ((size_t)1 << sample_table_bits)
+counter_t sample_threshold = SAMPLE_THRESHOLD;
+counter_t num_samples;                   /* number of samples */
+counter_t num_samples_hit;               /* samples where some candidate recurred */
+counter_t num_samples_none;              /* samples without any candidate */
+counter_t num_samples_hot;               /* nodes that got hot */
+counter_t sample_miss_heads[T_LAST_TAG+1]; /* the heads of the samples where no candidate recurred */
+
+bool jx_is_redex(NODEPTR p);
+static NODEPTR jx_skip_ind(NODEPTR p);
+
+static INLINE uint32_t
+sample_hash(NODEPTR n)
+{
+  return (uint32_t)((n.node_bits >> 3) * 2654435761u) >> (32 - sample_table_bits);
+}
+
+/* Count one candidate, return its entry if it was already in the table. */
+static struct sample_entry *
+sample_count(NODEPTR p)
+{
+  struct sample_entry *e = &sample_table[sample_hash(p)];
+  if (e->node.node_bits == p.node_bits) {
+    e->count++;
+    e->hits++;
+    return e;
+  }
+  /* A different node.  Decrement, and take over the entry when the count
+   * reaches 0, so the entry goes to the node that is hit most often. */
+  if (e->count > 0)
+    e->count--;
+  if (e->count == 0) {
+    e->node = p;
+    e->count = 1;
+    e->hits = 1;
+    e->outer = 0;
+  }
+  return 0;
+}
+
+/* The node of the entry just got hot: it has been the function, i.e., the
+ * outermost recurring candidate, in sample_threshold samples.
+ * This is where a JIT would compile it; for now it is only counted. */
+static void
+sample_hot(struct sample_entry *e)
+{
+  (void)e;
+  num_samples_hot++;
+}
+
+/* Take a sample: n is the node that is being evaluated, and stack_ptr is valid. */
+static void
+sample_node(NODEPTR n)
+{
+  num_samples++;
+  if (!sample_table) {
+    /* Allocated here, when the size of the heap is known. */
+    for (sample_table_bits = SAMPLE_MIN_BITS; sample_table_bits < 30 &&
+           ((heapoffs_t)1 << sample_table_bits) * SAMPLE_CELLS < heap_size; sample_table_bits++)
+      ;
+    sample_table = mcalloc(SAMPLE_TABLE_SIZE, sizeof(struct sample_entry));
+  }
+
+  /* The part of the spine that is on the stack: the stack entries that
+   * are applications of the node below them. */
+  stackptr_t k = 0;
+  NODEPTR below = jx_skip_ind(n);
+  while (k < stack_bot - stack_ptr) {
+    NODEPTR s = TOP(k);
+    if (is_VIRT(s) || !is_AP(FUN(s)) || jx_skip_ind(FUN(s)).node_bits != below.node_bits)
+      break;
+    below = s;
+    k++;
+  }
+
+  /* The whole spine, outermost node first. */
+  NODEPTR spine[SAMPLE_MAX_DEPTH];
+  int ns = 0;
+  for (stackptr_t j = k; j > 0 && ns < SAMPLE_MAX_DEPTH; j--)
+    spine[ns++] = TOP(j - 1);
+  NODEPTR p = n;
+  while (ns < SAMPLE_MAX_DEPTH && !is_VIRT(p)) {
+    NODEPTR f = FUN(p);
+    if (!is_AP(f)) {
+      if (get_DATA_TAG(f) == D_IND) {
+        p = ARG(p);
+        continue;
+      }
+      break;                    /* a value */
+    }
+    spine[ns++] = p;
+    p = f;
+  }
+
+  /* The outermost candidate that recurs is presumably the function.  A
+   * candidate that is a redex is not: it is an expression whose value is a
+   * function, e.g., C f g x applied to y.  It recurs while it is evaluated,
+   * but it is evaluated once, and the function is inside it. */
+  bool hit = false;
+  for (int j = 1; j < ns; j++) {
+    struct sample_entry *e = sample_count(spine[j]);
+    if (e && !hit && !jx_is_redex(spine[j])) {
+      e->outer++;
+      hit = true;
+      if (e->outer == sample_threshold)
+        sample_hot(e);          /* it just got hot */
+    }
+  }
+  if (ns <= 1) {
+    num_samples_none++;
+  } else if (hit) {
+    num_samples_hit++;
+  } else {
+    /* Record the head, p, to see what these samples are. */
+    enum node_tag t = is_VIRT(p) ? get_VIRT_TAG(p) : (enum node_tag)get_DATA_TAG(FUN(p));
+    if (t <= T_LAST_TAG)
+      sample_miss_heads[t]++;
+  }
+}
+
+/* Drop the entries for nodes that were not marked by the GC. */
+static void
+sample_gc(void)
+{
+  if (!sample_table)
+    return;
+  for (size_t i = 0; i < SAMPLE_TABLE_SIZE; i++) {
+    struct sample_entry *e = &sample_table[i];
+    if (!is_NIL(e->node) && !is_marked_used(e->node)) {
+      e->node = NIL_NODEPTR;
+      e->count = 0;
+      e->hits = 0;
+      e->outer = 0;
+    }
+  }
+}
+#endif  /* WANT_SAMPLE */
+
 /*
  * Bump allocation inside a run of free cells (BUMP_ALLOC, default on).
  *
@@ -3011,7 +3242,7 @@ start_exec(NODEPTR root)
     if (!mt)                    /* this should never happen */
       ERR("no threads");
 
-    glob_slice = mt->mt_slice + slice;
+    glob_slice = mt->mt_slice + SLICE_LEN;
 #if THREAD_DEBUG
     if (thread_trace)
       printf("start_exec: start %d, slice=%d\n", (int)mt->mt_id, (int)glob_slice);
@@ -4170,6 +4401,10 @@ gc(void)
 
   /* check for unmarked weak pointers */
   sweep_weaks();
+
+#if WANT_SAMPLE
+  sample_gc();
+#endif
 
   gc_mark_time += GETTIMEMILLI();
 
@@ -5723,6 +5958,108 @@ pps(NODEPTR n)
 {
   pp(stdout, n);
 }
+
+#if WANT_SAMPLE
+static int
+sample_cmp(const void *a, const void *b)
+{
+  counter_t x = ((const struct sample_entry *)a)->hits;
+  counter_t y = ((const struct sample_entry *)b)->hits;
+  return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* Serialize the graph of a node to a file, as printb does, but without
+ * raising an exception if it cannot be serialized. */
+static void
+sample_dump(const char *name, NODEPTR n)
+{
+  FILE *f = fopen(name, "w");
+  if (!f)
+    return;
+  BFILE *bf = add_FILE(f);
+  struct print_bits pb;
+  counter_t num_shared = 0;
+  pb.marked_bits = mcalloc(free_map_nwords, sizeof(bits_t));
+  pb.shared_bits = mcalloc(free_map_nwords, sizeof(bits_t));
+  find_sharing(&num_shared, &pb, n);
+  putsb(VERSION, bf);
+  putdecb(num_shared, bf);
+  putb('\n', bf);
+  if (setjmp(pb.ser_err)) {
+    putsb("\ncannot serialize: ", bf);
+    putsb(pb.message, bf);
+    putb('\n', bf);
+  } else {
+    printrec(bf, &pb, n, false);
+    putb('}', bf);
+  }
+  FREE(pb.marked_bits);
+  FREE(pb.shared_bits);
+  closeb(bf);
+}
+
+/* Report the hottest nodes, and write the hottest ones to files. */
+void
+sample_report(void)
+{
+  if (!sample_interval || !sample_table)
+    return;
+  struct sample_entry *es = mmalloc(SAMPLE_TABLE_SIZE * sizeof(struct sample_entry));
+  size_t ne = 0;
+  for (size_t i = 0; i < SAMPLE_TABLE_SIZE; i++)
+    if (!is_NIL(sample_table[i].node))
+      es[ne++] = sample_table[i];
+  qsort(es, ne, sizeof(struct sample_entry), sample_cmp);
+  fprintf(stderr, "sampling: %"PRIcounter" samples, one per %"PRIcounter" reductions\n",
+          num_samples, sample_interval);
+  fprintf(stderr, "  %5.1f%% with a recurring candidate, %5.1f%% without, %5.1f%% with no candidates\n",
+          100.0 * num_samples_hit / num_samples,
+          100.0 * (num_samples - num_samples_hit - num_samples_none) / num_samples,
+          100.0 * num_samples_none / num_samples);
+  fprintf(stderr, "  the heads of the samples without a recurring candidate:");
+  for (int r = 0; r < 12; r++) {
+    int best = -1;
+    for (int t = 0; t <= T_LAST_TAG; t++)
+      if (sample_miss_heads[t] && (best < 0 || sample_miss_heads[t] > sample_miss_heads[best]))
+        best = t;
+    if (best < 0)
+      break;
+    fprintf(stderr, " %s %.1f%%", TAGNAME(best) ? TAGNAME(best) : "?", 100.0 * sample_miss_heads[best] / num_samples);
+    sample_miss_heads[best] = 0;
+  }
+  fprintf(stderr, "\n");
+  fprintf(stderr, "  %"PRIcounter" nodes got hot, i.e., were the outermost recurring candidate in %"PRIcounter" samples\n",
+          num_samples_hot, sample_threshold);
+  fprintf(stderr, "  rank       hits   share      outer  node                head\n");
+  for (size_t k = 0; k < ne && k < SAMPLE_REPORT; k++) {
+    /* Find the head of the node's spine, and the number of arguments it has. */
+    NODEPTR h = es[k].node;
+    int nargs = 0;
+    while (!is_VIRT(h)) {
+      NODEPTR f = FUN(h);
+      if (is_AP(f)) {
+        h = f;
+        nargs++;
+      } else if (get_DATA_TAG(f) == D_IND) {
+        h = ARG(h);
+      } else {
+        break;
+      }
+    }
+    const char *head = is_VIRT(h) && TAGNAME(get_VIRT_TAG(h)) ? TAGNAME(get_VIRT_TAG(h)) : "?";
+    char name[32];
+    name[0] = 0;
+    if (k < SAMPLE_DUMP) {
+      snprintf(name, sizeof name, "mhs-sample-%02d.comb", (int)k + 1);
+      sample_dump(name, es[k].node);
+    }
+    fprintf(stderr, "  %4d %10"PRIcounter" %6.2f%% %10"PRIcounter"  %-18p  %s with %d args  %s\n",
+            (int)k + 1, es[k].hits, 100.0 * es[k].hits / num_samples, es[k].outer,
+            (void *)get_node_ptr(es[k].node), head, nargs, name);
+  }
+  FREE(es);
+}
+#endif  /* WANT_SAMPLE */
 
 void
 pp(FILE *f, NODEPTR n)
@@ -8843,7 +9180,7 @@ evali(NODEPTR an)
   /*pp(stdout, an);*/
   if (--glob_slice <= 0) {
     EV_SAVE();
-    yield();
+    slice_end(n);
     EV_LOAD();
   }
   for(;;) {
@@ -9577,6 +9914,17 @@ MHS_INIT_ARGS(
           stack_size = memsize(&p[2]);
         else if (strncmp(p, "-r", 2) == 0)
           inname = &p[2];
+#if WANT_SAMPLE
+        else if (strncmp(p, "-S", 2) == 0) {
+          /* -S[interval[,threshold]] */
+          char *q = &p[2];
+          sample_interval = *q && *q != ',' ? (counter_t)strtol(q, &q, 10) : SAMPLE_INTERVAL;
+          if (*q == ',')
+            sample_threshold = (counter_t)strtol(q + 1, &q, 10);
+          if (*q || sample_interval <= 0 || sample_threshold <= 0)
+            ERR("Usage: -S[interval[,threshold]]");
+        }
+#endif  /* WANT_SAMPLE */
 #if WANT_STDIO
         else if (strncmp(p, "-o", 2) == 0)
           *outnamep = &p[2];
@@ -9584,7 +9932,7 @@ MHS_INIT_ARGS(
           gcbell++;
 #endif  /* WANT_STDIO */
         else
-          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] -RTS] arg ...");
+          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] -RTS] arg ...");
       }
     } else {
       if (strcmp(p, "+RTS") == 0) {
@@ -9741,6 +10089,9 @@ mhs_main(int argc, char **argv)
   }
 #endif  /* WANT_KPERF */
   start_exec(prog);
+#if WANT_SAMPLE
+  sample_report();              /* before the GC below frees everything */
+#endif
 #if WANT_STDIO
   /* Flush standard handles in case there is some BFILE buffering */
   flushb((BFILE*)FORPTR(comb_stdout)->payload.bs_array);

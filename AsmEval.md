@@ -38,7 +38,7 @@ Inside `L_evala` and its assembly helpers, all 10 AAPCS64 callee-saved GPRs (`x1
 
 ### Switching Between C and Assembly
 - **C → Assembly (`evali` in `eval_arm64.S`):** Saves `x19`–`x30`, loads the pinned global registers from C globals, invokes `bl L_evala`, normalizes the unwound spine to a single WHNF `NODEPTR` (`if (rstack_ptr != rstk) rn = rstk[-1]; rstack_ptr = rstk;`), flushes `rstack_ptr`, `rglob_slice`, `rbump_ptr`, `rbump_end` back to C globals, and returns.
-- **Assembly → C (`EV_SAVE` / `EV_LOAD`):** Before calling any C function (`yield`, `gc_for`, `evalprimop`, `raise_rts_exn`, `stackerr`, `mhs_err`), `EV_SAVE` flushes `rstack_ptr`, `rglob_slice`, `rbump_ptr`, and `rbump_end` to C globals, and `EV_LOAD` reloads them on return. This is **required for `longjmp` safety**: `yield()` (`resched()`) and exceptions (`raise_exn()`) may `longjmp` out of C without returning to `L_evala`.
+- **Assembly → C (`EV_SAVE` / `EV_LOAD`):** Before calling any C function (`slice_end`, `gc_for`, `evalprimop`, `raise_rts_exn`, `stackerr`, `mhs_err`), `EV_SAVE` flushes `rstack_ptr`, `rglob_slice`, `rbump_ptr`, and `rbump_end` to C globals, and `EV_LOAD` reloads them on return. This is **required for `longjmp` safety**: `yield()` (`resched()`) and exceptions (`raise_exn()`) may `longjmp` out of C without returning to `L_evala`.
 - **C fallback (`evalprimop` under `HAS_ASM`):** For primops still handled in C (`evalprimop()` in `eval.c`), strict operands (`BININT*`, `UNINT*`, `BININT64*`, `UNINT64*`, `BINFLT*`, `BINDBL*`, `UNFLT*`, `UNDBL*`, `BINBS*`) evaluate via `evali()` directly and jump straight to `evalprimret()` instead of pushing `T_BIN*2` markers.
 
 ---
@@ -76,7 +76,8 @@ On return, `L_evala` has updated evaluated redex nodes in place and returns with
   - Raw unboxed `Int` values (`L_eval_binint`) are extracted immediately after the first `bl L_evala` and kept on `[sp]` across the second `bl L_evala`.
   - Boxed `NODEPTR`s (`L_eval_binbs`, `V_CASED`, `V_CASES`, combinators) stay rooted on `rstack_ptr`, and the redex `n` is reloaded from `rstack_ptr` after any recursive `bl L_evala`.
 - **C stack depth:** Each recursive `bl L_evala` uses 16 bytes on `[sp]`, well within OS stack limits for MicroHs self-compilation (~1,800 depth).
-- **Threads & exceptions:** `EV_SAVE` / `EV_LOAD` around every C call ensures `resched()` (`yield()`) and `raise_exn()` (`longjmp`) work transparently across deep `L_evala` call chains.
+- **Slices & sampling:** `L_evala_top` counts `rglob_slice` down, and `L_evala_yield` calls `slice_end(n)` in C when it reaches 0. Without sampling that is the end of the thread's time slice (`yield()`). With `+RTS -S` the count down is a sample interval instead: `slice_end` takes a sample of the node being evaluated (`sample_node`), and yields when a time slice worth of intervals has passed. So the sampler costs nothing per reduction, and needs no register.
+- **Threads & exceptions:** `EV_SAVE` / `EV_LOAD` around every C call ensures `resched()` (from `yield()`, which `slice_end()` calls) and `raise_exn()` (`longjmp`) work transparently across deep `L_evala` call chains.
 
 ---
 
@@ -141,7 +142,7 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
     - Batched `ALLOC_BLOCK` (single `rbump_end - rbump_ptr >= k * 16` check) with out-of-line `SLOW_BLOCK` `ALLOC1` fallback.
     - Lambda-lifting (`liftBody`) of inner `Lam`, non-tail `Case`/`Let1`, and recursive `Let` bindings into helper `D_JIT` nodes.
     - Special-cased `seq` (`evalSeqArg`) and bottom-up `Let1` strictness (`isStrictIn` + `unboxedTy` -> `LET1_STRICT_INT` (or `_DBL`, `_FLT`) direct unboxed compute + value node box).
-    - Direct self-tail-call loops (`SELF_LOOP_PROLOGUE` + `SELF_TAIL_CALL` -> `b lLoop`, with `cgSelfSlot` tracking `self`), avoiding `AP` allocation and `L_evala_top` dispatch on saturated tail self-calls. Each `lLoop` entry decrements `rglob_slice_w` (`w22`) and branches to a cold `lYield` stub (`L_jit_yield`: `EV_SAVE; bl yield; EV_LOAD; ret`) when `<= 0` so tight native loops remain preemptible.
+    - Direct self-tail-call loops (`SELF_LOOP_PROLOGUE` + `SELF_TAIL_CALL` -> `b lLoop`, with `cgSelfSlot` tracking `self`), avoiding `AP` allocation and `L_evala_top` dispatch on saturated tail self-calls. Each `lLoop` entry decrements `rglob_slice_w` (`w22`) and branches to a cold `lYield` stub (`L_jit_yield`: `EV_SAVE; bl slice_end; EV_LOAD; ret`) when `<= 0` so tight native loops remain preemptible.
     - Pointer stack overflow check: JIT code pushes on `rstack_ptr` without checking `rstack_limit` per push. Instead the code generator records the deepest stack it can reach (`cgMaxPush`, words below `rstack_ptr` at entry, including `case` fields and the self loop prologue), and every JIT function starts with `CHECK_STACK n` (`sub x8, rstack_ptr, #8n; cmp x8, rstack_limit; b.lo`) branching to `L_evala_stackerr`. This gives the same guarantee as `L_evala`'s check before each push.
   - **Measured benchmarks (warmed up, Apple Silicon, `+RTS -H80M -RTS`):**
     - `Mhs.WordMap.insert` (`100k`): `16 ms` compile, `392 ms → 94 ms` (**4.17x**).
