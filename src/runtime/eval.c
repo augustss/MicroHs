@@ -2324,6 +2324,22 @@ yield(void)
 
 #if WANT_SAMPLE
 static void sample_node(NODEPTR n);
+
+/* The number of reductions to the next sample: the interval, give or take a
+ * quarter of it.  With a fixed interval the samples can be in step with a
+ * loop of the program, and then they only ever see a few points of it: a
+ * loop of 75 reductions is seen at 3 points with an interval of 1000.
+ * The numbers are the same in every run. */
+static uint32_t sample_rand = 1;
+static INLINE int
+sample_next(void)
+{
+  uint32_t span = (uint32_t)(sample_interval / 2);
+  if (span == 0)
+    return (int)sample_interval;
+  sample_rand = sample_rand * 1664525u + 1013904223u;
+  return (int)(sample_interval - span / 2 + (sample_rand >> 16) % span);
+}
 #endif
 
 /* The count down of glob_slice reached 0 while evaluating n, or in compiled
@@ -2343,7 +2359,7 @@ slice_end(NODEPTR n)
     if (++sample_ticks * sample_interval < slice && !must_resched) {
       /* yield() counts one reduction less than the count down, so this makes
        * the number of reductions the same as without sampling. */
-      glob_slice = sample_interval;
+      glob_slice = sample_next();
       num_reductions += glob_slice;
       return;
     }
@@ -2874,14 +2890,14 @@ static INLINE int is_marked_used(NODEPTR n)
 #if WANT_SAMPLE
 /*
  * Sampling profiler, to find hot function nodes, for a JIT.
- * Every sample_interval reductions (+RTS -S[N] -RTS) look at the spine of
- * the node that is being evaluated.  Evaluation continues after a
- * reduction with the spine partly unwound, so the outer part of the spine
- * may already be on the stack.  The application nodes strictly inside the
- * outermost one are the candidates: partial applications, i.e., function
- * values, and their parts.  The outermost node is not a candidate, since
- * it is the redex (or an application of it), which is updated in place,
- * e.g., by every iteration of a loop.
+ * About every sample_interval reductions (+RTS -S[N] -RTS, see sample_next)
+ * look at the spine of the node that is being evaluated.  Evaluation
+ * continues after a reduction with the spine partly unwound, so the outer
+ * part of the spine may already be on the stack.  The application nodes
+ * strictly inside the outermost one are the candidates: partial
+ * applications, i.e., function values, and their parts.  The outermost
+ * node is not a candidate, since it is the redex (or an application of
+ * it), which is updated in place, e.g., by every iteration of a loop.
  * Each candidate is counted in a hash table by its address.  A node that
  * is built for one call never recurs, so only shared nodes get counts.
  * The table is not a GC root; entries for freed nodes are dropped after
@@ -6112,7 +6128,7 @@ sample_report(void)
     if (!is_NIL(sample_table[i].node))
       es[ne++] = sample_table[i];
   qsort(es, ne, sizeof(struct sample_entry), sample_cmp);
-  fprintf(stderr, "sampling: %"PRIcounter" samples, one per %"PRIcounter" reductions\n",
+  fprintf(stderr, "sampling: %"PRIcounter" samples, about one per %"PRIcounter" reductions\n",
           num_samples, sample_interval);
   fprintf(stderr, "  %5.1f%% with a recurring candidate, %5.1f%% without, %5.1f%% with no candidates\n",
           100.0 * num_samples_hit / num_samples,
