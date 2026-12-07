@@ -2919,8 +2919,10 @@ run_threads(void)
       mt->mt_mvdone = false;
       release_throwto(mt);      /* release anyone blocked in throwTo to it */
       /* Child threads from forkIO wrap actions in childHandler, so only
-       * unguarded RTS-spawned threads (e.g. weak finalizers) reach here. */
-      if (!(get_XTAG(the_exn) == D_INT &&
+       * unguarded RTS-spawned threads (e.g. weak finalizers) reach here.
+       * A JavaScript callback's thread was reported above. */
+      if (!mt->mt_callback &&
+          !(get_XTAG(the_exn) == D_INT &&
             (GETVALUE(the_exn) == exn_threadkilled ||
              GETVALUE(the_exn) == exn_blockedmvar ||
              GETVALUE(the_exn) == exn_blockedstm))) {
