@@ -163,16 +163,17 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
 
     | Function | Code | `Mhs.Compile` first | repeated | instructions | `jit.c` first | repeated | instructions |
     |---|---|---|---|---|---|---|---|
-    | `Mhs.WordMap.insert` | 6 functions, 1516 insns | 12.3 | 14.0 | 185M | 0.28 | 0.041 | 0.78M |
-    | `Mhs.WordMap.lookup` | 1 function, 214 insns | 3.9 | 3.1 | 56M | 0.12 | 0.009 | 0.14M |
-    | `MicroHs.IdentMap.insert` | 9 functions, 4344 insns | 52.7 | 60.2 | 726M | 0.39 | 0.097 | 1.93M |
-    | `MicroHs.IdentMap.lookup` | 4 functions, 408 insns | 3.2 | 2.7 | 49M | 0.13 | 0.017 | 0.23M |
+    | `Mhs.WordMap.insert` | 6 functions, 1516 insns | 12.3 | 14.0 | 185M | 0.26 | 0.028 | 0.48M |
+    | `Mhs.WordMap.lookup` | 1 function, 214 insns | 3.9 | 3.1 | 56M | 0.14 | 0.005 | 0.09M |
+    | `MicroHs.IdentMap.insert` | 9 functions, 4344 insns | 52.7 | 60.2 | 726M | 0.44 | 0.077 | 1.47M |
+    | `MicroHs.IdentMap.lookup` | 4 functions, 408 insns | 3.2 | 2.7 | 49M | 0.14 | 0.008 | 0.14M |
 
     The run times of the same benchmark, interpreted → compiled: `WordMap.insert` (100k) `291 ms → 47 ms` (**6.2x**), `WordMap.lookup` (1M) `1,391 ms → 406 ms` (**3.4x**), `IdentMap.insert` (100k) `898 ms → 155 ms` (**5.8x**), `IdentMap.lookup` (1M) `1,887 ms → 918 ms` (**2.1x**). They are not comparable with the numbers under "Measured benchmarks" above, which are from another program (not in the repository) with another workload; its compile times for `Mhs.Compile` were the same (16, 4, 54, and 2 ms).
   - **Warm up before compiling:** only what has been evaluated is code, so a function must have been used on all its normal paths before it is compiled. In the benchmark, `Mhs.WordMap.insert` compiled before its first use is a wrapper of 160 instructions around a redex. (And `primRnfNoErr` does not count as a use: it silently gives up where the evaluation calls C, as the `Integer` literals of `Mhs.WordMap` do.)
   - **Differences from `Mhs.Compile`:** a literal is a reference to its node in the graph, not a new node; a `ByteString` is a reference like any other value in WHNF, and there is no rule for `fromUTF8` of a literal (neither showed up in the comparison); a function that cannot be compiled is returned as it is, where `Mhs.Compile` calls `error`.
   - **A bug found on the way, fixed in both:** a definition (a shared node) of the function can use the function itself, e.g., in `MicroHs.Lex.lex`; the function then needs a stub too, like the definitions, or it is an unbound variable in the definition.
-  - **Kept as they are:** each use of a reference gets its own entry in `jd_refs`, and each function its own `mmap`ed page.
+  - **Kept as it is:** each use of a reference gets its own entry in `jd_refs`.
+  - **Code memory:** the code is copied into chunks of executable memory (`JIT_CHUNK`, 1 MB), each filled from the front (`jit_code_alloc_copy`); a function used to get an `mmap`ed page of its own, 16 KB for 0.6 KB of code on average. On macOS a chunk is `MAP_JIT` memory, made writable for the copy with `pthread_jit_write_protect_np`; elsewhere the chunk is `mprotect`ed for the copy (not tested). The GC frees the code with the descriptor, and the memory is used again when a whole chunk is free: the code of functions that stay is packed, and what a benchmark of the compiler makes is given back. The `jit.c` columns of the table above are with this; a repeated compilation took 0.041, 0.009, 0.097, and 0.017 ms with a page per function.
   - **Test:** `tests/JitCompileC.hs`, which is `tests/JitCompile.hs` for `Mhs.CompileC`, with the same output in a runtime without the JIT.
   - **Not connected to the sampler (`+RTS -S`) yet.**
 - **Remaining / planned optimizations:**

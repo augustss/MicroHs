@@ -63,6 +63,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
+#include <pthread.h>
 #endif
 extern void * const evala_jit_helpers[];
 #define ASM_EXTERN
@@ -1202,35 +1203,103 @@ struct jit_desc {
 struct jit_desc *all_jits = NULL;
 counter_t num_jit_funs;         /* number of compiled functions */
 counter_t jit_code_bytes;       /* the size of their code */
-counter_t jit_code_alloc;       /* the memory allocated for it */
+counter_t jit_code_alloc;       /* the memory that is allocated for code now */
 
 #if HAS_ASM
+/*
+ * The memory for the code of the compiled functions: chunks of executable
+ * memory, each filled from the front.  The code of a function is freed with
+ * its descriptor, by the GC, but the memory is only used again when all the
+ * functions of a chunk are gone.  So the code of functions that stay, which
+ * is the normal case, is packed, and the code of a lot of functions that are
+ * dropped together, e.g., by a benchmark of the compiler, is given back.
+ */
+#define JIT_CHUNK ((size_t)1 << 20) /* the size of a chunk; a bigger function gets a chunk of its own */
+#define JIT_ALIGN 16
+struct jit_chunk {
+  struct jit_chunk *jk_next;
+  char  *jk_base;
+  size_t jk_size;
+  size_t jk_used;               /* bytes used, from the front */
+  size_t jk_live;               /* number of functions in it */
+};
+static struct jit_chunk *jit_chunks; /* the first one is the one being filled */
+
+/* Copy the code to executable memory. */
+static void *
+jit_code_alloc_copy(const void *code, size_t bytes)
+{
+  size_t n = (bytes + JIT_ALIGN - 1) / JIT_ALIGN * JIT_ALIGN;
+  struct jit_chunk *k = jit_chunks;
+  if (!k || n > k->jk_size - k->jk_used) {
+    size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
+    size_t sz = n > JIT_CHUNK ? (n + pagesz - 1) / pagesz * pagesz : JIT_CHUNK;
+#if defined(__APPLE__)
+    /* Memory that is writable or executable, by pthread_jit_write_protect_np. */
+    void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+#else
+    void *mem = mmap(NULL, sz, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
+    if (mem == MAP_FAILED)
+      ERR("mmap JIT failed");
+    k = mmalloc(sizeof(struct jit_chunk));
+    k->jk_base = mem;
+    k->jk_size = sz;
+    k->jk_used = 0;
+    k->jk_live = 0;
+    k->jk_next = jit_chunks;
+    jit_chunks = k;
+    jit_code_alloc += sz;
+  }
+  char *mem = k->jk_base + k->jk_used;
+  k->jk_used += n;
+  k->jk_live++;
+#if defined(__APPLE__)
+  pthread_jit_write_protect_np(0);
+  memcpy(mem, code, bytes);
+  pthread_jit_write_protect_np(1);
+  sys_icache_invalidate(mem, bytes);
+#else
+  /* No code runs now, so the chunk can be without execute permission for a moment. */
+  if (mprotect(k->jk_base, k->jk_size, PROT_READ | PROT_WRITE) != 0)
+    ERR("mprotect JIT failed");
+  memcpy(mem, code, bytes);
+  if (mprotect(k->jk_base, k->jk_size, PROT_READ | PROT_EXEC) != 0)
+    ERR("mprotect JIT failed");
+  __builtin___clear_cache(mem, mem + bytes);
+#endif
+  return mem;
+}
+
+/* The code of a function is no longer used. */
+static void
+jit_code_free(void *code)
+{
+  for (struct jit_chunk **kp = &jit_chunks; *kp; kp = &(*kp)->jk_next) {
+    struct jit_chunk *k = *kp;
+    if ((char *)code < k->jk_base || (char *)code >= k->jk_base + k->jk_size)
+      continue;
+    if (--k->jk_live > 0)
+      return;
+    if (k == jit_chunks) {
+      k->jk_used = 0;           /* fill it again */
+    } else {
+      *kp = k->jk_next;
+      munmap(k->jk_base, k->jk_size);
+      jit_code_alloc -= k->jk_size;
+      FREE(k);
+    }
+    return;
+  }
+  ERR("jit_code_free");
+}
+
 static struct jit_desc *
 new_jit_raw(const void *code, size_t bytes, uint32_t arity, size_t nrefs, const NODEPTR *refs, NODEPTR orig)
 {
-  size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
-  size_t alloc_sz = bytes == 0 ? pagesz : ((bytes + pagesz - 1) / pagesz) * pagesz;
-  int flags = MAP_PRIVATE | MAP_ANON;
-#ifdef MAP_JIT
-  flags |= MAP_JIT;
-#endif
-  void *mem = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, flags, -1, 0);
-  if (mem == MAP_FAILED)
-    ERR("mmap JIT failed");
-  if (bytes > 0)
-    memcpy(mem, code, bytes);
-#ifdef __APPLE__
-  sys_icache_invalidate(mem, alloc_sz);
-#else
-  __builtin___clear_cache((char *)mem, (char *)mem + alloc_sz);
-#endif
-  if (mprotect(mem, alloc_sz, PROT_READ | PROT_EXEC) != 0) {
-    munmap(mem, alloc_sz);
-    ERR("mprotect JIT failed");
-  }
   struct jit_desc *jd = mmalloc(sizeof(struct jit_desc) + nrefs * sizeof(NODEPTR));
-  jd->jd_code = mem;
-  jd->jd_size = alloc_sz;
+  jd->jd_code = jit_code_alloc_copy(code, bytes);
+  jd->jd_size = bytes;
   jd->jd_marked = 0;
   jd->jd_arity = arity;
   jd->jd_nrefs = (uint32_t)nrefs;
@@ -1241,7 +1310,6 @@ new_jit_raw(const void *code, size_t bytes, uint32_t arity, size_t nrefs, const 
   all_jits = jd;
   num_jit_funs++;
   jit_code_bytes += bytes;
-  jit_code_alloc += alloc_sz;
   return jd;
 }
 
@@ -4457,7 +4525,7 @@ gc(void)
     } else {
       *jdp = jd->jd_next;
 #if HAS_ASM
-      munmap(jd->jd_code, jd->jd_size);
+      jit_code_free(jd->jd_code);
 #endif
       FREE(jd);
     }
