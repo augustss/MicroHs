@@ -21,6 +21,7 @@ import Primitives(IOArray, AnyType, primArrAlloc,
                   primFloatToDouble, primDoubleToFloat,
                   primIntToInt64, primInt64ToInt, primWordToWord64, primWord64ToWord,
                   primWord64ToDoubleRaw, primWord64FromDoubleRaw, primWordToFloatRaw, primWordFromFloatRaw)
+import System.IO.Unsafe(unsafePerformIO)
 import System.Mem(performGC)
 import Unsafe.Coerce(unsafeCoerce)
 
@@ -210,6 +211,20 @@ testRaw bD fD bF fF rF = do
   print (map bF [1.5, -1.5], map fF [0x3F7FFFFF, 0xFFFFFFFF3F7FFFFF])
   print (map (rF . unsafeCoerce) [0x140400000 :: Word, 0x1C0400000])
 
+-- A GC, when it is evaluated.
+gcNow :: Int -> Int
+gcNow n = unsafePerformIO (performGC >> return (n - n))
+
+-- The argument k is used again after a GC.
+again :: Int -> Int -> Int
+again k n = (k + gcNow n) * 1000 + k
+
+-- The same for the field of a constructor.
+data Box = Box Int
+
+againBox :: Box -> Int -> Int
+againBox (Box k) n = (k + gcNow n) * 1000 + k
+
 tryArith :: a -> IO (Either ArithException a)
 tryArith x = try (evaluate x)
 
@@ -327,6 +342,16 @@ main = do
   nfibSer <- readSerialized "JitCompileC.tmp" :: IO (Int -> Int)
   removeFile "JitCompileC.tmp"
   print (nfibSer 10)
+  -- An argument that is used again after a GC.  The GC replaces the node of a
+  -- small Int by an indirection to the shared one, and it does not redirect
+  -- every pointer to it.
+  print (again 5 0, againBox (Box 5) 0)         -- before compile, so that the arithmetic is primitives
+  let again' = compile again
+      againBox' = compile againBox
+      seven = length "sevenss"
+      eight = length "eightsss"
+  print (seven + again' seven 1, [seven, again' seven 2, seven])
+  print (eight + againBox' (Box eight) 1, [eight, againBox' (Box eight) 2, eight])
   -- Many compilations.
   print (sum [ compile (\ x -> x * k + 1) 2 | k <- [1 .. 300 :: Int] ])
   spin' <- compileIO spin

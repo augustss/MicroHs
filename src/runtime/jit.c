@@ -1597,6 +1597,8 @@ jc_unboxed(int arity, int depth, struct jc_env *env, struct jc_exp *e)
       k = jc_emit_a(ops[v->kind][v->ev], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
       k->b = v->ix;
       k->var = e->var;
+      if (v->ev && v->kind != JN_DIRECT)
+        k->l1 = jc_fresh_lbl();
       return v->ev ? env : jc_mark_evaluated(e->var, env);
     }
     jc_to_r0(arity, depth, env, e);
@@ -2219,9 +2221,17 @@ jc_expand(struct jc_block *b)
     break;
   case JB_UNBOX_EVALED_ARG:
   case JB_UNBOX_EVALED_SLOT:
+    /* The cell got the evaluated node, but a GC since then can have made
+     * that node an indirection: it replaces a small Int by the shared one,
+     * and it does not redirect a cell whose node it has already marked.
+     * (A slot of the stack is a root, and is always redirected.) */
     I_LOAD(JR_R0, JR_STK, a * WORD);
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_LABEL(b->l1);
+    I_LOAD(JR_T1, JR_R0, 0);
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_CMP(JR_T1, JR_DIND);
+    I_BCOND(JC_EQ, b->l1);
     break;
   case JB_EVAL_UNBOX_ARG:
   case JB_EVAL_UNBOX_SLOT:
