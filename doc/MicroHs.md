@@ -618,7 +618,7 @@ For overall numbers, use `+RTS -v -RTS`, which prints the number of reductions, 
 
 ### Sampling hot function nodes
 
-`+RTS -S -RTS` samples the evaluation, and prints the hottest function nodes of the graph when the program exits. It is the first step of a JIT compiler, which will compile the nodes that get hot; for now they are only reported. It needs no special compilation, but the runtime must have been compiled with `WANT_SAMPLE` (the default on Unix).
+`+RTS -S -RTS` samples the evaluation, and prints the hottest function nodes of the graph when the program exits. It is also how the JIT finds what to compile: with `+RTS -j -RTS` the nodes that get hot are compiled to machine code (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). It needs no special compilation, but the runtime must have been compiled with `WANT_SAMPLE` (the default on Unix).
 
 In a combinator graph most functions only exist at run time: a function value is any partial application, e.g., an overloaded function applied to its dictionary. So what is sampled is function nodes in the graph, not definitions.
 
@@ -652,6 +652,11 @@ main = do
 What is compiled is the function value as it is in the graph when it is compiled, i.e., a partial application and the partial applications it is made of (see [Sampling hot function nodes](#sampling-hot-function-nodes)). So `compile (f d)` compiles `f` for the dictionary `d`. Only what has been evaluated is code, so compile a function after it has been used, not before. The code calls the evaluator for what it does not contain: redexes (which is where `error` calls are), values that are not functions, and functions that are too far away (code for at most 4000 application nodes is compiled at a time).
 
 The JIT compiler is only in runtimes with the assembly evaluator, which for now is ARM64 on Unix (`WANT_JIT`, which follows `HAS_ASM`). In other runtimes `compile` returns its argument, and it does that everywhere for what is not a function and for what it cannot compile. A compiled function is [serialized](#serialization) as the function it was compiled from.
+
+`+RTS -j -RTS` compiles without any `compile` in the program: each function node that the sampler finds hot is compiled, and the node is made an indirection to the code, so everything that uses the function uses the code from then on. `-j[N[,T]]` sets the sample interval and the threshold, as for `-S`. With `-S` as well, the report at exit also has the number of nodes that were compiled, why the others were not, and the size of the code. A compile of the compiler takes 8.6 s with `-j` and 12.1 s without (Apple Silicon, December 2026). It is off by default, and for now it has these limits:
+* A value with a closure that compiled code made cannot be [serialized](#serialization) (the exception is `Serialize`). So `mhs` cannot write its cache (`-C`) when it runs with `-j`.
+* Compiled code does not work well with threads, with `-j` or with `compile`. When a thread is rescheduled, e.g., at the end of its time slice, it starts again from its root when it gets to run. The interpreter loses nothing by that, but a compiled function that was running starts again from its entry. So when other threads take time slices, a compiled function that needs more than a time slice never finishes.
+* A function with ticks (see [Profiling](#profiling)) is not compiled, so the counts stay right.
 
 `+RTS -dj -RTS` prints what is compiled: for each function its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
 ```
@@ -690,6 +695,7 @@ Programs compiled with MicroHs, including `mhs` itself, take runtime flags betwe
 * `-T` print how many times each function was called, for a program compiled with `-T` (see [Profiling](#profiling)).
 * `-B` ring the bell on every garbage collection.
 * `-S[N[,T]]` sample the evaluation every `N` reductions (default 1000), and print the hottest function nodes when the program exits; a node is hot when it has been the function in `T` samples (default 100). Only in a runtime compiled with `WANT_SAMPLE` (see [Sampling hot function nodes](#sampling-hot-function-nodes)).
+* `-j[N[,T]]` compile the function nodes that get hot to machine code while the program runs; `N` and `T` are as for `-S` (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). In a runtime without the JIT compiler it does nothing.
 * `-dj` print the code of each function that the JIT compiler compiles (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). Only in a runtime with the JIT compiler.
 * `-rFILE` read the combinators from `FILE` instead of `out.comb` (for `mhseval`).
 * `-oFILE` read the program, run a garbage collection, and write the resulting graph to `FILE`.

@@ -1668,6 +1668,8 @@ jmp_buf          sched;             /* jump here to yield */
 counter_t        slice = SLICE;     /* normal time slice;
                                      * on an M4 Mac this is about 0.3ms */
 int glob_slice;                     /* reductions left until slice_end() */
+static bool must_resched;           /* the stack of the running thread must not be used again,
+                                     * so the next yield() reschedules, even if there is no other thread */
 #if WANT_SAMPLE
 counter_t sample_interval = 0;      /* reductions per sample (+RTS -S, -j); 0 means no sampling */
 static counter_t sample_ticks;      /* samples in this time slice */
@@ -2294,7 +2296,7 @@ yield(void)
 
 // printf("yield %p %d\n", runq, (int)stack_ptr);
   /* if there is nothing after in the runq then there is no need to reschedule */
-  if (!runq.mq_head->mt_queue) {
+  if (!runq.mq_head->mt_queue && !must_resched) {
 #if THREAD_DEBUG
     if (thread_trace) {
       printf("yield: %d no other threads\n", (int)runq.mq_head->mt_id);
@@ -2306,6 +2308,7 @@ yield(void)
     return;
   }
 
+  must_resched = false;
   /* Unlink from runq */
   struct mthread *mt = remove_q_head(&runq);
   /* link into back of runq */
@@ -2337,7 +2340,7 @@ slice_end(NODEPTR n)
   if (sample_interval && !in_raise) {
     if (!is_NIL(n))
       sample_node(n);
-    if (++sample_ticks * sample_interval < slice) {
+    if (++sample_ticks * sample_interval < slice && !must_resched) {
       /* yield() counts one reduction less than the count down, so this makes
        * the number of reductions the same as without sampling. */
       glob_slice = sample_interval;
@@ -2894,8 +2897,18 @@ static INLINE int is_marked_used(NODEPTR n)
  * is a sample interval instead, and a slice is as many of them as fit in
  * it, see slice_end.
  */
+#if !defined(SAMPLE_INTERVAL)
 #define SAMPLE_INTERVAL   1000  /* the default number of reductions per sample */
+#endif
+#if !defined(SAMPLE_THRESHOLD)
 #define SAMPLE_THRESHOLD  100   /* the default number of samples as the outermost node before a node is hot */
+#endif
+/* For testing the JIT: with -DJIT_DEFAULT=1 a runtime has +RTS -j on from the
+ * start, so a test suite runs with it; add, e.g., -DSAMPLE_INTERVAL=10
+ * -DSAMPLE_THRESHOLD=2 to have nearly everything compiled. */
+#if !defined(JIT_DEFAULT)
+#define JIT_DEFAULT 0
+#endif
 #define SAMPLE_CELLS      256   /* cells per entry of the table */
 #define SAMPLE_MIN_BITS   10    /* the smallest table */
 #define SAMPLE_MAX_DEPTH  32    /* how far down a spine to look */
@@ -2924,7 +2937,8 @@ static NODEPTR jx_skip_ind(NODEPTR p);
 static INLINE uint32_t
 sample_hash(NODEPTR n)
 {
-  return (uint32_t)((n.node_bits >> 3) * 2654435761u) >> (32 - sample_table_bits);
+  /* The index of the node, not its address, so a run can be repeated. */
+  return (uint32_t)(LABEL(n) * 2654435761u) >> (32 - sample_table_bits);
 }
 
 /* Count one candidate, return its entry if it was already in the table. */
@@ -7141,56 +7155,123 @@ arity_virt(NODEPTR h)
  * The JIT: with +RTS -j the nodes that the sampler finds hot are compiled.
  */
 #define JIT_MAX_WHY 32
+#define JIT_WAIT    50          /* samples before a node that had to wait is tried again; each try looks through the stack */
 static struct { const char *why; counter_t count; } jit_whys[JIT_MAX_WHY]; /* why compilations failed */
-static counter_t num_jit_tried;     /* hot nodes that were given to the compiler */
-static counter_t num_jit_done;      /* the ones it compiled */
-static counter_t num_jit_deferred;  /* times a compilation was put off */
+static counter_t num_jit_done;      /* hot nodes that were compiled */
+static counter_t num_jit_failed;    /* hot nodes that could not be compiled */
+static counter_t num_jit_resched;   /* the ones that were on the stack, so the thread was rescheduled */
+static counter_t num_jit_deferred;  /* times a compilation was put off for lack of free cells */
+static counter_t num_jit_waited;    /* times it was put off since the node was on the stack */
 static counter_t jit_micros;        /* time spent compiling */
 static counter_t num_jit_kind[JX_CUT + 1]; /* the entries of the compiled nodes, by kind */
 
-/* The node of the entry just got hot.  This is called from slice_end, i.e.,
- * at the start of an evaluation, where a GC is not possible. */
+static void
+jit_not_compiled(const char *why)
+{
+  int i;
+  for (i = 0; i < JIT_MAX_WHY - 1 && jit_whys[i].why && strcmp(jit_whys[i].why, why) != 0; i++)
+    ;
+  jit_whys[i].why = why;
+  jit_whys[i].count++;
+  num_jit_failed++;
+}
+
+/* The node of the entry just got hot: compile it, and make the node an
+ * indirection to the code, so everything that uses the function now uses
+ * the code.  This is called from slice_end, i.e., at the start of an
+ * evaluation, where a GC is not possible.
+ *
+ * The node can be on the stack, as a part of a spine that is being unwound,
+ * e.g., below the evaluation of the scrutinee of its case.  Then it must
+ * still be an application when its argument is fetched, so the running thread
+ * is rescheduled, which drops its stack; it is built again from the graph
+ * when the thread runs again, as after any yield.  (The other threads have
+ * no stack.)  Nothing else keeps a function node and looks into it later:
+ * the evaluator and the compiled code have their nodes on the stack over an
+ * evaluation, and rnf_rec saves the argument before it evaluates the function.
+ *
+ * The interpreter loses nothing by a reschedule, but a compiled function
+ * that is on the stack starts again from its entry, and what it had done is
+ * lost: the iterations of a loop, and the evaluation so far of a thunk that
+ * it built.  That is not just time: when the work that is done again makes a
+ * new node that gets hot while it is on the stack, it never ends.  So a node
+ * that is on the stack is not compiled while a compiled function is too.
+ *
+ * The code is serialized as compile applied to the original graph, so the
+ * descriptor gets a copy of the node, as it was. */
 static void
 jit_hot(struct sample_entry *e)
 {
   NODEPTR c = e->node;
-  if (JC_MAX_NODES >= num_free) {
+  if (!is_AP(FUN(c))) {
+    jit_not_compiled("not a function");
+    return;
+  }
+  if (LABEL(c) < heap_start) {
+    /* The GC does not look at the permanent nodes, so they cannot point to the heap. */
+    jit_not_compiled("a permanent node of the runtime");
+    return;
+  }
+  if (JC_MAX_NODES + 1 >= num_free) {
     /* No room for the nodes of a compilation.  Try again at its next sample. */
     e->outer = sample_threshold - 1;
     num_jit_deferred++;
     return;
   }
-  num_jit_tried++;
+  bool on_stack = false;
+  for (NODEPTR *p = stack_ptr; p < stack_bot && !on_stack; p++)
+    on_stack = p->node_bits == c.node_bits;
+  if (on_stack) {
+    /* It needs a reschedule, which loses the work of the compiled functions
+     * that are on the stack (each has its node there).  Wait until there are
+     * none; the node gets hot again after JIT_WAIT more samples.  (The
+     * count can wrap around here; it is only compared for equality.) */
+    for (NODEPTR *p = stack_ptr; p < stack_bot; p++) {
+      if (!is_VIRT(*p) && !is_AP(FUN(*p)) && get_DATA_TAG(FUN(*p)) == D_JIT) {
+        e->outer = sample_threshold - JIT_WAIT;
+        num_jit_waited++;
+        return;
+      }
+    }
+  }
+  NODEPTR orig = new_ap(FUN(c), ARG(c));
   jit_micros -= GETTIMEMICRO();
   jc_why = 0;
+  jc_no_ticks = true;
   NODEPTR res = jit_compile(c);
+  jc_no_ticks = false;
   jit_micros += GETTIMEMICRO();
   if (res.node_bits == c.node_bits) {
-    const char *why = jc_why ? jc_why : "not a function";
-    int i;
-    for (i = 0; i < JIT_MAX_WHY - 1 && jit_whys[i].why && strcmp(jit_whys[i].why, why) != 0; i++)
-      ;
-    jit_whys[i].why = why;
-    jit_whys[i].count++;
+    jit_not_compiled(jc_why ? jc_why : "not a function");
     return;
   }
   num_jit_done++;
   for (int i = 0; i < jx_n; i++)
     num_jit_kind[jx[i].kind]++;
-  /* XXX The code is not used yet. */
+  JIT(res)->jd_orig = orig;
+  set_IND(c, res);
+  if (on_stack) {
+    must_resched = true;
+    num_jit_resched++;
+  }
 }
 
 static void
 jit_report(void)
 {
-  fprintf(stderr, "JIT: %"PRIcounter" hot nodes compiled, %"PRIcounter" not, %"PRIcounter" times put off for lack of free cells\n",
-          num_jit_done, num_jit_tried - num_jit_done, num_jit_deferred);
+  fprintf(stderr, "JIT: %"PRIcounter" hot nodes compiled, %"PRIcounter" of them with a reschedule; %"PRIcounter" not compiled\n",
+          num_jit_done, num_jit_resched, num_jit_failed);
+  if (num_jit_deferred)
+    fprintf(stderr, "  %"PRIcounter" times a compilation was put off for lack of free cells\n", num_jit_deferred);
+  if (num_jit_waited)
+    fprintf(stderr, "  %"PRIcounter" times a compilation was put off since the node and a compiled function were on the stack\n", num_jit_waited);
   for (int i = 0; i < JIT_MAX_WHY && jit_whys[i].why; i++)
     fprintf(stderr, "  %6"PRIcounter" not compiled: %s\n", jit_whys[i].count, jit_whys[i].why);
   fprintf(stderr, "  %"PRIcounter" functions, %"PRIcounter" bytes of code in %"PRIcounter" bytes of memory\n",
           num_jit_funs, jit_code_bytes, jit_code_alloc);
   fprintf(stderr, "  %.3fs compiling, %.0fus per hot node\n",
-          (double)jit_micros / 1e6, num_jit_tried ? (double)jit_micros / (double)num_jit_tried : 0.0);
+          (double)jit_micros / 1e6,
+          num_jit_done + num_jit_failed ? (double)jit_micros / (double)(num_jit_done + num_jit_failed) : 0.0);
   if (num_jit_done)
     fprintf(stderr, "  per compiled node: %.1f application nodes, and references to %.1f values, %.1f redexes, %.1f cycles, %.1f cut\n",
             (double)num_jit_kind[JX_COPY] / (double)num_jit_done, (double)num_jit_kind[JX_DATA] / (double)num_jit_done,
@@ -10051,6 +10132,13 @@ MHS_INIT_ARGS(
   main_setup(); /* Do platform specific start-up. */
 #endif
 
+#if WANT_SAMPLE
+  if (JIT_DEFAULT) {
+    jit_auto = 1;
+    sample_interval = SAMPLE_INTERVAL;
+  }
+#endif  /* WANT_SAMPLE */
+
 #ifdef CLOCK_INIT
   CLOCK_INIT();
 #endif
@@ -10095,7 +10183,7 @@ MHS_INIT_ARGS(
           jit_debug = 1;
 #endif  /* WANT_JIT */
 #if WANT_SAMPLE
-        else if (strncmp(p, "-S", 2) == 0 || (WANT_JIT && strncmp(p, "-j", 2) == 0)) {
+        else if (strncmp(p, "-S", 2) == 0 || strncmp(p, "-j", 2) == 0) {
           /* -S[interval[,threshold]] and -j[interval[,threshold]] */
           char *q = &p[2];
           sample_interval = *q && *q != ',' ? (counter_t)strtol(q, &q, 10) : SAMPLE_INTERVAL;
@@ -10106,8 +10194,11 @@ MHS_INIT_ARGS(
           if (p[1] == 'S')
             sample_report_on = 1;
           else
-            jit_auto = 1;
+            jit_auto = 1;       /* without the JIT compiler the nodes that get hot are just not compiled */
         }
+#else  /* WANT_SAMPLE */
+        else if (strncmp(p, "-j", 2) == 0)
+          ;                     /* no JIT; like compile, it then does nothing */
 #endif  /* WANT_SAMPLE */
 #if WANT_STDIO
         else if (strncmp(p, "-o", 2) == 0)

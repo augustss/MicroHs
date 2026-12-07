@@ -53,6 +53,7 @@ static struct jc_chunk *jc_chunks;
 static jmp_buf jc_failed;
 static const char *jc_why;      /* why the compilation failed */
 static int jc_nodes;            /* the number of nodes the compilation has allocated */
+static bool jc_no_ticks;        /* do not compile a function with ticks */
 
 static NORETURN void
 jc_fail(const char *why)
@@ -464,10 +465,17 @@ static struct jc_exp *
 jc_leaf(NODEPTR p)
 {
   struct jc_exp *e;
-  if (is_VIRT(p))
+  if (is_VIRT(p)) {
     e = jc_exp(get_VIRT_TAG(p) == V_CONSTR ? JE_CON : JE_PRIM);
-  else
-    e = jc_exp(get_DATA_TAG(FUN(p)) == D_TICK ? JE_TICK : JE_FFI);
+  } else if (get_DATA_TAG(FUN(p)) == D_TICK) {
+    /* The code does not count the tick, which is fine for compile, but not
+     * for a program that is run to get the counts. */
+    if (jc_no_ticks)
+      jc_fail("it has a tick");
+    e = jc_exp(JE_TICK);
+  } else {
+    e = jc_exp(JE_FFI);
+  }
   e->node = p;
   return e;
 }
