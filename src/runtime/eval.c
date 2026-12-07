@@ -1200,6 +1200,9 @@ struct jit_desc {
   NODEPTR jd_refs[];
 };
 struct jit_desc *all_jits = NULL;
+counter_t num_jit_funs;         /* number of compiled functions */
+counter_t jit_code_bytes;       /* the size of their code */
+counter_t jit_code_alloc;       /* the memory allocated for it */
 
 #if HAS_ASM
 static struct jit_desc *
@@ -1236,6 +1239,9 @@ new_jit_raw(const void *code, size_t bytes, uint32_t arity, size_t nrefs, const 
     jd->jd_refs[i] = refs[i];
   jd->jd_next = all_jits;
   all_jits = jd;
+  num_jit_funs++;
+  jit_code_bytes += bytes;
+  jit_code_alloc += alloc_sz;
   return jd;
 }
 
@@ -1595,8 +1601,10 @@ counter_t        slice = SLICE;     /* normal time slice;
                                      * on an M4 Mac this is about 0.3ms */
 int glob_slice;                     /* reductions left until slice_end() */
 #if WANT_SAMPLE
-counter_t sample_interval = 0;      /* reductions per sample (+RTS -S); 0 means no sampling */
+counter_t sample_interval = 0;      /* reductions per sample (+RTS -S, -j); 0 means no sampling */
 static counter_t sample_ticks;      /* samples in this time slice */
+int sample_report_on = 0;           /* +RTS -S: report the hottest nodes at exit */
+int jit_auto = 0;                   /* +RTS -j: compile the nodes that get hot */
 /* What glob_slice counts down from: a time slice, or a sample interval when sampling. */
 #define SLICE_LEN (sample_interval ? sample_interval : slice)
 #else
@@ -2874,14 +2882,24 @@ sample_count(NODEPTR p)
   return 0;
 }
 
+#if WANT_JIT
+static void jit_hot(struct sample_entry *e);
+static void jit_report(void);
+#endif  /* WANT_JIT */
+
 /* The node of the entry just got hot: it has been the function, i.e., the
  * outermost recurring candidate, in sample_threshold samples.
- * This is where a JIT would compile it; for now it is only counted. */
+ * With +RTS -j it is compiled. */
 static void
 sample_hot(struct sample_entry *e)
 {
-  (void)e;
   num_samples_hot++;
+#if WANT_JIT
+  if (jit_auto)
+    jit_hot(e);
+#else
+  (void)e;
+#endif  /* WANT_JIT */
 }
 
 /* Take a sample: n is the node that is being evaluated, and stack_ptr is valid. */
@@ -6004,7 +6022,7 @@ sample_dump(const char *name, NODEPTR n)
 void
 sample_report(void)
 {
-  if (!sample_interval || !sample_table)
+  if (!sample_report_on || !sample_table)
     return;
   struct sample_entry *es = mmalloc(SAMPLE_TABLE_SIZE * sizeof(struct sample_entry));
   size_t ne = 0;
@@ -6060,6 +6078,10 @@ sample_report(void)
             (void *)get_node_ptr(es[k].node), head, nargs, name);
   }
   FREE(es);
+#if WANT_JIT
+  if (jit_auto)
+    jit_report();
+#endif  /* WANT_JIT */
 }
 #endif  /* WANT_SAMPLE */
 
@@ -7045,6 +7067,69 @@ arity_virt(NODEPTR h)
 #if WANT_JIT
 #include "jit.c"
 #endif  /* WANT_JIT */
+
+#if WANT_JIT && WANT_SAMPLE
+/*
+ * The JIT: with +RTS -j the nodes that the sampler finds hot are compiled.
+ */
+#define JIT_MAX_WHY 32
+static struct { const char *why; counter_t count; } jit_whys[JIT_MAX_WHY]; /* why compilations failed */
+static counter_t num_jit_tried;     /* hot nodes that were given to the compiler */
+static counter_t num_jit_done;      /* the ones it compiled */
+static counter_t num_jit_deferred;  /* times a compilation was put off */
+static counter_t jit_micros;        /* time spent compiling */
+static counter_t num_jit_kind[JX_CUT + 1]; /* the entries of the compiled nodes, by kind */
+
+/* The node of the entry just got hot.  This is called from slice_end, i.e.,
+ * at the start of an evaluation, where a GC is not possible. */
+static void
+jit_hot(struct sample_entry *e)
+{
+  NODEPTR c = e->node;
+  if (JC_MAX_NODES >= num_free) {
+    /* No room for the nodes of a compilation.  Try again at its next sample. */
+    e->outer = sample_threshold - 1;
+    num_jit_deferred++;
+    return;
+  }
+  num_jit_tried++;
+  jit_micros -= GETTIMEMICRO();
+  jc_why = 0;
+  NODEPTR res = jit_compile(c);
+  jit_micros += GETTIMEMICRO();
+  if (res.node_bits == c.node_bits) {
+    const char *why = jc_why ? jc_why : "not a function";
+    int i;
+    for (i = 0; i < JIT_MAX_WHY - 1 && jit_whys[i].why && strcmp(jit_whys[i].why, why) != 0; i++)
+      ;
+    jit_whys[i].why = why;
+    jit_whys[i].count++;
+    return;
+  }
+  num_jit_done++;
+  for (int i = 0; i < jx_n; i++)
+    num_jit_kind[jx[i].kind]++;
+  /* XXX The code is not used yet. */
+}
+
+static void
+jit_report(void)
+{
+  fprintf(stderr, "JIT: %"PRIcounter" hot nodes compiled, %"PRIcounter" not, %"PRIcounter" times put off for lack of free cells\n",
+          num_jit_done, num_jit_tried - num_jit_done, num_jit_deferred);
+  for (int i = 0; i < JIT_MAX_WHY && jit_whys[i].why; i++)
+    fprintf(stderr, "  %6"PRIcounter" not compiled: %s\n", jit_whys[i].count, jit_whys[i].why);
+  fprintf(stderr, "  %"PRIcounter" functions, %"PRIcounter" bytes of code in %"PRIcounter" bytes of memory\n",
+          num_jit_funs, jit_code_bytes, jit_code_alloc);
+  fprintf(stderr, "  %.3fs compiling, %.0fus per hot node\n",
+          (double)jit_micros / 1e6, num_jit_tried ? (double)jit_micros / (double)num_jit_tried : 0.0);
+  if (num_jit_done)
+    fprintf(stderr, "  per compiled node: %.1f application nodes, and references to %.1f values, %.1f redexes, %.1f cycles, %.1f cut\n",
+            (double)num_jit_kind[JX_COPY] / (double)num_jit_done, (double)num_jit_kind[JX_DATA] / (double)num_jit_done,
+            (double)num_jit_kind[JX_REDEX] / (double)num_jit_done, (double)num_jit_kind[JX_CYCLE] / (double)num_jit_done,
+            (double)num_jit_kind[JX_CUT] / (double)num_jit_done);
+}
+#endif  /* WANT_JIT && WANT_SAMPLE */
 
 #if EXTRASANITY
 /* Is n in weak head normal form, i.e., would evaluating it do no reduction?
@@ -9942,14 +10027,18 @@ MHS_INIT_ARGS(
           jit_debug = 1;
 #endif  /* WANT_JIT */
 #if WANT_SAMPLE
-        else if (strncmp(p, "-S", 2) == 0) {
-          /* -S[interval[,threshold]] */
+        else if (strncmp(p, "-S", 2) == 0 || (WANT_JIT && strncmp(p, "-j", 2) == 0)) {
+          /* -S[interval[,threshold]] and -j[interval[,threshold]] */
           char *q = &p[2];
           sample_interval = *q && *q != ',' ? (counter_t)strtol(q, &q, 10) : SAMPLE_INTERVAL;
           if (*q == ',')
             sample_threshold = (counter_t)strtol(q + 1, &q, 10);
           if (*q || sample_interval <= 0 || sample_threshold <= 0)
-            ERR("Usage: -S[interval[,threshold]]");
+            ERR("Usage: -S[interval[,threshold]] -j[interval[,threshold]]");
+          if (p[1] == 'S')
+            sample_report_on = 1;
+          else
+            jit_auto = 1;
         }
 #endif  /* WANT_SAMPLE */
 #if WANT_STDIO
@@ -9959,7 +10048,7 @@ MHS_INIT_ARGS(
           gcbell++;
 #endif  /* WANT_STDIO */
         else
-          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-dj] -RTS] arg ...");
+          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[interval[,threshold]]] [-dj] -RTS] arg ...");
       }
     } else {
       if (strcmp(p, "+RTS") == 0) {
