@@ -2917,7 +2917,7 @@ static INLINE int is_marked_used(NODEPTR n)
 #define SAMPLE_INTERVAL   1000  /* the default number of reductions per sample */
 #endif
 #if !defined(SAMPLE_THRESHOLD)
-#define SAMPLE_THRESHOLD  100   /* the default number of samples as the outermost node before a node is hot */
+#define SAMPLE_THRESHOLD  20    /* the default number of samples as the outermost node before a node is hot */
 #endif
 /* For testing the JIT: with -DJIT_DEFAULT=1 a runtime has +RTS -j on from the
  * start, so a test suite runs with it; add, e.g., -DSAMPLE_INTERVAL=10

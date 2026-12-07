@@ -175,9 +175,9 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
   - **Kept as it is:** each use of a reference gets its own entry in `jd_refs`.
   - **Code memory:** the code is copied into chunks of executable memory (`JIT_CHUNK`, 1 MB), each filled from the front (`jit_code_alloc_copy`); a function used to get an `mmap`ed page of its own, 16 KB for 0.6 KB of code on average. On macOS a chunk is `MAP_JIT` memory, made writable for the copy with `pthread_jit_write_protect_np`; elsewhere the chunk is `mprotect`ed for the copy (not tested). The GC frees the code with the descriptor, and the memory is used again when a whole chunk is free: the code of functions that stay is packed, and what a benchmark of the compiler makes is given back. The `jit.c` columns of the table above are with this; a repeated compilation took 0.041, 0.009, 0.097, and 0.017 ms with a page per function.
   - **Test:** `tests/JitCompileC.hs`, which is `tests/JitCompile.hs` for `Mhs.CompileC`, with the same output in a runtime without the JIT.
-- **The JIT, `+RTS -j[N[,T]]` (2026-12-07):** the sampler gives each node that gets hot to the compiler (`sample_hot` → `jit_hot` in `eval.c`). Off by default.
+- **The JIT, `+RTS -j[N[,T]]` (2026-12-07):** the sampler gives each node that gets hot to the compiler (`sample_hot` → `jit_hot` in `eval.c`). Off by default. `-j` is `-j1000,20`: a sample about every 1000 reductions, and a node is hot after 20 samples. The threshold was 100 until the measurements under "Interval and threshold" below, so most of the numbers here are for `-j1000,100`.
   - **Install:** the hot node (an application, i.e., a function value) is overwritten with an indirection to the `D_JIT` node, so every pointer to it reaches the code. The node can be on the stack as a part of a spine that is being unwound, typically below the evaluation of the scrutinee of its own `case`, and its argument is fetched from it later. So if it is on the stack, the running thread is rescheduled (`must_resched`, which makes `yield` reschedule also when there is no other thread): the stack is dropped, and built again from the graph when the thread runs. Nothing else keeps a function node over an evaluation and looks into it afterwards: the assembly evaluator and the compiled code have their nodes on the stack, and `rnf_rec` saves the argument first.
-  - **No reschedule while a compiled function is on the stack:** the interpreter loses nothing by a reschedule, but a compiled function that is on the stack starts again from its entry, and what it has done is lost: the iterations of a loop, and the evaluation so far of a thunk that it built. So a node that is on the stack is not compiled while a compiled function is there too (each has its `D_JIT` node on the stack); it is tried again after `JIT_WAIT` (50) more samples. Measured on a compile of the compiler:
+  - **No reschedule while a compiled function is on the stack:** the interpreter loses nothing by a reschedule, but a compiled function that is on the stack starts again from its entry, and what it has done is lost: the iterations of a loop, and the evaluation so far of a thunk that it built. So a node that is on the stack is not compiled while a compiled function is there too (each has its `D_JIT` node on the stack); it is tried again after `JIT_WAIT` (50) more samples. Measured on a compile of the compiler (with `-j1000,100`, before the look-through below):
 
     | What is done with a hot node | Instructions | Nodes compiled | Reschedules |
     |---|---|---|---|
@@ -200,7 +200,7 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
 
     Read back and compiled, such a graph gives the lambda expression it was made from (see the listing of `tests/JitCompileC.hs` with `-dj`). The exception is a local loop: `compile` evaluates `Y f` to a partial application with a redex in it, and the code calls the evaluator for that in every iteration.
 
-    Numbers for a compile of the compiler (2026-12-07): the graphs are 0.7 to 0.9 nodes for each application node of the extracted code (27798 for 41192 with `-j`, 248798 for 326564 with `-j1000,2`), and making them adds up to a fifth to the compile time (0.026 s, and 0.029 s before, with `-j`; 0.106 s and 0.096 s with `-j1000,20`; 0.153 s and 0.126 s with `-j1000,2`; the nodes that are compiled are not the same ones). The run takes the same number of instructions as before, as the mean of four runs with the nodes at other addresses (a longer name of the binary): 83.5G and 83.3G before with `-j`, 67.0G and 67.0G with `-j1000,20`, 60.4G and 60.7G with `-j1000,2`. The cache that `mhs -CW` writes with `-j` and with `-j1000,2` is read by `mhs -CR` with and without `-j`, and the output is the same.
+    Numbers for a compile of the compiler (2026-12-07): the graphs are 0.7 to 0.9 nodes for each application node of the extracted code (27798 for 41192 with `-j1000,100`, 248798 for 326564 with `-j1000,2`), and making them adds up to a fifth to the compile time (0.026 s, and 0.029 s before, with `-j1000,100`; 0.106 s and 0.096 s with `-j1000,20`; 0.153 s and 0.126 s with `-j1000,2`; the nodes that are compiled are not the same ones). The run takes the same number of instructions as before, as the mean of four runs with the nodes at other addresses (a longer name of the binary): 83.5G and 83.3G before with `-j1000,100`, 67.0G and 67.0G with `-j1000,20`, 60.4G and 60.7G with `-j1000,2`. The cache that `mhs -CW` writes with `-j1000,100` and with `-j1000,2` is read by `mhs -CR` with and without `-j`, and the output is the same.
 
     The extraction looks through a lifted function as through any code. A closure of one with free variables stays a value: it is a partial application of code that has enough arguments for the head of the graph. Code without parameters, i.e., a stub, is a redex, as it was, and is not looked through.
 
@@ -209,10 +209,10 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
     - A cycle in place of `Y`, as `Y` makes it when it is run: read back, a loop is then compiled without a redex. But with `-j1000,2` 5 of 8 runs took 63G to 64G instructions and 3 took 60.5G; with `Y` it is 1 of 8, and before the graphs 1 of 4.
     - Looking through stubs: 3 of 3 runs with `-j1000,2` took 63.7G.
 
-    So with a threshold of 2 a compile of the compiler takes either 60G or 64G instructions (8% more reductions in the evaluator), and what the extraction looks through changes how often. Why is not known. With the default threshold and with 20 there is no such difference.
+    So with a threshold of 2 a compile of the compiler takes either 60G or 64G instructions (8% more reductions in the evaluator), and what the extraction looks through changes how often. Why is not known. With a threshold of 20 or 100 there is no such difference.
   - **Repeatable:** the sampler's table is hashed on the index of a node, not its address, so every run compiles the same nodes at the same points. (But one more character in the command line moves the nodes, and then other nodes are compiled.)
   - **The sample interval varies** (`sample_next`): the interval, give or take a quarter of it, from a fixed pseudo-random sequence. With a fixed interval the samples can be in step with a loop. The loop of `benchmarks/Loads/NumericIntegration.hs` takes 75 reductions, so an interval of 1000 only ever saw 3 points of it: 3 small pieces were compiled, the loop never was, and the program took 2.6 s instead of the interpreter's 1.4 s. Now it takes 0.9 s.
-  - **Compiled code is looked through** (`extract.c`): where the extraction of a function finds a `D_JIT` node, it goes on in the graph that the code was compiled from (`jd_orig`), so the function gets the code of what it uses in it, also of what was compiled before it. Before this, compiled code was a value to the extractor, and the function called it through the evaluator. That was what kept most of the time in the evaluator, and not the size limit. For the compile of the compiler with `-j`, before the change:
+  - **Compiled code is looked through** (`extract.c`): where the extraction of a function finds a `D_JIT` node, it goes on in the graph that the code was compiled from (`jd_orig`), so the function gets the code of what it uses in it, also of what was compiled before it. Before this, compiled code was a value to the extractor, and the function called it through the evaluator. That was what kept most of the time in the evaluator, and not the size limit. For the compile of the compiler with `-j1000,100`, before the change:
 
     | What happened to the 1011 hot nodes | Nodes |
     |---|---|
@@ -242,19 +242,41 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
     | | Time | Instructions | Cycles |
     |---|---|---|---|
     | interpreted | 12.1 s | 154.7G | 56.0G |
-    | `+RTS -j` | 6.5 s | 83.1G | 29.8G |
-    | `+RTS -j1000,20` | 5.1 s | 65.4G | 23.4G |
+    | `+RTS -j1000,100` | 6.5 s | 83.1G | 29.8G |
+    | `+RTS -j` | 5.1 s | 65.4G | 23.4G |
 
-    (Before the look-through `-j` took 112.1G instructions and 38.8G cycles: 8.3 s, when the interpreted run took 11.6 s.) 954 nodes get hot. 798 are compiled, to 3492 functions with 2.11 MB of code, in 27 ms; 156 are not, nearly all because they are not functions. Without the install (the code thrown away) 2855 nodes get hot and compile to 19087 functions with 11 MB of code: when a function is code, the nodes inside it no longer show up in the samples.
+    (Before the look-through `-j1000,100` took 112.1G instructions and 38.8G cycles: 8.3 s, when the interpreted run took 11.6 s.) With `-j1000,100` 954 nodes get hot. 798 are compiled, to 3492 functions with 2.11 MB of code, in 27 ms; 156 are not, nearly all because they are not functions. With `-j` 2763 nodes get hot. 1798 are compiled, to 11277 functions with 6.83 MB of code, in 90 ms; 965 are not, all but 2 because they are not functions. Without the install (the code thrown away) 2855 nodes get hot and compile to 19087 functions with 11 MB of code: when a function is code, the nodes inside it no longer show up in the samples.
 
-    Where the time goes with `-j` (the `sample` tool, 1 ms samples of the whole run, by the function that is running): 14% in compiled code, 75% in the evaluator, 9% in the GC, 2% in the system. That is 0.9 s, 4.8 s and 0.6 s of the 6.5 s. Interpreted, with `-S`, it is 12.1 s, of which 1.4 s in the GC. The evaluator does 1.41G reductions with `-j` and 2.63G without. In 13% of the sampler's samples the evaluator is at a call of a compiled function (the `JIT` head in the `-S` report; 31% before the look-through). What the evaluator still does is not analysed.
+    Where the time goes with `-j1000,100` (the `sample` tool, 1 ms samples of the whole run, by the function that is running): 14% in compiled code, 75% in the evaluator, 9% in the GC, 2% in the system. That is 0.9 s, 4.8 s and 0.6 s of the 6.5 s. Interpreted, with `-S`, it is 12.1 s, of which 1.4 s in the GC. The evaluator does 1.41G reductions with `-j1000,100`, 1.09G with `-j`, and 2.63G without. In 13% of the sampler's samples the evaluator is at a call of a compiled function (the `JIT` head in the `-S` report; 31% before the look-through).
+
+    What the evaluator does with `-j` (the default, `-j1000,20`). Each sample is one pass of the evaluator's loop (`L_evala_top`): the start of an evaluation, or the next reduction of one. A scratch build sorted the samples by what the node with its arguments is, a value or a redex and with what head, and by who asked for the evaluation (the return address of `L_evala`: in compiled code or not):
+
+    | Passes of the evaluator's loop | Interpreted | `-j` |
+    |---|---|---|
+    | an evaluation of what is a value already | 0.28G | 0.49G |
+    | a call of compiled code | | 0.33G |
+    | a reduction of a combinator or a primitive | 2.35G | 0.28G |
+    | all | 2.63G | 1.09G |
+
+    So 12% of the interpreter's reductions are left, and they are a quarter of what the evaluator does. The other three quarters are evaluations of values and calls of compiled code. Compiled code asks for 85% of it all:
+
+    | Asked for by | What | Share | The heads |
+    |---|---|---|---|
+    | compiled code | a value | 40.9% | a constructor 29.7%, compiled code (a function value) 7.1%, an `Int` 4.0% |
+    | compiled code | a call of compiled code | 28.0% | |
+    | compiled code | a combinator or primitive redex | 16.2% | `B` 3.0%, `C'` 2.1%, `S'` 1.3%, `bs==` 1.2%, `C` 1.1%, `S` 1.0%, a `case` 1.0% |
+    | the runtime | a value | 3.7% | |
+    | the runtime | a call of compiled code | 2.2% | |
+    | the runtime | a combinator or primitive redex | 9.0% | `B` 1.9%, `C'` 1.2%, `C` 0.7%, a `case` 0.7%, `S'` 0.7% |
+
+    Compiled code calls the evaluator for every evaluation, also of an evaluated `Int` or constructor (for a constructor the evaluator's unwinding is what puts the fields on the stack for the `case`), and a lazy expression in compiled code is an application of a lifted function, so its evaluation is a call of compiled code through the evaluator. Of the calls of compiled code, 18.5% (of all samples) are on new application nodes only, i.e., such thunks or calls built at run time, 4.7% have a shared node on the spine, and 7.0% have at most one application node (a stub, or a function of one argument). Of the combinator reductions that are left, about half have a shared node on the spine and half only new nodes. 21.2% of the samples have a recurring candidate: 5.2% one that got hot and was not compiled (nearly always since it is not a function), 16.0% one that is not hot yet. This counts passes, not time: an evaluation of a value is the cheapest of the three. The time is not split.
   - **Interval and threshold** (the same compile, best of 3):
 
     | `-j` | Time | Instructions | Nodes compiled | Code |
     |---|---|---|---|---|
-    | `1000,100` (the default) | 6.48 s | 83.1G | 798 | 2.1 MB |
+    | `1000,100` | 6.48 s | 83.1G | 798 | 2.1 MB |
     | `1000,50` | 5.80 s | 74.7G | 1300 | 4.7 MB |
-    | `1000,20` | 5.09 s | 65.5G | 1844 | 7.4 MB |
+    | `1000,20` (the default now) | 5.09 s | 65.5G | 1844 | 7.4 MB |
     | `1000,10` | 5.10 s | 66.6G | 2394 | 11.9 MB |
     | `1000,5` | 4.84 s | 63.7G | 2709 | 15.5 MB |
     | `1000,2` | 4.47 s | 59.4G | 2844 | 14.2 MB |
@@ -262,10 +284,10 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
     | `100,20` | 5.21 s | 66.0G | 3196 | 17.8 MB |
     | `3000,30` | 6.24 s | 81.1G | 863 | 2.5 MB |
 
-    A lower threshold is better now, down to about 20; below that there is little more, for twice the code. Before the look-through there was no trend (95.9G to 123.4G for the same settings): which node inside a function got hot first decided more than how early or how many. The defaults are unchanged.
+    A lower threshold is better now, down to about 20; below that there is little more, for twice the code. Before the look-through there was no trend (95.9G to 123.4G for the same settings): which node inside a function got hot first decided more than how early or how many. So the default threshold is 20 now; it was 100 for these runs.
   - **The benchmarks of `benchmarks/Loads`** (seconds, best of 3, the same output in every case; "before" is before the look-through):
 
-    | | Interpreted | `-j`, before | `-j` | `-j1000,20` |
+    | | Interpreted | `-j1000,100`, before | `-j1000,100` | `-j` |
     |---|---|---|---|---|
     | NFib | 0.27 | 0.06 | 0.06 | 0.05 |
     | TightIntLoop | 0.57 | 0.03 | 0.03 | 0.06 |
@@ -278,13 +300,15 @@ Benchmarking on Apple Silicon (`bin/mhs` compiling `MicroHs.Main`) established s
     | ExprEval | 0.22 | 0.09 | 0.08 | 0.08 |
     | ForkJoin | 0.10 | 0.02 | 0.02 | 0.03 |
     | ListFusion | 2.88 | 2.35 | 2.22 | 2.19 |
+
+    `TightIntLoop` is the one that is slower with a threshold of 20 (1.40G instructions, and 0.60G with 100; 4.35G interpreted). Another node of the loop gets hot first, `\ acc n -> seq acc (...)`, where the rest of the function is the second argument of the `seq`. The lifter makes a function of an argument that is a `case` or a `let`, also here, where it is in tail position. So an iteration is two calls of compiled code through the evaluator, with a thunk for `acc + n`, and not a loop in the code.
   - **A bug in the compiled code, found by `-j`** (fixed, with a test in `tests/JitCompileC.hs`): the code evaluates an argument or a field once, puts the evaluated node in its cell, and later reads the unboxed value through the cell without an evaluation (`UNBOX_EVALED_ARG`, `UNBOX_EVALED_SLOT`). The GC replaces the node of a small `Int` by an indirection to the shared one, and does not redirect a cell whose node is already marked, so after a GC in the middle of the function the value that was read was a pointer. It made a compile of the compiler fail in `Mhs.WordMap.!`, at one setting of the sampler out of some 40 that were run. These two now follow indirections (3 more instructions). `Mhs.Compile` has the same bug.
-  - **Tests:** `tests/JitAuto.hs` is run with `+RTS -j10,2` by the test suite, so the compiler that compiles it runs with the JIT too. A runtime built with `-DJIT_DEFAULT=1` has `-j` on from the start, and `-DSAMPLE_INTERVAL=10 -DSAMPLE_THRESHOLD=2` then makes nearly everything code. With `bin/mhs` built like that, 126 or 127 of the 130 tests of `tests/all.tests` pass (each run by itself, with a cache from a normal `mhs`): all but `TextOps` and `Throw`, and one or two of `Reflect` and `MVar`. `ThrowToSync` has failed in earlier runs. Which of these fail depends on where the samples fall, and what makes them fail is still there. None of the 5 is wrong code:
+  - **Tests:** `tests/JitAuto.hs` is run with `+RTS -j10,2` by the test suite, so the compiler that compiles it runs with the JIT too. A runtime built with `-DJIT_DEFAULT=1` has `-j` on from the start, and `-DSAMPLE_INTERVAL=10 -DSAMPLE_THRESHOLD=2` then makes nearly everything code. With just `-DJIT_DEFAULT=1`, i.e., `-j` as it is by default, 128 of the 130 tests of `tests/all.tests` pass: all but `TextOps` and `Throw`. With `bin/mhs` built with all three, 126 or 127 of the 130 tests of `tests/all.tests` pass (each run by itself, with a cache from a normal `mhs`): all but `TextOps` and `Throw`, and one or two of `Reflect` and `MVar`. `ThrowToSync` has failed in earlier runs. Which of these fail depends on where the samples fall, and what makes them fail is still there. None of the 5 is wrong code:
     - `Reflect` prints the graph of functions, where code shows as `compile`.
     - `TextOps` and `Throw` have a compiled loop that needs more than a time slice while another thread is runnable (a forcing loop over a list of 100000, and the busy loop `delay`). It starts over at each slice and never finishes. This is the open problem below.
     - `MVar` has two threads that print, and a reschedule for an install comes in the middle of a `putStrLn`, so the lines mix differently.
     - `ThrowToSync` prints `Uncaught child exception: thread killed`. One extra reschedule does this, with nothing compiled, so it is a race in the runtime and not in the JIT: a thread gets a second `killThread` while `childHandler` handles the first, the second is raised when the handler's mask ends, there is no handler any more, and `start_exec` only knows the `ThreadKilled` of the runtime (an `Int`), not the one `killThread` throws.
-  - **Sanitizers:** the assembly evaluator, and so the JIT, is off in a build with a sanitizer (`ASM_HAVE_SANITIZER`). With that test taken out of `eval_asm_defs.h`, a build with `-fsanitize=address,undefined` runs `JitCompileC`, four of the benchmarks with `-j`, and the compile of the compiler with `-j` and with `-j1000,10` (8 s and 7 s, the same output) with no report from the JIT or the GC. So do the compiles of the compiler that write the cache (`-CW`) and read it (`-CR`), with `-j` and with `-j1000,2`. The only reports are the evaluator's conversions of `1e30` and a NaN to an `Int`, which `JitCompileC` does on purpose, and three in `lzma.h` when the cache is written (a `__builtin_clz` of 0 and the shift after it, and a misaligned store), which are not the JIT's.
+  - **Sanitizers:** the assembly evaluator, and so the JIT, is off in a build with a sanitizer (`ASM_HAVE_SANITIZER`). With that test taken out of `eval_asm_defs.h`, a build with `-fsanitize=address,undefined` runs `JitCompileC`, four of the benchmarks with `-j1000,100`, and the compile of the compiler with `-j1000,100` and with `-j1000,10` (8 s and 7 s, the same output) with no report from the JIT or the GC. So do the compiles of the compiler that write the cache (`-CW`) and read it (`-CR`), with `-j1000,100` and with `-j1000,2`. The only reports are the evaluator's conversions of `1e30` and a NaN to an `Int`, which `JitCompileC` does on purpose, and three in `lzma.h` when the cache is written (a `__builtin_clz` of 0 and the shift after it, and a misaligned store), which are not the JIT's.
   - **Open:**
     - Compiled code and threads: with several threads a reschedule also happens at the end of every time slice, and a compiled function that needs more than a slice then never finishes (also with `compile`, without `-j`); if the lost thunk is an `unsafePerformIO`, its effects happen again.
     - With `-j1000,2` a compile of the compiler takes 60G or 64G instructions, depending on where the nodes are (see the graphs of lifted functions above).
