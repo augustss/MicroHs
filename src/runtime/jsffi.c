@@ -295,7 +295,8 @@ arm_timer(void)
  * continues the threads later.  A blocked thread keeps its state in the heap (see
  * cleanup()), so this also works while the main thread is blocked: main() then does
  * not exit.  Returns 0 if a thread has become runnable, or nothing can wake one
- * (then run_threads() calls pause_exec(), which reports the deadlock). */
+ * (then run_threads() calls pause_exec(), which throws BlockedIndefinitelyOnMVar
+ * to the blocked threads, or reports the deadlock if none can take it). */
 static int
 js_suspend(void)
 {
@@ -336,7 +337,7 @@ mhs_js_run_threads(void)
 #endif
   if (!runq.mq_head) {
     if (!main_finished && !js_can_wake())
-      pause_exec();             /* nothing can wake the threads: reports the deadlock */
+      pause_exec();             /* nothing can wake the threads: see js_suspend */
     arm_timer();
     return;
   }

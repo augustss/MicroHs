@@ -77,9 +77,9 @@ testbrowserrts:
 testjscallback:
 	MHSDIR=.. $(TMHS) -temscripten JSCallback -of.js && node f.js > JSCallback.out 2>&1 && diff JSCallback.ref JSCallback.out
 
-# A deadlock is reported (exit status 1) once the only callback has been freed.
+# A deadlock is detected (BlockedIndefinitelyOnMVar) once the only callback has been freed.
 testjsdeadlock:
-	MHSDIR=.. $(TMHS) -temscripten JSDeadlock -of.js && { node f.js > JSDeadlock.out 2>&1; test $$? -eq 1; } && diff JSDeadlock.ref JSDeadlock.out
+	MHSDIR=.. $(TMHS) -temscripten JSDeadlock -of.js && node f.js > JSDeadlock.out 2>&1 && diff JSDeadlock.ref JSDeadlock.out
 
 # The program ends when main does (exit status 0, right away): the timer armed for a
 # thread still in threadDelay must not fire into the stopped runtime.
