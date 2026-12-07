@@ -1,0 +1,325 @@
+/* Copyright 2026 Lennart Augustsson
+ * See LICENSE file for full license.
+ */
+/*
+ * Extracting the code of a function from the graph: the part of the graph of
+ * its value that is code, i.e., the partial applications that make up the
+ * function.  It is the input of the JIT.
+ * This file is included by eval.c.  lib/Mhs/Extract.hs is the same algorithm
+ * in Haskell; keep them in sync.
+ *
+ * The graph is traversed depth first from the root, and the application
+ * nodes that are code, i.e., partial applications, are copied into an array.
+ * The traversal stops at
+ *  - data: a value, or a constructor with its fields;
+ *  - a redex, i.e., an application with as many arguments as its head needs;
+ *    it can be shared, so the copy refers to it instead;
+ *  - a node that starts a cycle, other than the root.  It is a function of
+ *    its own, which can be extracted by itself.  That a node starts a cycle
+ *    is only known when the traversal comes back to it, so it is copied
+ *    first; when the traversal is done with it, its copy and everything
+ *    after it in the array is dropped, and it becomes a reference;
+ *  - a node beyond the exploration limit: JX_EXPLORE times the size limit
+ *    copies made, counting the ones that are dropped, so a graph with many
+ *    cycles cannot make it explore the same nodes over and over.  It also
+ *    bounds the depth of the recursion.
+ * The array, with a hash table on the address (jx_lookup), is also the table
+ * of visited nodes, so sharing is kept.  A cycle back to the root is a
+ * reference to the root's copy, entry 0.
+ *
+ * Finding the cycles needs a depth first traversal, but cutting the copy at
+ * the size limit in depth first order would spend it on whatever is first,
+ * e.g., the rotations of a balance function, and cut the tests near the root.
+ * So the traversal explores more, and then jx_select keeps the copied nodes
+ * that are nearest the root, breadth first, up to the size limit.
+ *
+ * The graph must not change while it is extracted, or while the result is
+ * used: nothing may evaluate the redexes in it, and there must be no garbage
+ * collection, which removes indirections and frees nodes.
+ */
+#define JX_EXPLORE 4            /* explore up to this many times the size limit */
+
+/* What an entry is: a copied application, i.e., code, or why the copy
+ * stopped at a node, and refers to it instead: a value or a constructor
+ * with its fields (data), a redex, the start of a cycle, or the size limit
+ * (cut, since the nodes furthest from the root are cut). */
+enum jx_kind { JX_COPY, JX_DATA, JX_REDEX, JX_CYCLE, JX_CUT };
+
+/* An operand of a copied application: an entry, or a leaf. */
+struct jx_opnd {
+  int     index;                /* the entry, or -1 for a leaf */
+  NODEPTR leaf;                 /* a combinator, primitive, constructor, FFI function, or tick,
+                                 * which never changes */
+};
+
+struct jx_entry {
+  NODEPTR        orig;          /* the node it is a copy of, or refers to */
+  enum jx_kind   kind;
+  bool           active;        /* being copied, i.e., on the traversal stack */
+  bool           starts_cycle;  /* the traversal came back to it while it was active */
+  struct jx_opnd fun, arg;      /* for JX_COPY */
+};
+
+static struct jx_entry *jx;     /* the extracted subgraph; jx[0] is the root */
+static int jx_n;                /* the number of entries */
+static int jx_copies;           /* the number of JX_COPY entries */
+static int jx_limit;            /* the size limit: the most JX_COPY entries in the result */
+static int jx_made;             /* the number of copies made, also dropped ones */
+static int jx_max_limit;        /* the limit that jx and jx_table are allocated for */
+
+/* Skip indirections. */
+static NODEPTR
+jx_skip_ind(NODEPTR p)
+{
+  while (!is_VIRT(p) && !is_AP(FUN(p)) && get_DATA_TAG(FUN(p)) == D_IND)
+    p = ARG(p);
+  return p;
+}
+
+/* What the node p is: a partial application, i.e., code to copy, data, or a
+ * redex.  The arguments on the spine are counted, and compared with the
+ * arity of the head. */
+static enum jx_kind
+jx_classify(NODEPTR p)
+{
+  int d = 0;                    /* arguments so far */
+  NODEPTR n = p;
+  for (;;) {
+    if (is_VIRT(n)) {
+      int a = arity_virt(n);
+      return a < 0 ? JX_DATA : d < a ? JX_COPY : JX_REDEX;
+    }
+    NODEPTR f = FUN(n);
+    if (is_AP(f)) {
+      d++;
+      n = f;
+      continue;
+    }
+    switch (get_DATA_TAG(f)) {
+    case D_IND:      n = ARG(n); continue;
+    case D_IO_CCALL: return d < FFI_IX(GETVALUE(n)).ffi_arity ? JX_COPY : JX_REDEX;
+    case D_TICK:     return d < 1 ? JX_COPY : JX_REDEX;
+    /* Compiled code, or a partial application of it, is a value: there is nothing to copy. */
+    case D_JIT:      return d < (int)JIT(n)->jd_arity ? JX_DATA : JX_REDEX;
+    case D_BADDYN:   return JX_REDEX; /* evaluating it is an error */
+    default:         return d == 0 ? JX_DATA : JX_REDEX; /* a value, or an error */
+    }
+  }
+}
+
+/* Would evaluating p do a reduction? */
+bool
+jx_is_redex(NODEPTR p)
+{
+  return jx_classify(p) == JX_REDEX;
+}
+
+/* A hash table from the address of a node to its entry.  The slots carry
+ * the generation of the extraction, so the table never needs clearing.
+ * Dropping entries (see jx_visit) leaves slots behind; a slot only counts if
+ * its entry is still in use for the same node, since indices are reused. */
+struct jx_slot { uint32_t gen; int index; };
+static struct jx_slot *jx_table;
+static uint32_t jx_table_bits, jx_gen;
+static uint32_t jx_nslots;      /* slots used in this generation */
+
+static INLINE uint32_t
+jx_hash(NODEPTR p)
+{
+  return (uint32_t)(((uint64_t)p.node_bits >> 4) * 0x9E3779B97F4A7C15ULL >> (64 - jx_table_bits));
+}
+
+static int
+jx_lookup(NODEPTR p)
+{
+  uint32_t mask = (1u << jx_table_bits) - 1;
+  for (uint32_t h = jx_hash(p); jx_table[h].gen == jx_gen; h = (h + 1) & mask) {
+    int i = jx_table[h].index;
+    if (i < jx_n && jx[i].orig.node_bits == p.node_bits)
+      return i;
+  }
+  return -1;
+}
+
+static void
+jx_insert1(NODEPTR p, int i)
+{
+  uint32_t mask = (1u << jx_table_bits) - 1;
+  uint32_t h = jx_hash(p);
+  while (jx_table[h].gen == jx_gen)
+    h = (h + 1) & mask;
+  jx_table[h] = (struct jx_slot){ jx_gen, i };
+  jx_nslots++;
+}
+
+static void
+jx_insert(NODEPTR p, int i)
+{
+  if (2 * (jx_nslots + 1) > (1u << jx_table_bits)) {
+    /* Too many slots of dropped entries; a new generation with the live ones. */
+    jx_gen++;
+    jx_nslots = 0;
+    for (int j = 0; j < jx_n; j++)
+      if (j != i)
+        jx_insert1(jx[j].orig, j);
+  }
+  jx_insert1(p, i);
+}
+
+/* Visit a node, and copy it if it is code. */
+static struct jx_opnd
+jx_visit(NODEPTR p)
+{
+  struct jx_opnd o = { -1, NIL_NODEPTR };
+  p = jx_skip_ind(p);
+  if (is_VIRT(p)) {
+    o.leaf = p;
+    return o;
+  }
+  int found = jx_lookup(p);
+  if (found >= 0) {
+    if (jx[found].active && found != 0)
+      jx[found].starts_cycle = true;
+    o.index = found;
+    return o;
+  }
+  enum jx_kind k;
+  NODEPTR f = FUN(p);
+  if (is_AP(f)) {
+    k = jx_classify(p);
+  } else {
+    switch (get_DATA_TAG(f)) {
+    case D_IO_CCALL:
+    case D_TICK:
+      o.leaf = p;               /* a function, which never changes */
+      return o;
+    case D_BADDYN:
+    case D_JIT:
+      k = jx_classify(p);
+      break;
+    default:
+      k = JX_DATA;
+      break;
+    }
+  }
+  if (k == JX_COPY && jx_made >= JX_EXPLORE * jx_limit)
+    k = JX_CUT;
+  int i = jx_n++;
+  jx[i] = (struct jx_entry){ .orig = p, .kind = k };
+  jx_insert(p, i);
+  o.index = i;
+  if (k != JX_COPY)
+    return o;
+  jx_copies++;
+  jx_made++;
+  jx[i].active = true;
+  /* Nothing changes the graph during the traversal, so the fields can be
+   * read whenever (Mhs.Extract reads each one just before it visits it). */
+  struct jx_opnd fo = jx_visit(FUN(p));
+  struct jx_opnd ao = jx_visit(ARG(p));
+  jx[i].fun = fo;
+  jx[i].arg = ao;
+  jx[i].active = false;
+  if (jx[i].starts_cycle) {
+    /* Drop the copy, and everything after it. */
+    for (int j = i; j < jx_n; j++)
+      if (jx[j].kind == JX_COPY)
+        jx_copies--;
+    jx_n = i + 1;
+    jx[i] = (struct jx_entry){ .orig = p, .kind = JX_CYCLE };
+  }
+  return o;
+}
+
+/* Keep the jx_limit copied nodes that are nearest the root, breadth first.
+ * A copied node that is used by a kept one, but is not kept itself, becomes
+ * a cut reference, and what is only reachable through it is dropped.  The
+ * kept entries stay in the same order, so the root stays entry 0. */
+static void
+jx_select(void)
+{
+  int *queue = mmalloc(jx_n * sizeof(int));
+  int *newi = mmalloc(jx_n * sizeof(int));   /* new index, -1 if dropped */
+  bool *keep = mcalloc(jx_n, sizeof(bool));  /* a copied node that is kept */
+  for (int i = 0; i < jx_n; i++)
+    newi[i] = -1;
+  int qh = 0, qt = 0, kept = 1;
+  queue[qt++] = 0;
+  keep[0] = true;
+  newi[0] = 0;                  /* used */
+  while (qh < qt) {
+    int i = queue[qh++];
+    struct jx_opnd os[2] = { jx[i].fun, jx[i].arg };
+    for (int k = 0; k < 2; k++) {
+      int j = os[k].index;
+      if (j < 0 || newi[j] >= 0)
+        continue;
+      newi[j] = 0;              /* used */
+      if (jx[j].kind == JX_COPY && kept < jx_limit) {
+        keep[j] = true;
+        kept++;
+        queue[qt++] = j;
+      }
+    }
+  }
+  /* Compact: the new index is never larger than the old one. */
+  int n = 0;
+  for (int i = 0; i < jx_n; i++)
+    if (newi[i] >= 0)
+      newi[i] = n++;
+  for (int i = 0; i < jx_n; i++) {
+    if (newi[i] < 0)
+      continue;
+    struct jx_entry e = jx[i];
+    if (e.kind == JX_COPY) {
+      if (keep[i]) {
+        if (e.fun.index >= 0) e.fun.index = newi[e.fun.index];
+        if (e.arg.index >= 0) e.arg.index = newi[e.arg.index];
+      } else {
+        e.kind = JX_CUT;
+      }
+    }
+    jx[newi[i]] = e;
+  }
+  jx_n = n;
+  jx_copies = kept;
+  FREE(queue);
+  FREE(newi);
+  FREE(keep);
+}
+
+/* Extract the code of the function r, with at most limit copied nodes, into
+ * jx[0..jx_n-1].  Return false if r is not a function, i.e., a partial
+ * application; r should be evaluated first. */
+bool
+jx_extract(NODEPTR r, int limit)
+{
+  r = jx_skip_ind(r);
+  if (is_VIRT(r) || !is_AP(FUN(r)) || jx_classify(r) != JX_COPY)
+    return false;
+  if (limit > jx_max_limit) {
+    /* A copy makes at most three entries: itself, and a reference for each field. */
+    size_t cap = 3 * (size_t)JX_EXPLORE * limit + 2;
+    if (jx) {
+      FREE(jx);
+      FREE(jx_table);
+    }
+    jx = mmalloc(cap * sizeof(struct jx_entry));
+    /* The table is at most half full, counting the slots of dropped entries
+     * (at most one per entry made). */
+    for (jx_table_bits = 4; (1u << jx_table_bits) < 4 * cap; jx_table_bits++)
+      ;
+    jx_table = mcalloc((size_t)1 << jx_table_bits, sizeof(struct jx_slot));
+    jx_gen = 0;
+    jx_max_limit = limit;
+  }
+  jx_limit = limit;
+  jx_gen++;
+  jx_nslots = 0;
+  jx_n = 0;
+  jx_copies = 0;
+  jx_made = 0;
+  (void)jx_visit(r);
+  jx_select();
+  return true;
+}

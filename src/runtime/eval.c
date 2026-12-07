@@ -63,6 +63,10 @@ extern void * const evala_jit_helpers[];
 #define ASM_EXTERN static
 #endif
 
+/* Extracting the code of a function from the graph (extract.c), for the JIT,
+ * which needs the assembly evaluator. */
+#define WANT_EXTRACT HAS_ASM
+
 #if WANT_STDIO
 #include <stdio.h>
 #include <stdarg.h>
@@ -6671,7 +6675,7 @@ rnf(value_t noerr, NODEPTR n)
   FREE(rs.rs_done);
 }
 
-#if EXTRASANITY                 /* the only user so far; extracting code for a JIT will need them too */
+#if EXTRASANITY || WANT_EXTRACT
 /* The number of arguments the virtual node h (the head of a spine: a
  * combinator, primitive, case, or constructor) needs before it reduces, or -1
  * if it never reduces (a constructor).  For the combinators that also reduce
@@ -6693,7 +6697,13 @@ arity_virt(NODEPTR h)
     return tag_arity[t];
   }
 }
+#endif  /* EXTRASANITY || WANT_EXTRACT */
 
+#if WANT_EXTRACT
+#include "extract.c"
+#endif  /* WANT_EXTRACT */
+
+#if EXTRASANITY
 /* Is n in weak head normal form, i.e., would evaluating it do no reduction?
  * It is if it is a value (an Int, a ByteString, ...), a constructor applied to
  * at most its fields, or a partial application.  So count the arguments down

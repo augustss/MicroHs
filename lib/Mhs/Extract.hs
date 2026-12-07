@@ -8,6 +8,8 @@
 -- decodeNodePtr says what it is, and a cell is read with peek.  See NODEPTR
 -- and struct node in eval.c for the encoding, and rts_info for the tables
 -- that describe it.
+-- The runtime has the same algorithm in C, src/runtime/extract.c, for the
+-- JIT; keep them in sync.
 --
 -- The graph is traversed depth first from the root, and the application
 -- nodes that are code, i.e., partial applications, are copied.
