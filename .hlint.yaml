@@ -74,6 +74,12 @@
 - ignore: {name: "Monoid law, left identity", within: [Builder]}
 - ignore: {name: "Redundant multi-way if", within: [Unicode]}
 - ignore: {name: Redundant if, within: [Reflect, Extract]}
+# JIT tests: a constructor with a field, a not of a comparison, and a function that is a lambda after some work.
+- ignore: {name: Use newtype instead of data, within: [JitCompileC]}
+- ignore: {name: "Use <=", within: [JitCompileC]}
+- ignore: {name: Avoid lambda, within: [JitAuto]}
+# Mhs.Compile is frozen.
+- ignore: {name: Hoist not, within: [Mhs.Compile]}
 
 - arguments:
     - --ignore-glob=lib/Data/Foldable1.hs

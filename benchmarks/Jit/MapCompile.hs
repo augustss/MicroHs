@@ -33,6 +33,7 @@
 module Jit.MapCompile(main) where
 import Control.Exception(evaluate)
 import Control.Monad
+import Data.Maybe(fromMaybe)
 import qualified Mhs.Compile as H
 import qualified Mhs.CompileC as C
 import qualified Mhs.WordMap as W
@@ -98,14 +99,14 @@ bench :: String -> String -> Int -> Int -> f -> (f -> Int -> IO Int) -> IO ()
 bench name compiler nRuns nCompiles f work = do
   r0 <- work f 0
   r0 `seq` return ()
-  ri <- mapM (\ i -> timed (work f i)) [1 .. nRuns]
+  ri <- mapM (timed . work f) [1 .. nRuns]
   let compile i = case compiler of
                     "hs" -> H.compileIO (fresh i f)
                     "c"  -> C.compileIO (fresh i f)
                     _    -> error "the compiler is c or hs"
   (f', tFirst) <- timed (compile 0)
   (_, tMore) <- timed (mapM_ compile [1 .. nCompiles])
-  rc <- mapM (\ i -> timed (work f' i)) [1 .. nRuns]
+  rc <- mapM (timed . work f') [1 .. nRuns]
   when (any ((/= r0) . fst) (ri ++ rc)) $
     error "the compiled function gives another result"
   let best = minimum . map snd
@@ -135,7 +136,7 @@ main = do
       run W.insert $ \ ins i -> do
         let m = insAll ins (fresh i W.empty) wkeys
         force m
-        return (maybe 0 id (W.lookup 4711 m))
+        return (fromMaybe 0 (W.lookup 4711 m))
     "WordMap.lookup" -> do
       let m = insAll W.insert W.empty wkeys
       force m

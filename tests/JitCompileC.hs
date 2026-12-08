@@ -317,7 +317,7 @@ ccLet :: Int -> Int -> Int
 ccLet x y = case (let t = x * y in if t > 10 then Just t else Nothing) of { Just z -> z + 1; Nothing -> x }
 
 ccSeq :: Int -> Maybe Int -> Int
-ccSeq x m = case (x `seq` m) of { Just z -> z + x; Nothing -> x }
+ccSeq x m = case x `seq` m of { Just z -> z + x; Nothing -> x }
 
 -- x + y would be in two places, so this one is not converted.
 ccKeep :: Int -> Int -> Int
