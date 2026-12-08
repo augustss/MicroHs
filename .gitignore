@@ -5,6 +5,7 @@
 *~
 *.comb
 bin/*
+libexec/*
 tests/*.tmp
 tests/*.out
 tests/*.h

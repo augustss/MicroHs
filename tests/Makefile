@@ -27,7 +27,7 @@ testpreprocessorpaths:
 
 # As in GHC, the preprocessor defines os_HOST_OS and arch_HOST_ARCH.
 testcpphost:
-	MHSCPPHS=../bin/cpphs $(TMHS) CppHost -oCppHost.exe && ./CppHost.exe > CppHost.out && diff CppHost.ref CppHost.out
+	MHSCPPHS=../libexec/cpphs $(TMHS) CppHost -oCppHost.exe && ./CppHost.exe > CppHost.out && diff CppHost.ref CppHost.out
 
 testcacheinstance:
 	sh cache-instance.sh $(TMHS)

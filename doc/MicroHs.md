@@ -403,7 +403,7 @@ A function like `jsAdd` can be defined in a JavaScript file that is given on the
 
 ## Preprocessor
 
-Sadly, many Haskell packages need the C preprocessor. MicroHs uses `cpphs`, and the distribution contains the combinator code for it, so `make` builds `bin/cpphs`. The symbol `__MHS__` is defined when compiling with MicroHs. As in GHC, so are `OS_HOST_OS` and `ARCH_HOST_ARCH` (and `OS_BUILD_OS` and `ARCH_BUILD_ARCH`), where `OS` and `ARCH` are the values of `System.Info.os` and `System.Info.arch`, which are the names GHC uses, e.g., `darwin_HOST_OS`, `linux_HOST_OS`, `aarch64_HOST_ARCH`, and `x86_64_HOST_ARCH`. On Windows the system is `mingw32` when the runtime is compiled with MinGW (as for GHC), and `windows` otherwise, e.g., with `cl`.
+Sadly, many Haskell packages need the C preprocessor. MicroHs uses `cpphs`, and the distribution contains the combinator code for it, so `make` builds `libexec/cpphs`. The compiler runs the `cpphs` in the `libexec` directory next to its own `bin` directory (`~/.mcabal/libexec` when installed), so it does not have to be in the `PATH`. If there is no such file, it runs the `cpphs` in the `PATH`. The symbol `__MHS__` is defined when compiling with MicroHs. As in GHC, so are `OS_HOST_OS` and `ARCH_HOST_ARCH` (and `OS_BUILD_OS` and `ARCH_BUILD_ARCH`), where `OS` and `ARCH` are the values of `System.Info.os` and `System.Info.arch`, which are the names GHC uses, e.g., `darwin_HOST_OS`, `linux_HOST_OS`, `aarch64_HOST_ARCH`, and `x86_64_HOST_ARCH`. On Windows the system is `mingw32` when the runtime is compiled with MinGW (as for GHC), and `windows` otherwise, e.g., with `cl`.
 
 ---
 
@@ -477,7 +477,7 @@ With the `-C` flag the compiler writes its internal cache of compiled modules to
 ## Environment variables
 
 * `MHSDIR` the directory where `lib/` and `src/runtime/` are expected to be.  By default this is found relative to the `mhs` binary.
-* `MHSCPPHS` command to use for `-XCPP`.  Defaults to `cpphs`.
+* `MHSCPPHS` command to use for `-XCPP`.  Defaults to the `cpphs` that comes with `mhs`, see [Preprocessor](#preprocessor).
 * `MHSHSC2HS` command to use for `.hsc` files.  Defaults to `hsc2hs`.
 * `NO_COLOR` disables colored error messages.
 
@@ -734,7 +734,8 @@ To get a consistent set of packages, MicroCabal uses Stackage (nightly by defaul
 ## Installed package organization
 
 Packages are installed in `~/.mcabal/` (or `$CABALDIR`) with the following layout:
-* `bin/` installed binaries, initially `mhs`, `cpphs`, and `mcabal`
+* `bin/` installed binaries, initially `mhs`, `mcabal`, and `mhs-lsp`
+* `libexec/` programs that `mhs` runs, i.e., `cpphs`
 * `mhs-VER/` installed files for a given `mhs` version
 * `mhs-VER/packages/` a `PKG.pkg` file for each library package and (maybe) a directory `PKG/` that contains `data/`, `include/`, and `cbits/` for the package
 * `mhs-VER/.../MODULE.txt` a file for each installed module, containing the name of the package that has that module
@@ -1003,7 +1004,7 @@ Requirements:
 Contributions are very welcome!  Bug reports, missing library functions, ported packages, and compiler improvements are all appreciated. Open an issue or a pull request at [github.com/augustss/MicroHs](https://github.com/augustss/MicroHs). See also the [AI policy](../AI-POLICY.md).
 
 ## Building
-* `make` builds `bin/mhs`, `bin/cpphs`, and `bin/mcabal` from the C files in `generated/`.
+* `make` builds `bin/mhs`, `libexec/cpphs`, and `bin/mcabal` from the C files in `generated/`.
 * `make bin/gmhs` builds the compiler with GHC, which is convenient while developing. The interactive mode only works in a compiler built by MicroHs, though.
 * `make newmhs` (or `make newmhsz`, which compresses the combinators) rebuilds `bin/mhs` and `generated/mhs.c` to include changes to the compiler. It uses `bin/gmhs`, so it needs GHC.
 * `make bootstrap` checks that the compiler can still compile itself.

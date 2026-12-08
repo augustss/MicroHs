@@ -15,10 +15,11 @@ bin/mhs.exe: $(RTSFILES) generated/mhs.c
 	@-$(MKDIR) build
         $(CCEVAL) generated/mhs.c -Fe"bin\\mhs.exe"
 
-bin/cpphs.exe: $(RTSFILES) generated/cpphs.c
-	@-$(MKDIR) bin
+# cpphs is in libexec, next to bin, where mhs looks for it
+libexec/cpphs.exe: $(RTSFILES) generated/cpphs.c
+	@-$(MKDIR) libexec
 	@-$(MKDIR) build
-	$(CCEVAL) generated/cpphs.c $(CCLIBS) -Fe"bin\\cpphs.exe"
+	$(CCEVAL) generated/cpphs.c $(CCLIBS) -Fe"libexec\\cpphs.exe"
 
 bin/install.exe: $(RTSFILES) generated/install.c
 	@-$(MKDIR) bin
