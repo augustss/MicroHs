@@ -227,6 +227,21 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0xD1000000 | (imm << 10) | (b << 5) | a;
     TXT("sub x%u, x%u, #%d", a, b, i->imm);
     break;
+  case JI_SHLI:
+    RANGE(i->imm > 0 && i->imm < 64);
+    w = 0xD3400000 | ((64u - imm) << 16) | ((63u - imm) << 10) | (b << 5) | a;
+    TXT("lsl x%u, x%u, #%d", a, b, i->imm);
+    break;
+  case JI_SHRI:
+    RANGE(i->imm > 0 && i->imm < 64);
+    w = 0xD340FC00 | (imm << 16) | (b << 5) | a;
+    TXT("lsr x%u, x%u, #%d", a, b, i->imm);
+    break;
+  case JI_SARI:
+    RANGE(i->imm > 0 && i->imm < 64);
+    w = 0x9340FC00 | (imm << 16) | (b << 5) | a;
+    TXT("asr x%u, x%u, #%d", a, b, i->imm);
+    break;
   case JI_CMP:
     w = 0xEB00001F | (b << 16) | (a << 5);
     TXT("cmp x%u, x%u", a, b);

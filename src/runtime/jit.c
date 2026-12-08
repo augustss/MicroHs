@@ -148,6 +148,7 @@ enum jc_iop {
   JI_MSUB,                      /* a := d - b * c */
   JI_NEG, JI_NOT,               /* a := op b */
   JI_ADDI, JI_SUBI,             /* a := b op imm */
+  JI_SHLI, JI_SHRI, JI_SARI,    /* a := b shift imm (1..63) */
   JI_CMP,                       /* compare a and b */
   JI_CMPI,                      /* compare a and imm */
   JI_CMNI,                      /* compare a and -imm */
@@ -1107,17 +1108,18 @@ static const char *const jc_hname[] = {
   B(STORE_VALUE)                /* cell a of the block := a value node of type ty for the unboxed value R0 */ \
   B(TAKE_BLOCK)                 /* R0 := the block, of a cells, which is now used */ \
   B(BUMP)                       /* the block, of a cells, is now used */ \
-  /* Unboxed values, in R0. */ \
-  B(IMM)                        /* R0 := imm, of type ty */ \
-  B(UNBOX_EVALED_ARG)           /* R0 := the unboxed value of parameter b, in slot a, which is evaluated */ \
+  /* Unboxed values, in R0 (or reg for IMM / UNBOX_EVALED_*). */ \
+  B(IMM)                        /* reg := imm, of type ty */ \
+  B(UNBOX_EVALED_ARG)           /* reg := the unboxed value of parameter b, in slot a, which is evaluated */ \
   B(EVAL_UNBOX_ARG)             /* ditto, after evaluating it, and updating the argument */ \
   B(UNBOX_EVALED_SLOT)          /* the same for a field */ \
   B(EVAL_UNBOX_SLOT) \
-  B(UNBOX_EVALED_DIRECT)        /* R0 := the unboxed value of slot a, which is evaluated */ \
+  B(UNBOX_EVALED_DIRECT)        /* reg := the unboxed value of slot a, which is evaluated */ \
   B(EVAL_UNBOX_DIRECT)          /* ditto, after evaluating it, and updating the slot */ \
   B(EVAL_UNBOX)                 /* R0 := the unboxed value of R0, after evaluating it */ \
-  B(SAVE)                       /* save R0, the first operand */ \
-  B(ARITH2)                     /* R0 := the saved operand op R0, for the primitive a; division uses l1 l2 l3 */ \
+  B(SAVE)                       /* save R0, the first operand (on C stack if reg == R0, else reg) */ \
+  B(ARITH2_IMM)                 /* R0 := R0 op imm, for the primitive a */ \
+  B(ARITH2)                     /* R0 := lhs op rhs, for the primitive a; division uses l1 l2 l3 */ \
   B(ARITH1)                     /* R0 := op R0, for the primitive a */ \
   B(DIVIDE_BY_ZERO) \
   B(OVERFLOW) \
@@ -1609,11 +1611,135 @@ jc_seq_arg(int arity, int depth, struct jc_env *env, struct jc_exp *x)
   return env;
 }
 
+/* True if w fits in an ARM64 ADD/SUB/CMP/CMN 12-bit immediate (+0..4095 or -1..-4095). */
+static bool
+jc_is_addimm(uint64_t w)
+{
+  return w < 4096 || ((uint64_t)0 - w) < 4096;
+}
+
+/* True if the binary op can use literal b directly as an immediate operand. */
+static bool
+jc_can_imm_op(struct jc_prim p, struct jc_exp *b)
+{
+  if (b->kind != JE_LIT || p.cls != JP_ARITH2 || (p.ty != JT_INT && p.ty != JT_INT64))
+    return false;
+  switch (p.code) {
+  case JI_ADD: case JI_SUB:
+    return jc_is_addimm(b->bits);
+  case JI_SHL: case JI_SHR: case JI_SAR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/* True if e can be unboxed directly into JR_T0 without clobbering JR_R0 or calling L_evala. */
+static bool
+jc_is_simple_rhs(struct jc_env *env, struct jc_exp *e)
+{
+  return e->kind == JE_LIT || (e->kind == JE_VAR && jc_is_evaluated(env, e->var));
+}
+
+/* True if jc_unboxed_sd(e) makes no L_evala calls (so JR_T2/JR_T3 survive it). */
+static bool
+jc_no_call(struct jc_env *env, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
+    bool a_ok = a->kind == JE_LIT || a->kind == JE_PRIM ||
+                (a->kind == JE_VAR && jc_is_evaluated(env, a->var));
+    return a_ok && jc_no_call(env, b);
+  }
+  if (e->kind == JE_LIT)
+    return true;
+  if (e->kind == JE_VAR)
+    return jc_is_evaluated(env, e->var);
+  if (jc_prim2(e, &op, &a, &b) && jc_is_arith2(jc_prim(op)))
+    return jc_no_call(env, a) && jc_no_call(env, b);
+  if (jc_prim1(e, &op, &a) && jc_prim(op).cls == JP_ARITH1)
+    return jc_no_call(env, a);
+  return false;
+}
+
+static uint8_t
+jc_flip_cond(uint8_t c)
+{
+  switch (c) {
+  case JC_LT:  return JC_GT;
+  case JC_LE:  return JC_GE;
+  case JC_GT:  return JC_LT;
+  case JC_GE:  return JC_LE;
+  case JC_LO:  return JC_HI;
+  case JC_LS:  return JC_HS;
+  case JC_HI:  return JC_LO;
+  case JC_HS:  return JC_LS;
+  case JC_FLT: return JC_FGT;
+  case JC_FLE: return JC_FGE;
+  case JC_FGT: return JC_FLT;
+  case JC_FGE: return JC_FLE;
+  default:     return c;
+  }
+}
+
+/* Unbox a simple leaf (literal or already-evaluated variable) into reg (JR_R0 or JR_T0). */
+static void
+jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg)
+{
+  if (e->kind == JE_LIT) {
+    struct jc_block *k = jc_emit_r(JB_IMM, reg);
+    k->ty = e->ty;
+    k->imm = e->bits;
+    return;
+  }
+  struct jc_env *v = jc_lookup(env, e->var);
+  static const int ops[3] = {
+    [JN_PARAM]  = JB_UNBOX_EVALED_ARG,
+    [JN_SLOT]   = JB_UNBOX_EVALED_SLOT,
+    [JN_DIRECT] = JB_UNBOX_EVALED_DIRECT,
+  };
+  struct jc_block *k = jc_emit_a(ops[v->kind], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
+  k->reg = (uint8_t)reg;
+  k->b = v->ix;
+  k->var = e->var;
+  if (v->kind != JN_DIRECT)
+    k->l1 = jc_fresh_lbl();
+}
+
+static void
+jc_emit_arith2(enum node_tag op, struct jc_prim p, int rhs_in_t0, int reg, struct jc_exp *rhs_exp)
+{
+  struct jc_block *k = jc_emit_a(JB_ARITH2, (int)op);
+  k->ty = p.ty;
+  k->b = rhs_in_t0;
+  k->reg = (uint8_t)reg;
+  k->l1 = k->l2 = k->l3 = -1;
+  if (p.cls == JP_DIV) {
+    bool need_div0 = !(rhs_exp && rhs_exp->kind == JE_LIT && rhs_exp->bits != 0);
+    bool need_ovf = p.code == JD_SQUOT && !(rhs_exp && rhs_exp->kind == JE_LIT && rhs_exp->bits != ~(uint64_t)0);
+    if (need_div0) {
+      k->l1 = jc_fresh_lbl();
+      jc_stub_l(JB_LABEL, k->l1);
+      jc_emit_to(&jc_cg.stubs, JB_DIVIDE_BY_ZERO);
+      jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_DIV0;
+    }
+    if (need_ovf) {
+      k->l2 = jc_fresh_lbl();
+      k->l3 = jc_fresh_lbl();
+      jc_stub_l(JB_LABEL, k->l2);
+      jc_emit_to(&jc_cg.stubs, JB_OVERFLOW);
+      jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_OVF;
+    }
+  }
+}
+
 /* Evaluate an expression to its unboxed value in R0, and return env updated
  * with the variables that became known to be evaluated.
+ * save_depth is how many of {JR_T2, JR_T3} are currently holding outer saved LHS values.
  * The value of a variable is the payload of its value node, whatever its type. */
 static struct jc_env *
-jc_unboxed(int arity, int depth, struct jc_env *env, struct jc_exp *e)
+jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int save_depth)
 {
   enum node_tag op;
   struct jc_exp *a, *b;
@@ -1622,57 +1748,74 @@ jc_unboxed(int arity, int depth, struct jc_env *env, struct jc_exp *e)
 
   if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
     env = jc_seq_arg(arity, depth, env, a);
-    return jc_unboxed(arity, depth, env, b);
+    return jc_unboxed_sd(arity, depth, env, b, save_depth);
   }
   if (e->kind == JE_LIT) {
-    k = jc_emit(JB_IMM);
-    k->ty = e->ty;
-    k->imm = e->bits;
+    jc_unboxed_leaf(depth, env, e, JR_R0);
     return env;
   }
   if (e->kind == JE_VAR) {
     struct jc_env *v = jc_lookup(env, e->var);
     if (v && v->kind != JN_REF) {
-      static const int ops[3][2] = {
-        [JN_PARAM]  = { JB_EVAL_UNBOX_ARG, JB_UNBOX_EVALED_ARG },
-        [JN_SLOT]   = { JB_EVAL_UNBOX_SLOT, JB_UNBOX_EVALED_SLOT },
-        [JN_DIRECT] = { JB_EVAL_UNBOX_DIRECT, JB_UNBOX_EVALED_DIRECT },
+      if (v->ev) {
+        jc_unboxed_leaf(depth, env, e, JR_R0);
+        return env;
+      }
+      static const int ops[3] = {
+        [JN_PARAM]  = JB_EVAL_UNBOX_ARG,
+        [JN_SLOT]   = JB_EVAL_UNBOX_SLOT,
+        [JN_DIRECT] = JB_EVAL_UNBOX_DIRECT,
       };
-      k = jc_emit_a(ops[v->kind][v->ev], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
+      k = jc_emit_a(ops[v->kind], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
       k->b = v->ix;
       k->var = e->var;
-      if (v->ev && v->kind != JN_DIRECT)
-        k->l1 = jc_fresh_lbl();
-      return v->ev ? env : jc_mark_evaluated(e->var, env);
+      return jc_mark_evaluated(e->var, env);
     }
     jc_to_r0(arity, depth, env, e);
     jc_emit(JB_EVAL_UNBOX);
     return env;
   }
   if (jc_prim2(e, &op, &a, &b) && jc_is_arith2(p = jc_prim(op))) {
-    env = jc_unboxed(arity, depth, env, a);
-    jc_emit(JB_SAVE);
-    env = jc_unboxed(arity, depth, env, b);
-    k = jc_emit_a(JB_ARITH2, (int)op);
-    k->ty = p.ty;
-    if (p.cls == JP_DIV) {
-      /* The cold stubs that raise the exceptions. */
-      k->l1 = jc_fresh_lbl();
-      jc_stub_l(JB_LABEL, k->l1);
-      jc_emit_to(&jc_cg.stubs, JB_DIVIDE_BY_ZERO);
-      jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_DIV0;
-      if (p.code == JD_SQUOT) {
-        k->l2 = jc_fresh_lbl();
-        k->l3 = jc_fresh_lbl();
-        jc_stub_l(JB_LABEL, k->l2);
-        jc_emit_to(&jc_cg.stubs, JB_OVERFLOW);
-        jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_OVF;
+    /* If LHS is a literal and RHS is not, evaluate RHS first (a literal cannot
+     * fail or diverge) and avoid saving LHS across RHS. */
+    if (a->kind == JE_LIT && b->kind != JE_LIT) {
+      env = jc_unboxed_sd(arity, depth, env, b, save_depth);
+      if (p.cls == JP_ARITH2 && p.code == JI_ADD && jc_can_imm_op(p, a)) {
+        k = jc_emit_a(JB_ARITH2_IMM, (int)op);
+        k->ty = p.ty;
+        k->imm = a->bits;
+        return env;
       }
+      jc_unboxed_leaf(depth, env, a, JR_T0);
+      jc_emit_arith2(op, p, 0, JR_T0, b);
+      return env;
     }
+    env = jc_unboxed_sd(arity, depth, env, a, save_depth);
+    if (jc_can_imm_op(p, b)) {
+      k = jc_emit_a(JB_ARITH2_IMM, (int)op);
+      k->ty = p.ty;
+      k->imm = b->bits;
+      return env;
+    }
+    if (jc_is_simple_rhs(env, b)) {
+      jc_unboxed_leaf(depth, env, b, JR_T0);
+      jc_emit_arith2(op, p, 1, JR_R0, b);
+      return env;
+    }
+    if (jc_no_call(env, b) && save_depth < 2) {
+      int sreg = save_depth == 0 ? JR_T2 : JR_T3;
+      jc_emit_r(JB_SAVE, sreg);
+      env = jc_unboxed_sd(arity, depth, env, b, save_depth + 1);
+      jc_emit_arith2(op, p, 0, sreg, b);
+      return env;
+    }
+    jc_emit_r(JB_SAVE, JR_R0);
+    env = jc_unboxed_sd(arity, depth, env, b, save_depth);
+    jc_emit_arith2(op, p, 0, JR_R0, b);
     return env;
   }
   if (jc_prim1(e, &op, &a) && (p = jc_prim(op)).cls == JP_ARITH1) {
-    env = jc_unboxed(arity, depth, env, a);
+    env = jc_unboxed_sd(arity, depth, env, a, save_depth);
     k = jc_emit_a(JB_ARITH1, (int)op);
     k->ty = p.ty;
     return env;
@@ -1680,6 +1823,12 @@ jc_unboxed(int arity, int depth, struct jc_env *env, struct jc_exp *e)
   jc_to_r0(arity, depth, env, e);
   jc_emit(JB_EVAL_UNBOX);
   return env;
+}
+
+static struct jc_env *
+jc_unboxed(int arity, int depth, struct jc_env *env, struct jc_exp *e)
+{
+  return jc_unboxed_sd(arity, depth, env, e, 0);
 }
 
 /* Build the graph of the expression in the block of cells, from cell idx.
@@ -1865,17 +2014,35 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
         (rfalse = jc_find_arm(e, 0)) && (rtrue = jc_find_arm(e, 1))) {
       /* A comparison of unboxed values, and a branch. */
       jc_emit_a(JB_CMP_OP, (int)op)->ty = p.ty;
+      uint8_t cond = p.code;
+      if (a->kind == JE_LIT && b->kind != JE_LIT) {
+        struct jc_exp *tmp = a;
+        a = b;
+        b = tmp;
+        cond = jc_flip_cond(cond);
+      }
       env = jc_unboxed(arity, depth, env, a);
-      if (b->kind == JE_LIT && p.ty != JT_DBL && p.ty != JT_FLT && b->bits < 4096) {
+      if (b->kind == JE_LIT && p.ty != JT_DBL && p.ty != JT_FLT && jc_is_addimm(b->bits)) {
         jc_emit(JB_CMP_IMM)->imm = b->bits;
+      } else if (jc_is_simple_rhs(env, b)) {
+        jc_unboxed_leaf(depth, env, b, JR_T0);
+        k = jc_emit(JB_CMP);
+        k->ty = p.ty;
+        k->b = 1;
+      } else if (jc_no_call(env, b)) {
+        jc_emit_r(JB_SAVE, JR_T2);
+        env = jc_unboxed_sd(arity, depth, env, b, 1);
+        k = jc_emit_r(JB_CMP, JR_T2);
+        k->ty = p.ty;
       } else {
-        jc_emit(JB_SAVE);
+        jc_emit_r(JB_SAVE, JR_R0);
         env = jc_unboxed(arity, depth, env, b);
-        jc_emit(JB_CMP)->ty = p.ty;
+        k = jc_emit_r(JB_CMP, JR_R0);
+        k->ty = p.ty;
       }
       int ltrue = jc_fresh_lbl();
       k = jc_emit(JB_BRANCH);
-      k->cond = p.code;
+      k->cond = cond;
       k->l1 = ltrue;
       jc_emit_a(JB_ARM_BOOL, 0);
       jc_tail(loop, arity, depth, env, rfalse);
@@ -2261,7 +2428,7 @@ jc_expand(struct jc_block *b)
     break;
 
   case JB_IMM:
-    jc_li(JR_R0, b->imm, "");
+    jc_li(b->reg, b->imm, "");
     break;
   case JB_UNBOX_EVALED_ARG:
   case JB_UNBOX_EVALED_SLOT:
@@ -2269,11 +2436,11 @@ jc_expand(struct jc_block *b)
      * that node an indirection: it replaces a small Int by the shared one,
      * and it does not redirect a cell whose node it has already marked.
      * (A slot of the stack is a root, and is always redirected.) */
-    I_LOAD(JR_R0, JR_STK, a * WORD);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_LOAD(b->reg, JR_STK, a * WORD);
+    I_LOAD(b->reg, b->reg, ARG_OFF);
     I_LABEL(b->l1);
-    I_LOAD(JR_T1, JR_R0, 0);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_LOAD(JR_T1, b->reg, 0);
+    I_LOAD(b->reg, b->reg, ARG_OFF);
     I_CMP(JR_T1, JR_DIND);
     I_BCOND(JC_EQ, b->l1);
     break;
@@ -2287,8 +2454,8 @@ jc_expand(struct jc_block *b)
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
     break;
   case JB_UNBOX_EVALED_DIRECT:
-    I_LOAD(JR_R0, JR_STK, a * WORD);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    I_LOAD(b->reg, JR_STK, a * WORD);
+    I_LOAD(b->reg, b->reg, ARG_OFF);
     break;
   case JB_EVAL_UNBOX_DIRECT:
     I_LOAD(JR_R0, JR_STK, a * WORD);
@@ -2301,47 +2468,97 @@ jc_expand(struct jc_block *b)
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
     break;
   case JB_SAVE:
-    I_CPUSH(JR_R0);
+    if (b->reg == JR_R0)
+      I_CPUSH(JR_R0);
+    else
+      I_MOV(b->reg, JR_R0);
     break;
-  case JB_ARITH2:
+  case JB_ARITH2_IMM:
     p = jc_prim((enum node_tag)a);
-    I_CPOP(JR_T0);
+    switch (p.code) {
+    case JI_ADD:
+      if (b->imm == 0)
+        break;
+      if (b->imm < 4096)
+        I_ADDI(JR_R0, JR_R0, (int)b->imm);
+      else
+        jc_i(JI_SUBI, JR_R0, JR_R0, 0, (int)((uint64_t)0 - b->imm));
+      break;
+    case JI_SUB:
+      if (b->imm == 0)
+        break;
+      if (b->imm < 4096)
+        jc_i(JI_SUBI, JR_R0, JR_R0, 0, (int)b->imm);
+      else
+        I_ADDI(JR_R0, JR_R0, (int)((uint64_t)0 - b->imm));
+      break;
+    case JI_SHL:
+    case JI_SHR:
+    case JI_SAR: {
+      int sh = (int)(b->imm & 63);
+      if (sh > 0)
+        jc_i(p.code == JI_SHL ? JI_SHLI : p.code == JI_SHR ? JI_SHRI : JI_SARI, JR_R0, JR_R0, 0, sh);
+      break;
+    }
+    default:
+      jc_fail("bad immediate op");
+    }
+    break;
+  case JB_ARITH2: {
+    int lhs, rhs;
+    p = jc_prim((enum node_tag)a);
+    if (b->b) {
+      lhs = JR_R0;
+      rhs = JR_T0;
+    } else if (b->reg != JR_R0) {
+      lhs = b->reg;
+      rhs = JR_R0;
+    } else {
+      I_CPOP(JR_T0);
+      lhs = JR_T0;
+      rhs = JR_R0;
+    }
     if (p.cls == JP_ARITH2 && (ty == JT_INT || ty == JT_INT64)) {
-      I_OP3(p.code, JR_R0, JR_T0, JR_R0);
+      I_OP3(p.code, JR_R0, lhs, rhs);
     } else if (p.cls == JP_ARITH2) {
-      jc_if(JI_FMOVTO, ty, JF_0, JR_T0, 0);
-      jc_if(JI_FMOVTO, ty, JF_1, JR_R0, 0);
+      jc_if(JI_FMOVTO, ty, JF_0, lhs, 0);
+      jc_if(JI_FMOVTO, ty, JF_1, rhs, 0);
       jc_if(p.code, ty, JF_0, JF_0, JF_1);
       jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
     } else {
-      I_CMPI(JR_R0, 0);
-      I_BCOND(JC_EQ, b->l1);
+      if (b->l1 >= 0) {
+        I_CMPI(rhs, 0);
+        I_BCOND(JC_EQ, b->l1);
+      }
       switch (p.code) {
       case JD_SQUOT:
-        jc_i(JI_CMNI, JR_R0, 0, 0, 1);
-        I_BCOND(JC_NE, b->l3);
-        jc_li(JR_T1, (uint64_t)1 << 63, "minBound");
-        I_CMP(JR_T0, JR_T1);
-        I_BCOND(JC_EQ, b->l2);
-        I_LABEL(b->l3);
-        I_OP3(JI_SDIV, JR_R0, JR_T0, JR_R0);
+        if (b->l2 >= 0) {
+          jc_i(JI_CMNI, rhs, 0, 0, 1);
+          I_BCOND(JC_NE, b->l3);
+          jc_li(JR_T1, (uint64_t)1 << 63, "minBound");
+          I_CMP(lhs, JR_T1);
+          I_BCOND(JC_EQ, b->l2);
+          I_LABEL(b->l3);
+        }
+        I_OP3(JI_SDIV, JR_R0, lhs, rhs);
         break;
       case JD_SREM:
-        /* The rem by -1 needs no test: the division gives -T0 (minBound for
+        /* The rem by -1 needs no test: the division gives -lhs (minBound for
          * minBound), so the result is 0, as in the runtime. */
-        I_OP3(JI_SDIV, JR_T1, JR_T0, JR_R0);
-        jc_i4(JI_MSUB, JR_R0, JR_T1, JR_R0, JR_T0);
+        I_OP3(JI_SDIV, JR_T1, lhs, rhs);
+        jc_i4(JI_MSUB, JR_R0, JR_T1, rhs, lhs);
         break;
       case JD_UQUOT:
-        I_OP3(JI_UDIV, JR_R0, JR_T0, JR_R0);
+        I_OP3(JI_UDIV, JR_R0, lhs, rhs);
         break;
       default:
-        I_OP3(JI_UDIV, JR_T1, JR_T0, JR_R0);
-        jc_i4(JI_MSUB, JR_R0, JR_T1, JR_R0, JR_T0);
+        I_OP3(JI_UDIV, JR_T1, lhs, rhs);
+        jc_i4(JI_MSUB, JR_R0, JR_T1, rhs, lhs);
         break;
       }
     }
     break;
+  }
   case JB_ARITH1:
     p = jc_prim((enum node_tag)a);
     switch (p.code) {
@@ -2375,18 +2592,33 @@ jc_expand(struct jc_block *b)
     }
     break;
   case JB_CMP_IMM:
-    I_CMPI(JR_R0, (int)b->imm);
+    if (b->imm < 4096)
+      I_CMPI(JR_R0, (int)b->imm);
+    else
+      jc_i(JI_CMNI, JR_R0, 0, 0, (int)((uint64_t)0 - b->imm));
     break;
-  case JB_CMP:
-    I_CPOP(JR_T0);
-    if (ty == JT_INT || ty == JT_INT64) {
-      I_CMP(JR_T0, JR_R0);
+  case JB_CMP: {
+    int lhs, rhs;
+    if (b->b) {
+      lhs = JR_R0;
+      rhs = JR_T0;
+    } else if (b->reg != JR_R0) {
+      lhs = b->reg;
+      rhs = JR_R0;
     } else {
-      jc_if(JI_FMOVTO, ty, JF_0, JR_T0, 0);
-      jc_if(JI_FMOVTO, ty, JF_1, JR_R0, 0);
+      I_CPOP(JR_T0);
+      lhs = JR_T0;
+      rhs = JR_R0;
+    }
+    if (ty == JT_INT || ty == JT_INT64) {
+      I_CMP(lhs, rhs);
+    } else {
+      jc_if(JI_FMOVTO, ty, JF_0, lhs, 0);
+      jc_if(JI_FMOVTO, ty, JF_1, rhs, 0);
       jc_if(JI_FCMP, ty, JF_0, JF_1, 0);
     }
     break;
+  }
 
   case JB_SEQ_DIRECT:
     I_LOAD(JR_R0, JR_STK, a * WORD);
@@ -2534,13 +2766,25 @@ jc_pp_block(FILE *f, struct jc_block *b)
     fprintf(f, "%s #%d", name, b->a);
     break;
   case JB_IMM:
-    fprintf(f, "%s_IMM ", jc_tyname[b->ty]);
+    fprintf(f, "%s_IMM %s <- ", jc_tyname[b->ty], reg);
     jc_pp_leaf(f, &lit);
     break;
-  case JB_UNBOX_EVALED_ARG: case JB_EVAL_UNBOX_ARG: case JB_UNBOX_EVALED_SLOT: case JB_EVAL_UNBOX_SLOT:
-  case JB_UNBOX_EVALED_DIRECT: case JB_EVAL_UNBOX_DIRECT: case JB_SEQ_DIRECT:
+  case JB_UNBOX_EVALED_ARG: case JB_UNBOX_EVALED_SLOT: case JB_UNBOX_EVALED_DIRECT:
+    fprintf(f, "%s %s <- %s", name, reg, jc_varname(b->var));
+    break;
+  case JB_EVAL_UNBOX_ARG: case JB_EVAL_UNBOX_SLOT:
+  case JB_EVAL_UNBOX_DIRECT: case JB_SEQ_DIRECT:
   case JB_LET1: case JB_SELF_TAIL_CALL:
     fprintf(f, "%s %s", name, jc_varname(b->var));
+    break;
+  case JB_SAVE:
+    if (b->reg != JR_R0)
+      fprintf(f, "%s %s", name, reg);
+    else
+      fprintf(f, "%s", name);
+    break;
+  case JB_ARITH2_IMM:
+    fprintf(f, "%s_%s_IMM %"PRId64, jc_tyname[b->ty], TAGNAME(b->a), (int64_t)b->imm);
     break;
   case JB_ARITH2: case JB_ARITH1:
     fprintf(f, "%s_%s", jc_tyname[b->ty], TAGNAME(b->a));
@@ -2549,7 +2793,7 @@ jc_pp_block(FILE *f, struct jc_block *b)
     fprintf(f, "%s_CMP %s", jc_tyname[b->ty], TAGNAME(b->a));
     break;
   case JB_CMP_IMM:
-    fprintf(f, "%s %"PRIu64, name, b->imm);
+    fprintf(f, "%s %"PRId64, name, (int64_t)b->imm);
     break;
   case JB_CMP:
     fprintf(f, "%s_%s", name, jc_tyname[b->ty]);
