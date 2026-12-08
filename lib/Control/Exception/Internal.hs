@@ -66,7 +66,7 @@ catch io handler = primCatch io handler'
 -- The translation here has to be kept in sync with the enum rts_exn
 -- in eval.c.
 -- The magic primIsInt primitive returns the Int if it is one, otherwise -1.
--- A JavaScript exception is raised as the JSVal itself, and primIsInt gives 10 for it.
+-- A JavaScript exception is raised as the JSVal itself, and primIsInt gives 11 (exn_jsexception) for it.
 rtsExn :: SomeException -> SomeException
 rtsExn e =
   let n = primIsInt e
@@ -95,7 +95,7 @@ instance Show JSException where
 instance Exception JSException
 
 -- The description of a JavaScript exception.  The runtime returns it as a malloc()ed
--- UTF-8 C string (js_exn_string in eval.c), decoded here since this module cannot
+-- UTF-8 C string (js_exn_string in jsffi.c), decoded here since this module cannot
 -- use Foreign.C.String.  A JSVal is a foreign pointer whose payload is the handle of
 -- the JavaScript value, which is what js_exn_string takes.  With plain C types the
 -- FFI stubs are generated as for any other import.

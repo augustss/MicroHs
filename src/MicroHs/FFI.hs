@@ -11,7 +11,7 @@ import MicroHs.Ident
 import MicroHs.Names
 --import Debug.Trace
 
--- The export table has (internal-name, external-name, external-type)
+-- The export table has (internal-name, external-name, external-type, is-javascript)
 -- Returns the C code and the header for the exports.
 makeFFI :: Flags -> [(Ident, Ident, CType, IsJavascript)] -> [IdentModule] -> [[LDef]] -> (String, String)
 makeFFI _ forExps exclude dss =
@@ -331,9 +331,8 @@ expandArgs t len arg = expand
 -- or the word 'return' (not as a property name, as in x.return), or it starts with
 -- a word that only starts a statement.  Code that starts with 'function' or 'class'
 -- is a function or class expression, unless more code follows, as in
--- "function f(x) { ... } f(1)".  This is the same choice as trying the code as an
--- expression first and as statements if that is a syntax error, which is what the
--- code did when it was compiled at run time.
+-- "function f(x) { ... } f(1)".  For most code this is the same as trying it as an
+-- expression first, and as statements if that is a syntax error.
 jsIsStatements :: String -> Bool
 jsIsStatements src =
   any (\ t -> t == Semi || t == Word "return") top ||
@@ -464,7 +463,7 @@ cTypes =
   , ("System.IO.Handle",  "void*")
   ]
 
--- The mhs_to_ function to use for a JavaScript argument.
+-- The name of the mhs_to_/mhs_from_ functions for a JavaScript argument or result type.
 jsTypeName :: EType -> String
 jsTypeName t =
   case jsKind t of

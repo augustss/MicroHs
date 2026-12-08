@@ -2879,7 +2879,10 @@ start_exec(NODEPTR root)
   run_threads();
 }
 
-/* Run threads until the main thread is done. */
+/* Run threads until the main thread is done.  Under emscripten it also returns
+ * when every thread is blocked (js_suspend), to be resumed from the JavaScript event
+ * loop (mhs_js_run_threads), and it keeps running the other threads after the main
+ * thread is done while JavaScript callbacks keep the program alive. */
 static void
 run_threads(void)
 {
@@ -7749,7 +7752,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     }
   case T_IO_JSAWAIT:
     /* jsawait kind promise :: IO r
-     * Wait for a JavaScript Promise (an interruptible import, see mhs_js_await):
+     * Wait for a JavaScript Promise (an asynchronous import, see js_await in jsffi.c):
      *   jsawait kind promise  -->  takeMVar mv >>= jsawaitres
      * where the JavaScript side fills mv when the Promise settles. */
     {

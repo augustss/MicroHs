@@ -78,14 +78,12 @@ dsDef flags mn ffiNo adef =
           zipWith (\ i x -> (i, Lam f $ App (Var f) (lams xs $ Var x))) (supers ++ meths) xs
     _ -> []
 
--- Code for a 'foreign import'.
--- If the function is impure then wrap a performIO around the call.
 -- An asynchronous JavaScript import (see jsAsync)
 --   foreign import javascript [safe|interruptible] "code" f :: a1 -> ... -> an -> IO r
--- is compiled (MicroHs.FFI) into a C function that returns the Promise of the
--- (async) JavaScript code as a JSVal.  Wrap it so that the thread then waits for
--- the Promise with the IO.jsawait primitive, which converts the settled value to r
--- (the kind number says how) or raises a JSException:
+-- (also one without a safety annotation) is compiled (MicroHs.FFI) into a C function
+-- that returns the Promise of the (async) JavaScript code as a JSVal.  Wrap it so that
+-- the thread then waits for the Promise with the IO.jsawait primitive; IO.jsawaitres
+-- then converts the settled value to r (the kind number says how) or raises a JSException:
 --   ^f  -->  B^n (C IO.>>= (IO.jsawait kind)) ^f
 -- i.e., \ x1 ... xn -> ^f x1 ... xn >>= IO.jsawait kind
 jsAwait :: EType -> Exp -> Exp
@@ -104,12 +102,12 @@ jsAsync :: Safety -> String -> Bool
 jsAsync sf s = sf /= Unsafe && s `notElem` ["wrapper", "wrapper sync"]
 
 -- The kind number IO.jsawait gets: the constructor index of JSKind, which
--- mhs_js_settle in eval.c decodes (0 = JSVal, ..., 7 = ()).
+-- mhs_js_settle in jsffi.c decodes (0 = JSVal, ..., 7 = ()).
 jsAwaitKind :: EType -> Int
 jsAwaitKind = fromEnum . jsKind
 
 -- Types allowed in 'foreign import javascript' (also used by MicroHs.FFI).
--- The order is the one mhs_js_settle in eval.c expects.
+-- The order is the one mhs_js_settle in jsffi.c expects.
 data JSKind = KJSVal | KInt | KWord | KBool | KDouble | KFloat | KPtr | KUnit
   deriving (Eq, Enum)
 
@@ -129,6 +127,8 @@ jsKinds =
   , ("()",                  KUnit)
   ]
 
+-- Code for a 'foreign import'.
+-- If the function is impure then wrap a performIO around the call.
 ccall :: EType -> Exp -> Exp
 ccall t f =
   case getArrows t of

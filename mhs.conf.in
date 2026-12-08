@@ -88,7 +88,7 @@ ccflags = "-Oz -sSUPPORT_LONGJMP=wasm -sENVIRONMENT=web -sEXPORTED_RUNTIME_METHO
 cclibs = "-lm"
 conf = "unix"
 
--- As above, but generating JavaScript only (no Wasm)
+-- As browser, but generating JavaScript only (no Wasm)
 [browser_js]
 cc = "emcc"
 js = "--pre-js"
