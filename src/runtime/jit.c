@@ -1057,11 +1057,11 @@ jc_is_arith2(struct jc_prim p)
  * operands, which jc_expand turns into instructions. */
 
 /* The runtime helpers, by their index in evala_jit_helpers. */
-enum { JH_EVALA = 0, JH_TOP = 1, JH_RET = 2, JH_ALLOC1_SLOW = 6, JH_JIT_YIELD = 7,
+enum { JH_EVALA = 0, JH_TOP = 1, JH_RET = 2, JH_YIELD = 4, JH_ALLOC1_SLOW = 6, JH_JIT_YIELD = 7,
        JH_STACKERR = 8, JH_DIV0 = 9, JH_OVF = 10 };
 static const char *const jc_hname[] = {
   [JH_EVALA] = "L_evala", [JH_TOP] = "L_evala_top", [JH_RET] = "L_evala_ret",
-  [JH_ALLOC1_SLOW] = "L_alloc1_slow", [JH_JIT_YIELD] = "L_jit_yield",
+  [JH_YIELD] = "L_evala_yield", [JH_ALLOC1_SLOW] = "L_alloc1_slow", [JH_JIT_YIELD] = "L_jit_yield",
   [JH_STACKERR] = "L_evala_stackerr", [JH_DIV0] = "L_evala_raise_div0", [JH_OVF] = "L_evala_raise_ovf",
 };
 
@@ -1153,6 +1153,8 @@ static const char *const jc_hname[] = {
   B(RETURN_VALUE)               /* the redex := a value node of type ty for the unboxed value R0; */ \
                                 /*   R0 := the redex; pop a entries, also the redex */ \
   B(RETURN_CON)                 /* push a-1 contiguous spine cells from R0, and R0 := constructor imm */ \
+  B(TAIL_JIT)                   /* push a-1 spine cells, R0 := D_JIT imm, slice check -> l1, jump to code */ \
+  B(PUSH_SPINE)                 /* push a-1 contiguous spine cells from R0, R0 := prim imm (if b) else T3 */ \
   B(SELF_TAIL_CALL)             /* a tail call of the function itself: */ \
   B(MOVE_ARGS)                  /*   move the a new arguments, which are on top of b entries, to the parameters */
 
@@ -1194,6 +1196,7 @@ static struct {
   int             self_slot;    /* the slot with the function, counted from the first slot */
   int             max_push;     /* the most entries pushed below the stack pointer at entry */
   int             depth_base;   /* entries below the entry stack pointer = depth + depth_base */
+  int             yield_lbl;    /* shared L_evala_yield stub for TAIL_JIT, or -1 */
 } jc_cg;
 
 static int
@@ -1248,6 +1251,17 @@ static void
 jc_stub_l(int op, int l)
 {
   jc_emit_to(&jc_cg.stubs, op)->l1 = l;
+}
+
+static int
+jc_yield_lbl(void)
+{
+  if (jc_cg.yield_lbl < 0) {
+    jc_cg.yield_lbl = jc_fresh_lbl();
+    jc_stub_l(JB_LABEL, jc_cg.yield_lbl);
+    jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_YIELD;
+  }
+  return jc_cg.yield_lbl;
 }
 
 static void
@@ -1938,14 +1952,29 @@ jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e)
   }
 }
 
+/* True if no intermediate node on the left spine of e is folded by
+ * jc_boxed_safe_arith, so jc_fast_app lays out all n-1 spine cells contiguously. */
+static bool
+jc_spine_plain(struct jc_env *env, struct jc_exp *e)
+{
+  for (struct jc_exp *p = e->a; p->kind == JE_APP; p = p->a)
+    if (jc_boxed_safe_arith(env, p))
+      return false;
+  return true;
+}
+
+enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND };
+
 /* Compile a tail application f a by allocating only the child cells,
  * overwriting the redex node with (f, a), leaving the redex on top of the
- * stack, and f in R0.  When con_head is non-null (a constructor application
- * of con_n arguments), return directly via JH_RET on the fast path instead
- * of bouncing through JH_TOP. */
+ * stack, and f in R0.  tk selects the fast-path exit:
+ *  - JTK_CON: push con_n-1 spine cells and return directly via JH_RET;
+ *  - JTK_JIT: push tail_n-1 spine cells, check slice, and jump directly to JIT code;
+ *  - JTK_UNWIND: pre-push tail_n-1 spine cells and jump to JH_TOP with head in R0;
+ *  - JTK_TOP: jump to JH_TOP as usual. */
 static void
 jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
-            struct jc_exp *con_head, int con_n)
+            enum jc_tail_kind tk, struct jc_exp *head, int tail_n, NODEPTR jit_fn)
 {
   struct jc_exp *f = e->a, *a = e->b;
   int k = jc_count_apps(env, e) - 1; /* child cells only; the root overwrites the redex */
@@ -1961,7 +1990,7 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
   int lslow = 0, ljoin = 0;
   if (k > 0) {
     lslow = jc_fresh_lbl();
-    if (!con_head)
+    if (tk == JTK_TOP)
       ljoin = jc_fresh_lbl();
     jc_emit_a(JB_ALLOC_BLOCK, k)->l1 = lslow;
     int next1 = f->kind == JE_APP ? jc_fast_app(arity, depth, env, 0, f) : 0;
@@ -1978,17 +2007,36 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
     jc_load_leaf_to(JR_T1, depth, env, a);
   if (k > 0)
     jc_emit_a(JB_BUMP, k);
+  if (tk == JTK_UNWIND && head->kind == JE_VAR)
+    jc_load_leaf_to(JR_T3, depth, env, head);
   jc_emit_a(JB_OVERWRITE_REDEX, pop);
-  if (con_head) {
-    if (con_n >= 2) {
-      struct jc_block *rc = jc_emit_a(JB_RETURN_CON, con_n);
-      rc->imm = con_head->node.node_bits;
+  switch (tk) {
+  case JTK_CON:
+    if (tail_n >= 2) {
+      struct jc_block *rc = jc_emit_a(JB_RETURN_CON, tail_n);
+      rc->imm = head->node.node_bits;
     }
     jc_emit_a(JB_TAIL_JUMP, JH_RET);
-  } else {
+    break;
+  case JTK_JIT: {
+    struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
+    tj->imm = jit_fn.node_bits;
+    tj->l1 = jc_yield_lbl();
+    break;
+  }
+  case JTK_UNWIND: {
+    struct jc_block *ps = jc_emit_a(JB_PUSH_SPINE, tail_n);
+    ps->b = head->kind == JE_PRIM;
+    if (ps->b)
+      ps->imm = head->node.node_bits;
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+    break;
+  }
+  default:
     if (k > 0)
       jc_emit_l(JB_LABEL, ljoin);
     jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+    break;
   }
   if (k > 0) {
     JC_STUB({
@@ -1998,10 +2046,10 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
         jc_push_exp(arity, depth + 1, env, a);
         jc_emit(JB_POP_PAIR);
         jc_emit_a(JB_OVERWRITE_REDEX, pop);
-        if (con_head)
-          jc_emit_a(JB_TAIL_JUMP, con_n == 1 ? JH_RET : JH_TOP);
-        else
+        if (tk == JTK_TOP)
           jc_emit_l(JB_JUMP, ljoin);
+        else
+          jc_emit_a(JB_TAIL_JUMP, (tk == JTK_CON && tail_n == 1) ? JH_RET : JH_TOP);
       });
   }
 }
@@ -2175,13 +2223,27 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_emit_l(JB_JUMP, loop->label);
       return;
     }
+    int entry_arity = loop ? loop->arity : arity;
     if (h->kind == JE_CON) {
-      int entry_arity = loop ? loop->arity : arity;
       jc_note_depth(n - entry_arity - jc_cg.depth_base);
-      jc_tail_app(arity, depth, env, e, h, n);
+      jc_tail_app(arity, depth, env, e, JTK_CON, h, n, NIL_NODEPTR);
       return;
     }
-    jc_tail_app(arity, depth, env, e, 0, 0);
+    if (h->kind == JE_VAR) {
+      struct jc_env *ve = jc_lookup(env, h->var);
+      if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) && !is_AP(FUN(ve->ref)) &&
+          get_DATA_TAG(FUN(ve->ref)) == D_JIT && JIT(ve->ref)->jd_arity > 0) {
+        jc_note_depth(n - entry_arity - jc_cg.depth_base);
+        jc_tail_app(arity, depth, env, e, JTK_JIT, h, n, ve->ref);
+        return;
+      }
+    }
+    if (n >= 2 && (h->kind == JE_VAR || (h->kind == JE_PRIM && jc_spine_plain(env, e)))) {
+      jc_note_depth(n - entry_arity - jc_cg.depth_base);
+      jc_tail_app(arity, depth, env, e, JTK_UNWIND, h, n, NIL_NODEPTR);
+      return;
+    }
+    jc_tail_app(arity, depth, env, e, JTK_TOP, 0, 0, NIL_NODEPTR);
     return;
   }
 
@@ -2450,6 +2512,11 @@ jc_expand(struct jc_block *b)
     break;
   case JB_FORWARD:
     I_LOAD(JR_R0, JR_R1, (int)offsetof(struct jit_desc, jd_refs));
+    if (b->a) {
+      I_LOAD(JR_R1, JR_R0, ARG_OFF);
+      I_LOAD(JR_R2, JR_R1, (int)offsetof(struct jit_desc, jd_code));
+      jc_i(JI_BR, JR_R2, 0, 0, 0);
+    }
     break;
 
   case JB_LOAD_DIRECT:
@@ -2782,6 +2849,36 @@ jc_expand(struct jc_block *b)
     }
     jc_li(JR_R0, b->imm, "");
     break;
+  case JB_TAIL_JIT:
+    for (int i = 0; i < a - 1; i++) {
+      if (i == 0) {
+        I_PUSH(JR_R0);
+      } else {
+        I_ADDI(JR_T0, JR_R0, i * CELL);
+        I_PUSH(JR_T0);
+      }
+    }
+    if (a >= 2)
+      jc_li(JR_R0, b->imm, "D_JIT");
+    jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
+    I_BCOND(JC_LE, b->l1);
+    jc_li(JR_R2, (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code, "jit_code");
+    jc_i(JI_BR, JR_R2, 0, 0, 0);
+    break;
+  case JB_PUSH_SPINE:
+    for (int i = 0; i < a - 1; i++) {
+      if (i == 0) {
+        I_PUSH(JR_R0);
+      } else {
+        I_ADDI(JR_T0, JR_R0, i * CELL);
+        I_PUSH(JR_T0);
+      }
+    }
+    if (b->b)
+      jc_li(JR_R0, b->imm, "");
+    else
+      I_MOV(JR_R0, JR_T3);
+    break;
   case JB_MOVE_ARGS: {
     /* The parameters of the loop are in slots 2.., and the new arguments on
      * top of the b slots. */
@@ -2927,6 +3024,12 @@ jc_pp_block(FILE *f, struct jc_block *b)
     get_CON_info((NODEPTR){ .node_bits = (tag_t)b->imm }, &k, &n);
     fprintf(f, "RETURN_CON C_%d_%d (n=%d)", k, n, b->a);
     break;
+  case JB_TAIL_JIT:
+    fprintf(f, "TAIL_JIT (n=%d) L%d", b->a, b->l1);
+    break;
+  case JB_PUSH_SPINE:
+    fprintf(f, "PUSH_SPINE (n=%d)", b->a);
+    break;
   case JB_SELF_LOOP_PROLOGUE: case JB_SLOW_BLOCK: case JB_TAKE_BLOCK: case JB_BUMP: case JB_MOVE_ARGS:
     fprintf(f, "%s %d", name, b->a);
     break;
@@ -2990,6 +3093,7 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   struct jc_env *env = base_env;
 
   memset(&jc_cg, 0, sizeof jc_cg);
+  jc_cg.yield_lbl = -1;
   /* The self loop prologue pushes self and the arguments, 1 + arity words,
    * and then keeps the redex and self below the arguments,
    * so its depth 2 + arity is 2 words below the entry stack pointer. */
@@ -3646,13 +3750,17 @@ jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, str
 
 /* A function that is used before it is compiled, i.e., a definition, is a
  * stub that enters its reference 0, which is set when it is compiled.
- * The function is also what the stub is compiled from. */
+ * When direct is true (the target has arity > 0 and will never overwrite
+ * itself), jump straight to its JIT code; otherwise (an arity-0 thunk that
+ * overwrites itself on first evaluation), enter via JH_TOP. */
 static NODEPTR
-jc_mkstub(void)
+jc_mkstub(bool direct)
 {
   memset(&jc_cg, 0, sizeof jc_cg);
-  jc_emit(JB_FORWARD);
-  jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+  jc_cg.yield_lbl = -1;
+  jc_emit_a(JB_FORWARD, direct ? 1 : 0);
+  if (!direct)
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
   uint32_t *code;
   int nwords = jc_assemble(jc_cg.code.head, &code);
   NODEPTR init = combI;
@@ -3722,14 +3830,14 @@ jc_compile(void)
       if (defs[i].var != self)
         jc_fv(&fv, 0, defs[i].exp);
     if (fv.n > 0) {
-      self_stub = jc_mkstub();
+      self_stub = jc_mkstub(true);
       env = jc_bind_ref(env, self, self_stub);
     }
   }
   NODEPTR *stubs = jc_alloc((size_t)(ndefs + 1) * sizeof(NODEPTR));
   for (int i = 0; i < ndefs; i++)
     if (defs[i].var != self)
-      stubs[i] = jc_mkstub();
+      stubs[i] = jc_mkstub(jc_peel_lams(defs[i].exp, &body) > 0);
   for (int i = ndefs; i-- > 0; )
     if (defs[i].var != self)
       env = jc_bind_ref(env, defs[i].var, stubs[i]);
@@ -3739,6 +3847,7 @@ jc_compile(void)
     int id = 0;
     NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, defs[i].orig, defs[i].exp, defs[i].var);
     JIT(stubs[i])->jd_refs[0] = JIT(stubs[i])->jd_orig = fun;
+    env = jc_bind_ref(env, defs[i].var, fun);
   }
   int id = 0;
   NODEPTR res = jc_lifted_fun(env, &id, self, jx[0].orig, e, self);

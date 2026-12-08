@@ -292,22 +292,20 @@ L_evala_data:
     mov  rn, x8
     tbz  w8, #1, 1b                    /* real pointer -> continue unwind */
     b    L_evala_virt
-5:  /* Data node tag >= D_IO_CCALL (14): D_IO_CCALL, D_BADDYN, D_TICK, D_JIT */
-    lsr  x1, x8, #2
-    cmp  w1, #TAG_D_JIT
-    b.eq L_op_D_JIT
+5:  /* Data node tag >= D_IO_CCALL (14): D_JIT is by far the hottest. */
+    cmp  x8, #ASM_MK_DATA_TAG(TAG_D_JIT)
+    b.ne 6f
+    ldr  x1, [rn, #8]                  /* struct jit_desc * */
+    ldr  x2, [x1, #ASM_JIT_DESC_CODE]
+    br   x2
+6:  lsr  x1, x8, #2
     cmp  w1, #TAG_D_BADDYN
     b.eq L_op_D_BADDYN
     b    L_evala_primop
 
 /* =========================================================================
- * Special data handlers (D_JIT, D_BADDYN)
+ * Special data handlers (D_BADDYN)
  * ========================================================================= */
-L_op_D_JIT:
-    ldr  x1, [rn, #8]                  /* struct jit_desc * */
-    ldr  x2, [x1, #ASM_JIT_DESC_CODE]
-    br   x2
-
 L_op_D_BADDYN:
     EV_SAVE
     ldr  x0, [rn, #8]                  /* CSTR(n) */
