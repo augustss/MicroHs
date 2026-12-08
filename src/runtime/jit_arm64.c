@@ -192,6 +192,10 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0xD63F0000 | (a << 5);
     TXT("blr x%u", a);
     break;
+  case JI_RET:
+    w = 0xD65F03C0;
+    TXT("ret");
+    break;
   case JI_MOV:
     w = 0xAA0003E0 | (b << 16) | a;
     TXT("mov x%u, x%u", a, b);
@@ -306,6 +310,10 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
   case JI_CPOP:
     w = 0xA8C17FE0 | a;
     TXT("ldp x%u, xzr, [sp], #16", a);
+    break;
+  case JI_CPOP2:
+    w = 0xA8C103E0 | (b << 10) | a;
+    TXT("ldp x%u, x%u, [sp], #16", a, b);
     break;
   case JI_UBFXW:
     w = 0x53000000 | (imm << 16) | ((imm + (uint32_t)i->imm2 - 1) << 10) | (b << 5) | a;

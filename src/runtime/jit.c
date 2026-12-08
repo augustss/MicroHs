@@ -140,7 +140,7 @@ enum jc_iop {
   JI_LI,                        /* a := imm64 */
   JI_B,                         /* jump to the label imm */
   JI_BCOND,                     /* jump to the label imm if the condition a holds */
-  JI_BR, JI_BLR,                /* jump to, call, the address in a */
+  JI_BR, JI_BLR, JI_RET,        /* jump to, call, the address in a; return */
   JI_MOV,                       /* a := b */
   JI_MOVW,                      /* a := the low 32 bits of b */
   JI_ADD, JI_SUB, JI_MUL, JI_SDIV, JI_UDIV, JI_AND, JI_OR, JI_XOR,
@@ -158,7 +158,7 @@ enum jc_iop {
   JI_STORE,                     /* [b + imm] := a */
   JI_PUSH, JI_POP,              /* push a on, pop a off, the stack */
   JI_POP2,                      /* pop a, and then b */
-  JI_CPUSH, JI_CPOP,            /* push a on, pop a off, the C stack */
+  JI_CPUSH, JI_CPOP, JI_CPOP2,  /* push a on, pop a (or a, b) off, the C stack */
   JI_UBFXW,                     /* a := the imm2 bits of b from bit imm */
   JI_SHRIW,                     /* a := the low 32 bits of b, shifted right imm */
   JI_ADDSTKW,                   /* pop as many entries as the low 32 bits of a */
@@ -2301,7 +2301,12 @@ jc_expand(struct jc_block *b)
     I_BCOND(b->cond, b->l1);
     break;
   case JB_TAIL_JUMP:
-    jc_x_jump(a);
+    if (a == JH_RET) {
+      jc_i(JI_CPOP2, JR_BASE, JR_LR, 0, 0);
+      jc_i(JI_RET, 0, 0, 0, 0);
+    } else {
+      jc_x_jump(a);
+    }
     break;
   case JB_EVAL:
     jc_x_call(JH_EVALA);
