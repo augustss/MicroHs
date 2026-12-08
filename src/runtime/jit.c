@@ -3398,18 +3398,20 @@ jc_compile(void)
 NODEPTR
 jit_compile(NODEPTR f)
 {
-  NODEPTR res;
-  if (!jx_extract(f, JC_LIMIT))
-    return f;
-  jc_nodes = 0;
-  if (setjmp(jc_failed) == 0) {
-    res = jc_compile();
-  } else {
-    if (jit_debug)
-      fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
-    res = NIL_NODEPTR;
+  NODEPTR res = NIL_NODEPTR;
+  jit_micros -= GETTIMEMICRO();
+  if (jx_extract(f, JC_LIMIT)) {
+    jc_nodes = 0;
+    if (setjmp(jc_failed) == 0) {
+      res = jc_compile();
+    } else {
+      if (jit_debug)
+        fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
+      res = NIL_NODEPTR;
+    }
+    jc_free_all();
   }
-  jc_free_all();
+  jit_micros += GETTIMEMICRO();
   return is_NIL(res) ? f : res;
 }
 

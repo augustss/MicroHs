@@ -690,7 +690,7 @@ Programs compiled with MicroHs, including `mhs` itself, take runtime flags betwe
 
 * `-HSIZE` set the heap size to `SIZE` cells. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `50M`.
 * `-KSIZE` set the stack size to `SIZE` entries. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `300k`.
-* `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, garbage collections, and functions compiled to machine code. Can be repeated for more output.
+* `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, garbage collections, and functions compiled to machine code, with the time that the compiler took. Can be repeated for more output.
 * `-T` print how many times each function was called, for a program compiled with `-T` (see [Profiling](#profiling)).
 * `-B` ring the bell on every garbage collection.
 * `-S[N[,T]]` sample the evaluation about every `N` reductions (default 1000), and print the hottest function nodes when the program exits; a node is hot when it has been the function in `T` samples (default 20). Only in a runtime compiled with `WANT_SAMPLE` (see [Sampling hot function nodes](#sampling-hot-function-nodes)).

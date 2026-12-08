@@ -1204,6 +1204,7 @@ struct jit_desc *all_jits = NULL;
 counter_t num_jit_funs;         /* number of compiled functions */
 counter_t jit_code_bytes;       /* the size of their code */
 counter_t jit_code_alloc;       /* the memory that is allocated for code now */
+counter_t jit_micros;           /* the time spent in the compiler, in microseconds */
 
 #if HAS_ASM
 /*
@@ -7186,7 +7187,7 @@ static counter_t num_jit_failed;    /* hot nodes that could not be compiled */
 static counter_t num_jit_resched;   /* the ones that were on the stack, so the thread was rescheduled */
 static counter_t num_jit_deferred;  /* times a compilation was put off for lack of free cells */
 static counter_t num_jit_waited;    /* times it was put off since the node was on the stack */
-static counter_t jit_micros;        /* time spent compiling */
+static counter_t jit_hot_micros;    /* time spent compiling them */
 static counter_t num_jit_kind[JX_CUT + 1]; /* the entries of the compiled nodes, by kind */
 
 static void
@@ -7259,12 +7260,12 @@ jit_hot(struct sample_entry *e)
     }
   }
   NODEPTR orig = new_ap(FUN(c), ARG(c));
-  jit_micros -= GETTIMEMICRO();
+  counter_t micros = jit_micros;
   jc_why = 0;
   jc_no_ticks = true;
   NODEPTR res = jit_compile(c);
   jc_no_ticks = false;
-  jit_micros += GETTIMEMICRO();
+  jit_hot_micros += jit_micros - micros;
   if (res.node_bits == c.node_bits) {
     jit_not_compiled(jc_why ? jc_why : "not a function");
     return;
@@ -7294,8 +7295,8 @@ jit_report(void)
   fprintf(stderr, "  %"PRIcounter" functions, %"PRIcounter" bytes of code in %"PRIcounter" bytes of memory\n",
           num_jit_funs, jit_code_bytes, jit_code_alloc);
   fprintf(stderr, "  %.3fs compiling, %.0fus per hot node\n",
-          (double)jit_micros / 1e6,
-          num_jit_done + num_jit_failed ? (double)jit_micros / (double)(num_jit_done + num_jit_failed) : 0.0);
+          (double)jit_hot_micros / 1e6,
+          num_jit_done + num_jit_failed ? (double)jit_hot_micros / (double)(num_jit_done + num_jit_failed) : 0.0);
   if (num_jit_done)
     fprintf(stderr, "  per compiled node: %.1f application nodes, and references to %.1f values, %.1f redexes, %.1f cycles, %.1f cut\n",
             (double)num_jit_kind[JX_COPY] / (double)num_jit_done, (double)num_jit_kind[JX_DATA] / (double)num_jit_done,
@@ -10451,6 +10452,11 @@ mhs_main(int argc, char **argv)
           (double)(gc_mark_time + gc_scan_time) / (double)run_time * 100,
           (double)gc_mark_time / 1000,
           (double)gc_scan_time / 1000);
+#if WANT_JIT
+    PRINT("%15.2fs jit compiler expired time = %3.1f%%\n",
+          (double)jit_micros / 1e6,
+          run_time ? (double)jit_micros / 1e3 / (double)run_time * 100 : 0.0);
+#endif  /* WANT_JIT */
 #if WANT_KPERF
     if (instrs > 0) {
       PRINT("%"PCOMMA"15"PRIcounter" instructions (%.1f instr/red)\n", instrs, (double)instrs / (double)num_reductions);
