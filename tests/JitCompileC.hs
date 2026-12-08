@@ -285,6 +285,36 @@ seqLet a b = a `seq` (let t = a * b in t + t)
 seqLoop :: Int -> Int -> Int
 seqLoop acc n = acc `seq` (let { n' = n - 1; acc' = acc + n } in if n' == 0 then acc' else seqLoop acc' n')
 
+-- A case with a case, a let, or a seq as its scrutinee, and a case of a constructor.
+ccAnd :: Int -> Int
+ccAnd x = if x > 0 && x < 10 then 1 else 2
+
+ccNest :: Int -> Int -> Int -> Int
+ccNest x y z = if x > 0 && (y > 0 || z > 0) then x else y
+
+ccNot :: Int -> Int -> Int
+ccNot x y = if not (x > y) then x * 2 else y * 3
+
+ccMaybe :: Int -> Maybe Int -> Int
+ccMaybe x m = case (case m of { Nothing -> Nothing; Just y -> Just (x + y) }) of { Just z -> z * 2; Nothing -> x }
+
+ccLet :: Int -> Int -> Int
+ccLet x y = case (let t = x * y in if t > 10 then Just t else Nothing) of { Just z -> z + 1; Nothing -> x }
+
+ccSeq :: Int -> Maybe Int -> Int
+ccSeq x m = case (x `seq` m) of { Just z -> z + x; Nothing -> x }
+
+-- x + y would be in two places, so this one is not converted.
+ccKeep :: Int -> Int -> Int
+ccKeep x y = if x > 0 && y > 0 then x * y else x + y
+
+ccAll :: (Int -> Int) -> (Int -> Int -> Int -> Int) -> (Int -> Int -> Int) -> (Int -> Maybe Int -> Int) ->
+         (Int -> Int -> Int) -> (Int -> Maybe Int -> Int) -> (Int -> Int -> Int) -> IO ()
+ccAll fAnd fNest fNot fMaybe fLet fSeq fKeep = do
+  print (map fAnd [0, 5, 10], [ fNest x y z | (x, y, z) <- [(0, 7, 1), (3, 7, 0), (3, 0, 1), (3, -1, 0)] ])
+  print (fNot 3 4, fNot 4 3, fMaybe 3 (Just 4), fMaybe 3 Nothing, fLet 3 4, fLet 3 2, fSeq 3 (Just 4), fSeq 3 Nothing)
+  print (fKeep 3 4, fKeep 0 4, fKeep 3 0)
+
 tryArith :: a -> IO (Either ArithException a)
 tryArith x = try (evaluate x)
 
@@ -327,6 +357,7 @@ main = do
   print (fst (mkFun 3) 4, snd (mkFun 3) 4, lazyCase (Just 1) 2, lazyCase Nothing 2, sumFrom 10 0 1)
   print (lazyDefault Green 1, lazyDefault Black 1, lazyDefault Blue 2, fst (lazyLet 3) 4, applyTwice (+ 1) 1, from9 (+) 1)
   print (seqCase 3 (Just 4), seqCase 3 Nothing, seqLet 3 4, seqLoop 0 10)
+  ccAll ccAnd ccNest ccNot ccMaybe ccLet ccSeq ccKeep
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -457,6 +488,9 @@ main = do
   -- The second argument of a seq is in tail position: a case, a let, or a
   -- loop there is code of the function, and not a function of its own.
   print (compile seqCase 3 (Just 4), compile seqCase 3 Nothing, compile seqLet 3 4, compile seqLoop 0 10)
+  -- The commuting conversion: the inner case, let, or seq is code of the
+  -- function too, where no alternative but an atom gets to be in two places.
+  ccAll (compile ccAnd) (compile ccNest) (compile ccNot) (compile ccMaybe) (compile ccLet) (compile ccSeq) (compile ccKeep)
   -- An argument that is used again after a GC.  The GC replaces the node of a
   -- small Int by an indirection to the shared one, and it does not redirect
   -- every pointer to it.

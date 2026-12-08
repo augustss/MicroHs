@@ -657,7 +657,7 @@ The JIT compiler is only in runtimes with the assembly evaluator, which for now 
 * Compiled code does not work well with threads, with `-j` or with `compile`. When a thread is rescheduled, e.g., at the end of its time slice, it starts again from its root when it gets to run. The interpreter loses nothing by that, but a compiled function that was running starts again from its entry. So when other threads take time slices, a compiled function that needs more than a time slice never finishes.
 * A function with ticks (see [Profiling](#profiling)) is not compiled, so the counts stay right.
 
-`+RTS -dj -RTS` prints what is compiled. First the lambda expression that the function was decompiled to, after `=== JIT decompiled ===`. The compiler makes functions of its own out of parts of it, e.g., out of a local function, and then comes each function that is compiled, with its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
+`+RTS -dj -RTS` prints what is compiled. First the lambda expression that the function was decompiled to, after `=== JIT decompiled ===`. If the compiler rearranges it (it moves a `case` into a `case` that it scrutinizes), the result follows after `=== JIT converted ===`. The compiler makes functions of its own out of parts of it, e.g., out of a local function, and then comes each function that is compiled, with its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
 ```
 === JIT self arity=1 ninsns=172 nrefs=1 ===
 \ x1 ->

@@ -2790,6 +2790,185 @@ jc_subst(int v, struct jc_exp *repl, struct jc_exp *e)
 }
 
 /*****************************************************************************/
+/* The commuting conversion.
+ *
+ * A case, a let, or a seq that is the scrutinee of a case is not in tail
+ * position, so the lambda lifting makes a function of it, and the case calls
+ * it by building a thunk for the evaluator.  Here the outer case moves into
+ * the inner expression instead, which leaves both in tail position:
+ *   case (case s of p -> r; ...) of alts  =>  case s of p -> case r of alts; ...
+ *   case (let v = a in b) of alts         =>  let v = a in case b of alts
+ *   case (seq a b) of alts                =>  seq a (case b of alts)
+ * and a case of a constructor is the alternative for it:
+ *   case C a ... of ...; C v ... -> r     =>  r, with v ... bound to a ...
+ *
+ * The first rule has the alternatives once for each arm of the inner case,
+ * and the last rule then takes one of them where the arm is a constructor.
+ * It is used only if that leaves no expression in two places, except for
+ * atoms: an alternative that is not an atom has to be used by at most one
+ * arm.  E.g., if x > 0 && x < 10 then a else b is
+ *   case (case x > 0 of False -> False; True -> x < 10) of False -> b; True -> a
+ * which becomes
+ *   case x > 0 of False -> b; True -> case x < 10 of False -> b; True -> a
+ * if b is an atom.  If it is not, the expression stays as it is.  (To share
+ * b between the two arms takes a join point, which there is none of.) */
+
+static long jc_ncc;             /* the number of times a rule has been used */
+
+/* Is e a constructor with all its fields? */
+static bool
+jc_is_con_app(struct jc_exp *e, int *k, int *n, struct jc_exp ***args)
+{
+  int na;
+  struct jc_exp *h = jc_head(e, &na);
+  if (h->kind != JE_CON)
+    return false;
+  get_CON_info(h->node, k, n);
+  if (na != *n)
+    return false;
+  *args = jc_args(e, na, 0);
+  return true;
+}
+
+/* The alternative of the case c for constructor k with n fields: the number
+ * of an arm, narms for the default, or -1 if there is none. */
+static int
+jc_alt_of(struct jc_exp *c, int k, int n)
+{
+  for (int j = 0; j < c->narms; j++)
+    if (c->arms[j].k == k)
+      return c->arms[j].n == n ? j : -1;
+  return c->b ? c->narms : -1;
+}
+
+static void jc_cc_uses(struct jc_exp *s, struct jc_exp *c, int *uses);
+
+/* Can the case c move into the arms of the case s?  uses gets the number of
+ * times each alternative of c is used then. */
+static bool
+jc_cc_commutes(struct jc_exp *s, struct jc_exp *c, int *uses)
+{
+  for (int j = 0; j < s->narms; j++)
+    jc_cc_uses(s->arms[j].rhs, c, uses);
+  if (s->b)
+    jc_cc_uses(s->b, c, uses);
+  for (int j = 0; j < c->narms; j++)
+    if (uses[j] > 1 && !jc_is_atom(c->arms[j].rhs))
+      return false;
+  return !(c->b && uses[c->narms] > 1 && !jc_is_atom(c->b));
+}
+
+/* Add the number of times that case s of the alternatives of c uses each of
+ * them, after the conversion. */
+static void
+jc_cc_uses(struct jc_exp *s, struct jc_exp *c, int *uses)
+{
+  int k, n, j;
+  struct jc_exp **args, *a, *b;
+  enum node_tag op;
+  if (jc_is_con_app(s, &k, &n, &args) && (j = jc_alt_of(c, k, n)) >= 0) {
+    uses[j]++;
+    return;
+  }
+  if (s->kind == JE_LET1) {
+    jc_cc_uses(s->b, c, uses);
+    return;
+  }
+  if (jc_prim2(s, &op, &a, &b) && op == T_SEQ) {
+    jc_cc_uses(b, c, uses);
+    return;
+  }
+  if (s->kind == JE_CASE) {
+    int *u = jc_alloc((size_t)(c->narms + 1) * sizeof(int));
+    if (jc_cc_commutes(s, c, u)) {
+      for (j = 0; j <= c->narms; j++)
+        uses[j] += u[j];
+      return;
+    }
+  }
+  /* The case stays here, with all its alternatives. */
+  for (j = 0; j <= c->narms; j++)
+    uses[j]++;
+}
+
+/* case s of the alternatives of c.  Both are converted already. */
+static struct jc_exp *
+jc_case_of(struct jc_exp *s, struct jc_exp *c)
+{
+  int k, n, j;
+  struct jc_exp **args, *a, *b, *r;
+  enum node_tag op;
+  if (jc_is_con_app(s, &k, &n, &args) && (j = jc_alt_of(c, k, n)) >= 0) {
+    jc_ncc++;
+    if (j == c->narms)
+      return c->b;
+    struct jc_arm *arm = &c->arms[j];
+    r = arm->rhs;
+    for (int i = n; i-- > 0; )
+      r = jc_is_atom(args[i]) ? jc_subst(arm->vars[i], args[i], r) : jc_let(JE_LET1, arm->vars[i], args[i], r);
+    return r;
+  }
+  if (s->kind == JE_LET1) {
+    jc_ncc++;
+    return jc_let(JE_LET1, s->var, s->a, jc_case_of(s->b, c));
+  }
+  if (jc_prim2(s, &op, &a, &b) && op == T_SEQ) {
+    jc_ncc++;
+    return jc_app(jc_app(s->a->a, a), jc_case_of(b, c));
+  }
+  if (s->kind == JE_CASE && jc_cc_commutes(s, c, jc_alloc((size_t)(c->narms + 1) * sizeof(int)))) {
+    jc_ncc++;
+    r = jc_exp(JE_CASE);
+    *r = *s;
+    r->arms = jc_alloc((size_t)(s->narms + 1) * sizeof(struct jc_arm));
+    for (j = 0; j < s->narms; j++) {
+      r->arms[j] = s->arms[j];
+      r->arms[j].rhs = jc_case_of(s->arms[j].rhs, c);
+    }
+    r->b = s->b ? jc_case_of(s->b, c) : 0;
+    return r;
+  }
+  r = jc_exp(JE_CASE);
+  *r = *c;
+  r->a = s;
+  return r;
+}
+
+/* The expression with its cases converted, innermost first. */
+static struct jc_exp *
+jc_cc(struct jc_exp *e)
+{
+  struct jc_exp *r;
+  switch (e->kind) {
+  case JE_LAM:
+    r = jc_exp(JE_LAM);
+    r->var = e->var;
+    r->a = jc_cc(e->a);
+    return r;
+  case JE_APP:
+    r = jc_cc(e->a);
+    return jc_app(r, jc_cc(e->b));
+  case JE_CASE:
+    r = jc_exp(JE_CASE);
+    *r = *e;
+    r->arms = jc_alloc((size_t)(e->narms + 1) * sizeof(struct jc_arm));
+    for (int j = 0; j < e->narms; j++) {
+      r->arms[j] = e->arms[j];
+      r->arms[j].rhs = jc_cc(e->arms[j].rhs);
+    }
+    r->b = e->b ? jc_cc(e->b) : 0;
+    return jc_case_of(jc_cc(e->a), r);
+  case JE_LET1:
+    r = jc_cc(e->a);
+    return jc_let(JE_LET1, e->var, r, jc_cc(e->b));
+  case JE_LETREC:
+    return jc_let(JE_LETREC, e->var, jc_cc(e->a), 0);
+  default:
+    return e;
+  }
+}
+
+/*****************************************************************************/
 /* The graph of a function that the lambda lifting makes.
  *
  * Compiled code has the graph that it was compiled from, jd_orig: it is what
@@ -3086,6 +3265,18 @@ jc_mkstub(void)
   return jc_mkjit(code, nwords, 0, 1, &init, NIL_NODEPTR);
 }
 
+/* Print the extracted code: the definitions and the expression. */
+static void
+jc_pp_prog(const char *what, struct jc_def *defs, int ndefs, struct jc_exp *e)
+{
+  fprintf(stderr, "=== JIT %s ===\n", what);
+  for (int i = 0; i < ndefs; i++) {
+    fprintf(stderr, "%s =\n", jc_varname(defs[i].var));
+    jc_pp_tail(stderr, defs[i].exp, 2);
+  }
+  jc_pp_tail(stderr, e, 0);
+}
+
 /* Compile the code that jx_extract has extracted.  Returns the compiled
  * function, or NIL if the code is not a function with parameters. */
 static NODEPTR
@@ -3100,15 +3291,15 @@ jc_compile(void)
   for (int i = 0; i < ndefs; i++)
     defs[i].exp = jc_dec(defs[i].exp);
   e = jc_dec(e);
-  if (jit_debug) {
-    /* What is compiled, before the lambda lifting makes functions of its parts. */
-    fprintf(stderr, "=== JIT decompiled ===\n");
-    for (int i = 0; i < ndefs; i++) {
-      fprintf(stderr, "%s =\n", jc_varname(defs[i].var));
-      jc_pp_tail(stderr, defs[i].exp, 2);
-    }
-    jc_pp_tail(stderr, e, 0);
-  }
+  /* What is compiled, before the lambda lifting makes functions of its parts. */
+  if (jit_debug)
+    jc_pp_prog("decompiled", defs, ndefs, e);
+  long ncc = jc_ncc;
+  for (int i = 0; i < ndefs; i++)
+    defs[i].exp = jc_cc(defs[i].exp);
+  e = jc_cc(e);
+  if (jit_debug && jc_ncc != ncc)
+    jc_pp_prog("converted", defs, ndefs, e);
 
   /* The function to compile: the body, or the definition that is the body. */
   int self = JC_NOVAR;
