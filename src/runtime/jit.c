@@ -1148,6 +1148,7 @@ static const char *const jc_hname[] = {
   B(SETIND_REDEX)               /* the redex := an indirection to R0; pop a entries, also the redex */ \
   B(RETURN_VALUE)               /* the redex := a value node of type ty for the unboxed value R0; */ \
                                 /*   R0 := the redex; pop a entries, also the redex */ \
+  B(RETURN_CON)                 /* push a-1 contiguous spine cells from R0, and R0 := constructor imm */ \
   B(SELF_TAIL_CALL)             /* a tail call of the function itself: */ \
   B(MOVE_ARGS)                  /*   move the a new arguments, which are on top of b entries, to the parameters */
 
@@ -1935,9 +1936,12 @@ jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e)
 
 /* Compile a tail application f a by allocating only the child cells,
  * overwriting the redex node with (f, a), leaving the redex on top of the
- * stack, and f in R0 to evaluate next. */
+ * stack, and f in R0.  When con_head is non-null (a constructor application
+ * of con_n arguments), return directly via JH_RET on the fast path instead
+ * of bouncing through JH_TOP. */
 static void
-jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e)
+jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
+            struct jc_exp *con_head, int con_n)
 {
   struct jc_exp *f = e->a, *a = e->b;
   int k = jc_count_apps(env, e) - 1; /* child cells only; the root overwrites the redex */
@@ -1947,12 +1951,14 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e)
     jc_push_exp(arity, depth + 1, env, a);
     jc_emit(JB_POP_PAIR);
     jc_emit_a(JB_OVERWRITE_REDEX, pop);
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
     return;
   }
   int lslow = 0, ljoin = 0;
   if (k > 0) {
     lslow = jc_fresh_lbl();
-    ljoin = jc_fresh_lbl();
+    if (!con_head)
+      ljoin = jc_fresh_lbl();
     jc_emit_a(JB_ALLOC_BLOCK, k)->l1 = lslow;
     int next1 = f->kind == JE_APP ? jc_fast_app(arity, depth, env, 0, f) : 0;
     if (a->kind == JE_APP)
@@ -1969,8 +1975,18 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e)
   if (k > 0)
     jc_emit_a(JB_BUMP, k);
   jc_emit_a(JB_OVERWRITE_REDEX, pop);
+  if (con_head) {
+    if (con_n >= 2) {
+      struct jc_block *rc = jc_emit_a(JB_RETURN_CON, con_n);
+      rc->imm = con_head->node.node_bits;
+    }
+    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+  } else {
+    if (k > 0)
+      jc_emit_l(JB_LABEL, ljoin);
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+  }
   if (k > 0) {
-    jc_emit_l(JB_LABEL, ljoin);
     JC_STUB({
         jc_emit_l(JB_LABEL, lslow);
         jc_emit_a(JB_SLOW_BLOCK, k);
@@ -1978,7 +1994,10 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e)
         jc_push_exp(arity, depth + 1, env, a);
         jc_emit(JB_POP_PAIR);
         jc_emit_a(JB_OVERWRITE_REDEX, pop);
-        jc_emit_l(JB_JUMP, ljoin);
+        if (con_head)
+          jc_emit_a(JB_TAIL_JUMP, con_n == 1 ? JH_RET : JH_TOP);
+        else
+          jc_emit_l(JB_JUMP, ljoin);
       });
   }
 }
@@ -2138,10 +2157,28 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_emit_l(JB_JUMP, loop->label);
       return;
     }
-    jc_tail_app(arity, depth, env, e);
-    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+    if (h->kind == JE_CON) {
+      int entry_arity = loop ? loop->arity : arity;
+      jc_note_depth(n - entry_arity - jc_cg.depth_base);
+      jc_tail_app(arity, depth, env, e, h, n);
+      return;
+    }
+    jc_tail_app(arity, depth, env, e, 0, 0);
     return;
   }
+
+  case JE_CON:
+    jc_load_leaf_to(JR_R0, depth, env, e);
+    jc_emit_a(JB_SETIND_REDEX, depth + arity);
+    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+    return;
+
+  case JE_LIT:
+    jc_unboxed_leaf(depth, env, e, JR_R0);
+    k = jc_emit_a(JB_RETURN_VALUE, depth + arity);
+    k->ty = e->ty;
+    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+    return;
 
   default:
     jc_to_r0(arity, depth, env, e);
@@ -2679,6 +2716,17 @@ jc_expand(struct jc_block *b)
     jc_x_store_value(ty, JR_T1, 0);
     I_MOV(JR_R0, JR_T1);
     break;
+  case JB_RETURN_CON:
+    for (int i = 0; i < a - 1; i++) {
+      if (i == 0) {
+        I_PUSH(JR_R0);
+      } else {
+        I_ADDI(JR_T0, JR_R0, i * CELL);
+        I_PUSH(JR_T0);
+      }
+    }
+    jc_li(JR_R0, b->imm, "");
+    break;
   case JB_MOVE_ARGS: {
     /* The parameters of the loop are in slots 2.., and the new arguments on
      * top of the b slots. */
@@ -2819,6 +2867,10 @@ jc_pp_block(FILE *f, struct jc_block *b)
     break;
   case JB_RETURN_VALUE:
     fprintf(f, "RETURN_D%s (pop=%d)", jc_tyname[b->ty], b->a);
+    break;
+  case JB_RETURN_CON:
+    get_CON_info((NODEPTR){ .node_bits = (tag_t)b->imm }, &k, &n);
+    fprintf(f, "RETURN_CON C_%d_%d (n=%d)", k, n, b->a);
     break;
   case JB_SELF_LOOP_PROLOGUE: case JB_SLOW_BLOCK: case JB_TAKE_BLOCK: case JB_BUMP: case JB_MOVE_ARGS:
     fprintf(f, "%s %d", name, b->a);
