@@ -61,21 +61,24 @@ install flags = do
   time "checkPath" $ checkPath flags'
   time "pgo" $ optMhs flags'
 
+-- The programs go in bin, except cpphs, which goes in libexec next to it.
+-- It is mhs that runs cpphs, and it looks for it there, so cpphs does not
+-- have to be in the PATH.
 instBin :: Flags -> IO ()
 instBin flags = do
-  let mCabal = instDir flags
-      mcabalBin = mCabal </> "bin"
-      exes = ["mhs", "cpphs", "mcabal", "tester", "mhs-lsp"]
-  mkdir flags "bin"
-  mapM_ (buildBin flags) exes
-  mkdir flags mcabalBin
-  mapM_ (cpbin flags mcabalBin) exes
+  let exes = [ ("bin", pgm) | pgm <- ["mhs", "mcabal", "tester", "mhs-lsp"] ] ++ [("libexec", "cpphs")]
+      dirs = nub (map fst exes)
+  mapM_ (mkdir flags) dirs
+  mapM_ (uncurry (buildBin flags)) exes
+  mapM_ (mkdir flags . (instDir flags </>)) dirs
+  mapM_ (uncurry (cpbin flags)) exes
 
+-- Copy a program from a directory here to the same directory of the installation.
 cpbin :: Flags -> FilePath -> String -> IO FilePath
-cpbin flags mcabalBin pgm = do
-  let exe = pgm <.> exeSuffix flags
-      dst = mcabalBin </> exe
-  copy flags ("bin" </> exe) dst
+cpbin flags dir pgm = do
+  let exe = dir </> pgm <.> exeSuffix flags
+      dst = instDir flags </> exe
+  copy flags exe dst
   return dst
 
 mkMachdep :: Flags -> IO ()
@@ -202,10 +205,10 @@ checkPath flags = do
   unless (norm bin `elem` paths) $
     putStrLn $ "Please add " ++ bin ++ " to your PATH"
 
-buildBin :: Flags -> String -> IO ()
-buildBin flags pgm = do
+buildBin :: Flags -> FilePath -> String -> IO ()
+buildBin flags dir pgm = do
   let src = "generated" </> pgm <.> ".c"
-      dst = "bin" </> pgm <.> exeSuffix flags
+      dst = dir </> pgm <.> exeSuffix flags
       ccf = cconf flags
       rts = "src" </> "runtime"
   time ("buildBin " ++ pgm) $
@@ -390,17 +393,15 @@ time s ioa = do
 optMhs :: Flags -> IO ()
 optMhs flags | not (pgo flags) = return ()
              | otherwise = do
-  let mCabal = instDir flags
-      mcabalBin = mCabal </> "bin"
   mpf <- pgoFlags flags
   case mpf of
     Nothing -> putStrLn "Not clang nor gcc, so no PGO"
     Just (genFlag, useFlag, merge) -> do
       putStrLn "*** Doing Profile Guided Optimization..."
       -- Build with flag to generate profile info
-      buildBin flags{xflags = genFlag} "mhs"
+      buildBin flags{xflags = genFlag} "bin" "mhs"
       -- Copy to target location
-      mhs <- cpbin flags mcabalBin "mhs"
+      mhs <- cpbin flags "bin" "mhs"
       -- Invoke mhs, compiling itself
       let mhsArgs = ["-i", "-imhs", "-isrc", "MicroHs.Main"]
       msg flags $ unwords (mhs : mhsArgs)
@@ -408,9 +409,9 @@ optMhs flags | not (pgo flags) = return ()
       -- Extra profile processing
       merge
       -- Compile again with profiling info
-      buildBin flags{xflags = useFlag} "mhs"
+      buildBin flags{xflags = useFlag} "bin" "mhs"
       -- And install it again
-      _ <- cpbin flags mcabalBin "mhs"
+      _ <- cpbin flags "bin" "mhs"
       return ()
 
 pgoFlags :: Flags -> IO (Maybe (String, String, IO ()))

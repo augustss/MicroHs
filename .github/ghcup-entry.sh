@@ -39,16 +39,13 @@ EOF
 spec() {
   echo "                dlInstallSpec: &$2"
   echo "                  exeRules:"
-  echo "                    - installPattern: [\"bin/*\"]"
+  echo "                    # mhs runs libexec/cpphs, next to its bin directory, so it is not linked"
+  echo "                    - installPattern: [\"bin/*\", \"libexec/*\"]"
   echo "                  dataRules:"
   echo "                    - installPattern: [\"mhs-*/**\"]"
   echo "                  exeSymLinked:"
-  for b in mhs mcabal cpphs mhs-lsp; do
-    case $b in
-      cpphs) link=cpphs-mhs;;
-      *)     link=$b;;
-    esac
-    echo "                    - linkName: \"$link-\${PKGVER}$1\""
+  for b in mhs mcabal mhs-lsp; do
+    echo "                    - linkName: \"$b-\${PKGVER}$1\""
     echo "                      pVPMajorLinks: false"
     echo "                      setName: \"$b$1\""
     echo "                      target: \"bin/$b$1\""

@@ -5,17 +5,24 @@ root=$(cd .. && pwd)
 compiler=$1
 shift
 work=$(mktemp -d)
+savedpath=$PATH
+unset MHSCPPHS
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 for name in 'installed mhs' "installed mhs's"; do
     inst=$work/$name
-    mkdir -p "$inst/bin" "$inst/src" "$inst/tmp" "$inst/input files"
+    mkdir -p "$inst/bin" "$inst/libexec" "$inst/path" "$inst/src" "$inst/tmp" "$inst/input files"
     cp "$compiler" "$inst/bin/mhs"
-    cp "$root/bin/cpphs" "$inst/bin/cpphs"
+    # The compiler finds cpphs in libexec, next to its own bin directory.
+    # It must not use the one in the PATH, which fails.
+    cp "$root/libexec/cpphs" "$inst/libexec/cpphs"
+    printf '#!/bin/sh\nexit 1\n' > "$inst/path/cpphs"
+    chmod +x "$inst/path/cpphs"
     cp "$root/mhs.conf" "$inst/mhs.conf"
     cp -R "$root/src/runtime" "$inst/src/runtime"
     ln -s "$root/lib" "$inst/lib"
-    export MHSDIR="$inst" TMPDIR="$inst/tmp" MHSCPPHS="$inst/bin/cpphs"
+    export MHSDIR="$inst" TMPDIR="$inst/tmp"
+    PATH="$inst/path:$savedpath"
     # Resolve this header through the compiler's generated runtime -I argument.
     echo '#define PATH_VALUE 42' > "$inst/src/runtime/path-test.h"
     cat > "$inst/input files/CppPath.hs" <<'EOF'
@@ -113,5 +120,11 @@ EOF
         echo 'expected HscLine.hsc to fail to compile'; exit 1
     fi
     grep -F "$inst/input files/HscLine.hsc:3:5" "$work/error" > /dev/null
+
+    # Without a cpphs in libexec the compiler uses the one in the PATH.
+    mv "$inst/libexec/cpphs" "$inst/path/cpphs"
+    "$inst/bin/mhs" "$@" "$inst/input files/CppComma.hs" "-o$work/result.comb"
+    "$root/bin/mhseval" +RTS "-r$work/result.comb" -RTS > "$work/result"
+    echo 17 | diff - "$work/result"
 done
 echo 'Preprocessor path tests passed'

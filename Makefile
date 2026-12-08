@@ -58,7 +58,7 @@ MAINMODULE=MicroHs.Main
 #
 .PHONY:	clean bootstrap install ghcgen newmhs newmhsz cachelib timecompile exampletest cachetest runtest runtestmhs everytest everytestmhs nfibtest info install minstall installmsg
 
-all:	bin/mhs bin/cpphs bin/mcabal
+all:	bin/mhs libexec/cpphs bin/mcabal
 
 newmhs:	ghcgen mhs.conf
 	$(CCEVAL) generated/mhs.c $(CCLIBS) -o bin/mhs
@@ -77,10 +77,12 @@ bin/mhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h mhs.conf #generated/mhs.c
 	@mkdir -p bin
 	$(CCEVAL) generated/mhs.c $(CCLIBS) -o bin/mhs
 
-# Compile cpphs from distribution, with C compiler
-bin/cpphs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/cpphs.c
-	@mkdir -p bin
-	$(CCEVAL) generated/cpphs.c $(CCLIBS) -o bin/cpphs
+# Compile cpphs from distribution, with C compiler.
+# It is in libexec, next to bin, where mhs looks for it,
+# so it does not have to be in the PATH.
+libexec/cpphs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/cpphs.c
+	@mkdir -p libexec
+	$(CCEVAL) generated/cpphs.c $(CCLIBS) -o libexec/cpphs
 
 # Compile mcabal from distribution, with C compiler
 bin/mcabal:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/mcabal.c
@@ -200,7 +202,7 @@ cpphssrc/malcolm-wallace-universe/.git:
 	git submodule update --init --depth 1 cpphssrc/malcolm-wallace-universe
 
 # Use this cpphs for bootstrapping
-USECPPHS=bin/cpphs
+USECPPHS=libexec/cpphs
 
 bootstrapcpphs: bin/mhs cpphssrc/malcolm-wallace-universe/.git
 	MHSCPPHS=$(USECPPHS) bin/mhs -z -XCPP '-DMIN_VERSION_base(x,y,z)=((x)<4||(x)==4&&(y)<19||(x)==4&&(y)==19&&(z)<=1)' -icpphscompat -icpphssrc/malcolm-wallace-universe/polyparse-1.12/src -icpphssrc/malcolm-wallace-universe/cpphs-1.20.9 cpphssrc/malcolm-wallace-universe/cpphs-1.20.9/cpphs.hs -ogenerated/cpphs.c
@@ -225,14 +227,14 @@ runtestgsan: bin/mhsevalsane bin/gmhs
 	cd tests; $(MAKE) EVAL="../bin/mhsevalsane +RTS -H1M -RTS" info test errtest
 
 # Run test examples going via JavaScript
-runtestemscripten: bin/mhseval bin/mhs bin/cpphs bin/tester
+runtestemscripten: bin/mhseval bin/mhs libexec/cpphs bin/tester
 	cd tests; $(MAKE) MHS=../bin/mhs cache; MHSDIR=.. $(MAKE) MHSTARGET="-temscripten" MHS="../bin/mhs -CR -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" info test errtest testpipenonblockioem testjsflag testjsbits
 
 runtestinstemscripten:
 	cd tests; $(MAKE) MHSTARGET="-temscripten" MHS="mhs.js -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" test
 
 # Run test examples going with tcc
-runtesttcc: bin/mhseval bin/mhs bin/cpphs
+runtesttcc: bin/mhseval bin/mhs libexec/cpphs
 	cd tests; MHSDIR=.. $(MAKE) MHSTARGET="-ttcc" MHSOUTPUT="-oa.out" EVAL="./a.out" info test errtest
 
 
@@ -276,16 +278,16 @@ cachelib:
 
 #
 clean:
-	rm -rf src/*/*.hi src/*/*.o *.comb *.js *.tmp *~ bin/* a.out $(GHCOUTDIR) Tools/*.o Tools/*.hi dist-newstyle generated/*-stage* .mhscache .mhscache dist-mcabal Interactive.hs .mhsi lib/*.pkg lib/dist-mcabal mhs.conf *.gcda *.gcno *.profraw
+	rm -rf src/*/*.hi src/*/*.o *.comb *.js *.tmp *~ bin/* libexec/* a.out $(GHCOUTDIR) Tools/*.o Tools/*.hi dist-newstyle generated/*-stage* .mhscache .mhscache dist-mcabal Interactive.hs .mhsi lib/*.pkg lib/dist-mcabal mhs.conf *.gcda *.gcno *.profraw
 	cd tests; $(MAKE) clean
 	-cabal clean
 	-git submodule deinit cpphssrc/malcolm-wallace-universe
 	-git submodule deinit MicroCabal
 
 oldinstall:
-	mkdir -p $(PREFIX)/bin
+	mkdir -p $(PREFIX)/bin $(PREFIX)/libexec
 	cp bin/mhs $(PREFIX)/bin
-	-cp bin/cpphs $(PREFIX)/bin
+	-cp libexec/cpphs $(PREFIX)/libexec
 	mkdir -p $(PREFIX)/lib/mhs/$(RTS)
 	cp -r lib $(PREFIX)/lib/mhs
 	cp -r $(RTS)/* $(PREFIX)/lib/mhs/$(RTS)
@@ -295,9 +297,9 @@ oldinstall:
 	@echo "*** Set environment variable MHSDIR to $(PREFIX)/lib/mhs"
 	@echo "***"
 
-everytest:	bin/mhs bin/cpphs bin/mhseval bin/tester exampletest cachetest runtest bootstrap nfibtest
+everytest:	bin/mhs libexec/cpphs bin/mhseval bin/tester exampletest cachetest runtest bootstrap nfibtest
 
-#everytestmhs:	bin/mhs bin/cpphs bin/mhseval exampletest info cachetest bootstrap runtestmhs nfibtest
+#everytestmhs:	bin/mhs libexec/cpphs bin/mhseval exampletest info cachetest bootstrap runtestmhs nfibtest
 everytestmhs:	everytest
 
 bootcombtest:	bin/gmhs bin/mhseval
@@ -318,7 +320,7 @@ examplejs: bin/mhs Example.hs
 info:	bin/mhs
 	bin/mhs -r -itests Info
 
-cachetest:	bin/mhs bin/cpphs bin/mhseval Example.hs
+cachetest:	bin/mhs libexec/cpphs bin/mhseval Example.hs
 	rm -f .mhscache
 	bin/mhs -CW AllOfLib
 	bin/mhs -CR Example && bin/mhseval
@@ -337,14 +339,15 @@ MCABALMHS=$(MCABAL)/mhs-$(VERSION)
 MDATA=$(MCABALMHS)/packages/mhs-$(VERSION)/data
 MRUNTIME=$(MDATA)/$(RTS)
 MCABALBIN=$(MCABAL)/bin
+MCABALLIBEXEC=$(MCABAL)/libexec
 BASE=base-$(VERSION)
 $(MCABALBIN)/mhs: bin/mhs $(RTS)/*.[ch] mhs.conf machdep
 	@mkdir -p $(MCABALBIN)
 	bin/mhs -z $(MHSINCNP) $(MAINMODULE) -o$(MCABALBIN)/mhs
 
-$(MCABALBIN)/cpphs: bin/cpphs
-	@mkdir -p $(MCABALBIN)
-	cp bin/cpphs $(MCABALBIN)
+$(MCABALLIBEXEC)/cpphs: libexec/cpphs
+	@mkdir -p $(MCABALLIBEXEC)
+	cp libexec/cpphs $(MCABALLIBEXEC)
 
 $(MCABALBIN)/mcabal: bin/mcabal
 	@mkdir -p $(MCABALBIN)
@@ -370,9 +373,10 @@ installmsg:
 	@echo "* Installing MicroHs $(VERSION)"
 	@echo "*  Binaries (in $(MCABALBIN)):"
 	@echo '*    mhs     - MicroHs compiler'
-	@echo '*    cpphs   - C preprocessor'
 	@echo '*    mcabal  - cabal for MicroHs'
 	@echo '*    mhs-lsp - language server'
+	@echo "*  Programs run by mhs (in $(MCABALLIBEXEC)):"
+	@echo '*    cpphs   - C preprocessor'
 	@echo '*  Libraries:'
 	@echo '*    base (bytestring, deepseq, directory, hashable, text, stm)'
 	@echo '*  Configuration (in $(MDATA)):'
@@ -383,10 +387,12 @@ installmsg:
 minstall: bin/install
 	bin/install -i$(MCABAL) GMPFLAGS=$(MHSGMPCCFLAGS) GMPLIBS=$(MHSGMPCCLIBS)
 
-oldminstall:	bin/mhs bin/cpphs bin/mcabal machdep
+oldminstall:	bin/mhs libexec/cpphs bin/mcabal machdep
 	@mkdir -p $(MCABALBIN)
+	@mkdir -p $(MCABALLIBEXEC)
 	@mkdir -p $(MRUNTIME)
-	cp bin/mhs bin/cpphs bin/mcabal $(MCABALBIN)
+	cp bin/mhs bin/mcabal $(MCABALBIN)
+	cp libexec/cpphs $(MCABALLIBEXEC)
 	cp mhs.conf $(MDATA)
 	cp -r $(RTS)/* $(MRUNTIME)
 	@mkdir -p $(MCABALMHS)
@@ -400,10 +406,12 @@ machdep:
 	$(CC) Tools/machdep.c -o machdep.exe && ./machdep.exe > $(RTS)/MachDeps.h && rm machdep.exe
 
 # Install with recompiling
-slowinstall:	bin/cpphs bin/mcabal bin/mhs machdep
+slowinstall:	libexec/cpphs bin/mcabal bin/mhs machdep
 	@mkdir -p $(MCABALBIN)
+	@mkdir -p $(MCABALLIBEXEC)
 	@mkdir -p $(MRUNTIME)
-	cp bin/cpphs bin/mcabal $(MCABALBIN)
+	cp bin/mcabal $(MCABALBIN)
+	cp libexec/cpphs $(MCABALLIBEXEC)
 	cp mhs.conf $(MDATA)
 	cp -r $(RTS)/* $(MRUNTIME)
 	bin/mhs -z $(MHSINCNP) $(MAINMODULE) -o$(MCABALBIN)/mhs

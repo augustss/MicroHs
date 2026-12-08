@@ -491,15 +491,34 @@ mhsDefines =
 
 runCPP :: Flags -> FilePath -> FilePath -> IO ()
 runCPP flags infile outfile = do
-  mcpphs <- lookupEnv "MHSCPPHS"
+  cpphs <- getCpphs
   let datadir = mhsdir flags
-      cpphs = fromMaybe "cpphs" mcpphs
       mhsIncludes = ["-I" ++ datadir </> "src/runtime"]
       args = mhsDefines ++ cppArgs flags ++ mhsIncludes
       cmd = unwords $ map quote $ [cpphs, "--strip"] ++ args ++ [infile, "-O" ++ outfile]
   when (verbosityGT flags 1) $
     putStrLn $ "Run cpphs: " ++ show cmd
   callCommand cmd
+
+-- The preprocessor to run: $MHSCPPHS if it is set, otherwise the cpphs
+-- that comes with mhs.  That one is in the libexec directory next to the
+-- bin directory of the compiler, i.e., libexec/cpphs when running inplace
+-- and ~/.mcabal/libexec/cpphs when installed, so it does not have to be
+-- in the PATH.  If it is not there, e.g., for a compiler that was installed
+-- in some other way, use the cpphs in the PATH.
+getCpphs :: IO FilePath
+getCpphs = do
+  mcpphs <- lookupEnv "MHSCPPHS"
+  case mcpphs of
+    Just cpphs -> return cpphs
+    Nothing -> do
+      binDir <- getBinDir
+      let cpphs = binDir </> ".." </> "libexec" </> "cpphs"
+          -- On Windows the file has a suffix, which is not needed to run it.
+          file | _isWindows = cpphs <.> "exe"
+               | otherwise  = cpphs
+      exists <- doesFileExist file
+      return $ if exists then cpphs else "cpphs"
 
 -- Quote one shell word, closing and reopening quotes around single quotes.
 quote :: String -> String
@@ -629,6 +648,10 @@ unlit fn = unlines . un 1 True . lines
 libDirs :: FilePath -> [FilePath]
 libDirs lib = [lib, lib </> "libmhs"]
 
+-- The directory of the running executable.
+getBinDir :: IO FilePath
+getBinDir = takeDirectory <$> catch getExecutablePath (\ (_ :: SomeException) -> getProgName)
+
 getPaths :: IO (FilePath, [FilePath], Maybe FilePath)
 getPaths = do
   mdir <- lookupEnv "MHSDIR"
@@ -638,7 +661,7 @@ getPaths = do
     Just dir -> return (dir, srcs ++ libDirs (dir </> "lib"), Nothing)
     Nothing -> do
       -- There are two scenarios: either we are running inplace or installed
-      binDir <- takeDirectory <$> catch getExecutablePath (\ (_ :: SomeException) -> getProgName) -- ~/.mcabal/bin
+      binDir <- getBinDir                                                              -- ~/.mcabal/bin
       let upDir = binDir </> ".."
       inplace <- doesFileExist (upDir </> "src/runtime/eval.c")
       if inplace then do
