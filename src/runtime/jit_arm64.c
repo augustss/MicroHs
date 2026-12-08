@@ -184,6 +184,14 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     TXT("b.%s L%d", ja_cond[i->a].name, i->imm);
     break;
   }
+  case JI_TBZW:
+  case JI_TBNZW: {
+    int off = ja_labels[i->imm] - pc;
+    RANGE(off >= -0x2000 && off < 0x2000 && i->imm2 >= 0 && i->imm2 < 32);
+    w = (i->op == JI_TBZW ? 0x36000000 : 0x37000000) | ((uint32_t)i->imm2 << 19) | (((uint32_t)off & 0x3FFF) << 5) | a;
+    TXT("%s w%u, #%d, L%d", i->op == JI_TBZW ? "tbz" : "tbnz", a, i->imm2, i->imm);
+    break;
+  }
   case JI_BR:
     w = 0xD61F0000 | (a << 5);
     TXT("br x%u", a);
@@ -319,6 +327,11 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0x53000000 | (imm << 16) | ((imm + (uint32_t)i->imm2 - 1) << 10) | (b << 5) | a;
     TXT("ubfx w%u, w%u, #%d, #%d", a, b, i->imm, i->imm2);
     break;
+  case JI_ANDIW_BITS:
+    RANGE(i->imm >= 1 && i->imm <= 31);
+    w = 0x12000000 | ((imm - 1) << 10) | (b << 5) | a;
+    TXT("and w%u, w%u, #0x%x", a, b, (1u << i->imm) - 1);
+    break;
   case JI_SHRIW:
     w = 0x53007C00 | (imm << 16) | (b << 5) | a;
     TXT("lsr w%u, w%u, #%d", a, b, i->imm);
@@ -403,7 +416,8 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint32_t **code)
   ja_total = pc;
   ja_poolstart = pc + pc % 2;
   for (int i = 0; i < n; i++)
-    if ((is[i].op == JI_B || is[i].op == JI_BCOND) && ja_labels[is[i].imm] < 0)
+    if ((is[i].op == JI_B || is[i].op == JI_BCOND || is[i].op == JI_TBZW || is[i].op == JI_TBNZW) &&
+        ja_labels[is[i].imm] < 0)
       jc_fail("missing label");
 
   int nwords = ja_poolstart + 2 * ja_npool;

@@ -140,6 +140,7 @@ enum jc_iop {
   JI_LI,                        /* a := imm64 */
   JI_B,                         /* jump to the label imm */
   JI_BCOND,                     /* jump to the label imm if the condition a holds */
+  JI_TBZW, JI_TBNZW,            /* jump to the label imm if bit imm2 of low 32 bits of a is 0/1 */
   JI_BR, JI_BLR, JI_RET,        /* jump to, call, the address in a; return */
   JI_MOV,                       /* a := b */
   JI_MOVW,                      /* a := the low 32 bits of b */
@@ -160,6 +161,7 @@ enum jc_iop {
   JI_POP2,                      /* pop a, and then b */
   JI_CPUSH, JI_CPOP, JI_CPOP2,  /* push a on, pop a (or a, b) off, the C stack */
   JI_UBFXW,                     /* a := the imm2 bits of b from bit imm */
+  JI_ANDIW_BITS,                /* a := the low imm bits of b (1..31) */
   JI_SHRIW,                     /* a := the low 32 bits of b, shifted right imm */
   JI_ADDSTKW,                   /* pop as many entries as the low 32 bits of a */
   /* Floating point, of type ty.  F is a floating point register. */
@@ -1074,6 +1076,8 @@ static const char *const jc_hname[] = {
   B(TAIL_JUMP)                  /* jump to the runtime helper a */ \
   B(EVAL)                       /* R0 := R0 evaluated; for a constructor with fields or a partial */ \
                                 /*   application it is the head, and the spine is pushed */ \
+  B(EVAL_CONSTR)                /* inline WHNF V_CONSTR peek, falling back to l1 (EVAL_CONSTR_SLOW) */ \
+  B(EVAL_CONSTR_SLOW)           /* restore R0/STK and call L_evala */ \
   /* The function. */ \
   B(CHECK_STACK)                /* jump to l1 unless there is room for a entries on the stack */ \
   B(CHECK_ARITY)                /* jump to l1 unless there are a arguments */ \
@@ -2072,7 +2076,21 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
     }
     jc_emit(JB_CASE_SCRUT);
     jc_to_r0(arity, depth, env, e->a);
-    jc_emit(JB_EVAL);
+    if (e->a->kind == JE_VAR) {
+      int lslow = jc_fresh_lbl();
+      int ldone = jc_fresh_lbl();
+      k = jc_emit(JB_EVAL_CONSTR);
+      k->l1 = lslow;
+      k->l2 = ldone;
+      jc_emit_l(JB_LABEL, ldone);
+      JC_STUB({
+          jc_emit_l(JB_LABEL, lslow);
+          jc_emit(JB_EVAL_CONSTR_SLOW);
+          jc_emit_l(JB_JUMP, ldone);
+        });
+    } else {
+      jc_emit(JB_EVAL);
+    }
     /* Without a default the arms cover all the constructors,
      * so the last arm needs no test: it is what is left. */
     int ntested = !e->b && e->narms > 0 ? e->narms - 1 : e->narms;
@@ -2346,6 +2364,43 @@ jc_expand(struct jc_block *b)
     }
     break;
   case JB_EVAL:
+    jc_x_call(JH_EVALA);
+    break;
+  case JB_EVAL_CONSTR: {
+    int lloop = jc_fresh_lbl();
+    int lpush = jc_fresh_lbl();
+    int lvirt = jc_fresh_lbl();
+    int lind = jc_fresh_lbl();
+    I_MOV(JR_T0, JR_R0);
+    I_MOV(JR_T1, JR_STK);
+    jc_i2imm(JI_TBNZW, JR_R0, 0, lvirt, 1);
+    I_LABEL(lloop);
+    I_LOAD(JR_T2, JR_R0, 0);
+    jc_i2imm(JI_TBNZW, JR_T2, 0, lind, 0);
+    I_LABEL(lpush);
+    I_CMP(JR_STK, JR_LIMIT);
+    I_BCOND(JC_LS, b->l1);
+    I_PUSH(JR_R0);
+    I_MOV(JR_R0, JR_T2);
+    jc_i2imm(JI_TBZW, JR_T2, 0, lloop, 1);
+    I_LABEL(lvirt);
+    jc_i(JI_ANDIW_BITS, JR_T2, JR_R0, 0, PTR_TAG_BITS + PTR_TAG_TAG_BITS);
+    jc_i(JI_CMPIW, JR_T2, 0, 0, (int)MK_TAG(V_CONSTR));
+    I_BCOND(JC_EQ, b->l2);
+    I_LABEL(lind);
+    /* Fallthrough from lvirt has bit 0 == 0 in JR_T2, so never equals JR_DIND. */
+    I_CMP(JR_T2, JR_DIND);
+    I_BCOND(JC_NE, b->l1);
+    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    jc_i2imm(JI_TBNZW, JR_R0, 0, lvirt, 1);
+    I_LOAD(JR_T2, JR_R0, 0);
+    jc_i2imm(JI_TBZW, JR_T2, 0, lpush, 0); /* real AP -> push and continue */
+    I_B(b->l1);                             /* 2nd data/D_IND -> slow (prevents cycles) */
+    break;
+  }
+  case JB_EVAL_CONSTR_SLOW:
+    I_MOV(JR_R0, JR_T0);
+    I_MOV(JR_STK, JR_T1);
     jc_x_call(JH_EVALA);
     break;
 
