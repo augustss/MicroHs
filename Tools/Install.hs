@@ -69,6 +69,7 @@ instBin flags = do
   let exes = [ ("bin", pgm) | pgm <- ["mhs", "mcabal", "tester", "mhs-lsp"] ] ++ [("libexec", "cpphs")]
       dirs = nub (map fst exes)
   mapM_ (mkdir flags) dirs
+  time "compileEval" $ compileEval flags
   mapM_ (uncurry (buildBin flags)) exes
   mapM_ (mkdir flags . (instDir flags </>)) dirs
   mapM_ (uncurry (cpbin flags)) exes
@@ -99,25 +100,37 @@ copyRTS flags = do
   time "mkdir eData" $ mkdir flags mData
   time "copy mhs.conf" $ copy flags "mhs.conf" (mData </> "mhs.conf")
   time "copyDir" $ copyDir flags rts (mData </> rts)
-  time "compileEval" $ compileEval flags (mData </> rts)
+  time "instEval" $ instEval flags (mData </> rts)
 
--- Compile the installed runtime, eval.c, to eval.o next to it.  mhs links
--- with eval.o instead of compiling eval.c, which takes a while, when eval.o
--- is newer than eval.c, the target is the default one, and there are no
--- extra C flags (see mainCompileC in MicroHs.Main).  So it is only made
--- when installing for the default target.  An old eval.o is removed first,
--- since copyDir may have made it look newer than eval.c.
-compileEval :: Flags -> FilePath -> IO ()
-compileEval flags rts = do
+-- The runtime, eval.c, compiled to an object file, see compileEval.
+evalObj :: FilePath
+evalObj = "bin" </> "eval.o"
+
+-- Compile the runtime, eval.c, to eval.o.  Compiling eval.c takes a while,
+-- so it is done once, here: the programs are linked with eval.o (see buildBin),
+-- and so are the programs that the installed mhs makes (see instEval).
+compileEval :: Flags -> IO ()
+compileEval flags = do
+  let ccf = cconf flags
+      rts = "src" </> "runtime"
+  cc flags [get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
+            "-c", rts </> "eval.c", getD ccf "-o" "cobj" ++ evalObj]
+
+-- Install eval.o next to the installed eval.c.  mhs links with eval.o
+-- instead of compiling eval.c when eval.o is not older than eval.c, the
+-- target is the default one, and there are no extra C flags (see
+-- mainCompileC in MicroHs.Main).  So it is only installed for the default
+-- target.  It is copied after eval.c, so it is not the older one.
+-- An old eval.o is removed first, copyDir may have brought one.
+instEval :: Flags -> FilePath -> IO ()
+instEval flags rts = do
   let evalO = rts </> "eval.o"
-      ccf = cconf flags
   old <- doesFileExist evalO
   when old $ do
     msg flags $ "rm " ++ evalO
     unless (dryRun flags) $ removeFile evalO
   when (target flags == target defaultFlags) $
-    cc flags [get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
-              "-c", rts </> "eval.c", getD ccf "-o" "cobj" ++ evalO]
+    copy flags evalObj evalO
 
 copyBase :: Flags -> IO ()
 copyBase flags = do
@@ -205,15 +218,20 @@ checkPath flags = do
   unless (norm bin `elem` paths) $
     putStrLn $ "Please add " ++ bin ++ " to your PATH"
 
+-- Build a program from its generated C file.  It is linked with the eval.o
+-- made by compileEval.  With extra flags, i.e., for PGO, eval.c has to be
+-- compiled with them, so then it is compiled here.
 buildBin :: Flags -> FilePath -> String -> IO ()
 buildBin flags dir pgm = do
   let src = "generated" </> pgm <.> ".c"
       dst = dir </> pgm <.> exeSuffix flags
       ccf = cconf flags
       rts = "src" </> "runtime"
+      eval | null (xflags flags) = evalObj
+           | otherwise           = rts </> "eval.c"
   time ("buildBin " ++ pgm) $
    cc flags [xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
-             rts </> "main.c", rts </> "eval.c",
+             rts </> "main.c", eval,
              src, get ccf "cclibs", getD ccf "-o" "cout" ++ dst]
 
 mhsOut :: Flags -> [String] -> IO String
