@@ -496,9 +496,12 @@ compile file = do
   flgs <- gets isFlags
   cash <- gets isCache
 --  putStrLnI $ " tryCompile compile " ++ show mdl'
-  ((dmdl, _, tcstate'), _) <- liftIO $ runStateIO (compileInteractive flgs mdl') cash
+  ((dmdl, syms, tcstate'), _) <- liftIO $ runStateIO (compileInteractive flgs mdl') cash
   cmdl <- liftIO $ evaluate $ compileToCombinators dmdl
 --  putStrLnI $ " tryCompile dmdl = " ++ (show $ tBindingsOf dmdl)
+  -- The symbols for completion are the imported ones and the ones defined here.
+  -- (updateTCStateCache only has the imported ones, and only when the imports change.)
+  modify $ \ is -> is{ isSymbols = syms }
   return (tBindingsOf cmdl, tcstate')
 
 evalExpr :: String -> [LDef] -> I ()
@@ -677,7 +680,8 @@ complete mdls (tys, vals) (rpre, _post) =
   let pre = reverse $ takeWhile isId rpre
       isId c = isIdentChar c || c == '.'
       allSyms = map unIdent $ stKeysGlbU tys ++ stKeysGlbU vals ++ mdls
-      allStrs = allSyms ++ keywords
+      -- The symbols may have the names used to evaluate an expression, they are not for the user.
+      allStrs = filter (`notElem` [itName, itIOName, itTypeName]) allSyms ++ keywords
       real = notElem '$'
   in  case filter real $ mapMaybe (stripPrefix pre) allStrs of
         []  -> []
