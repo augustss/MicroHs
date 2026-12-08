@@ -40,6 +40,7 @@
  * A compilation that fails leaves no trace, and compile returns its argument.
  */
 #define JC_LIMIT      4000      /* the most application nodes of a function, see extract.c */
+#define JC_INLINE     10        /* a shared node with at most this many application nodes is not a definition */
 #define JC_MAX_NODES  16384     /* the most nodes a compilation allocates: its functions, and the graphs of the lifted ones */
 #define JC_CHUNK      ((size_t)1 << 16)
 
@@ -381,9 +382,18 @@ jc_prim1(struct jc_exp *e, enum node_tag *op, struct jc_exp **a)
 /*****************************************************************************/
 /* The extracted code as combinator expressions, as Mhs.Extract.extractionProg:
  * the root is self when the code refers to it.  A copied node that is used
- * more than once is a definition, _i, where i is its entry.  A reference is
- * a free variable, e.g., redex_i, which is bound to its node in the
- * environment, except for a literal value. */
+ * more than once is a definition, _i, where i is its entry, unless it is
+ * small (which Mhs.Extract does not do).  A reference is a free variable,
+ * e.g., redex_i, which is bound to its node in the environment, except for a
+ * literal value.
+ *
+ * A definition is a function of its own, which the code calls through the
+ * evaluator, and the decompiler does not see what it is where it is used.
+ * A copied node is a partial application, i.e., a value, so having it in
+ * every place that uses it repeats code, but no evaluation.  That is done
+ * for a node of at most JC_INLINE application nodes, counting the small
+ * shared nodes inside it, so the expression is at most 2 * JC_INLINE + 1
+ * times the size of the extracted code. */
 
 /* What a variable is to the code generator. */
 enum { JN_PARAM, JN_SLOT, JN_DIRECT, JN_REF };
@@ -399,6 +409,7 @@ struct jc_env {
 struct jc_def { int var; struct jc_exp *exp; NODEPTR orig; };  /* orig is its node in the graph */
 
 static int *jc_uses;            /* the number of uses of each entry by the copies */
+static int *jc_sizes;           /* jc_entry_size of each entry, 0 if it is not known yet */
 
 static struct jc_env *
 jc_bind_ref(struct jc_env *env, int v, NODEPTR ref)
@@ -411,10 +422,36 @@ jc_bind_ref(struct jc_env *env, int v, NODEPTR ref)
   return e;
 }
 
+/* The number of application nodes of the entry with everything that it
+ * uses in it, up to JC_INLINE + 1.  The references are not counted: they
+ * are variables.  (The copies other than the root have no cycles, see
+ * extract.c.)
+ * A node that uses the root, i.e., the function itself, counts as large.
+ * Where such a node is lazy, e.g., the field of a constructor, it would be
+ * a lifted function with the function as a parameter, one for each place.
+ * With the benchmark ExprEval, where \ a b -> self a b (a == 0) is used in
+ * 6 such places, that took 8% more instructions. */
+static int
+jc_entry_size(int i)
+{
+  if (i == 0)
+    return JC_INLINE + 1;
+  if (i < 0 || jx[i].kind != JX_COPY)
+    return 0;
+  if (!jc_sizes[i]) {
+    int n = 1 + jc_entry_size(jx[i].fun.index);
+    if (n <= JC_INLINE)
+      n += jc_entry_size(jx[i].arg.index);
+    jc_sizes[i] = n > JC_INLINE ? JC_INLINE + 1 : n;
+  }
+  return jc_sizes[i];
+}
+
+/* Is the entry a definition? */
 static bool
 jc_shared(int i)
 {
-  return i != 0 && jx[i].kind == JX_COPY && jc_uses[i] > 1;
+  return i != 0 && jx[i].kind == JX_COPY && jc_uses[i] > 1 && jc_entry_size(i) > JC_INLINE;
 }
 
 static int
@@ -517,6 +554,7 @@ static struct jc_def *
 jc_prog(int *ndefs, struct jc_exp **body, struct jc_env **env)
 {
   jc_uses = jc_alloc((size_t)jx_n * sizeof(int));
+  jc_sizes = jc_alloc((size_t)jx_n * sizeof(int));
   int n = 0;
   for (int i = 0; i < jx_n; i++) {
     if (jx[i].kind != JX_COPY)

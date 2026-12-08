@@ -330,6 +330,17 @@ ccAll fAnd fNest fNot fMaybe fLet fSeq fKeep = do
   print (fNot 3 4, fNot 4 3, fMaybe 3 (Just 4), fMaybe 3 Nothing, fLet 3 4, fLet 3 2, fSeq 3 (Just 4), fSeq 3 Nothing)
   print (fKeep 3 4, fKeep 0 4, fKeep 3 0)
 
+-- Functions that are used in two places: a small one is code in both of
+-- them, and a large one is a function of its own.
+shSmall :: Int -> Int
+shSmall x = x * 2 + 1
+
+shLarge :: Int -> Int -> Int
+shLarge x y = if x > y then (x - y) * (x + y) + x * y * 3 else (y - x) * (y + x) - x * y * 5 + 7
+
+shBoth :: Int -> Int -> Int
+shBoth a b = shSmall (shSmall a) + shLarge (shLarge a b) (shSmall b)
+
 tryArith :: a -> IO (Either ArithException a)
 tryArith x = try (evaluate x)
 
@@ -374,6 +385,7 @@ main = do
   print (lazyDefault Green 1, lazyDefault Black 1, lazyDefault Blue 2, fst (lazyLet 3) 4, applyTwice (+ 1) 1, from9 (+) 1)
   print (seqCase 3 (Just 4), seqCase 3 Nothing, seqLet 3 4, seqLoop 0 10)
   ccAll ccAnd ccNest ccNot ccMaybe ccLet ccSeq ccKeep
+  print (shBoth 3 4, shBoth 4 3, shBoth (-5) 2)
 
   foo' <- compileIO foo
   nfib' <- compileIO nfib
@@ -507,6 +519,9 @@ main = do
   -- The commuting conversion: the inner case, let, or seq is code of the
   -- function too, where no alternative but an atom gets to be in two places.
   ccAll (compile ccAnd) (compile ccNest) (compile ccNot) (compile ccMaybe) (compile ccLet) (compile ccSeq) (compile ccKeep)
+  -- A node that is used in two places: it is code in both if it is small.
+  let shBoth' = compile shBoth
+  print (shBoth' 3 4, shBoth' 4 3, shBoth' (-5) 2)
   -- An argument that is used again after a GC.  The GC replaces the node of a
   -- small Int by an indirection to the shared one, and it does not redirect
   -- every pointer to it.
