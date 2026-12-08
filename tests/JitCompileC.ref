@@ -17,14 +17,16 @@
 ([35,44,26,35,44],[35,44,26,44,35])
 [Right 3001,Right (-3001),Right (-2999),Left divide by zero,Left arithmetic overflow,Right 0]
 [Right 1,Right 1,Right 0,Left divide by zero]
-[Right 3001,Right 6148914691236516872,Left divide by zero]
+[Right 3001,Left divide by zero]
+True
 [Right 3001,Right (-3001),Right (-2999),Left divide by zero,Left arithmetic overflow,Right 0]
 [Right 1,Right 1,Right 0,Left divide by zero]
 [Right 3001,Right 6148914691236516872,Left divide by zero]
-[11.0,1.8446744133709554e19,-2.7670116110564327e19]
-[11.0,1.8446744e19,-2.7670116e19]
-[7,-7,9223372036854775807,-9223372036854775808,0,0,9223372036854775805]
-(-15,18446744073709551613,-9223372036854775808,18446744073709551613)
+[11.0,-5.995999999995e12]
+[11.0,4095.0]
+[7,-7]
+(True,True,True)
+((-15,21,-27,33),True)
 ([4613937818241073153,13837309855095848961],[2.0,-3.0])
 ([1077936129,3225419777],[2.0,2.0])
 [1077936129,3225419777]
@@ -54,14 +56,16 @@
 ([35,44,26,35,44],[35,44,26,44,35])
 [Right 3001,Right (-3001),Right (-2999),Left divide by zero,Left arithmetic overflow,Right 0]
 [Right 1,Right 1,Right 0,Left divide by zero]
-[Right 3001,Right 6148914691236516872,Left divide by zero]
+[Right 3001,Left divide by zero]
+True
 [Right 3001,Right (-3001),Right (-2999),Left divide by zero,Left arithmetic overflow,Right 0]
 [Right 1,Right 1,Right 0,Left divide by zero]
 [Right 3001,Right 6148914691236516872,Left divide by zero]
-[11.0,1.8446744133709554e19,-2.7670116110564327e19]
-[11.0,1.8446744e19,-2.7670116e19]
-[7,-7,9223372036854775807,-9223372036854775808,0,0,9223372036854775805]
-(-15,18446744073709551613,-9223372036854775808,18446744073709551613)
+[11.0,-5.995999999995e12]
+[11.0,4095.0]
+[7,-7]
+(True,True,True)
+((-15,21,-27,33),True)
 ([4613937818241073153,13837309855095848961],[2.0,-3.0])
 ([1077936129,3225419777],[2.0,2.0])
 [1077936129,3225419777]

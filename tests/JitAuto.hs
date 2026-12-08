@@ -61,16 +61,16 @@ safeDiv x y = if y == 0 then error "division by zero" else x `quot` y
 main :: IO ()
 main = do
   print (nfib 24)
-  print (sumTo 0 300000)
+  print (sumTo 0 60000)                 -- the numbers fit in 32 bits
   print (take 10 (drop 250 primes))
   let t = foldr insert L [ (i * 7919) `rem` 10007 | i <- [1 .. 20000] ]
   print (sum (toList t), length (toList t))
   let ss = sort [ show ((i * 7919) `rem` 10007) | i <- [1 .. 5000 :: Int] ]
   print (sum (map length ss), take 5 ss, lookup "999" (zip ss [1 :: Int ..]))
-  print (sum (map shareFun [1 .. 50000]))
+  print (sum (map shareFun [1 .. 20000]))
   n1 <- readIORef counter
   print n1
-  print (sum (map shareVal [1 .. 50000]))
+  print (sum (map shareVal [1 .. 20000]))
   n2 <- readIORef counter
   print (n2 - n1)
   r <- try (evaluate (sum (map (\ i -> safeDiv 1000 (i - 20000)) [1 .. 30000])))

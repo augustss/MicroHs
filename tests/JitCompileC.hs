@@ -194,7 +194,8 @@ convD i w l f = primDoubleFromInt i + primDoubleFromWord w + primDoubleFromInt64
 convF :: Int -> Word -> Int64 -> Double -> Float
 convF i w l d = primFloatFromInt i + primFloatFromWord w + primFloatFromInt64 l * 2 + primDoubleToFloat d * 4
 
--- Out of range values (and NaN) give what the C casts in the runtime give.
+-- Out of range values (and NaN) give what the C casts in the runtime give,
+-- which depends on the machine.
 convI :: Double -> Float -> Int
 convI d f = primDoubleToInt d + primFloatToInt f * 3
 
@@ -202,12 +203,26 @@ convI64 :: Int -> Word -> Int64 -> Word64 -> (Int64, Word64, Int, Word)
 convI64 i w l u =
   (primIntToInt64 i * 3, primWordToWord64 w * 3, primInt64ToInt l * 3, primWord64ToWord u * 3)
 
+-- The output has to be the same on every machine.  So a value that depends
+-- on the size of a word, or on what the machine gives for a conversion that
+-- is out of range, is not printed: it is compared with what the function
+-- gives when it is not compiled.
 testConvs :: (Int -> Word -> Int64 -> Float -> Double) -> (Int -> Word -> Int64 -> Double -> Float) ->
              (Double -> Float -> Int) -> IO ()
 testConvs cD cF cI = do
-  print [cD 1 2 3 0.5, cD (-1) maxBound (-3) 1.5e10, cD minBound 0 minBound (-0.25)]
-  print [cF 1 2 3 0.5, cF (-1) maxBound (-3) 1.5e10, cF minBound 0 minBound (-0.25)]
-  print [cI 1.9 2.9, cI (-1.9) (-2.9), cI 1e30 0, cI (-1e30) 0, cI (0 / 0) 0, cI 0 (0 / 0), cI 0 1e30]
+  print [cD 1 2 3 0.5, cD (-1) 4000000000 (-3000000000000) 1.5]
+  print [cF 1 2 3 0.5, cF (-1) 4096 (-3) 1.5]
+  print [cI 1.9 2.9, cI (-1.9) (-2.9)]
+  print ([cD (-1) maxBound (-3) 1.5e10, cD minBound 0 minBound (-0.25)] ==
+         [convD (-1) maxBound (-3) 1.5e10, convD minBound 0 minBound (-0.25)],
+         [cF (-1) maxBound (-3) 1.5e10, cF minBound 0 minBound (-0.25)] ==
+         [convF (-1) maxBound (-3) 1.5e10, convF minBound 0 minBound (-0.25)],
+         [cI 1e30 0, cI (-1e30) 0, cI (0 / 0) 0, cI 0 (0 / 0), cI 0 1e30] ==
+         [convI 1e30 0, convI (-1e30) 0, convI (0 / 0) 0, convI 0 (0 / 0), convI 0 1e30])
+
+testConvI64 :: (Int -> Word -> Int64 -> Word64 -> (Int64, Word64, Int, Word)) -> IO ()
+testConvI64 c =
+  print (c (-5) 7 (-9) 11, c (-5) maxBound minBound maxBound == convI64 (-5) maxBound minBound maxBound)
 
 -- The raw bit casts.
 bitsD :: Double -> Word64
@@ -323,7 +338,8 @@ testDivs :: (Int -> Int -> Int) -> (Int -> Int -> Int) -> (Word -> Word -> Word)
 testDivs dI rI dW dI64 rI64 dW64 = do
   mapM (tryArith . uncurry dI) [(7, 2), (-7, 2), (7, -2), (7, 0), (minBound, -1), (minBound, 1)] >>= print
   mapM (tryArith . uncurry rI) [(minBound, -1), (7, -1), (-7, 2), (7, 0)] >>= print
-  mapM (tryArith . uncurry dW) [(7, 2), (maxBound, 3), (7, 0)] >>= print
+  mapM (tryArith . uncurry dW) [(7, 2), (7, 0)] >>= print
+  print (dW maxBound 3 == divWord maxBound 3)   -- depends on the size of a word
   mapM (tryArith . uncurry dI64) [(7, 2), (-7, 2), (7, -2), (7, 0), (minBound, -1), (minBound, 1)] >>= print
   mapM (tryArith . uncurry rI64) [(minBound, -1), (7, -1), (-7, 2), (7, 0)] >>= print
   mapM (tryArith . uncurry dW64) [(7, 2), (maxBound, 3), (7, 0)] >>= print
@@ -350,7 +366,7 @@ main = do
   print (map (uncurry cmpI64) i64Pairs, map (uncurry cmpW64) w64Pairs)
   testDivs divInt remInt divWord divI64 remI64 divW64
   testConvs convD convF convI
-  print (convI64 (-5) maxBound minBound maxBound)
+  testConvI64 convI64
   testRaw bitsD fromBitsD bitsF fromBitsF rawF
   print (plus1 2, add3 1 2 3, inc3 1, mulAdd 2 3, spinTo 100 0)
   print (useBoth inc3 nfib (* 2) 1, twice add3 inc3 4, viaPap (add3 1 2) 5)
@@ -416,7 +432,7 @@ main = do
   print (map (uncurry cmpI64') i64Pairs, map (uncurry cmpW64') w64Pairs)
   testDivs divInt' remInt' divWord' divI64' remI64' divW64'
   testConvs convD' convF' convI'
-  print (convI64' (-5) maxBound minBound maxBound)
+  testConvI64 convI64'
   testRaw bitsD' fromBitsD' bitsF' fromBitsF' rawF'
   -- compile is lazy: the function is compiled when it is first used.
   let nfibP = compile nfib
