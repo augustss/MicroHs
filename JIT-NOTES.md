@@ -83,4 +83,4 @@ Measured via 4 MB C-stack sentinel painting (`total_peak`), comparing `607f42e0`
 
 ## Repo / Branch Housekeeping
 - All local branches pushed to `origin` (`master`, `engine`, `liftdict`, `asm-eval`, etc.), except `typefamily` (diverged from `origin/typefamily`; intentionally left alone).
-- `.agents/skills/arm64-eval/SKILL.md` is untracked locally on the old machine if you also want the ARM64 evaluator skill on the new machine.
+- `.agents/skills/arm64-eval/SKILL.md` is committed on `asm-eval` with the ARM64 evaluator register conventions, microarchitecture pitfalls, and benchmarking/verification procedures.
