@@ -17,6 +17,7 @@ Reflect
 Extract
 JitCompileC
 JitAuto = - - -r +RTS -j10,2 -RTS
+JitResched = - - -r +RTS -j10,2 -RTS
 FullLaziness
 StringTest
 LargeGetLine

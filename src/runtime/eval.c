@@ -66,6 +66,7 @@
 #include <pthread.h>
 #endif
 extern void * const evala_jit_helpers[];
+extern char L_jit_resume[];
 #define ASM_EXTERN
 #else
 #define ASM_EXTERN static
@@ -1186,9 +1187,39 @@ struct ioarray {
 };
 struct ioarray *array_root = 0; /* root of all allocated arrays, linked by next */
 
+/* Call-site metadata for on-demand checkpointing of a suspended JIT frame on resched(). */
+enum {
+  JSF_SELF_LOOP = 1,            /* function is a self-loop */
+  JSF_SAVED_STK = 2,            /* JB_SEQ_DIRECT/EVAL pushed JR_STK on C stack before blr */
+  JSF_YIELD     = 4,            /* JB_JIT_YIELD inside a self-loop */
+};
+struct jit_site {
+  uint32_t js_ret_off;          /* byte offset from jd_code of return PC after blr */
+  uint32_t js_resume_off;       /* byte offset from jd_code of resume target */
+  uint16_t js_depth;            /* eval-stack depth at call site */
+  uint8_t  js_cpush;            /* JB_SAVE unboxed words on C stack */
+  uint8_t  js_flags;            /* JSF_* */
+};
+
+/* Active JIT call frame linked on the C stack by L_jit_evala / L_jit_yield_loop.
+ * +0/+8 match L_evala's [saved_rstk, x30] pair so EVALA_RET returns directly
+ * to the JIT call site (single blr/ret, no RSB doubling); the 2-insn JIT
+ * epilogue then pops +16..+47 and unlinks jit_frame_top. */
+struct jit_frame {
+  NODEPTR          *jf_saved_rstk; /* +0:  saved rstk (popped by EVALA_RET) */
+  void             *jf_ret_pc;     /* +8:  return PC in JIT code (popped by EVALA_RET) */
+  struct jit_frame *jf_prev;       /* +16: previous active JIT frame */
+  void             *jf_top_addr;   /* +24: &jit_frame_top (for 2-insn JIT unlink) */
+  NODEPTR          *jf_stk;        /* +32: caller's rstack_ptr at call site */
+  NODEPTR           jf_arg;        /* +40: thunk passed to L_evala (or NIL for yield) */
+};
+ASM_EXTERN struct jit_frame *jit_frame_top = NULL;
+
 /* Descriptor for a JIT-compiled code node (D_JIT).
  * Kept in writable C heap so GC can mark/short-circuit jd_refs[] without
  * touching RX MAP_JIT pages.
+ * For a normal function (jd_size > 0): jd_aux = struct jit_site *, jd_aux1 = nsites, jd_aux2 = max_push.
+ * For a continuation (jd_size == 0):   jd_aux = resume_pc, jd_aux1 = max_push, jd_aux2 = n_slots, jd_aux3 = n_cpush.
  */
 struct jit_desc {
   void *jd_code;
@@ -1198,6 +1229,10 @@ struct jit_desc {
   uint32_t jd_arity;
   uint32_t jd_nrefs;
   NODEPTR jd_orig;
+  void *jd_aux;
+  uint32_t jd_aux1;
+  uint16_t jd_aux2;
+  uint16_t jd_aux3;
   NODEPTR jd_refs[];
 };
 struct jit_desc *all_jits = NULL;
@@ -1305,6 +1340,10 @@ new_jit_raw(const void *code, size_t bytes, uint32_t arity, size_t nrefs, const 
   jd->jd_arity = arity;
   jd->jd_nrefs = (uint32_t)nrefs;
   jd->jd_orig = orig;
+  jd->jd_aux = NULL;
+  jd->jd_aux1 = 0;
+  jd->jd_aux2 = 0;
+  jd->jd_aux3 = 0;
   for (size_t i = 0; i < nrefs; i++)
     jd->jd_refs[i] = refs[i];
   jd->jd_next = all_jits;
@@ -1609,9 +1648,10 @@ enum mask_state { mask_unmasked, mask_interruptible, mask_uninterruptible };
 /***************** HANDLER *****************/
 
 struct handler {
-  jmp_buf         hdl_buf;      /* env storage */
-  struct handler *hdl_old;      /* old handler */
-  NODEPTR         hdl_exn;      /* used temporarily to pass the exception value */
+  jmp_buf           hdl_buf;    /* env storage */
+  struct handler   *hdl_old;    /* old handler */
+  struct jit_frame *hdl_jf;     /* jit_frame_top when handler was installed */
+  NODEPTR           hdl_exn;    /* used temporarily to pass the exception value */
 } *cur_handler = 0;
 
 /***************** THREAD ******************/
@@ -1977,12 +2017,21 @@ cleanup(struct mthread *mt, enum th_state ts)
     FREE(n);
   }
   cur_handler = 0;
+  jit_frame_top = NULL;
 }
+
+#if WANT_JIT
+static void jit_checkpoint_frames(void);
+#endif
 
 /* reschedule, does not return */
 NORETURN void
 resched(struct mthread *mt, enum th_state ts)
 {
+#if WANT_JIT
+  if (jit_frame_top)
+    jit_checkpoint_frames();
+#endif
   cleanup(mt, ts);
   longjmp(sched, mt_resched);
 }
@@ -2859,6 +2908,7 @@ raise_exn(NODEPTR exn)
     longjmp(cur_handler->hdl_buf, 1);
   } else {
     /* No exception handler, jump to the scheduler */
+    jit_frame_top = NULL;
     the_exn = exn;
     longjmp(sched, mt_raise);
   }
@@ -3286,6 +3336,117 @@ new_ap(NODEPTR f, NODEPTR a)
   ARG(n) = a;
   return n;
 }
+
+#if WANT_JIT
+static const struct jit_site *
+jit_find_site(void *ret_pc, struct jit_desc **out_jd)
+{
+  uintptr_t pc = (uintptr_t)ret_pc;
+  for (struct jit_desc *jd = all_jits; jd; jd = jd->jd_next) {
+    if (jd->jd_size == 0 || !jd->jd_aux)
+      continue;
+    uintptr_t base = (uintptr_t)jd->jd_code;
+    if (pc > base && pc <= base + jd->jd_size) {
+      uint32_t off = (uint32_t)(pc - base);
+      const struct jit_site *sites = (const struct jit_site *)jd->jd_aux;
+      uint32_t n = jd->jd_aux1;
+      for (uint32_t i = 0; i < n; i++) {
+        if (sites[i].js_ret_off == off) {
+          *out_jd = jd;
+          return &sites[i];
+        }
+      }
+      return NULL;
+    }
+  }
+  return NULL;
+}
+
+/* Materialize all active JIT frames in jit_frame_top into their heap redexes
+ * (innermost to outermost) right before resched() discards both stacks. */
+static void
+jit_checkpoint_frames(void)
+{
+  for (struct jit_frame *f = jit_frame_top; f; f = f->jf_prev) {
+    struct jit_desc *jd = NULL;
+    const struct jit_site *site = jit_find_site(f->jf_ret_pc, &jd);
+    if (!site)
+      continue;
+    uint32_t arity = jd->jd_arity;
+    if (site->js_flags & JSF_YIELD) {
+      if (arity > 1)
+        gc_check((size_t)(arity - 1));
+      NODEPTR *stk = f->jf_stk;
+      NODEPTR fn = stk[arity];
+      for (uint32_t i = 0; i < arity - 1; i++)
+        fn = new_ap(fn, stk[arity - 1 - i]);
+      NODEPTR redex = stk[arity + 1];
+      FUN(redex) = fn;
+      ARG(redex) = stk[0];
+      continue;
+    }
+    bool self_loop = (site->js_flags & JSF_SELF_LOOP) != 0;
+    uint16_t depth = site->js_depth;
+    uint8_t ncpush = site->js_cpush;
+    bool two_arg = (arity >= 1 && !self_loop);
+    uint16_t n_slots = two_arg ? (uint16_t)(arity - 1 + depth) : (uint16_t)(depth - 1);
+    gc_check((size_t)(arity + 2 + ncpush));
+
+    NODEPTR *stk = f->jf_stk;
+    NODEPTR c = f->jf_arg;
+    size_t nrefs = (size_t)n_slots + (size_t)ncpush;
+    struct jit_desc *kjd = mmalloc(sizeof(struct jit_desc) + nrefs * sizeof(NODEPTR));
+    kjd->jd_code = (void *)L_jit_resume;
+    kjd->jd_size = 0;
+    kjd->jd_marked = 0;
+    kjd->jd_arity = two_arg ? 2u : 1u;
+    kjd->jd_nrefs = (uint32_t)nrefs;
+    kjd->jd_orig = NIL_NODEPTR;
+    kjd->jd_aux = (char *)jd->jd_code + site->js_resume_off;
+    kjd->jd_aux1 = (uint32_t)jd->jd_aux2 + arity + 1u;
+    kjd->jd_aux2 = n_slots;
+    kjd->jd_aux3 = ncpush;
+
+    NODEPTR redex;
+    if (two_arg) {
+      for (uint32_t i = 0; i < arity - 1; i++)
+        kjd->jd_refs[i] = new_ap(combI, ARG(stk[depth + arity - 2 - i]));
+      for (uint16_t j = 0; j < depth; j++)
+        kjd->jd_refs[arity - 1 + j] = stk[depth - 1 - j];
+      redex = stk[depth + arity - 1];
+    } else {
+      redex = stk[depth - 1];
+      for (uint16_t j = 0; j < depth - 1; j++)
+        kjd->jd_refs[j] = stk[depth - 2 - j];
+      if (arity == 0 && kjd->jd_refs[0].node_bits == redex.node_bits) {
+        NODEPTR sc = alloc_node(D_JIT);
+        JIT(sc) = jd;
+        kjd->jd_refs[0] = sc;
+      }
+    }
+    uint64_t *csp = (uint64_t *)((char *)f + sizeof(struct jit_frame) +
+                                 ((site->js_flags & JSF_SAVED_STK) ? 16 : 0));
+    for (uint8_t i = 0; i < ncpush; i++) {
+      NODEPTR bn = alloc_node(D_INT64);
+      SETINT64VALUE(bn, (int64_t)csp[2 * (ncpush - 1 - i)]);
+      kjd->jd_refs[n_slots + i] = bn;
+    }
+
+    kjd->jd_next = all_jits;
+    all_jits = kjd;
+    NODEPTR knode = alloc_node(D_JIT);
+    JIT(knode) = kjd;
+    if (two_arg) {
+      NODEPTR inner = new_ap(knode, c);
+      FUN(redex) = inner;
+    } else {
+      FUN(redex) = knode;
+      ARG(redex) = c;
+    }
+  }
+  jit_frame_top = NULL;
+}
+#endif
 
 NODEPTR evali(NODEPTR n);
 
@@ -4518,6 +4679,13 @@ gc(void)
       mark_thread(mt);
   }
 
+#if WANT_JIT
+  for (struct jit_frame *jf = jit_frame_top; jf; jf = jf->jf_prev) {
+    if (!is_NIL(jf->jf_arg))
+      mark(&jf->jf_arg);
+  }
+#endif
+
   /* check for unmarked weak pointers */
   sweep_weaks();
 
@@ -4555,9 +4723,12 @@ gc(void)
       jdp = &jd->jd_next;
     } else {
       *jdp = jd->jd_next;
+      if (jd->jd_size > 0) {
 #if HAS_ASM
-      jit_code_free(jd->jd_code);
+        jit_code_free(jd->jd_code);
 #endif
+        FREE(jd->jd_aux);
+      }
       FREE(jd);
     }
   }
@@ -7106,8 +7277,10 @@ rnf_rec(bits_t *done, NODEPTR n)
      * a value of the wrong type to a primitive. */
     NODEPTR *stk = stack_ptr;
     struct handler *ohdl = cur_handler;
+    struct jit_frame *ojf = jit_frame_top;
     if (setjmp(rnf_skip)) {
       stack_ptr = stk;
+      jit_frame_top = ojf;
       while (cur_handler != ohdl) {
         struct handler *h = cur_handler;
         cur_handler = h->hdl_old;
@@ -8778,11 +8951,13 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       CHECK(4);                 /* arg0 = mask, arg1 = (io st), arg2 = hdl, arg3 = st */
       struct handler *h = mmalloc(sizeof *h);
       h->hdl_old = cur_handler;
+      h->hdl_jf = jit_frame_top;
       cur_handler = h;
       NODEPTR *ostack = stack_ptr;      /* old stack pointer */
       if (setjmp(h->hdl_buf)) {
         /* An exception occurred: */
         stack_ptr = ostack;
+        jit_frame_top = h->hdl_jf;
         NODEPTR exn = h->hdl_exn;       /* exception value */
         cur_handler = h->hdl_old;       /* reset handler */
         FREE(h);
@@ -9257,7 +9432,19 @@ _Static_assert(D_NONE == TAG_D_NONE && X_AP == TAG_X_AP && D_IND == TAG_D_IND &&
 _Static_assert(D_WEAK == TAG_D_WEAK && D_BADDYN == TAG_D_BADDYN && D_JIT == TAG_D_JIT, "D_BADDYN/D_JIT");
 _Static_assert(V_CONSTR == TAG_V_CONSTR && V_CASED == TAG_V_CASED && V_CASES == TAG_V_CASES, "V_ tags");
 _Static_assert(offsetof(struct jit_desc, jd_code) == ASM_JIT_DESC_CODE, "JIT_DESC_CODE");
+_Static_assert(offsetof(struct jit_desc, jd_arity) == ASM_JIT_DESC_ARITY, "JIT_DESC_ARITY");
+_Static_assert(offsetof(struct jit_desc, jd_aux) == ASM_JIT_DESC_AUX, "JIT_DESC_AUX");
+_Static_assert(offsetof(struct jit_desc, jd_aux1) == ASM_JIT_DESC_AUX1, "JIT_DESC_AUX1");
+_Static_assert(offsetof(struct jit_desc, jd_aux2) == ASM_JIT_DESC_AUX2, "JIT_DESC_AUX2");
+_Static_assert(offsetof(struct jit_desc, jd_aux3) == ASM_JIT_DESC_AUX3, "JIT_DESC_AUX3");
 _Static_assert(offsetof(struct jit_desc, jd_refs) == ASM_JIT_DESC_REFS, "JIT_DESC_REFS");
+_Static_assert(offsetof(struct jit_frame, jf_saved_rstk) == 0 &&
+               offsetof(struct jit_frame, jf_ret_pc) == 8 &&
+               offsetof(struct jit_frame, jf_prev) == 16 &&
+               offsetof(struct jit_frame, jf_top_addr) == 24 &&
+               offsetof(struct jit_frame, jf_stk) == 32 &&
+               offsetof(struct jit_frame, jf_arg) == 40 &&
+               sizeof(struct jit_frame) == 48, "struct jit_frame layout");
 _Static_assert(T_S == TAG_T_S && T_CCB == TAG_T_CCB && T_ADD == TAG_T_ADD && T_UCMP == TAG_T_UCMP, "T_ tags 1");
 _Static_assert(T_NEG == TAG_T_NEG && T_CTZ == TAG_T_CTZ && T_SEQ == TAG_T_SEQ && T_IO_RETURN == TAG_T_IO_RETURN, "T_ tags 2");
 _Static_assert(T_BSEQ == TAG_T_BSEQ && T_BSNE == TAG_T_BSNE && T_BSLT == TAG_T_BSLT && T_BSLE == TAG_T_BSLE && T_BSGT == TAG_T_BSGT && T_BSGE == TAG_T_BSGE && T_BSCMP == TAG_T_BSCMP, "T_BS tags");

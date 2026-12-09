@@ -1058,11 +1058,12 @@ jc_is_arith2(struct jc_prim p)
 
 /* The runtime helpers, by their index in evala_jit_helpers. */
 enum { JH_EVALA = 0, JH_TOP = 1, JH_RET = 2, JH_YIELD = 4, JH_ALLOC1_SLOW = 6, JH_JIT_YIELD = 7,
-       JH_STACKERR = 8, JH_DIV0 = 9, JH_OVF = 10 };
+       JH_STACKERR = 8, JH_DIV0 = 9, JH_OVF = 10, JH_JIT_EVALA = 11, JH_JIT_YIELD_LOOP = 12 };
 static const char *const jc_hname[] = {
   [JH_EVALA] = "L_evala", [JH_TOP] = "L_evala_top", [JH_RET] = "L_evala_ret",
   [JH_YIELD] = "L_evala_yield", [JH_ALLOC1_SLOW] = "L_alloc1_slow", [JH_JIT_YIELD] = "L_jit_yield",
   [JH_STACKERR] = "L_evala_stackerr", [JH_DIV0] = "L_evala_raise_div0", [JH_OVF] = "L_evala_raise_ovf",
+  [JH_JIT_EVALA] = "L_jit_evala", [JH_JIT_YIELD_LOOP] = "L_jit_yield_loop",
 };
 
 /* A stack slot is given by its distance from the stack pointer, in entries.
@@ -1186,6 +1187,15 @@ struct jc_block {
 
 struct jc_blist { struct jc_block *head, *tail; };
 
+/* Pending call-site metadata recorded during jc_expand before ja_assemble assigns offsets. */
+struct jc_site_rec {
+  int      resume_insn;
+  int      ret_insn;
+  uint16_t depth;
+  uint8_t  cpush;
+  uint8_t  flags;
+};
+
 /* The state of the code generator, for a function. */
 static struct {
   int             next_lbl;     /* the number of the next label */
@@ -1197,7 +1207,31 @@ static struct {
   int             max_push;     /* the most entries pushed below the stack pointer at entry */
   int             depth_base;   /* entries below the entry stack pointer = depth + depth_base */
   int             yield_lbl;    /* shared L_evala_yield stub for TAIL_JIT, or -1 */
+  int             cpush;        /* current number of JB_SAVE unboxed words on C stack */
+  bool            self_loop;    /* true if compiling a self-loop */
+  struct jc_site_rec *sites;    /* call sites for on-demand resched() checkpointing */
+  int             nsites, maxsites;
 } jc_cg;
+
+static void
+jc_add_site(int resume_insn, int ret_insn, int depth, int cpush, int flags)
+{
+  if (jc_cg.nsites >= jc_cg.maxsites) {
+    int max = jc_cg.maxsites ? 2 * jc_cg.maxsites : 8;
+    struct jc_site_rec *ss = jc_alloc((size_t)max * sizeof(struct jc_site_rec));
+    if (jc_cg.nsites)
+      memcpy(ss, jc_cg.sites, (size_t)jc_cg.nsites * sizeof(struct jc_site_rec));
+    jc_cg.sites = ss;
+    jc_cg.maxsites = max;
+  }
+  jc_cg.sites[jc_cg.nsites++] = (struct jc_site_rec){
+    .resume_insn = resume_insn,
+    .ret_insn    = ret_insn,
+    .depth       = (uint16_t)depth,
+    .cpush       = (uint8_t)cpush,
+    .flags       = (uint8_t)(flags | (jc_cg.self_loop ? JSF_SELF_LOOP : 0)),
+  };
+}
 
 static int
 jc_fresh_lbl(void)
@@ -1621,12 +1655,16 @@ jc_seq_arg(int arity, int depth, struct jc_env *env, struct jc_exp *x)
       struct jc_block *b = jc_emit_a(JB_SEQ_DIRECT, depth - 1 - v->ix);
       b->var = x->var;
       b->l1 = jc_fresh_lbl();
+      b->l2 = depth;
+      b->l3 = jc_cg.cpush;
       return jc_mark_evaluated(x->var, env);
     }
   }
   jc_emit(JB_SEQ_ARG);
   jc_to_r0(arity, depth, env, x);
-  jc_emit(JB_SEQ_EVAL);
+  struct jc_block *se = jc_emit(JB_SEQ_EVAL);
+  se->a = depth;
+  se->b = jc_cg.cpush;
   return env;
 }
 
@@ -1787,11 +1825,15 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int sa
       };
       k = jc_emit_a(ops[v->kind], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
       k->b = v->ix;
+      k->l2 = depth;
+      k->l3 = jc_cg.cpush;
       k->var = e->var;
       return jc_mark_evaluated(e->var, env);
     }
     jc_to_r0(arity, depth, env, e);
-    jc_emit(JB_EVAL_UNBOX);
+    k = jc_emit(JB_EVAL_UNBOX);
+    k->a = depth;
+    k->b = jc_cg.cpush;
     return env;
   }
   if (jc_prim2(e, &op, &a, &b) && jc_is_arith2(p = jc_prim(op))) {
@@ -1829,7 +1871,9 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int sa
       return env;
     }
     jc_emit_r(JB_SAVE, JR_R0);
+    jc_cg.cpush++;
     env = jc_unboxed_sd(arity, depth, env, b, save_depth);
+    jc_cg.cpush--;
     jc_emit_arith2(op, p, 0, JR_R0, b);
     return env;
   }
@@ -1840,7 +1884,9 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int sa
     return env;
   }
   jc_to_r0(arity, depth, env, e);
-  jc_emit(JB_EVAL_UNBOX);
+  k = jc_emit(JB_EVAL_UNBOX);
+  k->a = depth;
+  k->b = jc_cg.cpush;
   return env;
 }
 
@@ -2107,7 +2153,9 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
         k->ty = p.ty;
       } else {
         jc_emit_r(JB_SAVE, JR_R0);
+        jc_cg.cpush++;
         env = jc_unboxed(arity, depth, env, b);
+        jc_cg.cpush--;
         k = jc_emit_r(JB_CMP, JR_R0);
         k->ty = p.ty;
       }
@@ -2133,11 +2181,15 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_emit_l(JB_LABEL, ldone);
       JC_STUB({
           jc_emit_l(JB_LABEL, lslow);
-          jc_emit(JB_EVAL_CONSTR_SLOW);
+          struct jc_block *cs = jc_emit(JB_EVAL_CONSTR_SLOW);
+          cs->a = depth;
+          cs->b = jc_cg.cpush;
           jc_emit_l(JB_JUMP, ldone);
         });
     } else {
-      jc_emit(JB_EVAL);
+      k = jc_emit(JB_EVAL);
+      k->a = depth;
+      k->b = jc_cg.cpush;
     }
     /* Without a default the arms cover all the constructors,
      * so the last arm needs no test: it is what is left. */
@@ -2367,6 +2419,18 @@ jc_x_call(int h)
   jc_i(JI_BLR, JR_R2, 0, 0, 0);
 }
 
+/* Call L_jit_evala (which pushes a 48-byte struct jit_frame and branches into
+ * L_evala_top), record the resched() checkpoint site, and emit the 2-insn
+ * epilogue that pops the remaining 32 bytes and unlinks jit_frame_top. */
+static void
+jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
+{
+  jc_x_call(JH_JIT_EVALA);
+  jc_add_site(resume_insn, jc_ninsns, depth, cpush, flags);
+  jc_i(JI_CPOP2, JR_T1, JR_T2, 0, 32);
+  I_STORE(JR_T1, JR_T2, 0);
+}
+
 static void
 jc_x_jump(int h)
 {
@@ -2425,9 +2489,11 @@ jc_expand(struct jc_block *b)
       jc_x_jump(a);
     }
     break;
-  case JB_EVAL:
-    jc_x_call(JH_EVALA);
+  case JB_EVAL: {
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->a, b->b, 0);
     break;
+  }
   case JB_EVAL_CONSTR: {
     int lloop = jc_fresh_lbl();
     int lpush = jc_fresh_lbl();
@@ -2460,11 +2526,13 @@ jc_expand(struct jc_block *b)
     I_B(b->l1);                             /* 2nd data/D_IND -> slow (prevents cycles) */
     break;
   }
-  case JB_EVAL_CONSTR_SLOW:
+  case JB_EVAL_CONSTR_SLOW: {
     I_MOV(JR_R0, JR_T0);
     I_MOV(JR_STK, JR_T1);
-    jc_x_call(JH_EVALA);
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->a, b->b, 0);
     break;
+  }
 
   case JB_CHECK_STACK:
     /* The code pushes on the stack without checking for overflow, so check
@@ -2507,9 +2575,12 @@ jc_expand(struct jc_block *b)
     jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
     I_BCOND(JC_LE, b->l1);
     break;
-  case JB_JIT_YIELD:
-    jc_x_call(JH_JIT_YIELD);
+  case JB_JIT_YIELD: {
+    int r_insn = jc_ninsns;
+    jc_x_call(JH_JIT_YIELD_LOOP);
+    jc_add_site(r_insn, jc_ninsns, a, 0, JSF_YIELD);
     break;
+  }
   case JB_FORWARD:
     I_LOAD(JR_R0, JR_R1, (int)offsetof(struct jit_desc, jd_refs));
     if (b->a) {
@@ -2609,28 +2680,34 @@ jc_expand(struct jc_block *b)
     I_BCOND(JC_EQ, b->l1);
     break;
   case JB_EVAL_UNBOX_ARG:
-  case JB_EVAL_UNBOX_SLOT:
+  case JB_EVAL_UNBOX_SLOT: {
     I_LOAD(JR_R0, JR_STK, a * WORD);
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
-    jc_x_call(JH_EVALA);
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->l2, b->l3, 0);
     I_LOAD(JR_T1, JR_STK, a * WORD);
     I_STORE(JR_R0, JR_T1, ARG_OFF);
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
     break;
+  }
   case JB_UNBOX_EVALED_DIRECT:
     I_LOAD(b->reg, JR_STK, a * WORD);
     I_LOAD(b->reg, b->reg, ARG_OFF);
     break;
-  case JB_EVAL_UNBOX_DIRECT:
+  case JB_EVAL_UNBOX_DIRECT: {
     I_LOAD(JR_R0, JR_STK, a * WORD);
-    jc_x_call(JH_EVALA);
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->l2, b->l3, 0);
     I_STORE(JR_R0, JR_STK, a * WORD);
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
     break;
-  case JB_EVAL_UNBOX:
-    jc_x_call(JH_EVALA);
+  }
+  case JB_EVAL_UNBOX: {
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->a, b->b, 0);
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
     break;
+  }
   case JB_SAVE:
     if (b->reg == JR_R0)
       I_CPUSH(JR_R0);
@@ -2784,10 +2861,11 @@ jc_expand(struct jc_block *b)
     break;
   }
 
-  case JB_SEQ_DIRECT:
+  case JB_SEQ_DIRECT: {
     I_LOAD(JR_R0, JR_STK, a * WORD);
+    int r_insn = jc_ninsns;
     I_CPUSH(JR_STK);
-    jc_x_call(JH_EVALA);
+    jc_x_jit_evala(r_insn, b->l2, b->l3, JSF_SAVED_STK);
     I_CPOP(JR_T1);
     I_CMP(JR_STK, JR_T1);
     I_BCOND(JC_EQ, b->l1);
@@ -2796,11 +2874,14 @@ jc_expand(struct jc_block *b)
     I_MOV(JR_STK, JR_T1);
     I_STORE(JR_R0, JR_STK, a * WORD);
     break;
-  case JB_SEQ_EVAL:
+  }
+  case JB_SEQ_EVAL: {
+    int r_insn = jc_ninsns;
     I_CPUSH(JR_STK);
-    jc_x_call(JH_EVALA);
+    jc_x_jit_evala(r_insn, b->a, b->b, JSF_SAVED_STK);
     I_CPOP(JR_STK);
     break;
+  }
 
   case JB_CASE_TAG:
     jc_i2imm(JI_UBFXW, JR_T2, JR_R0, PTR_TAG_BITS + PTR_TAG_TAG_BITS, PTR_TAG_NCON_BITS);
@@ -3097,9 +3178,10 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   /* The self loop prologue pushes self and the arguments, 1 + arity words,
    * and then keeps the redex and self below the arguments,
    * so its depth 2 + arity is 2 words below the entry stack pointer. */
-  jc_cg.self_slot = self_loop ? 1 : 0;
-  jc_cg.max_push = self_loop ? 1 + arity : 0;
+  jc_cg.self_slot = (self_loop || arity == 0) ? 1 : 0;
+  jc_cg.max_push = self_loop ? 1 + arity : (arity == 0 ? 2 : 0);
   jc_cg.depth_base = self_loop ? -arity : 0;
+  jc_cg.self_loop = self_loop;
 
   int *params = jc_params(expr, arity);
   int lret = jc_fresh_lbl();
@@ -3118,9 +3200,17 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
     jc_emit_l(JB_SLICE_CHECK, lyield);
     jc_emit_l(JB_LABEL, lbody);
     jc_stub_l(JB_LABEL, lyield);
-    jc_emit_to(&jc_cg.stubs, JB_JIT_YIELD);
+    jc_emit_to(&jc_cg.stubs, JB_JIT_YIELD)->a = 2 + arity;
     jc_stub_l(JB_JUMP, lbody);
     jc_tail(&loop, 0, 2 + arity, env, body);
+  } else if (arity == 0) {
+    /* Slot 0 is the redex, slot 1 is the function (kept separate so resched()
+     * checkpointing can overwrite redex without clobbering self). */
+    if (self != JC_NOVAR)
+      env = jc_bind(env, self, JN_DIRECT, 0, false);
+    jc_emit(JB_PUSH_SELF_ENTRY);
+    jc_emit(JB_PUSH_SELF_ENTRY);
+    jc_tail(0, 0, 2, env, body);
   } else {
     /* Slot 0 is the function; the arguments stay on the spine. */
     for (int i = arity; i-- > 0; )
@@ -3155,7 +3245,22 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
     jc_pp_tail(stderr, expr, 0);
     jc_list(stderr, all.head);
   }
-  return jc_mkjit(code, nwords, arity, jc_cg.nrefs, jc_cg.refs, orig);
+  NODEPTR fn = jc_mkjit(code, nwords, arity, jc_cg.nrefs, jc_cg.refs, orig);
+  struct jit_desc *jd = JIT(fn);
+  jd->jd_aux2 = (uint16_t)jc_cg.max_push;
+  if (jc_cg.nsites > 0) {
+    struct jit_site *sites = mmalloc((size_t)jc_cg.nsites * sizeof(struct jit_site));
+    for (int i = 0; i < jc_cg.nsites; i++) {
+      sites[i].js_ret_off    = (uint32_t)(ja_offs[jc_cg.sites[i].ret_insn] * 4);
+      sites[i].js_resume_off = (uint32_t)(ja_offs[jc_cg.sites[i].resume_insn] * 4);
+      sites[i].js_depth      = jc_cg.sites[i].depth;
+      sites[i].js_cpush      = jc_cg.sites[i].cpush;
+      sites[i].js_flags      = jc_cg.sites[i].flags;
+    }
+    jd->jd_aux = sites;
+    jd->jd_aux1 = (uint32_t)jc_cg.nsites;
+  }
+  return fn;
 }
 
 /*****************************************************************************/

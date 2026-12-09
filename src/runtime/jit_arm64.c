@@ -319,10 +319,13 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0xA8C17FE0 | a;
     TXT("ldp x%u, xzr, [sp], #16", a);
     break;
-  case JI_CPOP2:
-    w = 0xA8C103E0 | (b << 10) | a;
-    TXT("ldp x%u, x%u, [sp], #16", a, b);
+  case JI_CPOP2: {
+    uint32_t off = i->imm ? (uint32_t)i->imm : 16;
+    RANGE((off & 7) == 0 && off >= 16 && off <= 504);
+    w = 0xA8C003E0 | ((off / 8) << 15) | (b << 10) | a;
+    TXT("ldp x%u, x%u, [sp], #%u", a, b, off);
     break;
+  }
   case JI_UBFXW:
     w = 0x53000000 | (imm << 16) | ((imm + (uint32_t)i->imm2 - 1) << 10) | (b << 5) | a;
     TXT("ubfx w%u, w%u, #%d, #%d", a, b, i->imm, i->imm2);

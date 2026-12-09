@@ -1480,6 +1480,79 @@ L_jit_yield:
     ldp  x30, xzr, [sp], #16
     ret
 
+/* JIT-to-L_evala entry: links a 48-byte struct jit_frame on the C stack
+ * (sharing [rstk, x30] at +0/+8 with L_evala's own frame) and branches
+ * straight into L_evala_top so EVALA_RET returns directly to the JIT caller
+ * (1 blr/ret pair, no RSB doubling).  The JIT call site unlinks jit_frame_top
+ * in 2 instructions right after blr. */
+L_jit_evala:
+    LOAD_ADDR x9, SYM(jit_frame_top)
+    ldr  x10, [x9]
+    stp  rstk, x30, [sp, #-48]!        /* +0: saved_rstk, +8: jf_ret_pc */
+    stp  x10, x9, [sp, #16]            /* +16: jf_prev,   +24: &jit_frame_top */
+    stp  rstack_ptr, rn, [sp, #32]     /* +32: jf_stk,    +40: jf_arg (= c) */
+    mov  x10, sp
+    str  x10, [x9]
+    mov  rstk, rstack_ptr
+    b    L_evala_top
+
+/* Yield from a JIT self-loop: links a 48-byte struct jit_frame with jf_arg = NIL
+ * so resched() checkpoints the loop redex and any outer JIT frames. */
+L_jit_yield_loop:
+    LOAD_ADDR x9, SYM(jit_frame_top)
+    ldr  x10, [x9]
+    stp  rstk, x30, [sp, #-48]!        /* +0: saved_rstk, +8: jf_ret_pc */
+    stp  x10, x9, [sp, #16]            /* +16: jf_prev,   +24: &jit_frame_top */
+    stp  rstack_ptr, xzr, [sp, #32]    /* +32: jf_stk,    +40: jf_arg = NIL */
+    mov  x10, sp
+    str  x10, [x9]
+    EV_SAVE
+    mov  x0, #0                        /* NIL_NODEPTR */
+    bl   SYM(slice_end)
+    EV_LOAD
+    ldp  rstk, x30, [sp], #16
+    ldp  x10, x9, [sp], #32
+    str  x10, [x9]
+    ret
+
+/* Shared continuation resume entry for checkpointed JIT frames.
+ * Entered from L_evala_data with x0 = knode, x1 = struct jit_desc *kjd. */
+    .globl SYM(L_jit_resume)
+SYM(L_jit_resume):
+    ldr  w8, [x1, #ASM_JIT_DESC_AUX1]  /* max_push */
+    sub  x9, rstack_ptr, x8, lsl #3
+    cmp  x9, rstack_limit
+    b.lo L_evala_stackerr
+
+    ldr  w8, [x1, #ASM_JIT_DESC_ARITY]
+    sub  x9, rstk, rstack_ptr
+    cmp  x9, x8, lsl #3
+    b.lt L_evala_ret
+
+    cmp  w8, #2
+    b.ne 1f
+    ldr  x9, [rstack_ptr], #8          /* pop AP(knode, c), leaving redex on stack */
+    ldr  rn, [x9, #8]                  /* rn = c */
+    b    2f
+1:  ldr  x9, [rstack_ptr]              /* peek redex = AP(knode, c) */
+    ldr  rn, [x9, #8]                  /* rn = c */
+2:  add  x9, x1, #ASM_JIT_DESC_REFS
+    ldrh w10, [x1, #ASM_JIT_DESC_AUX2] /* n_slots */
+    cbz  w10, 4f
+3:  ldr  x11, [x9], #8
+    str  x11, [rstack_ptr, #-8]!
+    subs w10, w10, #1
+    b.ne 3b
+4:  ldrh w10, [x1, #ASM_JIT_DESC_AUX3] /* n_cpush */
+    cbz  w10, 6f
+5:  ldr  x11, [x9], #8                 /* D_INT64 node */
+    ldr  x11, [x11, #8]                /* raw 64-bit word */
+    stp  x11, xzr, [sp, #-16]!
+    subs w10, w10, #1
+    b.ne 5b
+6:  ldr  x2, [x1, #ASM_JIT_DESC_AUX]   /* resume_pc */
+    br   x2
+
 L_evala_primop:
     /* evalprimop(n=x0, tag=w1, stk=rstk) -> (pr.n=x0, pr.next=w1) */
     EV_SAVE
@@ -1860,5 +1933,7 @@ SYM(evala_jit_helpers):
     .quad L_evala_stackerr
     .quad L_evala_raise_div0
     .quad L_evala_raise_ovf
+    .quad L_jit_evala
+    .quad L_jit_yield_loop
 
 #endif /* HAS_ASM && __aarch64__ */

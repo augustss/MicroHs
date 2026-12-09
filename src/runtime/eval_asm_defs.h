@@ -185,7 +185,12 @@
 #define ASM_FINAL_FPTYPE       44
 #define ASM_FP_BSTR            1
 #define ASM_JIT_DESC_CODE      0
-#define ASM_JIT_DESC_REFS      48
+#define ASM_JIT_DESC_ARITY     32
+#define ASM_JIT_DESC_AUX       48
+#define ASM_JIT_DESC_AUX1      56
+#define ASM_JIT_DESC_AUX2      60
+#define ASM_JIT_DESC_AUX3      62
+#define ASM_JIT_DESC_REFS      64
 
 /* enum rts_exn values */
 #define ASM_EXN_DIVIDEBYZERO   4
