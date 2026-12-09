@@ -58,14 +58,6 @@ EM_JS(int, mhs_js_enter_main, (int argc, char **argv), {
     throw e;
   }
 });
-EM_JS(char *, mhs_js_exn_cstring, (int k), {
-  var v = Module.mhsjs.getJSVal(k);
-  var s = String(v);
-  /* Some engines (node) include the message in the stack, others (QuickJS) do not. */
-  if (v && v.stack && String(v.stack).indexOf(s) !== 0) s += "\n" + v.stack;
-  else if (v && v.stack) s = String(v.stack);
-  return stringToNewUTF8("JavaScript exception: " + s);
-});
 
 /*
  * Set up the JavaScript side of JSVal handling, see the JSVal section above.
@@ -101,6 +93,14 @@ EM_JS(void, mhs_js_init, (void), {
     },
     /* Called by the garbage collector when the Haskell side no longer references the handle. */
     dropJSVal: function(k) { M.kv.delete(k); },
+    /* The description of a JavaScript exception (GHC.Wasm.Prim.JSException). */
+    exnString: function(v) {
+      var s = String(v);
+      /* Some engines (node) include the message in the stack, others (QuickJS) do not. */
+      if (v && v.stack && String(v.stack).indexOf(s) !== 0) s += "\n" + v.stack;
+      else if (v && v.stack) s = String(v.stack);
+      return "JavaScript exception: " + s;
+    },
     /* Error from an uncaught Haskell exception in a callback, thrown to the JavaScript caller. */
     callbackError: null,
     /* Set (to an Error) once the runtime has stopped: after exit() (a fatal runtime
@@ -449,19 +449,11 @@ mhs_to_JSVal_node(NODEPTR n)
   return (int)(intptr_t)fp->payload.bs_array;
 }
 
-/* The two runtime functions the library calls through ordinary foreign imports
- * (so their stubs are generated like any other import; the JSVal is passed as the
- * payload of its foreign pointer, i.e. the handle, see Control.Exception.Internal):
- *   js_exn_string :: Ptr () -> IO CString   the description of a JavaScript exception,
- *                                           malloc()ed, UTF-8
+/* The runtime function the library calls through an ordinary foreign import
+ * (so its stub is generated like any other import; the JSVal is passed as the
+ * payload of its foreign pointer, i.e. the handle):
  *   js_free_jsval :: Ptr () -> IO ()        drop the handle (GHC.Wasm.Prim.freeJSVal)
- * Prototypes in mhsffi.h. */
-void *
-js_exn_string(void *k)
-{
-  return mhs_js_exn_cstring((int)(intptr_t)k);
-}
-
+ * Prototype in mhsffi.h. */
 void
 js_free_jsval(void *k)
 {
@@ -532,8 +524,8 @@ js_await(NODEPTR kind, NODEPTR prom)
 }
 
 /* The Promise awaited by the thread that owns the MVar behind sp has settled: put
- * (err, value) into the MVar, which wakes the thread (IO.jsawaitres then returns the
- * value or raises the error).  The kinds match jsAwaitKind in MicroHs.Desugar. */
+ * (err, value) into the MVar, which wakes the thread (GHC.Wasm.Prim._jsAwaitResult
+ * then returns the value or throws the error).  The kinds match jsAwaitKind in MicroHs.Desugar. */
 EMSCRIPTEN_KEEPALIVE void
 mhs_js_settle(uvalue_t sp, int err, int kind, int i, double d)
 {
@@ -564,8 +556,6 @@ exn_cstring(NODEPTR exn)
 {
   if (get_XTAG(exn) == D_INT) {
     return strdup(rts_exn_msg(GETVALUE(exn)));
-  } else if (ISJSVAL(exn)) {
-    return mhs_js_exn_cstring((int)(intptr_t)FORPTR(exn)->payload.bs_array); /* malloc()ed */
   } else {
     GCCHECK(1);
     PUSH(new_ap(combShowExn, exn));
@@ -768,18 +758,8 @@ js_ffe_eval(void)
 }
 #else  /* !__EMSCRIPTEN__ */
 
-/* Without JavaScript there are no JSVals.  These keep a program that uses the
+/* Without JavaScript there are no JSVals.  This keeps a program that uses the
  * JavaScript FFI linking for a native target (tests/JSNative.hs). */
-void *
-js_exn_string(void *k)
-{
-  static const char msg[] = "no JavaScript runtime";
-  char *s = MALLOC(sizeof msg);
-  (void)k;
-  memcpy(s, msg, sizeof msg);
-  return s;
-}
-
 void
 js_free_jsval(void *k)
 {

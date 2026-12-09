@@ -121,8 +121,7 @@ int                mhs_to_JSVal(intptr_t, int);
 #define MHS_EM_JS(ret, c_name, js_name, params, code) _EM_JS(ret, c_name, js_name, params, code)
 #endif
 
-/* The JavaScript FFI (GHC.Wasm.Prim, Control.Exception.Internal); do nothing without JavaScript. */
-void      *js_exn_string(void *);
+/* The JavaScript FFI (GHC.Wasm.Prim); does nothing without JavaScript. */
 void       js_free_jsval(void *);
 
 void       ffe_push(struct node *);

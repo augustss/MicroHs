@@ -655,7 +655,7 @@ enum node_tag { D_NONE,
                 T_IO_FORK, T_IO_THID, T_THNUM, T_IO_THROWTO, T_IO_YIELD,
                 T_IO_NEWMVAR,
                 T_IO_TAKEMVAR, T_IO_PUTMVAR, T_IO_READMVAR,
-                T_IO_JSAWAIT, T_IO_JSAWAITRES,
+                T_IO_JSAWAIT,
                 T_IO_TRYTAKEMVAR, T_IO_TRYPUTMVAR, T_IO_TRYREADMVAR,
                 T_IO_THREADDELAY, T_IO_THREADSTATUS,
                 T_IO_GETMASKINGSTATE, T_IO_SETMASKINGSTATE,
@@ -1541,7 +1541,7 @@ free_stableptr(uvalue_t sp)
 /* The order of these must be kept in sync with Control.Exception.Internal.rtsExn */
 enum rts_exn { exn_stackoverflow, exn_heapoverflow, exn_threadkilled, exn_userinterrupt,
                exn_dividebyzero, exn_blockedmvar, exn_blockedstm, exn_overflow,
-               exn_serialize, exn_deserialize, exn_nontermination, exn_jsexception, exn_last };
+               exn_serialize, exn_deserialize, exn_nontermination, exn_last };
 
 NORETURN void raise_exn(NODEPTR exn);
 struct mvar* new_mvar(void);
@@ -1585,7 +1585,6 @@ NODEPTR intTable[HIGH_INT - LOW_INT];
 #define combSETMASKINGSTATE mk_TAG(T_IO_SETMASKINGSTATE)
 #define combPERFORMIO       mk_TAG(T_IO_PERFORMIO)
 #define combTAKEMVAR        mk_TAG(T_IO_TAKEMVAR)
-#define combJSAWAITRES      mk_TAG(T_IO_JSAWAITRES)
 #define combBININT1         mk_TAG(T_BININT1)
 #define combBININT2         mk_TAG(T_BININT2)
 #define combUNINT1          mk_TAG(T_UNINT1)
@@ -3196,7 +3195,6 @@ struct {
   { "IO.newmvar", T_IO_NEWMVAR, 1 },
   { "IO.takemvar", T_IO_TAKEMVAR, 2 },
   { "IO.jsawait", T_IO_JSAWAIT, 2 },
-  { "IO.jsawaitres", T_IO_JSAWAITRES, 2 },
   { "IO.putmvar", T_IO_PUTMVAR, 3 },
   { "IO.readmvar", T_IO_READMVAR, 2 },
   { "IO.trytakemvar", T_IO_TRYTAKEMVAR, 2 },
@@ -6706,8 +6704,6 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 #define SETFUNPTR(n,r) do { set_DATA_TAG((n), D_FUNPTR); FUNPTR(n) = (r); } while(0)
 #define SETFORPTR(n,r) do { set_DATA_TAG((n), D_FORPTR); FORPTR(n) = (r); } while(0)
 #define SETBSTR(n,r)   do { set_DATA_TAG((n), D_FORPTR); FORPTR(n) = (r); FORPTR(n)->finalizer->fptype = FP_BSTR; } while(0)
-/* Is n a JSVal?  A JavaScript exception is raised as the JSVal node itself. */
-#define ISJSVAL(n)     (get_XTAG(n) == D_FORPTR && FORPTR(n)->finalizer->fptype == FP_JSVAL)
 #define OPINT1(e)      do { CHECK(1); xi = evalint(ARG(TOP(0)));                            e; POP(1); n = TOP(-1); } while(0);
 #define OPPTR2(e)      do { CHECK(2); xp = evalptr(ARG(TOP(0))); yp = evalptr(ARG(TOP(1))); e; POP(2); n = TOP(-1); } while(0);
 #define CMPP(op)       do { OPPTR2(r = xp op yp); GOIND(r ? combTrue : combFalse); } while(0)
@@ -6896,8 +6892,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     x = evali(ARG(TOP(0)));
     POP(1);
     n = TOP(-1);
-    /* An RTS exception is an Int, or a JSVal for exn_jsexception, see rtsExn. */
-    SETINT(n, get_XTAG(x) == D_INT ? GETVALUE(x) : ISJSVAL(x) ? exn_jsexception : -1);
+    SETINT(n, get_XTAG(x) == D_INT ? GETVALUE(x) : -1);
     RET;
 
   case T_BSAPPEND:
@@ -7751,36 +7746,22 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GOPAIR(res);
     }
   case T_IO_JSAWAIT:
-    /* jsawait kind promise :: IO r
+    /* jsawait kind promise :: IO (Int, r)
      * Wait for a JavaScript Promise (an asynchronous import, see js_await in jsffi.c):
-     *   jsawait kind promise  -->  takeMVar mv >>= jsawaitres
-     * where the JavaScript side fills mv when the Promise settles. */
+     *   jsawait kind promise  -->  takeMVar mv
+     * where the JavaScript side fills mv with (err, value) when the Promise settles
+     * (mhs_js_settle); GHC.Wasm.Prim._jsAwaitResult returns the value or throws. */
     {
 #if defined(__EMSCRIPTEN__)
       CHECK(2);                 /* arg0 = kind, arg1 = promise */
       /* js_await evaluates the arguments while they are still on the stack, and
-       * its GCCHECK covers the MVar node and the two applications below. */
+       * its GCCHECK covers the MVar node. */
       NODEPTR mvn = js_await(STKARG(0), STKARG(1));
       POPN(2);
-      GOAP2(combIOBIND, new_ap(combTAKEMVAR, mvn), combJSAWAITRES);
+      GOAP(combTAKEMVAR, mvn);
 #else
       ERR("jsawait: JavaScript imports need the emscripten target");
 #endif
-    }
-  case T_IO_JSAWAITRES:
-    /* jsawaitres (err, value) :: IO r -- see mhs_js_settle */
-    {
-      CHECK(2);                 /* arg0 = the pair, arg1 = world */
-      x = evali(STKARG(0));
-      NODEPTR val = ARG(x);
-      if (GETVALUE(ARG(FUN(x))))
-        /* A JSException: the exception is the JSVal node itself, which primIsInt
-         * reports as exn_jsexception and rtsExn wraps in a JSException, so the GC
-         * frees the value with the exception. */
-        raise_exn(val);
-      GCCHECKSAVE(val, 1);
-      POPN(2);
-      GOPAIR(val);
     }
   case T_IO_PUTMVAR:
     {
@@ -9158,12 +9139,6 @@ exn_msg(NODEPTR exn)
     /* This is the special hack for RTS generated exception, represented by a D_INT */
     return rts_exn_msg(GETVALUE(exn));
   }
-#if defined(__EMSCRIPTEN__)
-  if (ISJSVAL(exn)) {
-    /* A JavaScript exception, raised as the JSVal itself */
-    return js_exn_string(FORPTR(exn)->payload.bs_array);
-  }
-#endif  /* __EMSCRIPTEN__ */
   /* just overwrite the top stack element, we don't need it */
   CLEARSTK();
   GCCHECKSAVE(exn, 1);

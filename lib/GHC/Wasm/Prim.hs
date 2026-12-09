@@ -42,7 +42,7 @@ module GHC.Wasm.Prim(
   asyncCallback, asyncCallback1, asyncCallback2, asyncCallback3,
   ) where
 import Prelude
-import Control.Exception.Internal(JSException(..))
+import Control.Exception(Exception(..), throwIO)
 import qualified Data.ByteString as BS
 import Data.Text(Text, pack, unpack)
 import Data.Text.Encoding(encodeUtf8, decodeUtf8)
@@ -54,8 +54,23 @@ import System.IO.Unsafe(unsafePerformIO)
 -- | A JavaScript string.
 newtype JSString = JSString JSVal
 
+-- | A JavaScript exception: what the code of an asynchronous import threw,
+-- or what its Promise was rejected with.
+newtype JSException = JSException JSVal
 
--- JSException is defined in Control.Exception.Internal, since the runtime raises it.
+instance Show JSException where
+  showsPrec _ e = showString "JSException: " . showString (displayException e)
+
+instance Exception JSException where
+  displayException (JSException v) = fromJSString (js_exnString v)
+
+foreign import javascript unsafe "mhsjs.exnString($1)" js_exnString :: JSVal -> JSString
+
+-- The compiler ends every asynchronous import with this (MicroHs.Desugar.jsAwait):
+-- IO.jsawait returns an error flag and the value the Promise settled with.
+_jsAwaitResult :: (Int, a) -> IO a
+_jsAwaitResult (0, a) = return a
+_jsAwaitResult (_, e) = throwIO (JSException (primUnsafeCoerce e))
 
 -- | Drop the table entry of a JSVal, so the JavaScript value can be garbage collected.
 -- The JSVal must not be used after this.

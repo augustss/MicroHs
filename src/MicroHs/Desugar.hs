@@ -2,7 +2,7 @@
 -- See LICENSE file for full license.
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns -Wno-unused-imports -Wno-dodgy-imports #-}
 module MicroHs.Desugar(
-  JSKind(..), jsKind, jsAsync,
+  JSKind(..), jsKind, jsAsync, identWasmPrim,
   desugar,
   LDef, showLDefs,
   encodeInteger,
@@ -82,15 +82,18 @@ dsDef flags mn ffiNo adef =
 --   foreign import javascript [safe|interruptible] "code" f :: a1 -> ... -> an -> IO r
 -- (also one without a safety annotation) is compiled (MicroHs.FFI) into a C function
 -- that returns the Promise of the (async) JavaScript code as a JSVal.  Wrap it so that
--- the thread then waits for the Promise with the IO.jsawait primitive; IO.jsawaitres
--- then converts the settled value to r (the kind number says how) or raises a JSException:
---   ^f  -->  B^n (C IO.>>= (IO.jsawait kind)) ^f
--- i.e., \ x1 ... xn -> ^f x1 ... xn >>= IO.jsawait kind
+-- the thread then waits for the Promise with the IO.jsawait primitive, which converts
+-- the settled value to r (the kind number says how); GHC.Wasm.Prim._jsAwaitResult
+-- then returns it or throws a JSException:
+--   ^f  -->  B^n (\ m -> m >>= IO.jsawait kind >>= _jsAwaitResult) ^f
+-- i.e., \ x1 ... xn -> ^f x1 ... xn >>= IO.jsawait kind >>= _jsAwaitResult
 jsAwait :: EType -> Exp -> Exp
 jsAwait t f =
   case getArrows t of
     (as, EApp (EVar io) r) | io == identIO ->
-      let g = App (App (Lit (LPrim PC)) (litPrim "IO.>>=")) (App (litPrim "IO.jsawait") (Lit (LInt (jsAwaitKind r))))
+      let m = mkIdent "$m"
+          bind a = App (App (litPrim "IO.>>=") a)
+          g = Lam m $ Var m `bind` App (litPrim "IO.jsawait") (Lit (LInt (jsAwaitKind r))) `bind` Var jsAwaitResult
       in  App (iterate (App (Lit (LPrim PB))) g !! length as) f
     _ -> errorMessage (getSLoc t) "foreign import javascript: only an unsafe (synchronous) import can return a type that is not IO"
 
@@ -100,6 +103,14 @@ jsAwait t f =
 -- A "wrapper" import makes a callback; it runs no JavaScript code of its own.
 jsAsync :: Safety -> String -> Bool
 jsAsync sf s = sf /= Unsafe && s `notElem` ["wrapper", "wrapper sync"]
+
+-- Modules with an asynchronous JavaScript import get an implicit import of
+-- GHC.Wasm.Prim (MicroHs.Compile.addPreludeImport), so this is always there.
+jsAwaitResult :: Ident
+jsAwaitResult = qualIdent identWasmPrim (mkIdent "_jsAwaitResult")
+
+identWasmPrim :: Ident
+identWasmPrim = mkIdent "GHC.Wasm.Prim"
 
 -- The kind number IO.jsawait gets: the constructor index of JSKind, which
 -- mhs_js_settle in jsffi.c decodes (0 = JSVal, ..., 7 = ()).
