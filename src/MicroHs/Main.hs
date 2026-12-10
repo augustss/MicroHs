@@ -58,7 +58,7 @@ main = do
       let (cflags, cmdls, _) = decodeArgs defaultFlags{ mhsdir = mhsDir } [] args  -- decode flags so we can read the config file
           cflags' = if null cmdls && null (cArgs cflags) then cflags{interactive = True} else cflags
       conf <- readConfig cflags'
-      let paths = splitColonPath $ fromMaybe ('$':mHSPKG) $ lookup "mhs" conf >>= lookup "packageDbPath"
+      let paths = nub $ splitColonPath $ fromMaybe ('$':mHSPKG) $ lookup "mhs" conf >>= lookup "packageDbPath"
           (eflags, mdls, rargs) = decodeArgs dflags [] args  -- decode flags for real
             where dflags = defaultFlags{ pkgPaths = paths, srcPaths = srcs, mhsdir = mhsDir, interactive = interactive cflags' }
       paths' <- nub . filter (not . null) . splitColonPath <$> expandPath mpkg (intercalate ":" $ pkgPaths eflags)
