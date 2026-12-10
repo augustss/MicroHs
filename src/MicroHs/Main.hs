@@ -61,8 +61,9 @@ main = do
       let paths = nub $ splitColonPath $ fromMaybe ('$':mHSPKG) $ lookup "mhs" conf >>= lookup "packageDbPath"
           (eflags, mdls, rargs) = decodeArgs dflags [] args  -- decode flags for real
             where dflags = defaultFlags{ pkgPaths = paths, srcPaths = srcs, mhsdir = mhsDir, interactive = interactive cflags' }
-      paths' <- nub . filter (not . null) . splitColonPath <$> expandPath mpkg (intercalate ":" $ pkgPaths eflags)
-      let flags = eflags{ config = conf, pkgPaths = paths'  }
+      paths' <- filter (not . null) . splitColonPath <$> expandPath mpkg (intercalate ":" $ pkgPaths eflags)
+      paths'' <- nub <$> mapM canonicalizePath paths'
+      let flags = eflags{ config = conf, pkgPaths = paths'' }
 
       when (verbosityGT flags 1) $
         putStrLn $ "flags = " ++ show flags
