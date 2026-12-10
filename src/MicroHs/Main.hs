@@ -539,12 +539,9 @@ findAllPackages flags = concat <$> mapM list (pkgPaths flags)
           if ok then do
             files <- getDirectoryContents pdir
             let pkgs = [ b | f <- files, Just b <- [stripSuffix packageSuffix f] ]
-            if null pkgs then
-              return []
-             else
-              return [(pdir, pkgs)]
+            return [(pdir, pkgs)]
            else
-            return []
+            return [(pdir, [])]
 
 mainListPackages :: Flags -> IO ()
 mainListPackages flags = mapM_ one =<< findAllPackages flags
@@ -589,7 +586,7 @@ expandPath :: Maybe FilePath -> FilePath -> IO FilePath
 expandPath = expandEnv . expandEnvLookup
 
 expandEnvLookup :: Maybe FilePath -> String -> IO String
-expandEnvLookup (Just s) mpkg = fromMaybe s <$> lookupEnv mpkg
+expandEnvLookup (Just s) mpkg | mpkg == mHSPKG = fromMaybe s <$> lookupEnv mpkg
 expandEnvLookup _ "VERSION" = return mhsVersion
 expandEnvLookup _ name = fromMaybe "" <$> lookupEnv name
 
