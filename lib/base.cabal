@@ -184,6 +184,7 @@ library base
         Mhs.MutArr
         Mhs.MutUArr
         Mhs.UArr
+        Mhs.Wasm.Prim
         Mhs.Print
         Mhs.Reflect
         Mhs.Extract

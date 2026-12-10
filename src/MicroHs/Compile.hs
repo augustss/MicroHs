@@ -292,15 +292,10 @@ compileToCombinators dmdl =
 -- No implicitr imports are added when
 --   import qualified Prelude()
 -- is present.
--- A module with an asynchronous JavaScript import also gets
---   import qualified GHC.Wasm.Prim()
--- since the code for such an import uses it (MicroHs.Desugar.jsAwait).
 addPreludeImport :: EModule -> EModule
 addPreludeImport (EModule mn es ds) =
   EModule mn es ds'
-  where ds' = ps' ++ js ++ nps
-        js = [ Import $ ImportSpec ImpNormal True identWasmPrim Nothing (Just (False, []))
-             | mn /= identWasmPrim, or [ jsAsync sf (fromMaybe "" ie) | ForImp Cjavascript sf ie _ _ <- ds ] ]
+  where ds' = ps' ++ nps
         (ps, nps) = partition isImportPrelude ds
         isImportPrelude (Import (ImportSpec _ _ i _ _)) = i == idPrelude
         isImportPrelude _ = False

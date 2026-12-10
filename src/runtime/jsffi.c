@@ -93,7 +93,7 @@ EM_JS(void, mhs_js_init, (void), {
     },
     /* Called by the garbage collector when the Haskell side no longer references the handle. */
     dropJSVal: function(k) { M.kv.delete(k); },
-    /* The description of a JavaScript exception (GHC.Wasm.Prim.JSException). */
+    /* The description of a JavaScript exception (Mhs.Wasm.Prim.JSException). */
     exnString: function(v) {
       var s = String(v);
       /* Some engines (node) include the message in the stack, others (QuickJS) do not. */
@@ -524,7 +524,7 @@ js_await(NODEPTR kind, NODEPTR prom)
 }
 
 /* The Promise awaited by the thread that owns the MVar behind sp has settled: put
- * (err, value) into the MVar, which wakes the thread (GHC.Wasm.Prim._jsAwaitResult
+ * (err, value) into the MVar, which wakes the thread (Mhs.Wasm.Prim._jsAwaitResult
  * then returns the value or throws the error).  The kinds match jsAwaitKind in MicroHs.Desugar. */
 EMSCRIPTEN_KEEPALIVE void
 mhs_js_settle(uvalue_t sp, int err, int kind, int i, double d)

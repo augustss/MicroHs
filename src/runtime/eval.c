@@ -7750,7 +7750,7 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
      * Wait for a JavaScript Promise (an asynchronous import, see js_await in jsffi.c):
      *   jsawait kind promise  -->  takeMVar mv
      * where the JavaScript side fills mv with (err, value) when the Promise settles
-     * (mhs_js_settle); GHC.Wasm.Prim._jsAwaitResult returns the value or throws. */
+     * (mhs_js_settle); Mhs.Wasm.Prim._jsAwaitResult returns the value or throws. */
     {
 #if defined(__EMSCRIPTEN__)
       CHECK(2);                 /* arg0 = kind, arg1 = promise */

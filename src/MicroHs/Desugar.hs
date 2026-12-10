@@ -2,7 +2,7 @@
 -- See LICENSE file for full license.
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns -Wno-unused-imports -Wno-dodgy-imports #-}
 module MicroHs.Desugar(
-  JSKind(..), jsKind, jsAsync, identWasmPrim,
+  JSKind(..), jsKind, jsAsync,
   desugar,
   LDef, showLDefs,
   encodeInteger,
@@ -83,7 +83,7 @@ dsDef flags mn ffiNo adef =
 -- (also one without a safety annotation) is compiled (MicroHs.FFI) into a C function
 -- that returns the Promise of the (async) JavaScript code as a JSVal.  Wrap it so that
 -- the thread then waits for the Promise with the IO.jsawait primitive, which converts
--- the settled value to r (the kind number says how); GHC.Wasm.Prim._jsAwaitResult
+-- the settled value to r (the kind number says how); Mhs.Wasm.Prim._jsAwaitResult
 -- then returns it or throws a JSException:
 --   ^f  -->  B^n (\ m -> m >>= IO.jsawait kind >>= _jsAwaitResult) ^f
 -- i.e., \ x1 ... xn -> ^f x1 ... xn >>= IO.jsawait kind >>= _jsAwaitResult
@@ -104,13 +104,9 @@ jsAwait t f =
 jsAsync :: Safety -> String -> Bool
 jsAsync sf s = sf /= Unsafe && s `notElem` ["wrapper", "wrapper sync"]
 
--- Modules with an asynchronous JavaScript import get an implicit import of
--- GHC.Wasm.Prim (MicroHs.Compile.addPreludeImport), so this is always there.
+-- Mhs.Builtin imports Mhs.Wasm.Prim, so this is always there.
 jsAwaitResult :: Ident
-jsAwaitResult = qualIdent identWasmPrim (mkIdent "_jsAwaitResult")
-
-identWasmPrim :: Ident
-identWasmPrim = mkIdent "GHC.Wasm.Prim"
+jsAwaitResult = qualIdent (mkIdent "Mhs.Wasm.Prim") (mkIdent "_jsAwaitResult")
 
 -- The kind number IO.jsawait gets: the constructor index of JSKind, which
 -- mhs_js_settle in jsffi.c decodes (0 = JSVal, ..., 7 = ()).
