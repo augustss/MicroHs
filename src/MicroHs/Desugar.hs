@@ -56,6 +56,7 @@ dsDef flags mn ffiNo adef =
           imp = Lit $ mkForImp mn ffiNo cc sf ie i t
       in  case cc of
             Cjavascript | jsAsync sf (fromMaybe "" ie) -> [(i, jsAwait t imp)]
+                        | jsIsWrapper (fromMaybe "" ie) -> [(i, jsWrapper t imp)]
             _                                          -> [(i, ccall t imp)]
     -- Foreign exports don't fit very well into the desugared syntax.
     -- We represent
@@ -97,12 +98,25 @@ jsAwait t f =
       in  App (iterate (App (Lit (LPrim PB))) g !! length as) f
     _ -> errorMessage (getSLoc t) "foreign import javascript: only an unsafe (synchronous) import can return a type that is not IO"
 
+-- A callback
+--   foreign import javascript "wrapper [sync]" mk :: (JSVal -> ... -> IO r) -> IO JSVal
+-- The runtime runs the Haskell function as an IO action, and making the callback is
+-- one; MicroHs.FFI checks the rest of the type.
+jsWrapper :: EType -> Exp -> Exp
+jsWrapper t imp =
+  case getArrows t of
+    ([ft], EApp (EVar io) _) | io == identIO, (_, EApp (EVar io') _) <- getArrows ft, io' == identIO -> ccall t imp
+    _ -> errorMessage (getSLoc t) "foreign import javascript \"wrapper\": the type must be (JSVal -> ... -> IO r) -> IO JSVal"
+
 -- Is a JavaScript import asynchronous?  As in GHC's WebAssembly backend, an import
 -- is asynchronous unless it is unsafe: safe, interruptible, and an import without a
 -- safety annotation (which is safe, as in the Haskell report) are all asynchronous.
 -- A "wrapper" import makes a callback; it runs no JavaScript code of its own.
 jsAsync :: Safety -> String -> Bool
-jsAsync sf s = sf /= Unsafe && s `notElem` ["wrapper", "wrapper sync"]
+jsAsync sf s = sf /= Unsafe && not (jsIsWrapper s)
+
+jsIsWrapper :: String -> Bool
+jsIsWrapper s = s `elem` ["wrapper", "wrapper sync"]
 
 -- Mhs.Builtin imports Mhs.Wasm.Prim, so this is always there.
 jsAwaitResult :: Ident
