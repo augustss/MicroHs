@@ -16,7 +16,7 @@ import MicroHs.Config
 import MicroHs.Desugar(LDef)
 import MicroHs.EncodeData(encList)
 import MicroHs.Error
-import MicroHs.Exp(Exp(Var, Lit))
+import MicroHs.Exp(Exp(Var, Lit, App))
 import MicroHs.Expr(Lit(LInt, LForImp, LBStr))
 import MicroHs.ExpPrint
 import MicroHs.FFI
@@ -414,9 +414,13 @@ mainCompile flags mn = do
       when (outFile `hasTheExtension` ".combffi") $ do
         -- add FFI info
         hPutStrLn h'' "\n#####FFI"
-        let putFFI (_, Lit (LForImp _ i n t)) = hPutStrLn h'' $ n ++ " = " ++ show i ++ " :: " ++ prettyShow t
+        let putFFI (Lit (LForImp _ i n t)) = hPutStrLn h'' $ n ++ " = " ++ show i ++ " :: " ++ prettyShow t
             putFFI _ = return ()
-        mapM_ putFFI outDefs
+            -- As in MicroHs.FFI: the compiler wraps a pure import (in performIO), and an
+            -- asynchronous JavaScript import (which waits for its Promise).
+            unwrap (App _ a) = a
+            unwrap a = a
+        mapM_ (putFFI . unwrap . snd) outDefs
         -- add the names of the definitions, after their labels
         hPutStrLn h'' "#####Names"
         mapM_ (\ (l, i) -> hPutStrLn h'' $ l ++ " " ++ showIdent i) labelNames

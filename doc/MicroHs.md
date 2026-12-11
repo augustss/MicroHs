@@ -521,7 +521,7 @@ mhs -o app.comb Main                                                            
 script tag, or in node the `MHS_COMB` environment variable) and runs it.
 The runtime's FFI table has the foreign imports of the program it was built with and of the `--embed-ffis`
 packages; a program with other foreign imports needs a runtime built for it.
-The `.comb` file lists its foreign imports after a `#####` line, so a tool can tell when that is.
+A `.combffi` file (`mhs -o app.combffi Main`) lists the foreign imports of the program after a `#####FFI` line, so a tool can tell when that is.
 
 #### Embedded JavaScript files
 JavaScript files can be embedded in the generated output by giving `FILE.js` on the command line

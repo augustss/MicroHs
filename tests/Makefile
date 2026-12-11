@@ -5,9 +5,9 @@ TMHS=$(MHS) $(MHSTARGET) $(MHSOUTPUT)
 EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
-.PHONY: testpreprocessorpaths testcpphost testcacheinstance
+.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi
 
-alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testffiname testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
+alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testffiname testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
 
 cache:
 	rm -f .mhscache
@@ -31,6 +31,10 @@ testcpphost:
 
 testcacheinstance:
 	sh cache-instance.sh $(TMHS)
+
+# The foreign imports listed in a .combffi file (the JavaScript imports get a number in their name).
+testcombffi:
+	MHSDIR=.. $(TMHS) CombFFI -oCombFFI.combffi && sed -n '/^#####FFI/,/^#####Names/p' CombFFI.combffi | grep -a '_CombFFI = \|^abs = \|^labs = ' | sed 's/^[0-9]*_CombFFI/CombFFI/' | LC_ALL=C sort > CombFFI.out && diff CombFFI.ref CombFFI.out && rm -f CombFFI.combffi
 
 testforimp:
 	$(TMHS) ForeignC -of.exe && ./f.exe > ForeignC.out && diff ForeignC.ref ForeignC.out
