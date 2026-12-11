@@ -482,6 +482,12 @@ Haskell threads keep their state in the heap, so no C stack has to be preserved 
   a callback, a timer (for `threadDelay`), or a settling Promise resumes the threads.
 * While a program has live callbacks the runtime stays alive after `main` returns, so JavaScript events can
   still call them. The program ends when `main` has finished and no callback is left.
+* When all threads are blocked and nothing on the JavaScript side can wake one (no callback, no timer, no Promise
+  being awaited), the threads blocked on an `MVar` get `BlockedIndefinitelyOnMVar`, as in a native program.
+  A Promise cannot be cancelled: one that never settles counts as being awaited for the rest of the program,
+  also when its thread has been killed (`killThread`), and no deadlock is detected then.
+* Without a `main` (a module compiled with `-c`, whose foreign exports JavaScript calls) the program does not end,
+  and blocked threads are not deadlocked: JavaScript can call an export at any time.
 * A fatal runtime error, a JavaScript exception from an `unsafe` import, or a WebAssembly trap (also one while `main`
   is still running) stops the runtime.
   In the browser the page lives on, so every later call into Haskell throws an `Error` saying that the runtime
