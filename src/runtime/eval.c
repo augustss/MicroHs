@@ -9481,9 +9481,11 @@ mhs_main_body(int argc, char **argv)
 int
 mhs_main(int argc, char **argv)
 {
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) && !defined(USE_WEB_INPUT)
   return js_enter_main(argc, argv); /* records a trap that unwinds main */
 #else
+  /* With USE_WEB_INPUT (target emscripten_web) the input routine sleeps with ASYNCIFY,
+   * which cannot unwind the C stack through the JavaScript frame of js_enter_main. */
   return mhs_main_body(argc, argv);
 #endif
 }

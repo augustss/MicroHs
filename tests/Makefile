@@ -96,6 +96,12 @@ testjstrap:
 	cp JSTrap.pre jstrap.js
 	MHSDIR=.. $(TMHS) -temscripten jstrap.js JSTrap -of.js && { node f.js > JSTrap.out 2>&1; test $$? -eq 1; } && diff JSTrap.ref JSTrap.out && rm -f jstrap.js
 
+# The emscripten_web target sleeps with ASYNCIFY while it waits for input.  ASSERTIONS
+# makes emscripten check that no JavaScript frame is on the C stack that is unwound
+# (and warn on stderr that the runtime is not exited, which that target never does).
+testjswebinput:
+	MHSDIR=.. $(TMHS) -temscripten_web -optc -sASSERTIONS=1 -optc --pre-js -optc JSWebInput.pre JSWebInput -ofw.js && node fw.js > JSWebInput.out && diff JSWebInput.ref JSWebInput.out && rm -f fw.js fw.wasm
+
 testjsexportblocked:
 	MHSDIR=.. $(TMHS) -temscripten JSExportBlocked -of.js && node f.js > JSExportBlocked.out 2>&1 && diff JSExportBlocked.ref JSExportBlocked.out
 
