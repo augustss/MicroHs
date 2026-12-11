@@ -293,8 +293,10 @@ static void
 arm_timer(void)
 {
   int ms = -1;
+#if defined(CLOCK_INIT)
   if (timeq.mq_head)
     ms = delay_ms(timeq.mq_head->mt_at - CLOCK_GET());
+#endif  /* CLOCK_INIT */
 #if WANT_IO_POLL
   if (pollq.mq_head && (ms < 0 || ms > 10))
     ms = 10;
@@ -326,9 +328,11 @@ js_suspend(void)
 #endif  /* WANT_IO_POLL */
   if (!js_can_wake())
     return 0;
+#if WANT_STDIO
   /* Flush standard handles in case there is some BFILE buffering */
   flushb((BFILE*)FORPTR(comb_stdout)->payload.bs_array);
   flushb((BFILE*)FORPTR(comb_stderr)->payload.bs_array);
+#endif  /* WANT_STDIO */
   arm_timer();
   main_thread = 0;
   return 1;
@@ -773,9 +777,11 @@ mhs_js_callback(uvalue_t sp, int ret, int nargs, int *args)
     mhs_js_set_callback_error(msg);
     FREE(msg);
   }
+#if WANT_STDIO
   /* Flush standard handles in case there is some BFILE buffering */
   flushb((BFILE*)FORPTR(comb_stdout)->payload.bs_array);
   flushb((BFILE*)FORPTR(comb_stderr)->payload.bs_array);
+#endif  /* WANT_STDIO */
   /* The JavaScript side takes the result, then runs the threads the callback may
    * have made runnable (mhs_js_run_threads). */
   return r;
