@@ -110,6 +110,11 @@ testjstrap:
 testjswebinput:
 	MHSDIR=.. $(TMHS) -temscripten_web -optc -sASSERTIONS=1 -optc --pre-js -optc JSWebInput.pre JSWebInput -ofw.js && node fw.js > JSWebInput.out && diff JSWebInput.ref JSWebInput.out && rm -f fw.js fw.wasm
 
+# An exception in a callback does not free the rnf() state of the thread that called
+# JavaScript.  AddressSanitizer reports the use after free (and exits with status 1).
+testjsrnf:
+	MHSDIR=.. $(TMHS) -temscripten -optc -fsanitize=address JSRnf -of.js && node f.js > JSRnf.out 2>&1 && diff JSRnf.ref JSRnf.out
+
 testjsexportblocked:
 	MHSDIR=.. $(TMHS) -temscripten JSExportBlocked -of.js && node f.js > JSExportBlocked.out 2>&1 && diff JSExportBlocked.ref JSExportBlocked.out
 

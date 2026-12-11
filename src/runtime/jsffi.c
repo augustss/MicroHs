@@ -635,6 +635,7 @@ run_callback(char **msgp, int may_block)
   struct handler *saved_handler = cur_handler;
   int saved_slice = glob_slice;
   NODEPTR *saved_sp = stack_ptr;
+  struct rnf_state *saved_rnf = cur_rnf;
   jmp_buf saved_sched;
   NODEPTR exn = NIL_NODEPTR;
 
@@ -658,6 +659,8 @@ run_callback(char **msgp, int may_block)
   if (!main_thread)
     main_thread = ct;           /* the threading system is now active */
   cur_handler = 0;              /* the callback starts without exception handlers */
+  cur_rnf = 0;                  /* nor is it inside the rnf() of the thread that called JavaScript:
+                                 * an exception in the callback must not unwind that (raise_exn) */
   glob_slice = CALLBACK_SLICE;  /* no preemption: other threads must not run now */
   num_reductions += glob_slice-1;
   in_js_callback++;             /* see throwto() and yield() */
@@ -711,6 +714,7 @@ run_callback(char **msgp, int may_block)
   memcpy(&sched, &saved_sched, sizeof(jmp_buf));
   glob_slice = saved_slice;
   cur_handler = saved_handler;
+  cur_rnf = saved_rnf;
   main_thread = saved_main;
   return exn;
 }
