@@ -45,6 +45,8 @@ foreign import javascript "return await $1"             awaitDefault :: JSVal ->
 foreign import javascript safe "await new Promise(r => setTimeout(r, 1)); return $1 + 1"
                                                         safeLater  :: Int -> IO Int
 foreign import javascript "throw new Error('default boom')" throwDefault :: IO ()
+-- An exception that JavaScript cannot convert to a string.
+foreign import javascript safe "throw Object.create(null)" throwBare :: IO ()
 foreign import javascript unsafe "new Promise(function (r) { Promise.resolve().then(function () { r($1) }) })"
                                                         delayed    :: Int -> IO JSVal
 foreign import javascript unsafe "Promise.reject(new Error('nope'))"
@@ -151,6 +153,10 @@ main = do
   safeLater 44 >>= print
   r3 <- try throwDefault
   putStrLn $ either (\ e -> if "default boom" `isInfixOf` show (e :: JSException) then "caught default boom" else show e) (const "no exception") r3
+
+  -- showing an exception that has no toString is not fatal
+  r4 <- try throwBare
+  putStrLn $ either (\ e -> "caught " ++ displayException (e :: JSException)) (const "no exception") r4
 
   -- a JSVal cannot be serialized: an exception, as for any other foreign pointer
   one <- intToJSVal 1

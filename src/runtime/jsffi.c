@@ -95,10 +95,17 @@ EM_JS(void, mhs_js_init, (void), {
     dropJSVal: function(k) { M.kv.delete(k); },
     /* The description of a JavaScript exception (Mhs.Wasm.Prim.JSException). */
     exnString: function(v) {
-      var s = String(v);
-      /* Some engines (node) include the message in the stack, others (QuickJS) do not. */
-      if (v && v.stack && String(v.stack).indexOf(s) !== 0) s += "\n" + v.stack;
-      else if (v && v.stack) s = String(v.stack);
+      var s;
+      try {
+        s = String(v);
+        /* Some engines (node) include the message in the stack, others (QuickJS) do not. */
+        if (v && v.stack && String(v.stack).indexOf(s) !== 0) s += "\n" + v.stack;
+        else if (v && v.stack) s = String(v.stack);
+      } catch (e) {
+        /* E.g., an object without toString.  This runs in an unsafe import, where
+         * an exception is fatal. */
+        s = Object.prototype.toString.call(v);
+      }
       return "JavaScript exception: " + s;
     },
     /* Error from an uncaught Haskell exception in a callback, thrown to the JavaScript caller. */
