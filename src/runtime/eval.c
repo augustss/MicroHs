@@ -9136,7 +9136,6 @@ rts_exn_msg(enum rts_exn eexn)
       "Serialize",
       "Deserialize",
       "<<loop>>",
-      "JSException",
     };
   if (eexn < 0 || eexn >= exn_last)
     return "unknown";
@@ -9438,7 +9437,9 @@ static heapoffs_t main_start_size;
 #endif
 
 #if defined(__EMSCRIPTEN__)
-EMSCRIPTEN_KEEPALIVE
+EMSCRIPTEN_KEEPALIVE            /* JavaScript calls it, see mhs_js_enter_main */
+#else
+static
 #endif
 int
 mhs_main_body(int argc, char **argv)
