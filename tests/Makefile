@@ -81,6 +81,10 @@ testjscallback:
 testjsdeadlock:
 	MHSDIR=.. $(TMHS) -temscripten JSDeadlock -of.js && node f.js > JSDeadlock.out 2>&1 && diff JSDeadlock.ref JSDeadlock.out
 
+# As testjsdeadlock, but the callback is freed from the JavaScript event loop, while main is blocked.
+testjsdeadlockfree:
+	MHSDIR=.. $(TMHS) -temscripten JSDeadlockFree -of.js && node f.js > JSDeadlockFree.out 2>&1 && diff JSDeadlockFree.ref JSDeadlockFree.out
+
 # The program ends when main does (exit status 0, right away): the timer armed for a
 # thread still in threadDelay must not fire into the stopped runtime.
 testjsexittimer:

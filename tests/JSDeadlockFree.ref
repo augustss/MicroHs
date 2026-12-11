@@ -1,0 +1,3 @@
+before the deadlock
+callback: freeing itself
+deadlock: BlockedIndefinitelyOnMVar

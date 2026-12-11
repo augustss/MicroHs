@@ -338,8 +338,11 @@ mhs_js_run_threads(void)
   if (!runq.mq_head) {
     if (!main_finished && !js_can_wake())
       pause_exec();             /* nothing can wake the threads: see js_suspend */
-    arm_timer();
-    return;
+    if (!runq.mq_head) {        /* otherwise pause_exec() has made a thread runnable,
+                                 * to throw BlockedIndefinitelyOnMVar: run it */
+      arm_timer();
+      return;
+    }
   }
   main_thread = runq.mq_head;   /* mark the threading system as active */
   run_threads();
