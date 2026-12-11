@@ -5,9 +5,9 @@ TMHS=$(MHS) $(MHSTARGET) $(MHSOUTPUT)
 EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
-.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi
+.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam
 
-alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testffiname testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
+alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
 
 cache:
 	rm -f .mhscache
@@ -54,6 +54,10 @@ testjsnative:
 # Imports in different modules whose C names come from their position in the module.
 testffiname:
 	$(TMHS) -optc -I. FFIName -of.exe && ./f.exe > FFIName.out && diff FFIName.ref FFIName.out
+
+# An error in the JavaScript code of an import is reported when the C code is generated.
+testjsbadparam:
+	{ MHSDIR=.. $(TMHS) JSBadParam -oJSBadParam_c.c 2> JSBadParam.out; test $$? -eq 1; } && diff JSBadParam.ref JSBadParam.out && rm -f JSBadParam_c.c
 
 testforimpjs:
 	$(TMHS) -temscripten ForImpJS -of.js && node f.js > ForImpJS.out && diff ForImpJS.ref ForImpJS.out

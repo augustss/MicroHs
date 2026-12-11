@@ -217,8 +217,9 @@ mkHdr (ImpJS sf s, f, ty, _) =
       param i = '$' : show (i + 1)
       -- A $k in the code that is not a parameter would be an undefined variable when the
       -- code runs.  In particular the parameters used to be $0, $1, ...: $0 is an error.
-      badParams = nub [ w | (_, Word w@('$':ds@(_:_))) <- jsTokens s, all isDigit ds,
-                            let k = foldl (\ a c -> a * 10 + digitToInt c) 0 ds, k < 1 || k > n ]
+      -- A property name ($1.$0) is not a variable, and $01 is not $1.
+      badParams = nub [ w | Word w@('$':ds@(_:_)) <- jsNoProps (map snd (jsTokens s)), all isDigit ds,
+                            let k = foldl (\ a c -> a * 10 + digitToInt c) 0 ds, k < 1 || k > n || take 1 ds == "0" ]
       paramsAre | n == 0    = "the import has no arguments"
                 | n == 1    = "the argument is $1"
                 | otherwise = "the arguments are $1 .. $" ++ show n
@@ -342,14 +343,17 @@ jsIsStatements src =
     _ -> False
   where
     -- The top level tokens, without property names.
-    top = noProps [ t | (0, t) <- jsTokens src ]
-    noProps (Dot : Word _ : ts) = noProps ts
-    noProps (t : ts) = t : noProps ts
-    noProps [] = []
+    top = jsNoProps [ t | (0, t) <- jsTokens src ]
     isWord (Word _) = True
     isWord _ = False
     stmtWords = ["if", "for", "while", "do", "switch", "try", "throw", "let", "const", "var",
                  "return", "break", "continue"]
+
+-- Tokens without the property names (the x of .x).
+jsNoProps :: [JSToken] -> [JSToken]
+jsNoProps (Dot : Word _ : ts) = jsNoProps ts
+jsNoProps (t : ts) = t : jsNoProps ts
+jsNoProps [] = []
 
 -- The tokens of JavaScript code that matter to jsIsStatements and the check of the
 -- parameters, with their bracket depth: words, ';', '.', and the closing bracket
@@ -386,9 +390,18 @@ jsTokens = tokens True 0
     skipComment (_:cs) = skipComment cs
     skipComment [] = []
     skipString q ('\\':_:cs) = skipString q cs
+    skipString '`' ('$':'{':cs) = skipString '`' (skipSubst (0::Int) cs)
     skipString q (c:cs) | c == q = cs
                         | otherwise = skipString q cs
     skipString _ [] = []
+    -- A substitution ${...} in a template literal is code, which can have brackets
+    -- and strings (also template literals) of its own: skip to its closing bracket.
+    skipSubst d ('}':cs) | d == 0 = cs
+                         | otherwise = skipSubst (d - 1) cs
+    skipSubst d ('{':cs) = skipSubst (d + 1) cs
+    skipSubst d (c:cs) | c `elem` "\"'`" = skipSubst d (skipString c cs)
+                       | otherwise = skipSubst d cs
+    skipSubst _ [] = []
     -- A '/' inside [...] does not end the regular expression; the Bool says if we are inside.
     skipRegExp b ('\\':_:cs) = skipRegExp b cs
     skipRegExp False ('/':cs) = cs
