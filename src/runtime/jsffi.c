@@ -582,6 +582,32 @@ exn_cstring(NODEPTR exn)
   }
 }
 
+/* The message (malloc()ed) of the uncaught exception exn of a callback's thread, which
+ * is still the current thread (show may use catch).  The caller saves and restores
+ * the scheduler state (sched, cur_handler, the stack).  Showing the exception must
+ * not switch threads, since the caller is about to bury the thread: a yield does
+ * nothing (in_js_callback), and blocking is fatal. */
+static char *
+show_callback_exn(NODEPTR exn)
+{
+  char *msg = 0;
+
+  in_js_callback++;
+  switch (setjmp(sched)) {
+  case mt_main:
+    msg = exn_cstring(exn);
+    break;
+  case mt_raise:
+    msg = strdup("uncaught exception (and showing it raised an exception)");
+    break;
+  default:
+    ERR("showing the uncaught exception of a JavaScript callback blocked");
+    break;
+  }
+  in_js_callback--;
+  return msg;
+}
+
 /* A callback thread that had been left blocked died of an uncaught exception: there
  * is no JavaScript caller to throw it to any more, so report it like an uncaught
  * exception in a forkIO thread. */
@@ -599,10 +625,7 @@ report_callback_exn(NODEPTR exn)
   cur_handler = 0;
   glob_slice = CALLBACK_SLICE;
   PUSH(exn);                    /* keep it alive */
-  if (setjmp(sched) == mt_main)
-    msg = exn_cstring(exn);
-  else
-    msg = strdup("uncaught exception (and showing it raised an exception)");
+  msg = show_callback_exn(exn);
   stack_ptr = saved_sp;
   glob_slice = saved_slice;
   cur_handler = saved_handler;
@@ -692,12 +715,8 @@ run_callback(char **msgp, int may_block)
     stack_ptr = saved_sp;       /* discard what the callback left on the stack */
     exn = the_exn;
     PUSH(exn);                  /* keep it alive */
-    /* Convert it to a string, with ct as the current thread (show may use catch). */
-    if (setjmp(sched) == mt_main) {
-      *msgp = exn_cstring(exn);
-    } else {
-      *msgp = strdup("uncaught exception (and showing it raised an exception)");
-    }
+    /* Convert it to a string, with ct as the current thread. */
+    *msgp = show_callback_exn(exn);
     /* Not POP(1): if show raised, we got back here with its stack still on top. */
     stack_ptr = saved_sp;
     if (runq.mq_head == ct)

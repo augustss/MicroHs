@@ -115,6 +115,10 @@ testjswebinput:
 testjsrnf:
 	MHSDIR=.. $(TMHS) -temscripten -optc -fsanitize=address JSRnf -of.js && node f.js > JSRnf.out 2>&1 && diff JSRnf.ref JSRnf.out
 
+# Showing the uncaught exception of a callback may yield.
+testjsshowyield:
+	MHSDIR=.. $(TMHS) -temscripten JSShowYield -of.js && node f.js > JSShowYield.out 2>&1 && diff JSShowYield.ref JSShowYield.out
+
 testjsexportblocked:
 	MHSDIR=.. $(TMHS) -temscripten JSExportBlocked -of.js && node f.js > JSExportBlocked.out 2>&1 && diff JSExportBlocked.ref JSExportBlocked.out
 
