@@ -557,7 +557,7 @@ eLet i e b =
     case b of
       Var j | i == j -> e
       _ ->
-        case filter (== i) (freeVars b) of
+        case filter (== i) (allVarsExp b) of  -- allVarsExp is much faster than freeVars
           []  -> b                -- no occurences, no need to bind
           -- The single use substitution is essential for performance.
           [_] -> substExp i e b   -- single occurrence, substitute  XXX could be worse if under lambda,
