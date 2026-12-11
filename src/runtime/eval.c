@@ -2862,9 +2862,11 @@ struct mthread *main_thread = 0;
 
 static void run_threads(void);
 
+#if defined(__EMSCRIPTEN__)
 /* Set when the main thread has finished (the other threads may keep running
- * under emscripten, when JavaScript callbacks keep the program alive). */
+ * when JavaScript callbacks keep the program alive). */
 static int main_finished = 0;
+#endif
 static void main_finish(void);
 
 void
@@ -2948,6 +2950,11 @@ run_threads(void)
 #endif  /* THREAD_DEBUG */
   for(;;) {
 #if defined(__EMSCRIPTEN__)
+    if (main_finished && !mhs_js_keep_alive) {
+      /* the last callback that kept the program alive after main has been freed: it's all over */
+      main_thread = 0;
+      return;
+    }
     if (!runq.mq_head && js_suspend()) /* all threads are blocked: return to the JavaScript event loop */
       return;
 #endif  /* __EMSCRIPTEN__ */
@@ -2985,8 +2992,11 @@ run_threads(void)
         printf("start_exec: main thread done\n");
       }
 #endif  /* THREAD_DEBUG */
-      main_finished = 1;
 #if defined(__EMSCRIPTEN__)
+      /* Without a main this is a foreign export that JavaScript called (ffe_eval):
+       * the program is not over when it has finished. */
+      if (main_started)
+        main_finished = 1;
       if (mhs_js_keep_alive)    /* JavaScript callbacks exist: the program is not over */
         continue;
 #endif  /* __EMSCRIPTEN__ */
@@ -9493,16 +9503,17 @@ mhs_main(int argc, char **argv)
 /* The end of the program: flush, run the finalizers, print the statistics,
  * and exit.  Under emscripten this can also run from mhs_js_run_threads(),
  * when the main thread finishes after main() has returned to the JavaScript
- * event loop, and it returns instead of exiting when JavaScript callbacks
- * keep the program alive. */
+ * event loop.  While JavaScript callbacks keep the program alive it is not
+ * over: then this does nothing, and mhs_js_run_threads() calls it again when
+ * the last callback has been freed. */
 static void
 main_finish(void)
 {
-  static int done = 0;
   size_t file_size = main_file_size;
-  if (done)                     /* already finished (callbacks keep the program alive) */
+#if defined(__EMSCRIPTEN__)
+  if (mhs_js_keep_alive)
     return;
-  done = 1;
+#endif
 #if WANT_KPERF
   counter_t instrs;
 #endif  /* WANT_KPERF */
@@ -9590,13 +9601,6 @@ main_finish(void)
 
 #ifdef TEARDOWN
   main_teardown(); /* do some platform specific teardown */
-#endif
-#if defined(__EMSCRIPTEN__)
-  if (mhs_js_keep_alive) {
-    /* JavaScript callbacks into Haskell have been created, so the program is not
-     * over: the caller keeps the runtime alive. */
-    return;
-  }
 #endif
   EXIT(0);
 }

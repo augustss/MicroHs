@@ -90,6 +90,10 @@ testjsdeadlockfree:
 testjsexittimer:
 	MHSDIR=.. $(TMHS) -temscripten JSExitTimer -of.js && node f.js > JSExitTimer.out 2>&1 && diff JSExitTimer.ref JSExitTimer.out
 
+# When the last callback is freed after main has finished, the program ends.
+testjsexitcallback:
+	MHSDIR=.. $(TMHS) -temscripten JSExitCallback -of.js && node f.js > JSExitCallback.out 2>&1 && diff JSExitCallback.ref JSExitCallback.out
+
 # A wasm trap while main runs (an out of bounds read) stops the runtime: a callback
 # called later is refused instead of running on the wreckage (exit status 1).
 testjstrap:

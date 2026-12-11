@@ -246,13 +246,19 @@ delay_ms(CLOCK_T dly)
 }
 #endif  /* CLOCK_INIT */
 
+/* Set while mhs_js_run_threads() runs the threads, i.e., JavaScript called us from
+ * its event loop. */
+static int js_in_event_loop = 0;
+
 /* Can something on the JavaScript side still wake up a blocked thread: a callback
  * (until it is freed), a Promise being awaited, a timer for a threadDelay, or a
- * file descriptor being polled? */
+ * file descriptor being polled?  Without a main, JavaScript can also call a foreign
+ * export at any time, so threads blocked in the event loop are never deadlocked
+ * (an export itself still is, when it blocks and nothing can wake it). */
 static int
 js_can_wake(void)
 {
-  return mhs_js_keep_alive || mhs_js_awaiting || timeq.mq_head
+  return mhs_js_keep_alive || mhs_js_awaiting || timeq.mq_head || (!main_started && js_in_event_loop)
 #if WANT_IO_POLL
     || pollq.mq_head
 #endif
@@ -330,6 +336,9 @@ mhs_js_run_threads(void)
   if (main_thread)              /* the threads are already running: we were called from
                                  * a callback nested in a JavaScript import */
     return;
+  if (main_finished)
+    main_finish();              /* exits, unless callbacks keep the program alive */
+  js_in_event_loop = 1;
   check_timeq();
 #if WANT_IO_POLL
   if (pollq.mq_head)
@@ -341,13 +350,15 @@ mhs_js_run_threads(void)
     if (!runq.mq_head) {        /* otherwise pause_exec() has made a thread runnable,
                                  * to throw BlockedIndefinitelyOnMVar: run it */
       arm_timer();
+      js_in_event_loop = 0;
       return;
     }
   }
   main_thread = runq.mq_head;   /* mark the threading system as active */
   run_threads();
+  js_in_event_loop = 0;
   if (main_finished)
-    main_finish();              /* once; exits, unless callbacks keep the program alive */
+    main_finish();              /* exits, unless callbacks keep the program alive */
 }
 
 /* Set up the JavaScript side, called by MHS_INIT_ARGS. */
@@ -490,8 +501,9 @@ mhs_js_free_callback(uvalue_t sp)
   if (mhs_js_keep_alive > 0)
     mhs_js_keep_alive--;
   /* If that was the last one while the threads wait in the JavaScript event loop,
-   * nothing may be able to wake them any more: let mhs_js_run_threads() check. */
-  if (!mhs_js_keep_alive && main_started && !main_thread && !main_finished)
+   * nothing may be able to wake them any more, or the program is over if main has
+   * finished: let mhs_js_run_threads() check. */
+  if (!mhs_js_keep_alive && main_started && !main_thread)
     mhs_js_set_timer(0);
 }
 
