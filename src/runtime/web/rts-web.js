@@ -32,6 +32,10 @@
       } catch (e) {
         // The program exiting is not an error (emscripten unwinds with it).
         if (e !== "unwind" && !(e && e.name === "ExitStatus")) throw e;
+      } finally {
+        // The runtime has parsed the program by now (also when main goes on in the
+        // event loop), and keeps no pointer into it.  Nothing enters a stopped runtime.
+        if (!(Module.mhsjs && Module.mhsjs.dead)) _mhs_js_free_mem(p);
       }
     }, function (e) {
       console.error("mhs: cannot load " + url + ": " + e);
