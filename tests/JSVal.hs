@@ -4,6 +4,7 @@ import Control.Exception
 import Control.Monad
 import Data.IORef
 import Data.List(isInfixOf)
+import Foreign.C.Types(CInt)
 import Foreign.Ptr
 import GHC.Wasm.Prim
 import System.Directory(removeFile)
@@ -45,6 +46,9 @@ foreign import javascript "return await $1"             awaitDefault :: JSVal ->
 foreign import javascript safe "await new Promise(r => setTimeout(r, 1)); return $1 + 1"
                                                         safeLater  :: Int -> IO Int
 foreign import javascript "throw new Error('default boom')" throwDefault :: IO ()
+-- The newtypes for C types work in an asynchronous import as in a synchronous one.
+foreign import javascript unsafe "$1 + 1" cintNow :: CInt -> IO CInt
+foreign import javascript safe "$1 + 1" cintLater :: CInt -> IO CInt
 -- An exception that JavaScript cannot convert to a string.
 foreign import javascript safe "throw Object.create(null)" throwBare :: IO ()
 foreign import javascript unsafe "new Promise(function (r) { Promise.resolve().then(function () { r($1) }) })"
@@ -153,6 +157,8 @@ main = do
   safeLater 44 >>= print
   r3 <- try throwDefault
   putStrLn $ either (\ e -> if "default boom" `isInfixOf` show (e :: JSException) then "caught default boom" else show e) (const "no exception") r3
+
+  cintNow 46 >>= cintLater >>= print
 
   -- showing an exception that has no toString is not fatal
   r4 <- try throwBare

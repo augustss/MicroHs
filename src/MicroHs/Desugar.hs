@@ -2,7 +2,7 @@
 -- See LICENSE file for full license.
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns -Wno-unused-imports -Wno-dodgy-imports #-}
 module MicroHs.Desugar(
-  JSKind(..), jsKind, jsAsync,
+  JSKind(..), jsKind, jsAsync, repType,
   desugar,
   LDef, showLDefs,
   encodeInteger,
@@ -111,7 +111,15 @@ jsAwaitResult = qualIdent (mkIdent "Mhs.Wasm.Prim") (mkIdent "_jsAwaitResult")
 -- The kind number IO.jsawait gets: the constructor index of JSKind, which
 -- mhs_js_settle in jsffi.c decodes (0 = JSVal, ..., 7 = ()).
 jsAwaitKind :: EType -> Int
-jsAwaitKind = fromEnum . jsKind
+jsAwaitKind = fromEnum . jsKind . repType
+
+-- Replace the newtypes for C types by the types that represent them
+-- (the type checker keeps them, see cNewtypes).
+repType :: EType -> EType
+repType (EApp f a) = EApp (repType f) (repType a)
+repType t@(EVar i) | Just (_, r) <- lookup (unIdent i) cNewtypes = EVar (mkIdentSLoc (getSLoc i) r)
+                   | otherwise = t
+repType t = t
 
 -- Types allowed in 'foreign import javascript' (also used by MicroHs.FFI).
 -- The order is the one mhs_js_settle in jsffi.c expects.

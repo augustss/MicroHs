@@ -2,7 +2,7 @@ module MicroHs.FFI(makeFFI) where
 import qualified Prelude(); import MHSPrelude
 import Data.Char
 import Data.List
-import MicroHs.Desugar(LDef, JSKind(..), jsKind, jsAsync)
+import MicroHs.Desugar(LDef, JSKind(..), jsKind, jsAsync, repType)
 import MicroHs.Error(mhsError)
 import MicroHs.Exp
 import MicroHs.Expr
@@ -400,13 +400,6 @@ jsTokens = tokens True 0
 
 data JSToken = Semi | Dot | Close | Word String
   deriving (Eq)
-
--- Replace the newtypes for C types by the types that represent them.
-repType :: EType -> EType
-repType (EApp f a) = EApp (repType f) (repType a)
-repType t@(EVar i) | Just (_, r) <- lookup (unIdent i) cNewtypes = EVar (mkIdentSLoc (getSLoc i) r)
-                   | otherwise = t
-repType t = t
 
 -- The C type of an argument or the result of a call through a pointer.
 cCallTypeName :: EType -> String
