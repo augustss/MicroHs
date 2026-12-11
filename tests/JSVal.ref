@@ -31,6 +31,8 @@ caught nope
 43
 45
 caught default boom
+46
+46
 main done
 async callback called
 woken by callback

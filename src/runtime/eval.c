@@ -3204,7 +3204,7 @@ struct {
   { "IO.yield", T_IO_YIELD, 1 },
   { "IO.newmvar", T_IO_NEWMVAR, 1 },
   { "IO.takemvar", T_IO_TAKEMVAR, 2 },
-  { "IO.jsawait", T_IO_JSAWAIT, 2 },
+  { "IO.jsawait", T_IO_JSAWAIT, 3 },
   { "IO.putmvar", T_IO_PUTMVAR, 3 },
   { "IO.readmvar", T_IO_READMVAR, 2 },
   { "IO.trytakemvar", T_IO_TRYTAKEMVAR, 2 },
@@ -7758,17 +7758,20 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_JSAWAIT:
     /* jsawait kind promise :: IO (Int, r)
      * Wait for a JavaScript Promise (an asynchronous import, see js_await in jsffi.c):
-     *   jsawait kind promise  -->  takeMVar mv
+     *   jsawait kind promise st  -->  takeMVar mv st
      * where the JavaScript side fills mv with (err, value) when the Promise settles
-     * (mhs_js_settle); Mhs.Wasm.Prim._jsAwaitResult returns the value or throws. */
+     * (mhs_js_settle); Mhs.Wasm.Prim._jsAwaitResult returns the value or throws.
+     * Like every IO primitive it does nothing until it gets the state, so the
+     * action can be run again (and then waits for the Promise again). */
     {
 #if defined(__EMSCRIPTEN__)
-      CHECK(2);                 /* arg0 = kind, arg1 = promise */
+      CHECK(3);                 /* arg0 = kind, arg1 = promise, arg2 = ST */
       /* js_await evaluates the arguments while they are still on the stack, and
-       * its GCCHECK covers the MVar node. */
+       * its GCCHECK covers the MVar node and the application below. */
       NODEPTR mvn = js_await(STKARG(0), STKARG(1));
-      POPN(2);
-      GOAP(combTAKEMVAR, mvn);
+      NODEPTR st = STKARG(2);
+      POPN(3);
+      GOAP2(combTAKEMVAR, mvn, st);
 #else
       ERR("jsawait: JavaScript imports need the emscripten target");
 #endif

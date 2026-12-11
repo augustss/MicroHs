@@ -60,6 +60,11 @@ foreign import javascript unsafe "globalThis.mhsRe = $1.replace(/'/g, ''); retur
 foreign import javascript unsafe "globalThis.mhsQ = ($1) / 2; return globalThis.mhsQ / 2"
                                                         quarter    :: Int -> Int
 
+-- What the compiler wraps an asynchronous import in (MicroHs.Desugar.jsAwait):
+-- the kind of the result (0 = JSVal) and the Promise give (error flag, result).
+jsawait :: Int -> JSVal -> IO (Int, JSVal)
+jsawait = _primitive "IO.jsawait"
+
 main :: IO ()
 main = do
   print (add 3 4)
@@ -143,6 +148,15 @@ main = do
   safeLater 44 >>= print
   r3 <- try throwDefault
   putStrLn $ either (\ e -> if "default boom" `isInfixOf` show (e :: JSException) then "caught default boom" else show e) (const "no exception") r3
+
+  -- the primitive behind the asynchronous imports is an ordinary IO action:
+  -- running it again waits for the Promise again
+  p46 <- delayed 46
+  let aw = jsawait 0 p46
+  (_, a1) <- aw
+  (_, a2) <- aw
+  jsValToInt a1 >>= print
+  jsValToInt a2 >>= print
 
   -- asynchronous callbacks run after main has finished
   done <- syncCallback1 $ \ _ -> putStrLn "promise resolved"

@@ -530,7 +530,7 @@ js_await(NODEPTR kind, NODEPTR prom)
 {
   int k = (int)evalint(kind);
   int p = mhs_to_JSVal_node(prom);
-  GCCHECK(4);
+  GCCHECK(5);
   struct mvar *mv = new_mvar();
   NODEPTR mvn = alloc_node(D_MVAR);
   MVAR(mvn) = mv;
