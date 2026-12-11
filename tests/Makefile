@@ -33,8 +33,9 @@ testcacheinstance:
 	sh cache-instance.sh $(TMHS)
 
 # The foreign imports listed in a .combffi file (the JavaScript imports get a number in their name).
+# The file is not text: in the C locale sed (on macOS) takes any bytes.
 testcombffi:
-	MHSDIR=.. $(TMHS) CombFFI -oCombFFI.combffi && sed -n '/^#####FFI/,/^#####Names/p' CombFFI.combffi | grep -a '_CombFFI = \|^abs = \|^labs = ' | sed 's/^[0-9]*_CombFFI/CombFFI/' | LC_ALL=C sort > CombFFI.out && diff CombFFI.ref CombFFI.out && rm -f CombFFI.combffi
+	MHSDIR=.. $(TMHS) CombFFI -oCombFFI.combffi && export LC_ALL=C && sed -n '/^#####FFI/,/^#####Names/p' CombFFI.combffi | grep -a -E '_CombFFI = |^abs = |^labs = ' | sed 's/^[0-9]*_CombFFI/CombFFI/' | sort > CombFFI.out && diff CombFFI.ref CombFFI.out && rm -f CombFFI.combffi
 
 testforimp:
 	$(TMHS) ForeignC -of.exe && ./f.exe > ForeignC.out && diff ForeignC.ref ForeignC.out
