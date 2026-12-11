@@ -45,10 +45,11 @@ import Prelude
 import qualified Data.ByteString as BS
 import Data.Text(Text, pack, unpack)
 import Data.Text.Encoding(encodeUtf8, decodeUtf8)
+import Foreign.ForeignPtr(withForeignPtr)
 import Foreign.Marshal.Alloc(allocaBytes)
 import Foreign.Ptr(Ptr)
 import Mhs.Wasm.Prim(JSException(..))
-import Primitives(JSVal, primForeignPtrToPtr, primUnsafeCoerce)
+import Primitives(JSVal, primUnsafeCoerce)
 import System.IO.Unsafe(unsafePerformIO)
 
 -- | A JavaScript string.
@@ -60,11 +61,10 @@ newtype JSString = JSString JSVal
 -- The JSVal must not be used after this.
 -- If the JSVal is a callback, the Haskell function is released as well.
 freeJSVal :: JSVal -> IO ()
-freeJSVal v = c_js_free_jsval (jsvalHandle v)
-
--- The handle of a JSVal: the payload of its foreign pointer (an int on the C side).
-jsvalHandle :: JSVal -> Ptr ()
-jsvalHandle v = primForeignPtrToPtr (primUnsafeCoerce v)
+freeJSVal v = withForeignPtr (primUnsafeCoerce v) c_js_free_jsval
+  -- The handle of a JSVal is the payload of its foreign pointer (an int on the C side).
+  -- withForeignPtr keeps the JSVal alive during the call: if it were collected first,
+  -- its finalizer would drop the table entry, and a callback would not be released.
 
 foreign import ccall "js_free_jsval" c_js_free_jsval :: Ptr () -> IO ()
 
