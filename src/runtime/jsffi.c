@@ -767,11 +767,8 @@ mhs_js_callback(uvalue_t sp, int ret, int nargs, int *args)
   /* As ffe_exec(), but run as a thread; run_callback leaves the result at TOP(0)
    * (a callback that returns a value cannot be left blocked) */
   NODEPTR exn = run_callback(&msg, !ret);
-  if (is_NIL(exn) && ret) {
-    GCCHECK(1);
-    TOP(0) = new_ap(combI, TOP(0)); /* mhs_to_xxx wants the result at ARG(TOP(0)) */
-    r = mhs_to_JSVal(STACK_INDEX(stack_ptr), -1);
-  }
+  if (is_NIL(exn) && ret)
+    r = mhs_to_JSVal_node(TOP(0));
   ffe_pop();
   if (!is_NIL(exn)) {
     mhs_js_set_callback_error(msg);
