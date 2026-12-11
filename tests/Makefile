@@ -94,6 +94,10 @@ testjsexittimer:
 testjsexitcallback:
 	MHSDIR=.. $(TMHS) -temscripten JSExitCallback -of.js && node f.js > JSExitCallback.out 2>&1 && diff JSExitCallback.ref JSExitCallback.out
 
+# A callback collected by the JavaScript garbage collector after exit is not freed in the stopped runtime.
+testjsfinalizedead:
+	MHSDIR=.. $(TMHS) -temscripten JSFinalizeDead -of.js && { node --expose-gc f.js > JSFinalizeDead.out 2>&1; test $$? -eq 1; } && diff JSFinalizeDead.ref JSFinalizeDead.out
+
 # A wasm trap while main runs (an out of bounds read) stops the runtime: a callback
 # called later is refused instead of running on the wreckage (exit status 1).
 testjstrap:

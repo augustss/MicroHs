@@ -223,7 +223,8 @@ EM_JS(void, mhs_js_init, (void), {
     }
   };
   M.registry = (typeof FinalizationRegistry !== "undefined") ?
-    new FinalizationRegistry(function(sp) { _mhs_js_free_callback(sp); }) : null;
+    /* not once the runtime has stopped: nothing may enter it any more */
+    new FinalizationRegistry(function(sp) { if (!M.dead) _mhs_js_free_callback(sp); }) : null;
   Module.mhsjs = M;
 });
 
