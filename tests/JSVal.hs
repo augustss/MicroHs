@@ -6,6 +6,9 @@ import Data.IORef
 import Data.List(isInfixOf)
 import Foreign.Ptr
 import GHC.Wasm.Prim
+import System.Directory(removeFile)
+import System.IO
+import System.IO.Serialize(hSerialize)
 import System.Mem(performGC)
 
 foreign import javascript unsafe "$1 + $2"                     add        :: Int -> Int -> Int
@@ -148,6 +151,12 @@ main = do
   safeLater 44 >>= print
   r3 <- try throwDefault
   putStrLn $ either (\ e -> if "default boom" `isInfixOf` show (e :: JSException) then "caught default boom" else show e) (const "no exception") r3
+
+  -- a JSVal cannot be serialized: an exception, as for any other foreign pointer
+  one <- intToJSVal 1
+  rs <- try (withFile "JSVal.tmp" WriteMode $ \ h -> hSerialize h one)
+  putStrLn $ either (\ e -> "serialize: " ++ show (e :: SomeException)) (const "serialize: no exception") rs
+  removeFile "JSVal.tmp"
 
   -- the primitive behind the asynchronous imports is an ordinary IO action:
   -- running it again waits for the Promise again

@@ -5511,8 +5511,6 @@ printrec(BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix)
       } else {
         print_string(f, bs);
       }
-    } else if (FORPTR(n)->finalizer->fptype == FP_JSVAL) {
-      ERR("cannot serialize JSVal");
     } else if (prefix) {
       snprintf(prbuf, sizeof prbuf, "FORPTR<%p>",FORPTR(n));
       putsb(prbuf, f);
