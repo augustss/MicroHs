@@ -385,7 +385,6 @@ js_init(void)
 static int
 js_enter_main(int argc, char **argv)
 {
-  main_started = 1;
   return mhs_js_enter_main(argc, argv);
 }
 

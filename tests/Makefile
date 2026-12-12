@@ -116,8 +116,9 @@ testjstrap:
 # The emscripten_web target sleeps with ASYNCIFY while it waits for input.  ASSERTIONS
 # makes emscripten check that no JavaScript frame is on the C stack that is unwound
 # (and warn on stderr that the runtime is not exited, which that target never does).
+# The statistics of +RTS -v show that the end of the program is reached (main_finish).
 testjswebinput:
-	MHSDIR=.. $(TMHS) -temscripten_web -optc -sASSERTIONS=1 -optc --pre-js -optc JSWebInput.pre JSWebInput -ofw.js && node fw.js > JSWebInput.out && diff JSWebInput.ref JSWebInput.out && rm -f fw.js fw.wasm
+	MHSDIR=.. $(TMHS) -temscripten_web -optc -sASSERTIONS=1 -optc --pre-js -optc JSWebInput.pre JSWebInput -ofw.js && node fw.js +RTS -v -RTS | grep -a -e '^waiting' -e '^got' -e 'GCs$$' | sed 's/^ *[0-9,]* GCs/the end of the program: statistics/' > JSWebInput.out && diff JSWebInput.ref JSWebInput.out && rm -f fw.js fw.wasm
 
 # An exception in a callback does not free the rnf() state of the thread that called
 # JavaScript.  AddressSanitizer reports the use after free (and exits with status 1).

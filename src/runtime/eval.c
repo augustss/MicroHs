@@ -9448,6 +9448,9 @@ mhs_main_body(int argc, char **argv)
   char *outname = 0;
   size_t file_size = 0;
   boot_time = GETTIMEMICRO();
+#if defined(__EMSCRIPTEN__)
+  main_started = 1;             /* here, not in js_enter_main: USE_WEB_INPUT does not go through that */
+#endif
 
   prog = MHS_INIT_ARGS(argc, argv, &outname, &file_size);
   main_file_size = file_size;

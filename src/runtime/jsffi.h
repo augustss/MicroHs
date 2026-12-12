@@ -13,7 +13,7 @@ static int mhs_js_keep_alive;   /* the number of live JavaScript callbacks */
 #define JSVAL_GC_LIMIT 100000
 static uvalue_t num_jsval_alloc;
 
-/* Set when main has started (mhs_main), as opposed to a program without main
+/* Set when main has started (mhs_main_body), as opposed to a program without main
  * whose foreign exports are called by JavaScript. */
 static int main_started;
 
