@@ -283,6 +283,9 @@ uint64_t end_kperf(void) { return 0; }
 #elif defined(__APPLE__) && defined(__MACH__)
 #include <mach-o/dyld.h>
 #include <limits.h>
+#elif defined(__FreeBSD__)
+#include <sys/auxv.h>
+#include <limits.h>
 #endif
 
 /* Return path to executable as a null-terminated UTF-8 string. */
@@ -306,6 +309,14 @@ get_executable_path(void)
     }
     free(buf);
     return NULL;
+
+#elif defined(__FreeBSD__)
+    /* The path the program was started by, which the kernel passes in the
+       auxiliary vector, as it does for the run-time linker's $ORIGIN */
+    char buf[PATH_MAX];
+    if (elf_aux_info(AT_EXECPATH, buf, sizeof buf) != 0)
+      return NULL;
+    return realpath(buf, NULL);
 
 #else  /* Unsupported */
     return NULL;

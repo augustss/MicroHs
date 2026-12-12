@@ -1,6 +1,6 @@
 cabal-version:  3.0
 name:           base
-version:        0.17.7.0
+version:        0.17.11.0
 license:        Apache-2.0
 license-file:   LICENSE
 maintainer:     lennart@augustsson.net
@@ -176,6 +176,7 @@ library base
         Foreign.StablePtr
         Foreign.Storable
         GHC.Generics
+        GHC.Wasm.Prim
         Math.NumberTheory.Logarithms
         Mhs.Arr
         Mhs.Array
@@ -183,6 +184,7 @@ library base
         Mhs.MutArr
         Mhs.MutUArr
         Mhs.UArr
+        Mhs.Wasm.Prim
         Mhs.Print
         Mhs.Reflect
         Mhs.Extract

@@ -1100,50 +1100,72 @@ writeb_bwt(const uint8_t *str, size_t size, BFILE *bp)
  *         <-  m     ->
  * <-  o ->
  */
-static uint8_t *compar_arg;
-static size_t compar_len;
-int compar(const void *pa, const void *pb)
+static int
+bwt_compar(const uint8_t *buf, size_t len, uint32_t a, uint32_t b)
 {
-  uint32_t a = *(uint32_t*)pa;
-  uint32_t b = *(uint32_t*)pb;
   int r;
   if (a == b)
     return 0;
   if (a < b) {
-    size_t n = compar_len - b; /* bytes until end of buffer */
-    r = memcmp(compar_arg + a, compar_arg + b, n);
+    size_t n = len - b; /* bytes until end of buffer */
+    r = memcmp(buf + a, buf + b, n);
     if (r)
       return r;
     size_t m = b - a;
-    r = memcmp(compar_arg + a + n, compar_arg, m);
+    r = memcmp(buf + a + n, buf, m);
     if (r)
       return r;
     size_t o = a;
-    return memcmp(compar_arg, compar_arg + m, o);
+    return memcmp(buf, buf + m, o);
   } else {
-    size_t n = compar_len - a; /* bytes until end of buffer */
-    r = memcmp(compar_arg + a, compar_arg + b, n);
+    size_t n = len - a; /* bytes until end of buffer */
+    r = memcmp(buf + a, buf + b, n);
     if (r)
       return r;
     size_t m = a - b;
-    r = memcmp(compar_arg, compar_arg + b + n, m);
+    r = memcmp(buf, buf + b + n, m);
     if (r)
       return r;
-    size_t o = a;
-    return memcmp(compar_arg + m, compar_arg, o);
-
+    size_t o = b;
+    return memcmp(buf + m, buf, o);
   }
-  return 0;
+}
+
+static void
+bwt_sift_down(const uint8_t *buf, size_t len, uint32_t *res, size_t start, size_t end)
+{
+  size_t root = start;
+  while (2 * root + 1 < end) {
+    size_t child = 2 * root + 1;
+    if (child + 1 < end && bwt_compar(buf, len, res[child], res[child + 1]) < 0)
+      child++;
+    if (bwt_compar(buf, len, res[root], res[child]) < 0) {
+      uint32_t tmp = res[root];
+      res[root] = res[child];
+      res[child] = tmp;
+      root = child;
+    } else {
+      return;
+    }
+  }
 }
 
 void
 sort_buffer(uint8_t *buf, size_t buflen, uint32_t *res)
 {
-  for(size_t i = 0; i < buflen; i++)
-    res[i] = i;
-  compar_arg = buf;
-  compar_len = buflen;
-  qsort(res, buflen, sizeof(uint32_t), compar);
+  for (size_t i = 0; i < buflen; i++)
+    res[i] = (uint32_t)i;
+  if (buflen < 2)
+    return;
+  for (size_t i = buflen / 2; i-- > 0; )
+    bwt_sift_down(buf, buflen, res, i, buflen);
+  for (size_t end = buflen; end > 1; ) {
+    end--;
+    uint32_t tmp = res[0];
+    res[0] = res[end];
+    res[end] = tmp;
+    bwt_sift_down(buf, buflen, res, 0, end);
+  }
 }
 
 uint32_t

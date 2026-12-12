@@ -23,6 +23,7 @@ Local variables are not known to hover, definition, or completion; see below.
 |---|---|
 | `Main.hs` | the server: message loop, document store, LSP requests |
 | `Check.hs` | the compiler interface: check a buffer, look up names |
+| `Cabal.hs` | the source directories in a `.cabal` file |
 | `Position.hs` | SLoc columns to/from LSP positions, identifier under cursor, file URIs |
 | `Transport.hs` | `Content-Length` framing |
 | `JSON.hs` | a small JSON parser and printer |
@@ -56,6 +57,15 @@ The server finds `Prelude` etc. the same way `mhs` does:
 
 Each open file adds its own source root to the search path: for module
 `A.B.C` in `/x/y/A/B/C.hs` that is `/x/y`.
+
+It also adds the `hs-source-dirs` of its package.  They are read from the
+nearest `.cabal` file, in the directory of the file or above it, and they
+are the ones `mhs` gets: `impl(mhs)` is true and `impl(ghc)` is false, a
+flag has its default value, and `os(...)` is tested.  Of a conditional on
+something else, e.g., `arch(...)`, both branches are used.  The directories
+of all the components (libraries, executables, tests) are used, so a test
+can import the modules of the library.  For MicroHs itself this
+gives `mhs` and `src`, and not `ghc` or `hugs`.
 
 Flags:
 
@@ -144,6 +154,8 @@ for in the package's sources, as described for `--lib-source`.
   changes.
 * CPP, `.lhs`, and `-F` preprocessing are not applied to the buffer.  Imported
   modules get them as usual.
+* Only `hs-source-dirs` is read from a `.cabal` file, and sections in braces
+  are not understood.
 * Hover, definition, and completion know nothing about local variables.
   Qualified names are completed as if they were unqualified.
 * Ranges cover a single token.  An `SLoc` has no end position.

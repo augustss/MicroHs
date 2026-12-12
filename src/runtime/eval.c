@@ -60,6 +60,7 @@
 #endif  /* WANT_MATH */
 #if defined(__EMSCRIPTEN__)
 #include "emscripten.h"
+#include "jsffi.h"
 #ifndef EM_ASM_PTR
 #define EM_ASM_PTR(...) (void*)(uintptr_t)EM_ASM_INT(__VA_ARGS__)
 #endif
@@ -154,7 +155,7 @@ size_t lz77c(uint8_t *src, size_t srclen, uint8_t **bufp);
 #endif
 
 const struct ffi_entry ffi_table[];
-int num_ffi;
+extern const int num_ffi;
 #define FFI_IX(i) ((i) < num_ffi ? ffi_table[i] : xffi_table[i - num_ffi])
 
 #if WANT_STDIO
@@ -654,6 +655,7 @@ enum node_tag { D_NONE,
                 T_IO_FORK, T_IO_THID, T_THNUM, T_IO_THROWTO, T_IO_YIELD,
                 T_IO_NEWMVAR,
                 T_IO_TAKEMVAR, T_IO_PUTMVAR, T_IO_READMVAR,
+                T_IO_JSAWAIT,
                 T_IO_TRYTAKEMVAR, T_IO_TRYPUTMVAR, T_IO_TRYREADMVAR,
                 T_IO_THREADDELAY, T_IO_THREADSTATUS,
                 T_IO_GETMASKINGSTATE, T_IO_SETMASKINGSTATE,
@@ -989,9 +991,6 @@ struct case_arity {
   uint8_t *arities;             /* arities[j] is the number of fields of the constructor of arm j */
   uint16_t *tags;               /* sparse: tags[j] is the constructor number of arm j; dense: NULL */
 };
-static struct case_arity *case_arities;  /* the table */
-static uint32_t num_case_arities;        /* number of entries in use */
-static uint32_t max_case_arities;        /* number of entries allocated */
 
 #define PTR_TAG_CASED_BITS (PTR_TAG_NCON_BITS + PTR_TAG_NARG_BITS)  /* bits for the table index */
 #define MAX_CASE_ARITIES ((uint32_t)1 << PTR_TAG_CASED_BITS)
@@ -1003,44 +1002,6 @@ get_case_index(NODEPTR n)
   XASSERT(is_VIRT(n));
   tag_t t = n.node_bits >> PTR_TAG_BITS;
   return (t >> PTR_TAG_TAG_BITS) & (MAX_CASE_ARITIES - 1);
-}
-
-/* The case arities of a virtual V_CASED, V_CASES, or V_LOOKS */
-static ALWAYS_INLINE struct case_arity *
-get_case_arity(NODEPTR n)
-{
-  return &case_arities[get_case_index(n)];
-}
-
-/* Find the entry in the table, or add it, and return the index.
- * tags is NULL for a dense case.
- * Combinator code is rarely loaded, and the table is small,
- * so a linear search will do. */
-static uint32_t
-find_case_arity(uint32_t m, const uint16_t *tags, const uint8_t *arities)
-{
-  for (uint32_t i = 0; i < num_case_arities; i++) {
-    struct case_arity *c = &case_arities[i];
-    if (c->m == m && memcmp(c->arities, arities, m) == 0 &&
-        (tags ? c->tags && memcmp(c->tags, tags, m * sizeof(uint16_t)) == 0 : !c->tags))
-      return i;
-  }
-  if (num_case_arities >= max_case_arities) {
-    if (num_case_arities >= MAX_CASE_ARITIES)
-      ERR("too many case arities");
-    max_case_arities = max_case_arities ? 2 * max_case_arities : 64;
-    case_arities = mrealloc(case_arities, max_case_arities * sizeof(struct case_arity));
-  }
-  struct case_arity *c = &case_arities[num_case_arities];
-  c->m = m;
-  c->arities = mmalloc(m);
-  memcpy(c->arities, arities, m);
-  c->tags = 0;
-  if (tags) {
-    c->tags = mmalloc(m * sizeof(uint16_t));
-    memcpy(c->tags, tags, m * sizeof(uint16_t));
-  }
-  return num_case_arities++;
 }
 
 /* Constructor number and number of arguments of a virtual V_CONSTR */
@@ -1135,6 +1096,7 @@ enum fptype {
   FP_FORPTR = 0,                /* a regular foreign pointer to unknown memory */
   FP_BSTR,                      /* a bytestring */
   FP_MPZ,                       /* a GMP MPZ pointer */
+  FP_JSVAL,                     /* a JavaScript value (an index into a table on the JavaScript side) */
 };
 
 /*
@@ -1184,7 +1146,7 @@ struct forptr {
  * layout of struct case_arity and struct ffi_entry: three words each, with
  * the fields in order.
  */
-static struct {
+struct rts_info {
   uintptr_t                version;
   /* The nodes */
   uintptr_t                node_size;         /* sizeof(struct node) */
@@ -1195,7 +1157,7 @@ static struct {
   const uint8_t           *tag_arity;         /* the arity of each tag, see arity_virt */
   struct case_arity      **case_arities;      /* the table, which moves when it grows */
   const struct ffi_entry  *ffi_table;         /* the FFI functions of the runtime, */
-  int                     *num_ffi;           /*   and how many there are, */
+  const int               *num_ffi;           /*   and how many there are, */
   const struct ffi_entry **xffi_table;        /*   then those of the program, see FFI_IX */
   /* Tags */
   uintptr_t                d_ind, d_int, d_int64, d_dbl, d_flt32, d_ptr, d_funptr, d_forptr,
@@ -1206,10 +1168,12 @@ static struct {
   uintptr_t                forptr_payload;    /* offsetof(struct forptr, payload) */
   uintptr_t                final_fptype;      /* offsetof(struct final, fptype) */
   uintptr_t                fp_bstr;           /* FP_BSTR */
-} rts_info = {
+};
+
+static const struct rts_info rts_info_init = {
   2,
   sizeof(struct node), offsetof(struct node, uarg),
-  T_LAST_TAG, tag_names, tag_arity, &case_arities, ffi_table, &num_ffi, &xffi_table,
+  T_LAST_TAG, tag_names, tag_arity, 0 /* set per-engine */, ffi_table, &num_ffi, &xffi_table,
   D_IND, D_INT, D_INT64, D_DBL, D_FLT32, D_PTR, D_FUNPTR, D_FORPTR,
   D_ARR, D_THID, D_MVAR, D_WEAK, D_IO_CCALL, D_BADDYN, D_TICK,
   V_CONSTR, V_CASED, V_CASES,
@@ -1331,6 +1295,28 @@ struct engine {
   size_t          tick_table_size;
   size_t          tick_index;
 #endif  /* WANT_TICK */
+  struct case_arity *case_arities;  /* case arities table */
+  uint32_t        num_case_arities; /* number of entries in use */
+  uint32_t        max_case_arities; /* number of entries allocated */
+  struct rts_info rts_info;         /* per-engine RTS info (with &eng->case_arities) */
+
+  /* For mhs_main / main_finish */
+  size_t          main_file_size;
+#if WANT_STDIO
+  heapoffs_t      main_start_size;
+#endif
+#if WANT_TICK
+  int             main_dump_ticks;
+#endif
+#if defined(__EMSCRIPTEN__)
+  int             js_keep_alive;    /* the number of live JavaScript callbacks */
+  int             js_awaiting;      /* threads waiting for a Promise (IO.jsawait) */
+  uvalue_t        num_jsval_alloc;  /* JSVal handles created since the last GC */
+  int             main_started;     /* set when main has started (mhs_main_body) */
+  int             main_finished;    /* set when the main thread has finished */
+  int             in_js_callback;   /* non-zero while a JavaScript callback runs Haskell */
+  int             js_in_event_loop; /* set while mhs_js_run_threads() runs the threads */
+#endif
 
   /* Threads and exceptions */
   struct handler *cur_handler;
@@ -1386,19 +1372,63 @@ struct engine {
 #endif  /* MAXSTACKDEPTH */
 #if GCRED
   counter_t       red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp;
+  counter_t       red_bb, red_k4, red_k3, red_k2, red_ccb, red_z, red_r;
   /* The evaluation stack pointer when the GC started.
    * The mark phase pushes on the same stack, so stack_ptr cannot be used by gc_red_ok(). */
   NODEPTR        *gc_eval_stack_ptr;
 #endif  /* GCRED */
-  counter_t       red_bb, red_k4, red_k3, red_k2, red_ccb, red_z, red_r;
 };
+
+#if GCRED
+#define GCRED_COUNT(x) COUNT(x)
+#else
+#define GCRED_COUNT(x) ((void)0)
+#endif
+
+/* The case arities of a virtual V_CASED, V_CASES, or V_LOOKS */
+static ALWAYS_INLINE struct case_arity *
+get_case_arity(struct engine *eng, NODEPTR n)
+{
+  return &eng->case_arities[get_case_index(n)];
+}
+
+/* Find the entry in the engine's table, or add it, and return the index.
+ * tags is NULL for a dense case.
+ * Combinator code is rarely loaded, and the table is small,
+ * so a linear search will do. */
+static uint32_t
+find_case_arity(struct engine *eng, uint32_t m, const uint16_t *tags, const uint8_t *arities)
+{
+  for (uint32_t i = 0; i < eng->num_case_arities; i++) {
+    struct case_arity *c = &eng->case_arities[i];
+    if (c->m == m && memcmp(c->arities, arities, m) == 0 &&
+        (tags ? c->tags && memcmp(c->tags, tags, m * sizeof(uint16_t)) == 0 : !c->tags))
+      return i;
+  }
+  if (eng->num_case_arities >= eng->max_case_arities) {
+    if (eng->num_case_arities >= MAX_CASE_ARITIES)
+      ERR("too many case arities");
+    eng->max_case_arities = eng->max_case_arities ? 2 * eng->max_case_arities : 64;
+    eng->case_arities = mrealloc(eng->case_arities, eng->max_case_arities * sizeof(struct case_arity));
+  }
+  struct case_arity *c = &eng->case_arities[eng->num_case_arities];
+  c->m = m;
+  c->arities = mmalloc(m);
+  memcpy(c->arities, arities, m);
+  c->tags = 0;
+  if (tags) {
+    c->tags = mmalloc(m * sizeof(uint16_t));
+    memcpy(c->tags, tags, m * sizeof(uint16_t));
+  }
+  return eng->num_case_arities++;
+}
 
 /* REG(f) is the field f of the engine.  evali keeps some fields in locals
  * (see EV_SAVE below), and inside evali REG(f) is that local. */
 #define REG(f) (eng->f)
 
 /* The program name and arguments of an engine that is given none. */
-static char *default_argv[] = { "<mhs_init>", 0 };
+static char * const default_argv[] = { "<mhs_init>", 0 };
 
 /* The parameters of an engine when no flags are given. */
 const struct engine_params default_engine_params = {
@@ -1406,7 +1436,7 @@ const struct engine_params default_engine_params = {
   STACK_SIZE,                   /* stack_size */
   0,                            /* verbose */
   0,                            /* gcbell */
-  1, default_argv               /* argc, argv */
+  1, (char **)default_argv      /* argc, argv */
 };
 
 /* The first engine that was created, see new_engine().
@@ -1548,6 +1578,7 @@ struct mthread {
                                   * When woken from take_mvar/read_mvar: value handed over by put_mvar. */
   bool            mt_mvdone;     /* Set when a blocked put_mvar completes by handoff in take_mvar. */
   bool            mt_mark;       /* marked as accessible */
+  bool            mt_callback;   /* a JavaScript callback's thread: report an uncaught exception */
   uvalue_t        mt_id;         /* thread number, thread 1 is the main thread */
 #if WANT_IO_POLL
   int             mt_fd;         /* The file descriptor that we are waiting on,
@@ -1569,8 +1600,8 @@ struct mvar {
   struct mqueue   mv_read;      /* queue of threads waiting for read (only when empty) */
   bool            mv_mark;      /* marked as accessible */
 };
-counter_t        slice = SLICE;     /* normal time slice;
-                                     * on an M4 Mac this is about 0.3ms */
+static const counter_t slice = SLICE;     /* normal time slice;
+                                           * on an M4 Mac this is about 0.3ms */
 
 /****** StablePtr ******/
 
@@ -1665,6 +1696,7 @@ void pp(struct engine *eng, FILE*, NODEPTR);
 #define combIOTHEN          mk_TAG(T_IO_THEN)
 #define combSETMASKINGSTATE mk_TAG(T_IO_SETMASKINGSTATE)
 #define combPERFORMIO       mk_TAG(T_IO_PERFORMIO)
+#define combTAKEMVAR        mk_TAG(T_IO_TAKEMVAR)
 #define combBININT1         mk_TAG(T_BININT1)
 #define combBININT2         mk_TAG(T_BININT2)
 #define combUNINT1          mk_TAG(T_UNINT1)
@@ -1719,7 +1751,11 @@ gc_for(struct engine *eng, size_t k)
 static INLINE void
 eng_gc_check(struct engine *eng, size_t k)
 {
-  if (k < eng->num_free)
+  if (k < eng->num_free
+#if defined(__EMSCRIPTEN__)
+      && eng->num_jsval_alloc < JSVAL_GC_LIMIT
+#endif
+      )
     return;
   gc_for(eng, k);
 }
@@ -2033,6 +2069,12 @@ throwto(struct engine *eng, struct mthread *mt, NODEPTR exn)
     printf("throwto: id=%d put exn\n", (int)mt->mt_id);
   }
 #endif  /* THREAD_DEBUG */
+#if defined(__EMSCRIPTEN__)
+  if (eng->in_js_callback) {    /* a callback must not block, see js_throwto */
+    js_throwto(eng, mt, exn);
+    return;
+  }
+#endif  /* __EMSCRIPTEN__ */
   if (!is_NIL(mt->mt_exn->mv_data)) {
     /* Another exception is already pending on mt; wait until mt takes it or exits. */
     me = remove_q_head(&eng->runq);
@@ -2159,6 +2201,12 @@ yield(struct engine *eng)
   }
 
 // printf("yield %p %d\n", runq, (int)stack_ptr);
+#if defined(__EMSCRIPTEN__)
+  if (eng->in_js_callback) {    /* a callback runs to completion, see js_yield */
+    js_yield(eng);
+    return;
+  }
+#endif  /* __EMSCRIPTEN__ */
   /* if there is nothing after in the runq then there is no need to reschedule */
   if (!eng->runq.mq_head->mt_queue) {
 #if THREAD_DEBUG
@@ -2204,6 +2252,7 @@ new_thread(struct engine *eng, NODEPTR root)
   mt->mt_mvdone = false;
   mt->mt_slice = 0;
   mt->mt_mark = false;
+  mt->mt_callback = false;
   mt->mt_num_slices = 0;
   mt->mt_id = eng->num_thread_create++;
 #if WANT_IO_POLL
@@ -2901,6 +2950,9 @@ new_ap(struct engine *eng, NODEPTR f, NODEPTR a)
 NODEPTR evali(struct engine *eng, NODEPTR n);
 
 
+static void run_threads(struct engine *eng);
+static void main_finish(struct engine *eng);
+
 void
 start_exec(struct engine *eng, NODEPTR root)
 {
@@ -2909,6 +2961,17 @@ start_exec(struct engine *eng, NODEPTR root)
   mt = new_thread(eng, new_ap(eng, root, eng->combWorld)); /* main thread */
   mt->mt_id = MAIN_THREAD;                  /* make it the main thread in case this is foreign export calling */
   eng->main_thread = mt;
+  run_threads(eng);
+}
+
+/* Run threads until the main thread is done.  Under emscripten it also returns
+ * when every thread is blocked (js_suspend), to be resumed from the JavaScript event
+ * loop (mhs_js_run_threads), and it keeps running the other threads after the main
+ * thread is done while JavaScript callbacks keep the program alive. */
+static void
+run_threads(struct engine *eng)
+{
+  struct mthread *mt;
 
   switch(setjmp(eng->sched)) {
   case mt_main:
@@ -2925,6 +2988,10 @@ start_exec(struct engine *eng, NODEPTR root)
       ERR("FATAL: exception while trying to die");
       EXIT(1);
     }
+#if defined(__EMSCRIPTEN__)
+    if (eng->runq.mq_head->mt_callback && eng->runq.mq_head->mt_id != MAIN_THREAD)
+      report_callback_exn(eng, eng->the_exn); /* the callback had been left blocked: no JavaScript caller */
+#endif
     mt = remove_q_head(&eng->runq);
     if (mt->mt_id == MAIN_THREAD) {
       die_exn(eng, eng->the_exn);
@@ -2940,8 +3007,10 @@ start_exec(struct engine *eng, NODEPTR root)
       mt->mt_mvdone = false;
       release_throwto(eng, mt);      /* release anyone blocked in throwTo to it */
       /* Child threads from forkIO wrap actions in childHandler, so only
-       * unguarded RTS-spawned threads (e.g. weak finalizers) reach here. */
-      if (!(get_XTAG(eng->the_exn) == D_INT &&
+       * unguarded RTS-spawned threads (e.g. weak finalizers) reach here.
+       * A JavaScript callback's thread was reported above. */
+      if (!mt->mt_callback &&
+          !(get_XTAG(eng->the_exn) == D_INT &&
             (GETVALUE(eng->the_exn) == exn_threadkilled ||
              GETVALUE(eng->the_exn) == exn_blockedmvar ||
              GETVALUE(eng->the_exn) == exn_blockedstm))) {
@@ -2964,6 +3033,15 @@ start_exec(struct engine *eng, NODEPTR root)
   }
 #endif  /* THREAD_DEBUG */
   for(;;) {
+#if defined(__EMSCRIPTEN__)
+    if (eng->main_finished && !eng->js_keep_alive) {
+      /* the last callback that kept the program alive after main has been freed: it's all over */
+      eng->main_thread = 0;
+      return;
+    }
+    if (!eng->runq.mq_head && js_suspend(eng)) /* all threads are blocked: return to the JavaScript event loop */
+      return;
+#endif  /* __EMSCRIPTEN__ */
     if (!eng->runq.mq_head)
       pause_exec(eng);
     mt = eng->runq.mq_head;          /* front thread */
@@ -2993,12 +3071,17 @@ start_exec(struct engine *eng, NODEPTR root)
     release_throwto(eng, mt);        /* release anyone blocked in throwTo to it */
 
     if (mt->mt_id == MAIN_THREAD) {
-      eng->main_thread = 0;
 #if THREAD_DEBUG
       if (thread_trace) {
         printf("start_exec: main thread done\n");
       }
 #endif  /* THREAD_DEBUG */
+#if defined(__EMSCRIPTEN__)
+      eng->main_finished = 1;        /* only main is the main thread here: see ffe_eval */
+      if (eng->js_keep_alive)        /* JavaScript callbacks exist: the program is not over */
+        continue;
+#endif  /* __EMSCRIPTEN__ */
+      eng->main_thread = 0;
       return;                   /* when the main thread dies it's all over */
     }
   }
@@ -3202,6 +3285,7 @@ struct {
   { "IO.yield", T_IO_YIELD, 1 },
   { "IO.newmvar", T_IO_NEWMVAR, 1 },
   { "IO.takemvar", T_IO_TAKEMVAR, 2 },
+  { "IO.jsawait", T_IO_JSAWAIT, 3 },
   { "IO.putmvar", T_IO_PUTMVAR, 3 },
   { "IO.readmvar", T_IO_READMVAR, 2 },
   { "IO.trytakemvar", T_IO_TRYTAKEMVAR, 2 },
@@ -3292,7 +3376,7 @@ struct {
 };
 
 #if GCRED
-enum node_tag flip_ops[T_LAST_TAG+1];
+static enum node_tag flip_ops[T_LAST_TAG+1];
 #endif
 
 /*
@@ -3354,6 +3438,27 @@ lookup_primop(const char *name)
   return -1;
 }
 
+/* Populate the immutable global lookup tables derived from primops[].
+ * Called once during first engine creation. */
+static void
+init_tables(void)
+{
+  size_t j;
+
+  if (tag_arity[T_I])
+    return;
+  /* Initialize node name array.
+   * Go backwards, so that the first name of a tag wins, e.g., I and not its aliases ord and chr. */
+  for (j = sizeof primops / sizeof primops[0]; j-- > 0; ) {
+    tag_names[primops[j].tag] = primops[j].name;
+    tag_arity[primops[j].tag] = primops[j].arity;
+#if GCRED
+    flip_ops[primops[j].tag] = primops[j].flipped;
+#endif
+  }
+  init_primop_hash();
+}
+
 #if WANT_STDIO
 /* Create a dummy foreign pointer for the standard stdio handles. */
 /* These handles are never gc():d. */
@@ -3369,12 +3474,29 @@ mk_std(NODEPTR n, FILE *f)
   fp->payload.bs_array = bf;
   fp->finalizer = fin;
 }
+
+/* Free the wrappers allocated by mk_std without closing the underlying FILE*. */
+static void
+free_std(NODEPTR n)
+{
+  if (is_NIL(n))
+    return;
+  struct forptr *fp = FORPTR(n);
+  if (!fp)
+    return;
+  struct BFILE_utf8 *u = (struct BFILE_utf8 *)fp->payload.bs_array;
+  if (u) {
+    FREE(u->bfile);
+    FREE(u);
+  }
+  FREE(fp->finalizer);
+  FREE(fp);
+}
 #endif
 
 void
 init_nodes(struct engine *eng)
 {
-  size_t j;
   NODEPTR x;
 
   eng->cells = mmalloc(eng->params.heap_size * sizeof(node));
@@ -3386,17 +3508,6 @@ init_nodes(struct engine *eng)
   eng->heap_start = 0;
   mark_all_free(eng);
   eng->num_free = eng->params.heap_size;
-
-  /* Initialize node name array.
-   * Go backwards, so that the first name of a tag wins, e.g., I and not its aliases ord and chr. */
-  for (j = sizeof primops / sizeof primops[0]; j-- > 0; ) {
-    tag_names[primops[j].tag] = primops[j].name;
-    tag_arity[primops[j].tag] = primops[j].arity;
-#if GCRED
-    flip_ops[primops[j].tag] = primops[j].flipped;
-#endif
-  }
-  init_primop_hash();
 
   /* Set up permanent nodes */
 #if INTTABLE
@@ -3419,7 +3530,7 @@ init_nodes(struct engine *eng)
   x = new_ap(eng, combU, x);                      /* (U (K2 A)) */
   {
     uint8_t arities[1] = { 2 };              /* SomeException has a dictionary and a value */
-    eng->combShowExn = new_ap(eng, mk_CASE(V_CASED, find_case_arity(1, 0, arities)), x); /* (D_2 (U (K2 A))) */
+    eng->combShowExn = new_ap(eng, mk_CASE(V_CASED, find_case_arity(eng, 1, 0, arities)), x); /* (D_2 (U (K2 A))) */
   }
 
   /* The IO monad uses pairs implemented with Scott encoding, i.e., with P */
@@ -4100,6 +4211,9 @@ gc(struct engine *eng)
   sweep_weaks(eng);
 
   eng->gc_mark_time += GETTIMEMILLI();
+#if defined(__EMSCRIPTEN__)
+  eng->num_jsval_alloc = 0;
+#endif
 
   if (eng->num_marked > eng->max_num_marked)
     eng->max_num_marked = eng->num_marked;
@@ -5041,7 +5155,7 @@ parse(struct engine *eng, struct parse_ctx *pc, BFILE *f)
             DESER_ERR("parse D");
           arities[m++] = (uint8_t)a;
         } while (gobble(f, '_'));
-        r = mk_CASE(V_CASED, find_case_arity(m, 0, arities));
+        r = mk_CASE(V_CASED, find_case_arity(eng, m, 0, arities));
         PUSH(r);
         break;
       } else {
@@ -5074,7 +5188,7 @@ parse(struct engine *eng, struct parse_ctx *pc, BFILE *f)
           tags[m] = (uint16_t)k;
           arities[m++] = (uint8_t)a;
         } while (gobble(f, '_'));
-        r = mk_CASE(c == 'E' ? V_CASES : V_LOOKS, find_case_arity(m, tags, arities));
+        r = mk_CASE(c == 'E' ? V_CASES : V_LOOKS, find_case_arity(eng, m, tags, arities));
         PUSH(r);
         break;
       } else {
@@ -5515,7 +5629,7 @@ printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool pr
 #endif
   case V_CASED:
     {
-      struct case_arity *c = get_case_arity(n);
+      struct case_arity *c = get_case_arity(eng, n);
       putb('D', f);
       for (uint32_t k = 0; k < c->m; k++) {
         putb('_', f);
@@ -5526,7 +5640,7 @@ printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool pr
   case V_CASES:
   case V_LOOKS:
     {
-      struct case_arity *c = get_case_arity(n);
+      struct case_arity *c = get_case_arity(eng, n);
       putb(tag == V_CASES ? 'E' : 'M', f);
       for (uint32_t j = 0; j < c->m; j++) {
         putb('_', f);
@@ -6569,7 +6683,7 @@ rnf(struct engine *eng, value_t noerr, NODEPTR n)
  * if it never reduces (a constructor).  For the combinators that also reduce
  * with fewer arguments (e.g., B' x y = B (x y)) it is the smaller number. */
 static INLINE int
-arity_virt(NODEPTR h)
+arity_virt(struct engine *eng, NODEPTR h)
 {
   enum node_tag t = get_VIRT_TAG(h);
   switch (t) {
@@ -6578,9 +6692,9 @@ arity_virt(NODEPTR h)
   case V_LOOKS:
     return -1;
   case V_CASED:
-    return get_case_arity(h)->m + 1;
+    return get_case_arity(eng, h)->m + 1;
   case V_CASES:
-    return get_case_arity(h)->m + 2;
+    return get_case_arity(eng, h)->m + 2;
   default:
     return tag_arity[t];
   }
@@ -6591,12 +6705,12 @@ arity_virt(NODEPTR h)
  * at most its fields, or a partial application.  So count the arguments down
  * the spine, and compare with the arity of the head. */
 static INLINE bool
-is_whnf(NODEPTR n)
+is_whnf(struct engine *eng, NODEPTR n)
 {
   int d = 0;                    /* arguments so far */
   for (;;) {
     if (is_VIRT(n)) {
-      int a = arity_virt(n);
+      int a = arity_virt(eng, n);
       return a < 0 || d < a;
     }
     NODEPTR f = FUN(n);
@@ -7430,7 +7544,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_RTSINFO:
     GCCHECK(2);
     CHKARG1;                    /* x = ST */
-    GOPAIR(mkPtr(eng, &rts_info));
+    GOPAIR(mkPtr(eng, &eng->rts_info));
   case T_IO_PRINT:
     hdr = false;
     goto ser;
@@ -7739,6 +7853,30 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GCCHECKSAVE(res, 1);
       POPN(2);
       GOPAIR(res);
+    }
+  case T_IO_JSAWAIT:
+    /* jsawait kind promise :: IO (Int, r)
+     * Wait for a JavaScript Promise (an asynchronous import, see js_await in jsffi.c):
+     *   jsawait kind promise st  -->  takeMVar mv st
+     * where the JavaScript side fills mv with (err, value) when the Promise settles
+     * (mhs_js_settle); Mhs.Wasm.Prim._jsAwaitResult returns the value or throws.
+     * Like every IO primitive it does nothing until it gets the state, so the
+     * action can be run again (and then waits for the Promise again). */
+    {
+#if defined(__EMSCRIPTEN__)
+      CHECK(3);                 /* arg0 = kind, arg1 = promise, arg2 = ST */
+      /* Evaluate the arguments while they are on the stack, one at a time (a GC can
+       * free an indirection that only a local variable refers to).  The GCCHECK of
+       * js_await covers the MVar node and the application below. */
+      int kind = (int)evalint(eng, STKARG(0));
+      int prom = (int)(intptr_t)evalforptr(eng, STKARG(1))->payload.bs_array;
+      NODEPTR mvn = js_await(eng, kind, prom);
+      NODEPTR st = STKARG(2);
+      POPN(3);
+      GOAP2(combTAKEMVAR, mvn, st);
+#else
+      ERR("jsawait: JavaScript imports need the emscripten target");
+#endif
     }
   case T_IO_PUTMVAR:
     {
@@ -8423,8 +8561,8 @@ ev_constr_alloc(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *b
  * which have a single caller each, into evali in spite of NOINLINE.  V8 does not
  * optimize the result ("Function is too big to be optimized"), so all of evali
  * runs slowly.  A call through a volatile pointer cannot be inlined. */
-static struct prim_res (* volatile evalprimop_p)(struct engine *, NODEPTR, enum node_tag, NODEPTR *) = evalprimop;
-static struct prim_res (* volatile evalprimret_p)(struct engine *, NODEPTR, enum node_tag) = evalprimret;
+static struct prim_res (* const volatile evalprimop_p)(struct engine *, NODEPTR, enum node_tag, NODEPTR *) = evalprimop;
+static struct prim_res (* const volatile evalprimret_p)(struct engine *, NODEPTR, enum node_tag) = evalprimret;
 #define EVALPRIMOP evalprimop_p
 #define EVALPRIMRET evalprimret_p
 #else
@@ -8576,12 +8714,12 @@ evali(struct engine *eng, NODEPTR an)
   case T_Y:                CHKARG1; GOAP(x, n);                                           /* n@(Y x) = x n */
   case T_B:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP(x, mk_ap_node(p0, y, z)); }                              /* B x y z = x (y z) */
   case T_BB:   if (!HASNARGS(4)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(eng->red_bb); GOAP(combB, mk_ap_node(p0, x, y));             /* B' x y = B (x y) */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; GCRED_COUNT(eng->red_bb); GOAP(combB, mk_ap_node(p0, x, y));             /* B' x y = B (x y) */
                } else {
                  struct node *p0, *p1; ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, y, mk_ap_node(p1, z, w));                       /* B' x y z w = x y (z w) */
                }
   case T_Z:    if (!HASNARGS(3)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(eng->red_z); GOAP(combK, mk_ap_node(p0, x, y));              /* Z x y = K (x y) */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; GCRED_COUNT(eng->red_z); GOAP(combK, mk_ap_node(p0, x, y));              /* Z x y = K (x y) */
                } else {
                  CHKARG3; GOAP(x, y);                                                                                           /* Z x y z = x y */
                }
@@ -8591,22 +8729,22 @@ evali(struct engine *eng, NODEPTR an)
   t_p:
   case T_P:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP2_P(p0, z, x, y); }                                       /* P x y z = z x y */
   case T_R:    if(!HASNARGS(3)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; COUNT(eng->red_r); GOAP2_P(p0, combC, y, x);                       /* R x y = C y x */
+                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; GCRED_COUNT(eng->red_r); GOAP2_P(p0, combC, y, x);                       /* R x y = C y x */
                } else {
                  struct node *p0; ALLOC1(p0); POPARG3; GOAP2_P(p0, y, z, x);                                                   /* R x y z = y z x */
                }
   case T_O:    { struct node *p0; CHECK(4); ALLOC1(p0); POPARG4; GOAP2_P(p0, w, x, y); }                                       /* O x y z w = w x y */
   case T_K2:   if (!HASNARGS(3)) {
-                           CHKARG2; COUNT(eng->red_k2); GOAP(combK, x); } else {               /* K2 x y = K x */
+                           CHKARG2; GCRED_COUNT(eng->red_k2); GOAP(combK, x); } else {               /* K2 x y = K x */
                            CHKARG3; GOIND(x); }                                           /* K2 x y z = *x */
   case T_K3:   if (!HASNARGS(4)) {
-                           CHKARG2; COUNT(eng->red_k3); GOAP(combK2, x); } else {              /* K3 x y = K2 x */
+                           CHKARG2; GCRED_COUNT(eng->red_k3); GOAP(combK2, x); } else {              /* K3 x y = K2 x */
                            CHKARG4; GOIND(x); }                                           /* K3 x y z w = *x */
   case T_K4:   if (!HASNARGS(5)) {
-                           CHKARG2; COUNT(eng->red_k4); GOAP(combK3, x); } else {              /* K4 x y = K3 x */
+                           CHKARG2; GCRED_COUNT(eng->red_k4); GOAP(combK3, x); } else {              /* K4 x y = K3 x */
                            CHKARG5; GOIND(x); }                                           /* K4 x y z w v = *x */
   case T_CCB:  if (!HASNARGS(4)) {
-                 struct node *p0, *p1; CHECK(3); ALLOC2(p0, p1); POPARG3; COUNT(eng->red_ccb); GOAP2_P(p0, combB, mk_ap_node(p1, x, z), y); /* C'B x y z = B (x z) y */
+                 struct node *p0, *p1; CHECK(3); ALLOC2(p0, p1); POPARG3; GCRED_COUNT(eng->red_ccb); GOAP2_P(p0, combB, mk_ap_node(p1, x, z), y); /* C'B x y z = B (x z) y */
                } else {
                  struct node *p0, *p1; ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, z, mk_ap_node(p1, y, w));                       /* C'B x y z w = x z (y w) */
                }
@@ -8762,7 +8900,7 @@ evali(struct engine *eng, NODEPTR an)
    */
   case V_CASED:
     {
-      int m = get_case_arity(n)->m;
+      int m = get_case_arity(eng, n)->m;
       CHECK(m + 1);
       n = ARG(TOP(m));
       PUSH(mk_CASE(V_LOOKD, m));
@@ -8771,7 +8909,7 @@ evali(struct engine *eng, NODEPTR an)
   case V_CASES:
     {
       uint32_t i = get_case_index(n);
-      int m = case_arities[i].m;
+      int m = eng->case_arities[i].m;
       CHECK(m + 2);
       n = ARG(TOP(m + 1));
       PUSH(mk_CASE(V_LOOKS, i));
@@ -8806,7 +8944,7 @@ evali(struct engine *eng, NODEPTR an)
          *                                                                  -->  d, when no kj is k
          * The constructor numbers are increasing, so use binary search.
          */
-        struct case_arity *c = get_case_arity(p);
+        struct case_arity *c = get_case_arity(eng, p);
         int lo = 0, hi = c->m;  /* search arms [lo, hi) */
         npop = nn + 3 + c->m;
         for (;;) {
@@ -9066,7 +9204,7 @@ evali(struct engine *eng, NODEPTR an)
 #endif
   //fprintf(stderr, "evali exit stack_ptr=%d\n", (int)stack_ptr);
 #if EXTRASANITY
-  if (!is_whnf(n))
+  if (!is_whnf(eng, n))
     ERR("evali: the result is not in WHNF");
 #endif
   EV_SAVE();
@@ -9079,28 +9217,34 @@ evali(struct engine *eng, NODEPTR an)
 #undef GCCHECK
 #define GCCHECK(n) eng_gc_check(eng, (n))
 
+/* The message of an RTS generated exception. */
+static const char *
+rts_exn_msg(enum rts_exn eexn)
+{
+  static const char *msgs[] =
+    { "stack overflow",
+      "heap overflow",
+      "thread killed",
+      "user interrupt",
+      "DivideByZero",
+      "blocked MVar",
+      "blocked STM",
+      "arithmetic overflow",
+      "Serialize",
+      "Deserialize",
+      "<<loop>>",
+    };
+  if (eexn < 0 || eexn >= exn_last)
+    return "unknown";
+  return msgs[eexn];
+}
+
 static const char *
 exn_msg(struct engine *eng, NODEPTR exn)
 {
   if (get_XTAG(exn) == D_INT) {
     /* This is the special hack for RTS generated exception, represented by a D_INT */
-    enum rts_exn eexn = GETVALUE(exn);
-    static const char *msgs[] =
-      { "stack overflow",
-        "heap overflow",
-        "thread killed",
-        "user interrupt",
-        "DivideByZero",
-        "blocked MVar",
-        "blocked STM",
-        "arithmetic overflow",
-        "Serialize",
-        "Deserialize",
-        "<<loop>>",
-      };
-    if (eexn < 0 || eexn >= exn_last)
-      return "unknown";
-    return msgs[eexn];
+    return rts_exn_msg(GETVALUE(exn));
   }
   /* just overwrite the top stack element, we don't need it */
   CLEARSTK();
@@ -9112,6 +9256,8 @@ exn_msg(struct engine *eng, NODEPTR exn)
   return msg;
 }
 
+NORETURN static void die_msg(struct engine *eng, const char *msg);
+
 NORETURN void
 die_exn(struct engine *eng, NODEPTR exn)
 {
@@ -9121,7 +9267,14 @@ die_exn(struct engine *eng, NODEPTR exn)
    * (combShowExn exn) and evaluate it.
    */
   eng->in_raise = true;
-  const char *msg = exn_msg(eng, exn);
+  die_msg(eng, exn_msg(eng, exn));
+}
+
+/* End the program because of an uncaught exception, with message msg. */
+NORETURN
+static void
+die_msg(struct engine *eng, const char *msg)
+{
 #if WANT_STDIO
   /* A horrible hack until we get proper exceptions */
   if (strcmp(msg, "ExitSuccess") == 0) {
@@ -9186,6 +9339,45 @@ open_code(const char *fn, size_t *sizep)
   return 0;
 }
 
+/* Process-wide one-time initialization (platform setup, clocks, signals,
+ * immutable primop lookup tables, and the JS bridge). */
+static void
+init_runtime_once(void)
+{
+  if (tag_arity[T_I])
+    return;
+
+#if 0
+  /* MINGW doesn't do buffering right */
+  setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
+  setvbuf(stderr, NULL, _IONBF, BUFSIZ);
+#endif
+
+#ifdef INITIALIZATION
+  main_setup(); /* Do platform specific start-up. */
+#endif
+
+#ifdef CLOCK_INIT
+  CLOCK_INIT();
+#endif
+
+#if WANT_SIGINT
+  {
+    (void)signal(SIGINT, handle_sigint);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+  }
+#endif
+
+  init_tables();
+
+#if defined(__EMSCRIPTEN__)
+  js_init();
+#endif
+}
+
 /*
  * Create an engine, and read the code of its program from bf.  This closes bf.
  * Returns 0 if there is no bf.
@@ -9200,32 +9392,7 @@ new_engine(const struct engine_params *params, BFILE *bf)
   if (!bf)
     return 0;
 
-  if (first) {
-    /* Things that are done once, and not for every engine. */
-#if 0
-    /* MINGW doesn't do buffering right */
-    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
-    setvbuf(stderr, NULL, _IONBF, BUFSIZ);
-#endif
-
-#ifdef INITIALIZATION
-    main_setup(); /* Do platform specific start-up. */
-#endif
-
-#ifdef CLOCK_INIT
-    CLOCK_INIT();
-#endif
-
-#if WANT_SIGINT
-    {
-      (void)signal(SIGINT, handle_sigint);
-      sigset_t set;
-      sigemptyset(&set);
-      sigaddset(&set, SIGINT);
-      sigprocmask(SIG_UNBLOCK, &set, NULL);
-    }
-#endif
-  }
+  init_runtime_once();
 
   eng = calloc(1, sizeof *eng);
   if (!eng)
@@ -9237,6 +9404,8 @@ new_engine(const struct engine_params *params, BFILE *bf)
     eng->params.argc = default_engine_params.argc;
     eng->params.argv = default_engine_params.argv;
   }
+  eng->rts_info = rts_info_init;
+  eng->rts_info.case_arities = &eng->case_arities;
   eng->boot_time = GETTIMEMICRO();
   eng->num_thread_create = MAIN_THREAD;
   eng->sp_capacity = 4;         /* initial size of stable pointer table */
@@ -9302,6 +9471,78 @@ new_engine(const struct engine_params *params, BFILE *bf)
   gc(eng);                      /* this finds some more GC reductions */
   eng->want_gc_red = 0;         /* can be enabled, but it is rarely a win */
   return eng;
+}
+
+/* Release all resources of an engine. */
+void
+free_engine(struct engine *eng)
+{
+  if (!eng)
+    return;
+  if (eng == glob_engine) {
+    if (xffe_table) {
+      for (struct ffe_entry *f = xffe_table; f->ffe_name; f++)
+        f->ffe_value = 0;
+    }
+    glob_engine = 0;
+  }
+  /* Run finalizers and free all foreign pointers */
+  for (struct final *fin = eng->final_root; fin; ) {
+    struct final *next = fin->next;
+    void (*f)(void *) = (void (*)(void *))fin->final;
+    if (f)
+      (*f)(fin->arg);
+    for (struct forptr *p = fin->back; p; ) {
+      struct forptr *q = p->next;
+      FREE(p);
+      p = q;
+    }
+    FREE(fin);
+    fin = next;
+  }
+#if WANT_STDIO
+  free_std(eng->comb_stdin);
+  free_std(eng->comb_stdout);
+  free_std(eng->comb_stderr);
+#endif
+  for (struct ioarray *arr = eng->array_root; arr; ) {
+    struct ioarray *next = arr->next;
+    FREE(arr);
+    arr = next;
+  }
+  for (struct mthread *mt = eng->all_threads; mt; ) {
+    struct mthread *next = mt->mt_next;
+    FREE(mt);
+    mt = next;
+  }
+  for (struct mvar *mv = eng->all_mvars; mv; ) {
+    struct mvar *next = mv->mv_next;
+    FREE(mv);
+    mv = next;
+  }
+  for (struct weak_ptr *wp = eng->allweaks; wp; ) {
+    struct weak_ptr *next = wp->next;
+    FREE(wp);
+    wp = next;
+  }
+  for (uint32_t i = 0; i < eng->num_case_arities; i++) {
+    FREE(eng->case_arities[i].arities);
+    FREE(eng->case_arities[i].tags);
+  }
+  FREE(eng->case_arities);
+#if WANT_TICK
+  if (eng->tick_table) {
+    for (size_t i = 0; i < eng->tick_index; i++)
+      FREE(eng->tick_table[i].tick_name.bs_array);
+    FREE(eng->tick_table);
+  }
+#endif
+  FREE(eng->sp_table);
+  if (eng->stack_bot)
+    FREE(eng->stack_bot - eng->params.stack_size);
+  FREE(eng->free_map);
+  FREE(eng->cells);
+  FREE(eng);
 }
 
 /* Run the program of an engine.  This can only be done once. */
@@ -9420,10 +9661,10 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   PRINT("%"PCOMMA"15"PRIcounter" weakptr free\n", eng->num_gc_weak);
   {
     /* XXX temporary */
-    size_t bytes = max_case_arities * sizeof(struct case_arity);
-    for (uint32_t i = 0; i < num_case_arities; i++)
-      bytes += case_arities[i].m * (case_arities[i].tags ? 1 + sizeof(uint16_t) : 1);
-    PRINT("%"PCOMMA"15d case arity entries (%"PCOMMA"d bytes)\n", (int)num_case_arities, (int)bytes);
+    size_t bytes = eng->max_case_arities * sizeof(struct case_arity);
+    for (uint32_t i = 0; i < eng->num_case_arities; i++)
+      bytes += eng->case_arities[i].m * (eng->case_arities[i].tags ? 1 + sizeof(uint16_t) : 1);
+    PRINT("%"PCOMMA"15d case arity entries (%"PCOMMA"d bytes)\n", (int)eng->num_case_arities, (int)bytes);
   }
 #if MAXSTACKDEPTH
   PRINT("%"PCOMMA"15d max stack depth\n", (int)eng->max_stack_depth);
@@ -9462,32 +9703,50 @@ mhs_init(void)
     ERR("mhs_init: no code");
 }
 
+#if defined(__EMSCRIPTEN__)
+EMSCRIPTEN_KEEPALIVE            /* JavaScript calls it, see mhs_js_enter_main */
+#else
+static
+#endif
 int
-mhs_main(int argc, char **argv)
+mhs_main_body(int argc, char **argv, const uint8_t *comb, int comblen)
 {
   struct engine_params params = default_engine_params;
   struct main_flags mf = { "out.comb", 0, 0 };
   struct engine *eng;
   size_t file_size = 0;
-  counter_t instrs = 0;         /* instructions executed, if they are counted */
+  BFILE *bf;
 
 #if WANT_ARGS
   (void)decode_args(argc, argv, &params, &mf);
 #endif
-  eng = new_engine(&params, open_code(mf.inname, &file_size));
+  if (comb) {
+    file_size = comblen;
+    bf = openb_rd_mem(comb, comblen);
+  } else {
+    bf = open_code(mf.inname, &file_size);
+  }
+  eng = new_engine(&params, bf);
   if (!eng)
     ERR("no code");
 
+  eng->main_file_size = file_size;
+#if defined(__EMSCRIPTEN__)
+  eng->main_started = 1;        /* here, not in js_enter_main: USE_WEB_INPUT does not go through that */
+#endif
+#if WANT_TICK
+  eng->main_dump_ticks = mf.dump_ticks;
+#endif
 #if WANT_STDIO
-  heapoffs_t start_size = eng->num_marked;
+  eng->main_start_size = eng->num_marked;
   if (mf.outname) {
     /* Save GCed file (smaller), and exit. */
     FILE *out = fopen(mf.outname, "wb");
     if (!out)
       ERR1("cannot open output file %s", mf.outname);
-    struct BFILE *bf = add_FILE(out);
-    printb(eng, bf, eng->prog, true);
-    closeb(bf);
+    struct BFILE *obf = add_FILE(out);
+    printb(eng, obf, eng->prog, true);
+    closeb(obf);
     EXIT(0);
   }
   if (eng->params.verbose > 2) {
@@ -9504,7 +9763,56 @@ mhs_main(int argc, char **argv)
 #endif
   }
 #endif  /* WANT_KPERF */
-  run_engine(eng);
+  {
+    NODEPTR prog = eng->prog;
+    eng->prog = NIL_NODEPTR;
+    start_exec(eng, prog);
+  }
+#if defined(__EMSCRIPTEN__)
+  js_main_done(eng);            /* does not return */
+#endif
+  main_finish(eng);
+  return 0;
+}
+
+static int
+mhs_main_with_code(int argc, char **argv, const uint8_t *comb, int comblen)
+{
+#if defined(__EMSCRIPTEN__) && !defined(USE_WEB_INPUT)
+  return js_enter_main(argc, argv, comb, comblen); /* records a trap that unwinds main */
+#else
+  /* With USE_WEB_INPUT (target emscripten_web) the input routine sleeps with ASYNCIFY,
+   * which cannot unwind the C stack through the JavaScript frame of js_enter_main. */
+  return mhs_main_body(argc, argv, comb, comblen);
+#endif
+}
+
+int
+mhs_main(int argc, char **argv)
+{
+  return mhs_main_with_code(argc, argv, 0, 0);
+}
+
+/* The end of the program: flush, run the finalizers, print the statistics,
+ * and exit.  Under emscripten this can also run from mhs_js_run_threads(),
+ * when the main thread finishes after main() has returned to the JavaScript
+ * event loop.  While JavaScript callbacks keep the program alive it is not
+ * over: then this does nothing, and mhs_js_run_threads() calls it again when
+ * the last callback has been freed. */
+static void
+main_finish(struct engine *eng)
+{
+  counter_t instrs = 0;         /* instructions executed, if they are counted */
+#if defined(__EMSCRIPTEN__)
+  if (eng->js_keep_alive)
+    return;
+#endif
+#if WANT_STDIO
+  /* Flush standard handles in case there is some BFILE buffering */
+  flushb((BFILE*)FORPTR(eng->comb_stdout)->payload.bs_array);
+  flushb((BFILE*)FORPTR(eng->comb_stderr)->payload.bs_array);
+#endif  /* WANT_STDIO */
+  gc(eng);                      /* Run finalizers */
 #if WANT_KPERF
   instrs = end_kperf();
 #endif  /* WANT_KPERF */
@@ -9512,13 +9820,13 @@ mhs_main(int argc, char **argv)
 
 #if WANT_STDIO
   if (eng->params.verbose)
-    print_stats(eng, file_size, start_size, instrs);
+    print_stats(eng, eng->main_file_size, eng->main_start_size, instrs);
 #else
   (void)instrs;
 #endif  /* WANT_STDIO */
 
 #if WANT_TICK
-  if (mf.dump_ticks) {
+  if (eng->main_dump_ticks) {
     dump_tick_table(eng, stdout);
   }
 #endif
@@ -9591,6 +9899,13 @@ ffe_eval(struct engine *eng)
     /* threading active, run on current stack */
     (void)evali(eng, TOP(0));
   } else {
+#if defined(__EMSCRIPTEN__)
+    /* JavaScript calls the export from its event loop: the threads wait there, or
+     * there is no main at all (a module compiled with -c).  The export runs as a
+     * thread of its own, and must not block; start_exec() would return to JavaScript
+     * without a result if it did, and is only for main. */
+    js_ffe_eval(eng);
+#else  /* __EMSCRIPTEN__ */
     /* Start up the threading to evaluate the node.
      * start_exec() runs an IO action, i.e., it applies its argument to World.
      * The node is a value, not an IO action, so pass (K node), which
@@ -9599,6 +9914,7 @@ ffe_eval(struct engine *eng)
      */
     GCCHECK(2);                 /* K node, and the World application in start_exec */
     start_exec(eng, new_ap(eng, combK, TOP(0)));
+#endif  /* __EMSCRIPTEN__ */
   }
   /* The mhs_to_xxx functions bizarrely return the ARG(TOP(n+1)) value.
    * The wrapper will call with n=-1, so we need to put the result at ARG(TOP(0))
@@ -9743,6 +10059,8 @@ MHS_TO(mhs_to_CTime, evalint, time_t);
 MHS_TO(mhs_to_CIntPtr, evalint, intptr_t);
 MHS_TO(mhs_to_CUIntPtr, evalint, uintptr_t);
 
+#include "jsffi.c"
+
 /* The rest of this file was generated by the compiler, with some minor edits with #if. */
 from_t mhs_GETRAW(struct engine *eng, int s) { return  mhs_from_Int(eng, s, 0, GETRAW()); }
 from_t mhs_GETTIMEMICRO(struct engine *eng, int s) { return  mhs_from_Int(eng, s, 0, GETTIMEMICRO()); }
@@ -9782,7 +10100,7 @@ from_t mhs_powf(struct engine *eng, int s) { return mhs_from_Float(eng, s, 2, po
 from_t mhs_js_debug(struct engine *eng, int s) { EM_ASM({ console.log(UTF8ToString($0)) }, mhs_to_Ptr(eng, s, 0)); return mhs_from_Unit(eng, s, 1); }
 from_t mhs_js_eval_run(struct engine *eng, int s) { EM_ASM({ eval(UTF8ToString($0)) }, mhs_to_Ptr(eng, s, 0)); return mhs_from_Unit(eng, s, 1); }
 from_t mhs_js_eval_call(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 1, EM_ASM_PTR({ return stringToNewUTF8(JSON.stringify(eval(UTF8ToString($0)))) }, mhs_to_Ptr(eng, s, 0))); }
-from_t mhs_js_set_haskellCallback(struct engine *eng, int s) { EM_ASM({ _haskellCallback = $0 }, mhs_to_Int(eng, s, 0)); return mhs_from_Unit(eng, s, 1); }
+from_t mhs_js_set_haskellCallback(struct engine *eng, int s) { EM_ASM({ globalThis._haskellCallback = $0 }, mhs_to_Int(eng, s, 0)); return mhs_from_Unit(eng, s, 1); }
 #endif
 
 #if WANT_STDIO
@@ -10511,7 +10829,7 @@ const struct ffi_entry ffi_table[] = {
   { 0,0 }
 };
 
-int num_ffi = sizeof(ffi_table) / sizeof(ffi_table[0]);
+const int num_ffi = sizeof(ffi_table) / sizeof(ffi_table[0]);
 
 
 

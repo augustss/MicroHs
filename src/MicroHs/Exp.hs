@@ -15,6 +15,7 @@ import Data.Char
 import Data.List
 import MicroHs.Ident
 import MicroHs.Expr(Lit(..), PrimOp(..), showLit, CType(..), lPrim)
+import MicroHs.Lex(readInt)
 import MicroHs.List
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import Debug.Trace
@@ -67,11 +68,10 @@ substExp si se ae =
                  ae
                else if i `elem` freeVars se then
                  let
-                   fe = allVarsExp e
-                   ase = allVarsExp se
-                   j = head [ v | n <- enumFrom (0::Int),
-                              let { v = mkIdent ("a" ++ show n) },
-                              v `notElem` ase, v `notElem` fe, v /= si ]
+                   index v = case unIdent v of
+                               'a' : ds@(_:_) | all isDigit ds -> readInt ds
+                               _ -> -1 :: Int
+                   j = mkIdent ("a" ++ show (1 + maximum (map index (si : allVarsExp se ++ allVarsExp e))))
                  in
                    --trace ("substExp " ++ show [si, i, j]) $
                    Lam j (substExp si se (substExp i (Var j) e))

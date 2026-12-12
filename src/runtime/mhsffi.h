@@ -74,6 +74,9 @@ from_t mhs_from_CTime(struct engine *, intptr_t, int, time_t); /* XXX wrong */
 from_t mhs_from_CIntPtr(struct engine *, intptr_t, int, intptr_t);
 from_t mhs_from_CUIntPtr(struct engine *, intptr_t, int, uintptr_t);
 from_t mhs_from_Unit(struct engine *, intptr_t, int);
+#if defined(__EMSCRIPTEN__)
+from_t mhs_from_JSVal(struct engine *, intptr_t, int, int);
+#endif
 
 flt64_t            mhs_to_Double(struct engine *, intptr_t, int);
 flt32_t            mhs_to_Float(struct engine *, intptr_t, int);
@@ -101,6 +104,26 @@ time_t             mhs_to_CTime(struct engine *, intptr_t, int); /* XXX wrong */
 // ssize_t            mhs_to_CSSize(struct engine *, intptr_t, int);
 intptr_t           mhs_to_CIntPtr(struct engine *, intptr_t, int);
 uintptr_t          mhs_to_CUIntPtr(struct engine *, intptr_t, int);
+#if defined(__EMSCRIPTEN__)
+uintptr_t          mhs_to_HsStablePtr(struct engine *, intptr_t, int);
+int                mhs_to_JSVal(struct engine *, intptr_t, int);
+#endif
+
+#if defined(__EMSCRIPTEN__)
+/* MicroHs.FFI compiles the code of a foreign import javascript to an MHS_EM_JS
+ * function.  It is emscripten's _EM_JS, what EM_JS expands to, which takes the
+ * code as a C string, so the code need not consist of C tokens.  _EM_JS is not
+ * documented, so the dependency on it is kept here, and an emscripten without
+ * it fails to compile with this message. */
+#include <emscripten/em_js.h>
+#if !defined(_EM_JS)
+#error "foreign import javascript needs _EM_JS from emscripten/em_js.h"
+#endif
+#define MHS_EM_JS(ret, c_name, js_name, params, code) _EM_JS(ret, c_name, js_name, params, code)
+#endif
+
+/* The JavaScript FFI (GHC.Wasm.Prim); does nothing without JavaScript. */
+void       js_free_jsval(void *);
 
 struct engine *ffe_engine(void);
 void       ffe_push(struct engine *, struct node *);

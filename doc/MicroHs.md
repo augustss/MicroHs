@@ -392,17 +392,159 @@ Alternatively, `mhs -c ForExp -oForExpHs.c` writes the C code for the Haskell pa
 
 ### JavaScript
 
-With the `emscripten` target (see [Targets](#targets)), `foreign import javascript` calls JavaScript code. The import string is the body of a JavaScript function, where `$1`, `$2`, … (up to `$9`) are the arguments, numbered from 1 as in GHC and in a `"value"` import. The arguments can have the types `Int`, `Double`, `Float`, and `Ptr`, and the result can also be `()`. As usual, the result can be in `IO`:
-```haskell
-foreign import javascript "return jsAdd($1, $2)" jsAdd :: Int -> Int -> IO Int
+With the emscripten targets (`-temscripten`, `-tbrowser`, ...) Haskell code can call JavaScript,
+hold JavaScript values, and be called back from JavaScript.
+The module `GHC.Wasm.Prim` follows GHC's WebAssembly backend, so code written for it needs few changes.
+See `tests/JSVal.hs` and `tests/JSCallback.hs` for examples.
+
+#### Calling JavaScript
+```Haskell
+foreign import javascript [unsafe|safe|interruptible] "code" name :: type
 ```
-A function like `jsAdd` can be defined in a JavaScript file that is given on the command line, e.g., `mhs -temscripten add.js Main -oout.js`. The file is embedded in the output. A package can also provide JavaScript files, in its `jsbits` directory; they are embedded in every program that uses the package.
+The string is JavaScript code, with the arguments as `$1`, `$2`, etc.
+It can be an expression, or statements that use `return`:
+```Haskell
+foreign import javascript unsafe "$1 + $2"                            add     :: Int -> Int -> Int
+foreign import javascript unsafe "return document.getElementById($1)" getElem :: JSString -> IO JSVal
+foreign import javascript "return (await fetch($1)).status"             status  :: JSString -> IO Int
+```
+* The code becomes an emscripten `EM_JS` function in the output, so it is ordinary JavaScript
+  that emscripten's optimizer sees; nothing is compiled at run time.
+* It is statements if, outside brackets, strings and comments, it contains a `;` or the word `return`,
+  or starts with a statement keyword (`if`, `let`, `throw`, ...); otherwise it is an expression.
+* A `$k` that is not an argument is a compile time error; the arguments start at `$1`, not `$0`.
+* The code can use the emscripten `Module` object (e.g., `Module.UTF8ToString($1)`) and `mhsjs`,
+  the table of `JSVal`s.
+
+The allowed argument and result types are `Int`, `Word`, `Char`, `Bool`, `Double`, `Float`, `Ptr`, `JSVal`,
+newtypes of these (e.g., `JSString`), and `()` as a result.
+There is no automatic conversion of `String`, `Text`, lists, or 64 bit integers;
+strings go through `toJSString`/`textToJSString` (see below).
+
+As in GHC's WebAssembly backend, the safety annotation selects whether the import is synchronous or asynchronous:
+
+| annotation | the code is | while it runs | a JavaScript exception |
+|---|---|---|---|
+| `unsafe` | a function | the whole runtime waits | is fatal (use a JavaScript `catch`) |
+| `safe`, `interruptible`, or none | an `async` function, so it can use `await` | only the calling thread waits for its Promise; the other threads keep running | is raised as a `JSException`; so is a rejected Promise |
+
+An import without a safety annotation is `safe`, as in the Haskell report, so it is asynchronous.
+* A synchronous import is cheaper, and the JavaScript code can call back into Haskell (see below).
+  Use `unsafe` for code that does not wait for anything.
+* An asynchronous import must return `IO`; only an `unsafe` import can be a pure function.
+* The code of an asynchronous import returns a Promise of its value, so an import that should return a
+  Promise itself (as a `JSVal`, e.g., to `await` it later) must be `unsafe`.
+
+#### JavaScript values
+A `JSVal` is a reference to a JavaScript value, which is kept in a table on the JavaScript side
+until the `JSVal` is garbage collected, or `freeJSVal` is called.
+`GHC.Wasm.Prim` exports:
+```Haskell
+JSVal, JSString(..), JSException(..)
+toJSString, fromJSString            -- String
+textToJSString, textFromJSString    -- Text
+freeJSVal
+jsNull, jsUndefined, isNull, isUndefined
+syncCallback,  syncCallback1,  syncCallback2,  syncCallback3     -- IO ()
+syncCallback', syncCallback1', syncCallback2', syncCallback3'    -- IO JSVal, the callback returns a value
+asyncCallback, asyncCallback1, asyncCallback2, asyncCallback3
+```
+The string conversions go through UTF-8 with explicit lengths, so a NUL character and a leading U+FEFF survive.
+`JSString` has no `Eq`/`Show` instances, like GHC's.
+
+#### Callbacks: calling Haskell from JavaScript
+A Haskell function of type `JSVal -> ... -> IO ()` (or `IO JSVal`) can be turned into a JavaScript function
+with `syncCallback`/`asyncCallback` above, or with a `"wrapper"` import:
+```Haskell
+foreign import javascript "wrapper sync" mkHandler :: (JSVal -> IO ()) -> IO JSVal
+```
+* `"wrapper sync"` makes a JavaScript function that runs the Haskell code when called and returns when it is done.
+* `"wrapper"` makes one that runs the Haskell code later, from the event loop, and returns a `Promise`.
+
+A callback runs as a Haskell thread of its own (so `catch`, `forkIO`, `putMVar`, etc. work),
+first and without preemption.
+* Called from the JavaScript event loop it may block (e.g., in `takeMVar` or an asynchronous import):
+  it then waits like any other thread, and its JavaScript caller gets `undefined`
+  (or, for `"wrapper"`, an already resolved Promise).
+* A callback that returns a value, one called from the JavaScript code of an import (a Haskell thread
+  is then on the C stack), and a `foreign export` called from JavaScript must not block; that is a fatal error.
+  So they can only use `unsafe` imports.
+* An uncaught Haskell exception in a callback is thrown to the JavaScript caller as an `Error`
+  (an asynchronous callback rejects its Promise).
+* A callback is released when its `JSVal` is garbage collected or freed with `freeJSVal`.
+* A callback that returns a `JSVal` it has already freed gives its JavaScript caller an error; the runtime goes on.
 
 `foreign export javascript` makes a Haskell function callable from JavaScript, where its name gets a `_` prefix, as usual with emscripten. Such a function can also have `Bool` arguments and results, which become 0 and 1. As for C, compile the module with `-c`, and call `_mhs_init()` before any exported function. The `testforexpjs` target in `tests/Makefile` shows how to compile such a module with `emcc` and call it from JavaScript.
 
+#### The program and the event loop
+Haskell threads keep their state in the heap, so no C stack has to be preserved and emscripten's ASYNCIFY is not needed.
+* Whenever all Haskell threads are blocked (`main` included) the runtime returns to the JavaScript event loop;
+  a callback, a timer (for `threadDelay`), or a settling Promise resumes the threads.
+* While a program has live callbacks the runtime stays alive after `main` returns, so JavaScript events can
+  still call them. The program ends when `main` has finished and no callback is left.
+* When all threads are blocked and nothing on the JavaScript side can wake one (no callback, no timer, no Promise
+  being awaited), the threads blocked on an `MVar` get `BlockedIndefinitelyOnMVar`, as in a native program.
+  A Promise cannot be cancelled: one that never settles counts as being awaited for the rest of the program,
+  also when its thread has been killed (`killThread`), and no deadlock is detected then.
+* Without a `main` (a module compiled with `-c`, whose foreign exports JavaScript calls) the program does not end,
+  and blocked threads are not deadlocked: JavaScript can call an export at any time.
+* A fatal runtime error, a JavaScript exception from an `unsafe` import, or a WebAssembly trap (also one while `main`
+  is still running) stops the runtime.
+  In the browser the page lives on, so every later call into Haskell throws an `Error` saying that the runtime
+  has stopped, instead of running on a corrupted runtime.
+
+#### Targets
+| target | output | notes |
+|---|---|---|
+| `emscripten` | WebAssembly + JavaScript, for node | |
+| `emscripten_js` | JavaScript only (`-sWASM=0`), for node | |
+| `browser` | WebAssembly + JavaScript for the browser | no file system; `-Oz -sSUPPORT_LONGJMP=wasm`; 4M cell heap |
+| `browser_rts` | as `browser`, but the program is fetched at run time | see below |
+| `browser_js` | JavaScript only for the browser | `-O3`; 4M cell heap |
+
+(`emscripten_web`, which also exists, is not for programs: it runs `mhs` itself in a web page, see `web-mhs/`.)
+
+The browser targets use a 4M cell heap (about 60MB) instead of the default 50M, so that garbage collection,
+which also releases the JavaScript values referenced from Haskell, happens regularly;
+change it with `-optc -DHEAP_CELLS=N`.
+
+The `browser` target compiles with `-Oz -sSUPPORT_LONGJMP=wasm`.
+The evaluator uses `setjmp`, and with emscripten's default JavaScript implementation of `longjmp` every call
+out of a function that uses `setjmp` goes through a JavaScript trampoline, which makes `-Oz` (which does not
+inline) several times slower than `-O3`.
+With WebAssembly exception handling (browsers since 2022) `-Oz` is as fast as `-O3` and about 12% smaller compressed.
+`browser_js` has no WebAssembly and stays at `-O3`.
+
+#### The browser runtime (`browser_rts`)
+With `browser` every change of the program means running `emcc`.
+`browser_rts` builds the runtime once; a program is then compiled to a combinator file in seconds
+and fetched at run time:
+```
+mhs -tbrowser_rts [--embed-ffis PKG:...] -o rts.js Main src/runtime/web/rts-web.js   # once
+mhs -o app.comb Main                                                                 # per change
+```
+`src/runtime/web/rts-web.js` fetches `app.comb` (or `Module.combUrl`, the `data-comb` attribute of the
+script tag, or in node the `MHS_COMB` environment variable) and runs it.
+The runtime's FFI table has the foreign imports of the program it was built with and of the `--embed-ffis`
+packages; a program with other foreign imports needs a runtime built for it.
+A `.combffi` file (`mhs -o app.combffi Main`) lists the foreign imports of the program after a `#####FFI` line, so a tool can tell when that is.
+
+#### Embedded JavaScript files
+JavaScript files can be embedded in the generated output by giving `FILE.js` on the command line
+(e.g., a JavaScript library used via the FFI).
+A target supports this if it has a `js` key in `mhs.conf` giving the C compiler option to use
+(`js = "--pre-js"` for emscripten); for other targets the files are ignored.
+Installed packages can also carry JavaScript files, in a `jsbits` directory next to the package
+(mcabal puts the `js-sources` of a package there); these are embedded in the same way.
+
+The embedded files go through emscripten's JavaScript optimizer, which removes definitions that nothing uses.
+A definition is used when its name occurs in the code of a `foreign import javascript`
+(or in JavaScript code that is used); a function reached only through a computed name
+(`globalThis["f" + x]()`) is invisible to it.
+
 ## Preprocessor
 
-Sadly, many Haskell packages need the C preprocessor. MicroHs uses `cpphs`, and the distribution contains the combinator code for it, so `make` builds `bin/cpphs`. The symbol `__MHS__` is defined when compiling with MicroHs. As in GHC, so are `OS_HOST_OS` and `ARCH_HOST_ARCH` (and `OS_BUILD_OS` and `ARCH_BUILD_ARCH`), where `OS` and `ARCH` are the values of `System.Info.os` and `System.Info.arch`, which are the names GHC uses, e.g., `darwin_HOST_OS`, `linux_HOST_OS`, `aarch64_HOST_ARCH`, and `x86_64_HOST_ARCH`. On Windows the system is `mingw32` when the runtime is compiled with MinGW (as for GHC), and `windows` otherwise, e.g., with `cl`.
+Sadly, many Haskell packages need the C preprocessor. MicroHs uses `cpphs`, and the distribution contains the combinator code for it, so `make` builds `libexec/cpphs`. The compiler runs the `cpphs` in the `libexec` directory next to its own `bin` directory (`~/.mcabal/libexec` when installed), so it does not have to be in the `PATH`. If there is no such file, it runs the `cpphs` in the `PATH`. The symbol `__MHS__` is defined when compiling with MicroHs. As in GHC, so are `OS_HOST_OS` and `ARCH_HOST_ARCH` (and `OS_BUILD_OS` and `ARCH_BUILD_ARCH`), where `OS` and `ARCH` are the values of `System.Info.os` and `System.Info.arch`, which are the names GHC uses, e.g., `darwin_HOST_OS`, `linux_HOST_OS`, `aarch64_HOST_ARCH`, and `x86_64_HOST_ARCH`. On Windows the system is `mingw32` when the runtime is compiled with MinGW (as for GHC), and `windows` otherwise, e.g., with `cl`.
 
 ---
 
@@ -476,7 +618,7 @@ With the `-C` flag the compiler writes its internal cache of compiled modules to
 ## Environment variables
 
 * `MHSDIR` the directory where `lib/` and `src/runtime/` are expected to be.  By default this is found relative to the `mhs` binary.
-* `MHSCPPHS` command to use for `-XCPP`.  Defaults to `cpphs`.
+* `MHSCPPHS` command to use for `-XCPP`.  Defaults to the `cpphs` that comes with `mhs`, see [Preprocessor](#preprocessor).
 * `MHSHSC2HS` command to use for `.hsc` files.  Defaults to `hsc2hs`.
 * `NO_COLOR` disables colored error messages.
 
@@ -555,7 +697,7 @@ All input lines are saved in `~/.mhsi`, which is read at startup so the history 
 
 Types, definitions, and completion work for the top level names that are in scope (defined in the module or imported), but not for local variables.  The compiler stops at the first error, so there is at most one error message per file.
 
-The server talks to the editor over standard input and output.  It finds modules and packages the way `mhs` does.  The source directory of each file the editor opens is added to the module search path; for a module `A.B.C` in `/x/y/A/B/C.hs` that is `/x/y`.  Imported modules are read from disk, so changes in an imported module are seen when it is saved.
+The server talks to the editor over standard input and output.  It finds modules and packages the way `mhs` does.  The source directory of each file the editor opens is added to the module search path; for a module `A.B.C` in `/x/y/A/B/C.hs` that is `/x/y`.  So are the `hs-source-dirs` of its package, as `mhs` gets them (`impl(mhs)` is true), from the nearest `.cabal` file in the directory of the file or above it.  Imported modules are read from disk, so changes in an imported module are seen when it is saved.
 
 The flags are:
 * `--on-change` check a file after every edit, not only when it is opened or saved
@@ -671,7 +813,8 @@ To get a consistent set of packages, MicroCabal uses Stackage (nightly by defaul
 ## Installed package organization
 
 Packages are installed in `~/.mcabal/` (or `$CABALDIR`) with the following layout:
-* `bin/` installed binaries, initially `mhs`, `cpphs`, and `mcabal`
+* `bin/` installed binaries, initially `mhs`, `mcabal`, and `mhs-lsp`
+* `libexec/` programs that `mhs` runs, i.e., `cpphs`
 * `mhs-VER/` installed files for a given `mhs` version
 * `mhs-VER/packages/` a `PKG.pkg` file for each library package and (maybe) a directory `PKG/` that contains `data/`, `include/`, and `cbits/` for the package
 * `mhs-VER/.../MODULE.txt` a file for each installed module, containing the name of the package that has that module
@@ -939,7 +1082,7 @@ Requirements:
 Contributions are very welcome!  Bug reports, missing library functions, ported packages, and compiler improvements are all appreciated. Open an issue or a pull request at [github.com/augustss/MicroHs](https://github.com/augustss/MicroHs). See also the [AI policy](../AI-POLICY.md).
 
 ## Building
-* `make` builds `bin/mhs`, `bin/cpphs`, and `bin/mcabal` from the C files in `generated/`.
+* `make` builds `bin/mhs`, `libexec/cpphs`, and `bin/mcabal` from the C files in `generated/`.
 * `make bin/gmhs` builds the compiler with GHC, which is convenient while developing. The interactive mode only works in a compiler built by MicroHs, though.
 * `make newmhs` (or `make newmhsz`, which compresses the combinators) rebuilds `bin/mhs` and `generated/mhs.c` to include changes to the compiler. It uses `bin/gmhs`, so it needs GHC.
 * `make bootstrap` checks that the compiler can still compile itself.
