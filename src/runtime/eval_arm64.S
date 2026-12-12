@@ -683,19 +683,21 @@ L_op_T_CCB_3:
     str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
     b    L_evala_top
 
-/* IO.>> x y = IO.>>= x (K y) */
+/* IO.>> x y z = x z (K y) */
 L_op_T_IO_THEN:
-    CHECK 2
+    CHECK 3
     ALLOC2 T_IO_THEN
     ldr  x8, [rstack_ptr]
-    ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1); POP(2 - 2) */
-    ldr  x10, [x8, #8]                 /* x */
+    ldr  x9, [rstack_ptr, #8]          /* TOP(0), TOP(1) */
+    ldr  x10, [rstack_ptr, #16]        /* n = TOP(2) */
+    add  rstack_ptr, rstack_ptr, #8    /* POP(3 - 2) */
+    ldr  rn,  [x8, #8]                 /* x */
     ldr  x11, [x9, #8]                 /* y */
-    mov  w12, #COMB_K
-    SETCELL x12, x11, x2                /* p1 = (K y) */
-    mov  rn_w, #COMB_IOBIND
-    SETCELL rn, x10, x1                /* p0 = (IO.>>= x) */
-    SETCELL x1, x2, x9                /* n  = (p0 p1) */
+    ldr  x12, [x10, #8]                /* z */
+    mov  w13, #COMB_K
+    SETCELL x13, x11, x2               /* p1 = (K y) */
+    SETCELL rn, x12, x1                /* p0 = (x z) */
+    SETCELL x1, x2, x10                /* n  = (p0 p1) */
     str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
     b    L_evala_top
 
