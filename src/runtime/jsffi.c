@@ -160,10 +160,16 @@ EM_JS(void, mhs_js_init, (void), {
       var settle = function(err, v) {
         if (M.dead) return;     /* the program is over */
         var i = 0, d = 0;
-        if (err || kind === 0) i = M.newJSVal(v);
-        else if (kind === 3) i = v ? 1 : 0;
-        else if (kind === 4 || kind === 5) d = +v;
-        else if (kind !== 7) i = v | 0;
+        try {
+          if (err || kind === 0) i = M.newJSVal(v);
+          else if (kind === 3) i = v ? 1 : 0;
+          else if (kind === 4 || kind === 5) d = +v;
+          else if (kind !== 7) i = v | 0;
+        } catch (e) {
+          /* The value cannot be converted (e.g., a BigInt or a Symbol to a number):
+           * that is an exception for the thread, which must be woken in any case. */
+          err = 1; i = M.newJSVal(e);
+        }
         M.enter(function() { _mhs_js_settle(sp, err, kind, i, d); });
         if (!M.dead) M.runThreads();
       };

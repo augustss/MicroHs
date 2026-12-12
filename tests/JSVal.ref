@@ -32,6 +32,7 @@ caught nope
 45
 caught default boom
 48
+caught TypeError (BigInt)
 caught JavaScript exception: [object Object]
 serialize: Serialize
 46

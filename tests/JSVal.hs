@@ -49,6 +49,8 @@ foreign import javascript "throw new Error('default boom')" throwDefault :: IO (
 -- The newtypes for C types work in an asynchronous import as in a synchronous one.
 foreign import javascript unsafe "$1 + 1" cintNow :: CInt -> IO CInt
 foreign import javascript safe "$1 + 1" cintLater :: CInt -> IO CInt
+-- A result that JavaScript cannot convert to the type of the import.
+foreign import javascript safe "1n" bigInt :: IO Int
 -- An exception that JavaScript cannot convert to a string.
 foreign import javascript safe "throw Object.create(null)" throwBare :: IO ()
 foreign import javascript unsafe "new Promise(function (r) { Promise.resolve().then(function () { r($1) }) })"
@@ -159,6 +161,10 @@ main = do
   putStrLn $ either (\ e -> if "default boom" `isInfixOf` show (e :: JSException) then "caught default boom" else show e) (const "no exception") r3
 
   cintNow 46 >>= cintLater >>= print
+
+  -- a result that cannot be converted is an exception for the thread that waits for it
+  r5 <- try bigInt
+  putStrLn $ either (\ e -> if "TypeError" `isInfixOf` show (e :: JSException) then "caught TypeError (BigInt)" else show e) (("no exception: " ++) . show) r5
 
   -- showing an exception that has no toString is not fatal
   r4 <- try throwBare
