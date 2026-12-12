@@ -264,7 +264,7 @@ timemhscompile:
 timegmhscompile:
 	@date
 	@git rev-parse HEAD
-	$(TIME) bin/gmhs -imhs -isrc $(MAINMODULE)
+	$(TIME) bin/gmhs $(MHSINC) $(MAINMODULE)
 
 timeghccompile:
 	@date
