@@ -1,0 +1,5 @@
+./Error118.hs:5:51: error: foreign import javascript "wrapper": the type must be (JSVal -> ... -> IO r) -> IO JSVal
+  |
+5 | foreign import javascript "wrapper sync" mkCb :: (JSVal -> JSVal) -> IO JSVal
+  |                                                   ^
+

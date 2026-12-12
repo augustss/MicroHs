@@ -93,6 +93,7 @@ extern char L_jit_resume[];
 #endif  /* WANT_MATH */
 #if defined(__EMSCRIPTEN__)
 #include "emscripten.h"
+#include "jsffi.h"
 #ifndef EM_ASM_PTR
 #define EM_ASM_PTR(...) (void*)(uintptr_t)EM_ASM_INT(__VA_ARGS__)
 #endif
@@ -697,6 +698,7 @@ enum node_tag { D_NONE,
                 T_IO_FORK, T_IO_THID, T_THNUM, T_IO_THROWTO, T_IO_YIELD,
                 T_IO_NEWMVAR,
                 T_IO_TAKEMVAR, T_IO_PUTMVAR, T_IO_READMVAR,
+                T_IO_JSAWAIT,
                 T_IO_TRYTAKEMVAR, T_IO_TRYPUTMVAR, T_IO_TRYREADMVAR,
                 T_IO_THREADDELAY, T_IO_THREADSTATUS,
                 T_IO_GETMASKINGSTATE, T_IO_SETMASKINGSTATE,
@@ -1364,6 +1366,7 @@ enum fptype {
   FP_FORPTR = 0,                /* a regular foreign pointer to unknown memory */
   FP_BSTR,                      /* a bytestring */
   FP_MPZ,                       /* a GMP MPZ pointer */
+  FP_JSVAL,                     /* a JavaScript value (an index into a table on the JavaScript side) */
 };
 
 /*
@@ -1673,6 +1676,7 @@ struct mthread {
                                   * When woken from take_mvar/read_mvar: value handed over by put_mvar. */
   bool            mt_mvdone;     /* Set when a blocked put_mvar completes by handoff in take_mvar. */
   bool            mt_mark;       /* marked as accessible */
+  bool            mt_callback;   /* a JavaScript callback's thread: report an uncaught exception */
   uvalue_t        mt_id;         /* thread number, thread 1 is the main thread */
 #if WANT_IO_POLL
   int             mt_fd;         /* The file descriptor that we are waiting on,
@@ -1824,6 +1828,7 @@ NODEPTR intTable[HIGH_INT - LOW_INT];
 #define combIOTHEN          mk_TAG(T_IO_THEN)
 #define combSETMASKINGSTATE mk_TAG(T_IO_SETMASKINGSTATE)
 #define combPERFORMIO       mk_TAG(T_IO_PERFORMIO)
+#define combTAKEMVAR        mk_TAG(T_IO_TAKEMVAR)
 #define combBININT1         mk_TAG(T_BININT1)
 #define combBININT2         mk_TAG(T_BININT2)
 #define combUNINT1          mk_TAG(T_UNINT1)
@@ -1895,7 +1900,11 @@ gc_for(size_t k)
 INLINE void
 gc_check(size_t k)
 {
-  if (k < num_free)
+  if (k < num_free
+#if defined(__EMSCRIPTEN__)
+      && num_jsval_alloc < JSVAL_GC_LIMIT
+#endif
+      )
     return;
   gc_for(k);
 }
@@ -2214,6 +2223,12 @@ throwto(struct mthread *mt, NODEPTR exn)
     printf("throwto: id=%d put exn\n", (int)mt->mt_id);
   }
 #endif  /* THREAD_DEBUG */
+#if defined(__EMSCRIPTEN__)
+  if (in_js_callback) {         /* a callback must not block, see js_throwto */
+    js_throwto(mt, exn);
+    return;
+  }
+#endif  /* __EMSCRIPTEN__ */
   if (!is_NIL(mt->mt_exn->mv_data)) {
     /* Another exception is already pending on mt; wait until mt takes it or exits. */
     me = remove_q_head(&runq);
@@ -2345,6 +2360,12 @@ yield(void)
   }
 
 // printf("yield %p %d\n", runq, (int)stack_ptr);
+#if defined(__EMSCRIPTEN__)
+  if (in_js_callback) {         /* a callback runs to completion, see js_yield */
+    js_yield();
+    return;
+  }
+#endif  /* __EMSCRIPTEN__ */
   /* if there is nothing after in the runq then there is no need to reschedule */
   if (!runq.mq_head->mt_queue && !must_resched) {
 #if THREAD_DEBUG
@@ -2440,6 +2461,7 @@ new_thread(NODEPTR root)
   mt->mt_mvdone = false;
   mt->mt_slice = 0;
   mt->mt_mark = false;
+  mt->mt_callback = false;
   mt->mt_num_slices = 0;
   mt->mt_id = num_thread_create++;
 #if WANT_IO_POLL
@@ -3453,6 +3475,15 @@ NODEPTR evali(NODEPTR n);
 /* If this is non-0 it means that the threading system is active. */
 struct mthread *main_thread = 0;
 
+static void run_threads(void);
+
+#if defined(__EMSCRIPTEN__)
+/* Set when the main thread has finished (the other threads may keep running
+ * when JavaScript callbacks keep the program alive). */
+static int main_finished = 0;
+#endif
+static void main_finish(void);
+
 void
 start_exec(NODEPTR root)
 {
@@ -3461,6 +3492,17 @@ start_exec(NODEPTR root)
   mt = new_thread(new_ap(root, combWorld)); /* main thread */
   mt->mt_id = MAIN_THREAD;                  /* make it the main thread in case this is foreign export calling */
   main_thread = mt;
+  run_threads();
+}
+
+/* Run threads until the main thread is done.  Under emscripten it also returns
+ * when every thread is blocked (js_suspend), to be resumed from the JavaScript event
+ * loop (mhs_js_run_threads), and it keeps running the other threads after the main
+ * thread is done while JavaScript callbacks keep the program alive. */
+static void
+run_threads(void)
+{
+  struct mthread *mt;
 
   switch(setjmp(sched)) {
   case mt_main:
@@ -3477,6 +3519,10 @@ start_exec(NODEPTR root)
       ERR("FATAL: exception while trying to die");
       EXIT(1);
     }
+#if defined(__EMSCRIPTEN__)
+    if (runq.mq_head->mt_callback && runq.mq_head->mt_id != MAIN_THREAD)
+      report_callback_exn(the_exn); /* the callback had been left blocked: no JavaScript caller */
+#endif
     mt = remove_q_head(&runq);
     if (mt->mt_id == MAIN_THREAD) {
       die_exn(the_exn);
@@ -3492,8 +3538,10 @@ start_exec(NODEPTR root)
       mt->mt_mvdone = false;
       release_throwto(mt);      /* release anyone blocked in throwTo to it */
       /* Child threads from forkIO wrap actions in childHandler, so only
-       * unguarded RTS-spawned threads (e.g. weak finalizers) reach here. */
-      if (!(get_XTAG(the_exn) == D_INT &&
+       * unguarded RTS-spawned threads (e.g. weak finalizers) reach here.
+       * A JavaScript callback's thread was reported above. */
+      if (!mt->mt_callback &&
+          !(get_XTAG(the_exn) == D_INT &&
             (GETVALUE(the_exn) == exn_threadkilled ||
              GETVALUE(the_exn) == exn_blockedmvar ||
              GETVALUE(the_exn) == exn_blockedstm))) {
@@ -3516,6 +3564,15 @@ start_exec(NODEPTR root)
   }
 #endif  /* THREAD_DEBUG */
   for(;;) {
+#if defined(__EMSCRIPTEN__)
+    if (main_finished && !mhs_js_keep_alive) {
+      /* the last callback that kept the program alive after main has been freed: it's all over */
+      main_thread = 0;
+      return;
+    }
+    if (!runq.mq_head && js_suspend()) /* all threads are blocked: return to the JavaScript event loop */
+      return;
+#endif  /* __EMSCRIPTEN__ */
     if (!runq.mq_head)
       pause_exec();
     mt = runq.mq_head;          /* front thread */
@@ -3545,12 +3602,17 @@ start_exec(NODEPTR root)
     release_throwto(mt);        /* release anyone blocked in throwTo to it */
 
     if (mt->mt_id == MAIN_THREAD) {
-      main_thread = 0;
 #if THREAD_DEBUG
       if (thread_trace) {
         printf("start_exec: main thread done\n");
       }
 #endif  /* THREAD_DEBUG */
+#if defined(__EMSCRIPTEN__)
+      main_finished = 1;        /* only main is the main thread here: see ffe_eval */
+      if (mhs_js_keep_alive)    /* JavaScript callbacks exist: the program is not over */
+        continue;
+#endif  /* __EMSCRIPTEN__ */
+      main_thread = 0;
       return;                   /* when the main thread dies it's all over */
     }
   }
@@ -3754,6 +3816,7 @@ struct {
   { "IO.yield", T_IO_YIELD, 1 },
   { "IO.newmvar", T_IO_NEWMVAR, 1 },
   { "IO.takemvar", T_IO_TAKEMVAR, 2 },
+  { "IO.jsawait", T_IO_JSAWAIT, 3 },
   { "IO.putmvar", T_IO_PUTMVAR, 3 },
   { "IO.readmvar", T_IO_READMVAR, 2 },
   { "IO.trytakemvar", T_IO_TRYTAKEMVAR, 2 },
@@ -4694,6 +4757,9 @@ gc(void)
 #endif
 
   gc_mark_time += GETTIMEMILLI();
+#if defined(__EMSCRIPTEN__)
+  num_jsval_alloc = 0;
+#endif
 
   if (num_marked > max_num_marked)
     max_num_marked = num_marked;
@@ -8702,6 +8768,30 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
       POPN(2);
       GOPAIR(res);
     }
+  case T_IO_JSAWAIT:
+    /* jsawait kind promise :: IO (Int, r)
+     * Wait for a JavaScript Promise (an asynchronous import, see js_await in jsffi.c):
+     *   jsawait kind promise st  -->  takeMVar mv st
+     * where the JavaScript side fills mv with (err, value) when the Promise settles
+     * (mhs_js_settle); Mhs.Wasm.Prim._jsAwaitResult returns the value or throws.
+     * Like every IO primitive it does nothing until it gets the state, so the
+     * action can be run again (and then waits for the Promise again). */
+    {
+#if defined(__EMSCRIPTEN__)
+      CHECK(3);                 /* arg0 = kind, arg1 = promise, arg2 = ST */
+      /* Evaluate the arguments while they are on the stack, one at a time (a GC can
+       * free an indirection that only a local variable refers to).  The GCCHECK of
+       * js_await covers the MVar node and the application below. */
+      int kind = (int)evalint(STKARG(0));
+      int prom = (int)(intptr_t)evalforptr(STKARG(1))->payload.bs_array;
+      NODEPTR mvn = js_await(kind, prom);
+      NODEPTR st = STKARG(2);
+      POPN(3);
+      GOAP2(combTAKEMVAR, mvn, st);
+#else
+      ERR("jsawait: JavaScript imports need the emscripten target");
+#endif
+    }
   case T_IO_PUTMVAR:
     {
       CHECK(3);              /* arg0=mvar, arg1=value, arg2=ST */
@@ -10220,28 +10310,34 @@ evali(NODEPTR an)
 
 static char *progname = "?";
 
+/* The message of an RTS generated exception. */
+static const char *
+rts_exn_msg(enum rts_exn eexn)
+{
+  static const char *msgs[] =
+    { "stack overflow",
+      "heap overflow",
+      "thread killed",
+      "user interrupt",
+      "DivideByZero",
+      "blocked MVar",
+      "blocked STM",
+      "arithmetic overflow",
+      "Serialize",
+      "Deserialize",
+      "<<loop>>",
+    };
+  if (eexn < 0 || eexn >= exn_last)
+    return "unknown";
+  return msgs[eexn];
+}
+
 static const char *
 exn_msg(NODEPTR exn)
 {
   if (get_XTAG(exn) == D_INT) {
     /* This is the special hack for RTS generated exception, represented by a D_INT */
-    enum rts_exn eexn = GETVALUE(exn);
-    static const char *msgs[] =
-      { "stack overflow",
-        "heap overflow",
-        "thread killed",
-        "user interrupt",
-        "DivideByZero",
-        "blocked MVar",
-        "blocked STM",
-        "arithmetic overflow",
-        "Serialize",
-        "Deserialize",
-        "<<loop>>",
-      };
-    if (eexn < 0 || eexn >= exn_last)
-      return "unknown";
-    return msgs[eexn];
+    return rts_exn_msg(GETVALUE(exn));
   }
   /* just overwrite the top stack element, we don't need it */
   CLEARSTK();
@@ -10253,6 +10349,8 @@ exn_msg(NODEPTR exn)
   return msg;
 }
 
+NORETURN static void die_msg(const char *msg);
+
 NORETURN void
 die_exn(NODEPTR exn)
 {
@@ -10262,7 +10360,14 @@ die_exn(NODEPTR exn)
    * (combShowExn exn) and evaluate it.
    */
   in_raise = true;
-  const char *msg = exn_msg(exn);
+  die_msg(exn_msg(exn));
+}
+
+/* End the program because of an uncaught exception, with message msg. */
+NORETURN
+static void
+die_msg(const char *msg)
+{
 #if WANT_STDIO
   /* A horrible hack until we get proper exceptions */
   if (strcmp(msg, "ExitSuccess") == 0) {
@@ -10441,6 +10546,9 @@ MHS_INIT_ARGS(
   stack_limit = stack_area + 1;
   CLEARSTK();
   init_stableptr();
+#if defined(__EMSCRIPTEN__)
+  js_init();
+#endif
 
   num_reductions = 0;
 
@@ -10466,6 +10574,15 @@ MHS_INIT_ARGS(
   {
     /* Read the combinator code. */
     BFILE *bf;
+#if defined(__EMSCRIPTEN__)
+    if (run_comb) {
+      /* A program supplied at run time (mhs_run_web) */
+      bf = openb_rd_mem(run_comb, run_comblen);
+#if WANT_STDIO
+      *file_sizep = run_comblen;
+#endif
+    } else
+#endif  /* __EMSCRIPTEN__ */
     if (combexpr) {
       /* The code is in memory, create a memore buffer BFILE */
       bf = openb_rd_mem(combexpr, combexprlen);
@@ -10533,21 +10650,33 @@ mhs_init(void)
   (void)MHS_INIT_ARGS(1, args, &outname, &file_size);
 }
 
+static size_t main_file_size = 0;
+#if WANT_STDIO
+static heapoffs_t main_start_size;
+#endif
+
+#if defined(__EMSCRIPTEN__)
+EMSCRIPTEN_KEEPALIVE            /* JavaScript calls it, see mhs_js_enter_main */
+#else
+static
+#endif
 int
-mhs_main(int argc, char **argv)
+mhs_main_body(int argc, char **argv)
 {
   NODEPTR prog;
   char *outname = 0;
   size_t file_size = 0;
-#if WANT_KPERF
-  counter_t instrs;
-#endif  /* WANT_KPERF */
   boot_time = GETTIMEMICRO();
+#if defined(__EMSCRIPTEN__)
+  main_started = 1;             /* here, not in js_enter_main: USE_WEB_INPUT does not go through that */
+#endif
 
   prog = MHS_INIT_ARGS(argc, argv, &outname, &file_size);
+  main_file_size = file_size;
 
 #if WANT_STDIO
   heapoffs_t start_size = num_marked;
+  main_start_size = start_size;
   if (outname) {
     /* Save GCed file (smaller), and exit. */
     FILE *out = fopen(outname, "wb");
@@ -10576,6 +10705,46 @@ mhs_main(int argc, char **argv)
   }
 #endif  /* WANT_KPERF */
   start_exec(prog);
+#if defined(__EMSCRIPTEN__)
+  js_main_done();               /* does not return */
+#endif
+  main_finish();
+  return 0;
+}
+
+int
+mhs_main(int argc, char **argv)
+{
+#if defined(__EMSCRIPTEN__) && !defined(USE_WEB_INPUT)
+  return js_enter_main(argc, argv); /* records a trap that unwinds main */
+#else
+  /* With USE_WEB_INPUT (target emscripten_web) the input routine sleeps with ASYNCIFY,
+   * which cannot unwind the C stack through the JavaScript frame of js_enter_main. */
+  return mhs_main_body(argc, argv);
+#endif
+}
+
+/* The end of the program: flush, run the finalizers, print the statistics,
+ * and exit.  Under emscripten this can also run from mhs_js_run_threads(),
+ * when the main thread finishes after main() has returned to the JavaScript
+ * event loop.  While JavaScript callbacks keep the program alive it is not
+ * over: then this does nothing, and mhs_js_run_threads() calls it again when
+ * the last callback has been freed. */
+static void
+main_finish(void)
+{
+  size_t file_size = main_file_size;
+#if defined(__EMSCRIPTEN__)
+  if (mhs_js_keep_alive)
+    return;
+#endif
+#if WANT_KPERF
+  counter_t instrs;
+#endif  /* WANT_KPERF */
+#if WANT_STDIO
+  heapoffs_t start_size = main_start_size;
+#endif
+  (void)file_size;
 #if WANT_SAMPLE
   sample_report();              /* before the GC below frees everything */
 #endif
@@ -10726,6 +10895,13 @@ ffe_eval(void)
     /* threading active, run on current stack */
     (void)evali(TOP(0));
   } else {
+#if defined(__EMSCRIPTEN__)
+    /* JavaScript calls the export from its event loop: the threads wait there, or
+     * there is no main at all (a module compiled with -c).  The export runs as a
+     * thread of its own, and must not block; start_exec() would return to JavaScript
+     * without a result if it did, and is only for main. */
+    js_ffe_eval();
+#else  /* __EMSCRIPTEN__ */
     /* Start up the threading to evaluate the node.
      * start_exec() runs an IO action, i.e., it applies its argument to World.
      * The node is a value, not an IO action, so pass (K node), which
@@ -10734,6 +10910,7 @@ ffe_eval(void)
      */
     GCCHECK(2);                 /* K node, and the World application in start_exec */
     start_exec(new_ap(combK, TOP(0)));
+#endif  /* __EMSCRIPTEN__ */
   }
   /* The mhs_to_xxx functions bizarrely return the ARG(TOP(n+1)) value.
    * The wrapper will call with n=-1, so we need to put the result at ARG(TOP(0))
@@ -10877,6 +11054,8 @@ MHS_TO(mhs_to_CTime, evalint, time_t);
 MHS_TO(mhs_to_CIntPtr, evalint, intptr_t);
 MHS_TO(mhs_to_CUIntPtr, evalint, uintptr_t);
 
+#include "jsffi.c"
+
 /* The rest of this file was generated by the compiler, with some minor edits with #if. */
 from_t mhs_GETRAW(int s) { return  mhs_from_Int(s, 0, GETRAW()); }
 from_t mhs_GETTIMEMICRO(int s) { return  mhs_from_Int(s, 0, GETTIMEMICRO()); }
@@ -10916,7 +11095,7 @@ from_t mhs_powf(int s) { return mhs_from_Float(s, 2, powf(mhs_to_Float(s, 0), mh
 from_t mhs_js_debug(int s) { EM_ASM({ console.log(UTF8ToString($0)) }, mhs_to_Ptr(s, 0)); return mhs_from_Unit(s, 1); }
 from_t mhs_js_eval_run(int s) { EM_ASM({ eval(UTF8ToString($0)) }, mhs_to_Ptr(s, 0)); return mhs_from_Unit(s, 1); }
 from_t mhs_js_eval_call(int s) { return mhs_from_Ptr(s, 1, EM_ASM_PTR({ return stringToNewUTF8(JSON.stringify(eval(UTF8ToString($0)))) }, mhs_to_Ptr(s, 0))); }
-from_t mhs_js_set_haskellCallback(int s) { EM_ASM({ _haskellCallback = $0 }, mhs_to_Int(s, 0)); return mhs_from_Unit(s, 1); }
+from_t mhs_js_set_haskellCallback(int s) { EM_ASM({ globalThis._haskellCallback = $0 }, mhs_to_Int(s, 0)); return mhs_from_Unit(s, 1); }
 #endif
 
 #if WANT_STDIO
