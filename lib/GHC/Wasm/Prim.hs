@@ -65,6 +65,9 @@ freeJSVal v = withForeignPtr (primUnsafeCoerce v) c_js_free_jsval
   -- The handle of a JSVal is the payload of its foreign pointer (an int on the C side).
   -- withForeignPtr keeps the JSVal alive during the call: if it were collected first,
   -- its finalizer would drop the table entry, and a callback would not be released.
+  -- The finalizer stays attached, and drops the handle once more when the JSVal is
+  -- collected.  That is harmless as long as handles are not reused, i.e., until the
+  -- handle counter wraps around (2^31 allocations).
 
 foreign import ccall "js_free_jsval" c_js_free_jsval :: Ptr () -> IO ()
 
