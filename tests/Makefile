@@ -128,6 +128,10 @@ testjsrnf:
 testjsshowyield:
 	MHSDIR=.. $(TMHS) -temscripten JSShowYield -of.js && node f.js > JSShowYield.out 2>&1 && diff JSShowYield.ref JSShowYield.out
 
+# Taking the result of a callback does not reschedule.
+testjsslice:
+	MHSDIR=.. $(TMHS) -temscripten JSSlice -of.js && node f.js > JSSlice.out 2>&1 && diff JSSlice.ref JSSlice.out
+
 testjsexportblocked:
 	MHSDIR=.. $(TMHS) -temscripten JSExportBlocked -of.js && node f.js > JSExportBlocked.out 2>&1 && diff JSExportBlocked.ref JSExportBlocked.out
 

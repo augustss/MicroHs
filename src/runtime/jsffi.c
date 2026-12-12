@@ -767,8 +767,17 @@ mhs_js_callback(uvalue_t sp, int ret, int nargs, int *args)
   /* As ffe_exec(), but run as a thread; run_callback leaves the result at TOP(0)
    * (a callback that returns a value cannot be left blocked) */
   NODEPTR exn = run_callback(&msg, !ret);
-  if (is_NIL(exn) && ret)
-    r = mhs_to_JSVal_node(TOP(0));
+  if (is_NIL(exn) && ret) {
+    /* run_callback() has evaluated the result, a JSVal.  Do not call evali() for it:
+     * the scheduler is in the caller's state again, and evali() yields when the time
+     * slice restored there has run out. */
+    NODEPTR res = TOP(0);
+#if SANITY
+    if (get_XTAG(res) != D_FORPTR)
+      ERR1("mhs_js_callback, bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    r = (int)(intptr_t)FORPTR(res)->payload.bs_array;
+  }
   ffe_pop();
   if (!is_NIL(exn)) {
     mhs_js_set_callback_error(msg);
@@ -804,6 +813,9 @@ js_ffe_eval(void)
     die_msg(msg);             /* as for an uncaught exception in the main thread */
   if (runq.mq_head)
     mhs_js_set_timer(0);      /* run the threads it made runnable */
+  /* The caller evaluates the result once more (mhs_to_xxx), outside any thread: it must
+   * not find a time slice that has run out, and yield. */
+  glob_slice = slice;
 }
 #else  /* !__EMSCRIPTEN__ */
 
