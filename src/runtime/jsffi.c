@@ -567,8 +567,12 @@ mhs_js_settle(uvalue_t sp, int err, int kind, int i, double d)
   case 0: v = alloc_node(D_FORPTR); SETFORPTR(v, mk_jsval_forptr(i)); break; /* JSVal */
   case 1: case 2: v = mkInt(i); break;                                     /* Int, Word */
   case 3: v = i ? combTrue : combFalse; break;                             /* Bool */
+#if WANT_FLOAT64
   case 4: v = mkFlt64(d); break;                                           /* Double */
+#endif
+#if WANT_FLOAT32
   case 5: v = mkFlt32((flt32_t)d); break;                                  /* Float */
+#endif
   case 6: v = mkPtr((void *)(intptr_t)i); break;                           /* Ptr */
   default: v = combUnit; break;                                            /* () */
   }
