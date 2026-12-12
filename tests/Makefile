@@ -113,6 +113,11 @@ testjstrap:
 	cp JSTrap.pre jstrap.js
 	MHSDIR=.. $(TMHS) -temscripten jstrap.js JSTrap -of.js && { node f.js > JSTrap.out 2>&1; test $$? -eq 1; } && diff JSTrap.ref JSTrap.out && rm -f jstrap.js
 
+# So does an exception from an unsafe import, also one that cannot be shown.
+testjsstopbare:
+	cp JSTrap.pre jstrap.js
+	MHSDIR=.. $(TMHS) -temscripten jstrap.js JSStopBare -of.js && { node f.js > JSStopBare.out 2>&1; test $$? -eq 1; } && diff JSStopBare.ref JSStopBare.out && rm -f jstrap.js
+
 # The emscripten_web target sleeps with ASYNCIFY while it waits for input.  ASSERTIONS
 # makes emscripten check that no JavaScript frame is on the C stack that is unwound
 # (and warn on stderr that the runtime is not exited, which that target never does).

@@ -119,8 +119,13 @@ EM_JS(void, mhs_js_init, (void), {
     dead: null,
     stop: function(e) {
       if (M.dead) return;
-      var why = (e && e.name === "ExitStatus") ? "the program has exited with status " + e.status
-              : "an exception unwound the runtime: " + (e && e.message !== undefined ? e.message : String(e));
+      var why;
+      try {
+        why = (e && e.name === "ExitStatus") ? "the program has exited with status " + e.status
+            : "an exception unwound the runtime: " + (e && e.message !== undefined ? e.message : String(e));
+      } catch (x) {             /* the runtime must be marked as stopped in any case */
+        why = "an exception that cannot be shown unwound the runtime";
+      }
       M.died(new Error("mhs: the Haskell runtime has stopped (" + why + ")"));
     },
     /* The runtime has stopped: later entries are refused (check), and the timer
