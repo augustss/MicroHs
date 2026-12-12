@@ -15,6 +15,7 @@ import Data.Char
 import Data.List
 import MicroHs.Ident
 import MicroHs.Expr(Lit(..), PrimOp(..), showLit, CType(..), lPrim)
+import MicroHs.Lex(readInt)
 import MicroHs.List
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import Debug.Trace
@@ -68,7 +69,7 @@ substExp si se ae =
                else if i `elem` freeVars se then
                  let
                    index v = case unIdent v of
-                               'a' : ds@(_:_) | all isDigit ds -> foldl (\ k c -> 10 * k + ord c - ord '0') 0 ds
+                               'a' : ds@(_:_) | all isDigit ds -> readInt ds
                                _ -> -1 :: Int
                    j = mkIdent ("a" ++ show (1 + maximum (map index (si : allVarsExp se ++ allVarsExp e))))
                  in
