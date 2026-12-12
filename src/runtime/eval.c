@@ -3020,7 +3020,7 @@ counter_t num_samples_none;              /* samples without any candidate */
 counter_t num_samples_hot;               /* nodes that got hot */
 counter_t sample_miss_heads[T_LAST_TAG+1]; /* the heads of the samples where no candidate recurred */
 
-bool jx_is_redex(NODEPTR p);
+static int arity_virt(NODEPTR h);
 static NODEPTR jx_skip_ind(NODEPTR p);
 
 static INLINE uint32_t
@@ -3086,25 +3086,12 @@ sample_node(NODEPTR n)
     sample_table = mcalloc(SAMPLE_TABLE_SIZE, sizeof(struct sample_entry));
   }
 
-  /* The part of the spine that is on the stack: the stack entries that
-   * are applications of the node below them. */
-  stackptr_t k = 0;
-  NODEPTR below = jx_skip_ind(n);
-  while (k < stack_bot - stack_ptr) {
-    NODEPTR s = TOP(k);
-    if (is_VIRT(s) || !is_AP(FUN(s)) || jx_skip_ind(FUN(s)).node_bits != below.node_bits)
-      break;
-    below = s;
-    k++;
-  }
-
-  /* The whole spine, outermost node first. */
-  NODEPTR spine[SAMPLE_MAX_DEPTH];
-  int ns = 0;
-  for (stackptr_t j = k; j > 0 && ns < SAMPLE_MAX_DEPTH; j--)
-    spine[ns++] = TOP(j - 1);
+  /* Walk down from n to the head first, keeping up to SAMPLE_MAX_DEPTH
+   * application nodes. */
+  NODEPTR down[SAMPLE_MAX_DEPTH];
+  int nd = 0;
   NODEPTR p = n;
-  while (ns < SAMPLE_MAX_DEPTH && !is_VIRT(p)) {
+  while (nd < SAMPLE_MAX_DEPTH && !is_VIRT(p)) {
     NODEPTR f = FUN(p);
     if (!is_AP(f)) {
       if (get_DATA_TAG(f) == D_IND) {
@@ -3113,18 +3100,65 @@ sample_node(NODEPTR n)
       }
       break;                    /* a value */
     }
-    spine[ns++] = p;
+    down[nd++] = p;
     p = f;
   }
 
+  /* Arity of the head p (-1 for constructors/values that are never redexes;
+   * 0 if p is still an AP or BADDYN). */
+  int head_arity;
+  if (is_VIRT(p)) {
+    head_arity = arity_virt(p);
+  } else if (is_AP(FUN(p))) {
+    head_arity = 0;
+  } else {
+    switch (get_DATA_TAG(FUN(p))) {
+    case D_IO_CCALL: head_arity = FFI_IX(GETVALUE(p)).ffi_arity; break;
+    case D_TICK:     head_arity = 1; break;
+    case D_JIT:      head_arity = (int)JIT(p)->jd_arity; break;
+    case D_BADDYN:   head_arity = 0; break;
+    default:         head_arity = 1; break;
+    }
+  }
+
+  /* The part of the spine on the stack, bounded to what can be non-redexes
+   * (at least 2 total nodes so ns <= 1 vs miss-head stats stay accurate).
+   * Capping the walk prevents deep CPS IO continuation spines from hiding
+   * the inner function or doing O(depth) work per sample. */
+  int need = head_arity < 0 ? SAMPLE_MAX_DEPTH : head_arity;
+  if (need < 2)
+    need = 2;
+  if (need > SAMPLE_MAX_DEPTH)
+    need = SAMPLE_MAX_DEPTH;
+  stackptr_t kmax = need > nd ? (stackptr_t)(need - nd) : 0;
+  if (kmax > stack_bot - stack_ptr)
+    kmax = stack_bot - stack_ptr;
+  stackptr_t k = 0;
+  NODEPTR below = jx_skip_ind(n);
+  while (k < kmax) {
+    NODEPTR s = TOP(k);
+    if (is_VIRT(s) || !is_AP(FUN(s)) || jx_skip_ind(FUN(s)).node_bits != below.node_bits)
+      break;
+    below = s;
+    k++;
+  }
+
+  /* Innermost spine, outermost node first. */
+  NODEPTR spine[SAMPLE_MAX_DEPTH];
+  int ns = 0;
+  for (stackptr_t j = k; j > 0; j--)
+    spine[ns++] = TOP(j - 1);
+  for (int j = 0; j < nd; j++)
+    spine[ns++] = down[j];
+
   /* The outermost candidate that recurs is presumably the function.  A
-   * candidate that is a redex is not: it is an expression whose value is a
-   * function, e.g., C f g x applied to y.  It recurs while it is evaluated,
-   * but it is evaluated once, and the function is inside it. */
+   * candidate that is a redex is not: spine[j] has ns - j arguments above p. */
   bool hit = false;
   for (int j = 1; j < ns; j++) {
+    if (head_arity >= 0 && ns - j >= head_arity)
+      continue;
     struct sample_entry *e = sample_count(spine[j]);
-    if (e && !hit && !jx_is_redex(spine[j])) {
+    if (e && !hit) {
       e->outer++;
       hit = true;
       if (e->outer == sample_threshold)
