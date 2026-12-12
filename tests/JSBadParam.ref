@@ -1,0 +1,5 @@
+./JSBadParam.hs:4:51: error: foreign import javascript: $01 is not an argument: the argument is $1
+  |
+4 | foreign import javascript unsafe "$01 + 1" inc :: Int -> Int
+  |                                                   ^
+
