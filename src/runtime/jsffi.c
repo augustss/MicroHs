@@ -638,12 +638,18 @@ report_callback_exn(NODEPTR exn)
   int saved_slice = glob_slice;
   char *msg;
 
-  memcpy(&saved_sched, &sched, sizeof(jmp_buf));
-  cur_handler = 0;
-  glob_slice = CALLBACK_SLICE;
   /* The thread is dead, but raise_exn() has left its stack: drop it, so that showing
    * the exception has the whole stack, and the next thread does too. */
   CLEARSTK();
+  /* As for a thread of forkIO (childHandler), these are not errors to report. */
+  if (get_XTAG(exn) == D_INT &&
+      (GETVALUE(exn) == exn_threadkilled ||
+       GETVALUE(exn) == exn_blockedmvar ||
+       GETVALUE(exn) == exn_blockedstm))
+    return;
+  memcpy(&saved_sched, &sched, sizeof(jmp_buf));
+  cur_handler = 0;
+  glob_slice = CALLBACK_SLICE;
   PUSH(exn);                    /* keep it alive */
   msg = show_callback_exn(exn);
   CLEARSTK();

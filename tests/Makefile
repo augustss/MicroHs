@@ -142,6 +142,10 @@ testjsslice:
 testjsdeepdie:
 	MHSDIR=.. $(TMHS) -temscripten JSDeepDie -of.js && node f.js > JSDeepDie.out 2>&1 && diff JSDeepDie.ref JSDeepDie.out
 
+# A callback thread that gets BlockedIndefinitelyOnMVar dies silently.
+testjsblockedcallback:
+	MHSDIR=.. $(TMHS) -temscripten JSBlockedCallback -of.js && node f.js > JSBlockedCallback.out 2>&1 && diff JSBlockedCallback.ref JSBlockedCallback.out
+
 testjsexportblocked:
 	MHSDIR=.. $(TMHS) -temscripten JSExportBlocked -of.js && node f.js > JSExportBlocked.out 2>&1 && diff JSExportBlocked.ref JSExportBlocked.out
 
