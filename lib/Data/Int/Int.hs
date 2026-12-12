@@ -29,6 +29,7 @@ instance Num Int where
       GT ->  (1::Int)
   fromInteger = _integerToInt
   _fromInt i = i
+  _fromWord = primWordToInt
 
 instance Integral Int where
   quot = primIntQuot

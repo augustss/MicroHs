@@ -33,6 +33,8 @@ instance Num Int64 where
       EQ ->  0
       GT ->  1
   fromInteger = _integerToInt64
+  _fromInt = primIntToInt64
+  _fromWord = primWord64ToInt64 . primWordToWord64
 
 instance Integral Int64 where
   quot = primInt64Quot
