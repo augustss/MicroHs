@@ -216,19 +216,18 @@ runtest:	tests/*.hs
 
 # Run test examples with mhs-compiled compiler
 runtestmhs: bin/mhseval bin/mhs
-	cd tests; $(MAKE) MHS=../bin/mhs cache; $(MAKE) MHS="../bin/mhs +RTS -H4M -RTS -CR" alltest
+	cd tests; $(MAKE) CACHEMHS=../bin/mhs MHS="../bin/mhs +RTS -H4M -RTS -CR" alltest
 
 # Run test examples with sanitized mhs-compiled compiler
 runtestsan: bin/mhsevalsane sanitizemhs
-	cd tests; $(MAKE) MHS="../bin/mhssane +RTS -H4M -RTS -CW" cache
-	cd tests; $(MAKE) MHS="../bin/mhssane +RTS -H4M -RTS -CR" EVAL="../bin/mhsevalsane +RTS -H1M -RTS" info test errtest
+	cd tests; $(MAKE) CACHEMHS=../bin/mhssane MHS="../bin/mhssane +RTS -H4M -RTS -CR" EVAL="../bin/mhsevalsane +RTS -H1M -RTS" info test errtest
 
 runtestgsan: bin/mhsevalsane bin/gmhs
 	cd tests; $(MAKE) EVAL="../bin/mhsevalsane +RTS -H1M -RTS" info test errtest
 
 # Run test examples going via JavaScript
 runtestemscripten: bin/mhseval bin/mhs libexec/cpphs bin/tester
-	cd tests; $(MAKE) MHS=../bin/mhs cache; MHSDIR=.. $(MAKE) MHSTARGET="-temscripten" MHS="../bin/mhs -CR -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" info test errtest testpipenonblockioem testjsflag testjsbits testforimpjs testjsval testbrowserrts testjscallback testjsdeadlock testjsdeadlockfree testjswebinput testjsrnf testjsshowyield testjsslice testjsdeepdie testjsblockedcallback testjsexportblocked testjsexittimer testjsexitcallback testjsfinalizedead testjstrap testjsstopbare
+	cd tests; MHSDIR=.. $(MAKE) CACHEMHS=../bin/mhs MHSTARGET="-temscripten" MHS="../bin/mhs -CR -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" info test errtest testpipenonblockioem testjsflag testjsbits testforimpjs testjsval testbrowserrts testjscallback testjsdeadlock testjsdeadlockfree testjswebinput testjsrnf testjsshowyield testjsslice testjsdeepdie testjsblockedcallback testjsexportblocked testjsexittimer testjsexitcallback testjsfinalizedead testjstrap testjsstopbare
 	cd tests; $(MAKE) MHS=../bin/mhs testforexpjs
 
 runtestinstemscripten:

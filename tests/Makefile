@@ -1,6 +1,7 @@
 MHSTARGET=
 MHSOUTPUT=
 MHS=../bin/mhs
+CACHEMHS=$(MHS)
 TMHS=$(MHS) $(MHSTARGET) $(MHSOUTPUT)
 EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
@@ -11,7 +12,7 @@ alltest: info cache test errtest testforimp testfordynamic testforimpforall test
 
 cache:
 	rm -f .mhscache
-	MHSDIR=.. $(TMHS) -CW AllOfLib
+	MHSDIR=.. $(CACHEMHS) -CW AllOfLib
 
 info:
 	MHSDIR=.. $(TMHS) -r Info
