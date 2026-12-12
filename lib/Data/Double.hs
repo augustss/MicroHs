@@ -43,6 +43,8 @@ instance Num Double where
       EQ ->  0.0
       GT ->  1.0
   fromInteger = _integerToDouble
+  _fromInt = primDoubleFromInt
+  _fromWord = primDoubleFromWord
 
 instance Fractional Double where
   (/) = primDoubleDiv
