@@ -7761,9 +7761,12 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     {
 #if defined(__EMSCRIPTEN__)
       CHECK(3);                 /* arg0 = kind, arg1 = promise, arg2 = ST */
-      /* js_await evaluates the arguments while they are still on the stack, and
-       * its GCCHECK covers the MVar node and the application below. */
-      NODEPTR mvn = js_await(STKARG(0), STKARG(1));
+      /* Evaluate the arguments while they are on the stack, one at a time (a GC can
+       * free an indirection that only a local variable refers to).  The GCCHECK of
+       * js_await covers the MVar node and the application below. */
+      int kind = (int)evalint(STKARG(0));
+      int prom = (int)(intptr_t)evalforptr(STKARG(1))->payload.bs_array;
+      NODEPTR mvn = js_await(kind, prom);
       NODEPTR st = STKARG(2);
       POPN(3);
       GOAP2(combTAKEMVAR, mvn, st);

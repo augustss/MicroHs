@@ -34,7 +34,7 @@ static void js_init(void);
 static int js_enter_main(int argc, char **argv);
 static int js_suspend(void);
 static void report_callback_exn(union NodePtr exn);
-static union NodePtr js_await(union NodePtr kind, union NodePtr prom);
+static union NodePtr js_await(int kind, int prom);
 static void js_ffe_eval(void);
 struct mthread;
 static void js_throwto(struct mthread *mt, union NodePtr exn);

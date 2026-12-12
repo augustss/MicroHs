@@ -472,14 +472,6 @@ mhs_to_JSVal(stackptr_t stk, int n)
   return (int)(intptr_t)fp->payload.bs_array;
 }
 
-/* The handle of a JSVal node. */
-int
-mhs_to_JSVal_node(NODEPTR n)
-{
-  struct forptr *fp = evalforptr(n);
-  return (int)(intptr_t)fp->payload.bs_array;
-}
-
 /* The runtime function the library calls through an ordinary foreign import
  * (so its stub is generated like any other import; the JSVal is passed as the
  * payload of its foreign pointer, i.e. the handle):
@@ -540,12 +532,10 @@ EM_JS(void, mhs_js_set_callback_error, (const char *msg), {
  */
 
 /* jsawait kind promise (T_IO_JSAWAIT, see evalprimop): ask the JavaScript side to fill
- * a new MVar when the Promise settles, and return the MVar. */
+ * a new MVar when the Promise (the handle p) settles, and return the MVar. */
 static NODEPTR
-js_await(NODEPTR kind, NODEPTR prom)
+js_await(int k, int p)
 {
-  int k = (int)evalint(kind);
-  int p = mhs_to_JSVal_node(prom);
   GCCHECK(5);
   struct mvar *mv = new_mvar();
   NODEPTR mvn = alloc_node(D_MVAR);
@@ -589,7 +579,7 @@ exn_cstring(NODEPTR exn)
   if (get_XTAG(exn) == D_INT) {
     return strdup(rts_exn_msg(GETVALUE(exn)));
   } else {
-    GCCHECK(1);
+    GCCHECKSAVE(exn, 1);        /* a GC can free an indirection that only exn refers to */
     PUSH(new_ap(combShowExn, exn));
     NODEPTR x = evali(TOP(0));
     char *msg = evalstring(x).bs_array; /* malloc()ed */
