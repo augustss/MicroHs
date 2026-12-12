@@ -287,6 +287,8 @@ js_can_wake(void)
 EM_JS(void, mhs_js_set_timer, (int ms), {
   if (typeof setTimeout !== "function") return;
   if (Module.mhsjs.timer) clearTimeout(Module.mhsjs.timer);
+  Module.mhsjs.timer = null;
+  if (ms < 0) return;           /* no timer needed */
   Module.mhsjs.timer = setTimeout(function() { Module.mhsjs.timer = null; Module.mhsjs.runThreads(); }, ms);
 });
 
@@ -312,8 +314,7 @@ arm_timer(void)
   if (pollq.mq_head && (ms < 0 || ms > 10))
     ms = 10;
 #endif
-  if (ms >= 0)
-    mhs_js_set_timer(ms);
+  mhs_js_set_timer(ms);         /* also drops a timer that is no longer needed (ms < 0) */
 }
 
 /* All threads are blocked (run_threads).  If something on the JavaScript side can
