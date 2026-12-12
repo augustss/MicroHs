@@ -624,15 +624,17 @@ report_callback_exn(NODEPTR exn)
   jmp_buf saved_sched;
   struct handler *saved_handler = cur_handler;
   int saved_slice = glob_slice;
-  NODEPTR *saved_sp = stack_ptr;
   char *msg;
 
   memcpy(&saved_sched, &sched, sizeof(jmp_buf));
   cur_handler = 0;
   glob_slice = CALLBACK_SLICE;
+  /* The thread is dead, but raise_exn() has left its stack: drop it, so that showing
+   * the exception has the whole stack, and the next thread does too. */
+  CLEARSTK();
   PUSH(exn);                    /* keep it alive */
   msg = show_callback_exn(exn);
-  stack_ptr = saved_sp;
+  CLEARSTK();
   glob_slice = saved_slice;
   cur_handler = saved_handler;
   memcpy(&sched, &saved_sched, sizeof(jmp_buf));

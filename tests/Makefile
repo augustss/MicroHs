@@ -133,6 +133,10 @@ testjsshowyield:
 testjsslice:
 	MHSDIR=.. $(TMHS) -temscripten JSSlice -of.js && node f.js > JSSlice.out 2>&1 && diff JSSlice.ref JSSlice.out
 
+# The stack of a callback thread that dies of an uncaught exception is not left behind.
+testjsdeepdie:
+	MHSDIR=.. $(TMHS) -temscripten JSDeepDie -of.js && node f.js > JSDeepDie.out 2>&1 && diff JSDeepDie.ref JSDeepDie.out
+
 testjsexportblocked:
 	MHSDIR=.. $(TMHS) -temscripten JSExportBlocked -of.js && node f.js > JSExportBlocked.out 2>&1 && diff JSExportBlocked.ref JSExportBlocked.out
 
