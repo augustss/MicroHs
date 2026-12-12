@@ -192,7 +192,7 @@ EM_JS(void, mhs_js_init, (void), {
         if (!f.mhs_sp)
           throw new Error("mhs: callback called after being freed");
         var p = _mhs_js_alloc(4 * (n + 1));
-        for (var i = 0; i < n; i++) HEAP32[(p >> 2) + i] = M.newJSVal(args[i]);
+        for (var i = 0; i < n; i++) HEAP32[(p >>> 2) + i] = M.newJSVal(args[i]);
         var v, r, err = null;
         M.enter(function() {
           r = _mhs_js_callback(f.mhs_sp, ret, n, p);
