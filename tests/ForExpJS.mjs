@@ -10,3 +10,5 @@ m._setup();
 globalThis.savedCb();
 // The last callback is gone now: the runtime must go on.
 console.log(m._addOne(1));
+m._forkLater();
+console.log("forkLater returned");

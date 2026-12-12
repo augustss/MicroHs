@@ -2993,10 +2993,7 @@ run_threads(void)
       }
 #endif  /* THREAD_DEBUG */
 #if defined(__EMSCRIPTEN__)
-      /* Without a main this is a foreign export that JavaScript called (ffe_eval):
-       * the program is not over when it has finished. */
-      if (main_started)
-        main_finished = 1;
+      main_finished = 1;        /* only main is the main thread here: see ffe_eval */
       if (mhs_js_keep_alive)    /* JavaScript callbacks exist: the program is not over */
         continue;
 #endif  /* __EMSCRIPTEN__ */
@@ -9664,12 +9661,14 @@ ffe_eval(void)
   if (main_thread) {
     /* threading active, run on current stack */
     (void)evali(TOP(0));
-#if defined(__EMSCRIPTEN__)
-  } else if (main_started) {
-    /* JavaScript calls the export while the threads wait in the JavaScript event loop */
-    js_ffe_eval();
-#endif  /* __EMSCRIPTEN__ */
   } else {
+#if defined(__EMSCRIPTEN__)
+    /* JavaScript calls the export from its event loop: the threads wait there, or
+     * there is no main at all (a module compiled with -c).  The export runs as a
+     * thread of its own, and must not block; start_exec() would return to JavaScript
+     * without a result if it did, and is only for main. */
+    js_ffe_eval();
+#else  /* __EMSCRIPTEN__ */
     /* Start up the threading to evaluate the node.
      * start_exec() runs an IO action, i.e., it applies its argument to World.
      * The node is a value, not an IO action, so pass (K node), which
@@ -9678,6 +9677,7 @@ ffe_eval(void)
      */
     GCCHECK(2);                 /* K node, and the World application in start_exec */
     start_exec(new_ap(combK, TOP(0)));
+#endif  /* __EMSCRIPTEN__ */
   }
   /* The mhs_to_xxx functions bizarrely return the ARG(TOP(n+1)) value.
    * The wrapper will call with n=-1, so we need to put the result at ARG(TOP(0))

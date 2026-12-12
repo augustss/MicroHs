@@ -7,3 +7,6 @@ callback called
 the woken thread ran
 addOne called
 2
+forkLater done
+forkLater returned
+the forked thread ran

@@ -791,12 +791,13 @@ mhs_js_callback(uvalue_t sp, int ret, int nargs, int *args)
    * have made runnable (mhs_js_run_threads). */
   return r;
 }
-/* ffe_eval() of an export that JavaScript calls while the threads wait in the
- * JavaScript event loop (main is blocked, or has finished while callbacks keep the
- * program alive).  Run it like a callback, as a thread of its own: as the main thread
- * (start_exec) it would end the program when it finishes, and if it blocked, start_exec
- * would return before it is done.  So, like a callback that returns a value, it must
- * not block.  run_callback() runs an IO action. */
+/* ffe_eval() of an export that JavaScript calls from its event loop: main is blocked,
+ * or has finished while callbacks keep the program alive, or there is no main.
+ * Run it like a callback, as a thread of its own: as the main thread (start_exec) it
+ * would end the program when it finishes, and if it blocked, start_exec would return
+ * before it is done.  So, like a callback that returns a value, it must not block.
+ * The threads it leaves runnable run from the event loop, after it has returned.
+ * run_callback() runs an IO action. */
 static void
 js_ffe_eval(void)
 {
@@ -812,6 +813,11 @@ js_ffe_eval(void)
     die_msg(msg);             /* as for an uncaught exception in the main thread */
   if (runq.mq_head)
     mhs_js_set_timer(0);      /* run the threads it made runnable */
+#if WANT_STDIO
+  /* Flush standard handles in case there is some BFILE buffering */
+  flushb((BFILE*)FORPTR(comb_stdout)->payload.bs_array);
+  flushb((BFILE*)FORPTR(comb_stderr)->payload.bs_array);
+#endif  /* WANT_STDIO */
   /* The caller evaluates the result once more (mhs_to_xxx), outside any thread: it must
    * not find a time slice that has run out, and yield. */
   glob_slice = slice;

@@ -7,6 +7,7 @@ foreign export javascript addOne :: Int -> IO Int
 foreign export javascript "isPos" gt0 :: Int -> Bool
 foreign export javascript scale :: Double -> Double -> Double
 foreign export javascript setup :: IO ()
+foreign export javascript forkLater :: IO ()
 
 foreign import javascript unsafe "globalThis.savedCb = $1" saveCb :: JSVal -> IO ()
 
@@ -36,3 +37,10 @@ gt0 x = x > 0
 
 scale :: Double -> Double -> Double
 scale = (*)
+
+-- A thread forked by an export runs from the JavaScript event loop, after the
+-- export has returned, also when no callback exists.
+forkLater :: IO ()
+forkLater = do
+  _ <- forkIO $ putStrLn "the forked thread ran"
+  putStrLn "forkLater done"
