@@ -3165,7 +3165,7 @@ struct {
   { "bsconcat", T_BSCONCAT, 1 },
   /* IO primops */
   { "IO.>>=", T_IO_BIND, 3 },
-  { "IO.>>", T_IO_THEN, 2 },
+  { "IO.>>", T_IO_THEN, 3 },
   { "IO.return", T_IO_RETURN, 3 },
   { "IO.serialize", T_IO_SERIALIZE, 3 },
   { "IO.print", T_IO_PRINT, 3 },
@@ -8787,10 +8787,10 @@ evali(NODEPTR an)
   case T_IO_THEN:
     {
       struct node *p0, *p1;
-      CHECK(2);
+      CHECK(3);
       ALLOC2(p0, p1);
-      POPARG2;
-      GOAP2_P(p0, combIOBIND, x, mk_ap_node(p1, combK, y));
+      POPARG3;
+      GOAP2_P(p0, x, z, mk_ap_node(p1, combK, y));
     }
 
   /* The scrutinee is the last argument:
