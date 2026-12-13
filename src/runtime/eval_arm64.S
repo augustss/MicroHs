@@ -430,6 +430,8 @@ L_op_T_BB:
     ldr  x14, [x11, #8]                /* w */
     SETCELL x13, x14, x2                /* p1 = (z w) */
     SETCELL rn, x12, x1                /* p0 = (x y) */
+    mov  w15, #COMB_B
+    SETCELL x15, x1, x9                /* TOP(1) = (B p0), share (x y) */
     SETCELL x1, x2, x11               /* n  = (p0 p1) */
     str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
     b    L_evala_top
@@ -459,6 +461,8 @@ L_op_T_Z:
     add  rstack_ptr, rstack_ptr, #16   /* POP(3 - 1) */
     ldr  rn,  [x8, #8]                 /* x */
     ldr  x11, [x9, #8]                 /* y */
+    mov  w12, #COMB_K
+    SETCELL x12, x10, x9               /* TOP(1) = (K n), share (x y) */
     SETCELL rn, x11, x10               /* n = (x y) */
     b    L_evala_top
 L_op_T_Z_2:
