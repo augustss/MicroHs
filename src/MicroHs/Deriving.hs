@@ -754,6 +754,9 @@ getViaM narg (_, iks) con =
 getVia :: Int -> LHS -> Constr -> T EType
 getVia narg lhs con = maybe (tcError (getSLoc lhs) "Bad newtype deriving") return $ getViaM narg lhs con
 
+identCoerce :: Ident
+identCoerce = mkBuiltin noSLoc "coerce"
+
 newtypeDer :: StandM -> Int -> LHS -> Constr -> EConstraint -> EType -> T [EDef]
 newtypeDer mctx narg lhs@(_tycon, iks) _con acls viaty = do
   let loc = getSLoc cls
@@ -810,7 +813,7 @@ newtypeDer mctx narg lhs@(_tycon, iks) _con acls viaty = do
                      _ -> mty
             msign = Sign [mi] (qvar nty)
             qmi = EQVar (EVar $ qualIdent clsQual mi) amty   -- Use a qualified name for the method
-            body = Fcn mi [eEqn [] $ eAppI2 (mkBuiltin loc "coerce") (ETypeArg $ qvar vty) qmi]
+            body = Fcn mi [eEqn [] $ eAppI2 (setSLocIdent loc identCoerce) (ETypeArg $ qvar vty) qmi]
 --        traceM $ "mkMethod: mi=" ++ show mi ++ "\n  mty=" ++ show mty ++ "\n  tvs=" ++ show tvs ++ "\n  newtys=" ++ show newtys ++ "\n  viaty=" ++ show viaty ++ "\n  nty=" ++ show nty ++ "\n  vty=" ++ show vty
         unless (length tvs == length newtys) $
           mhsError "mkMethod: arity"

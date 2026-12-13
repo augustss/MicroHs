@@ -343,7 +343,8 @@ mkTCState mdlName globs mdls =
         qsyms (ImportSpec _ _ _ mas _, TModule mn _ tes ves _ _) =
           let m = fromMaybe mn mas in
           [ (v, [e]) | ValueExport i e    <- ves,                        let { v = qualIdent    m i } ] ++
-          [ (v, [e]) | TypeExport  _ _ cs <- tes, ValueExport i e <- cs, let { v = qualIdentD e m i } ] ++
+          [ (v, [e]) | TypeExport  _ _ cs <- tes, ValueExport i e <- cs, let { v = qualIdentD e m i } ]
+        clsSyms =
           [ (v, [Entry (EVar v) t]) | (i, ClassInfo _ _ t _ _) <- M.toList (gClassTable globs), let { v = mkClassConstructor i } ]
         -- Default methods are always entered with their qualified original name.
         qualIdentD (Entry e _) m i | not (isDefaultMethodId i) = qualIdent m i
@@ -351,7 +352,7 @@ mkTCState mdlName globs mdls =
                                      case e of
                                        EVar qi -> qi
                                        _ -> undefined
-      in stFromList (concatMap usyms mdls) (concatMap qsyms mdls)
+      in stFromList (concatMap usyms mdls) (concatMap qsyms mdls ++ clsSyms)
     allTypes :: TypeTable
     allTypes =
       let

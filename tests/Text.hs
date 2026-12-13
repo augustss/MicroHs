@@ -60,7 +60,7 @@ main = do
     , TL.words ws == [TL.pack "foo", TL.pack "bar", TL.pack "baz", TL.pack "qux"]
     , TL.unwords [TL.pack "foo", TL.pack "bar"] == TL.pack "foo bar"
     , TL.foldr (:) "" mc == "abcdef"
-    , TL.foldr (\c _ -> c) '!' inf == 'x'
+    , TL.foldr const '!' inf == 'x'
     , TL.lines ls == [TL.pack "a", TL.pack "bc", TL.pack "d"]
     , TL.unlines [TL.pack "a", TL.pack "b"] == TL.pack "a\nb\n"
     , TL.all (< 'g') mc && not (TL.all (< 'd') mc)
@@ -70,12 +70,12 @@ main = do
     , TL.zip (TL.pack "abc") (TL.pack "12") == [('a','1'),('b','2')]
     , TL.span (< 'd') mc == (TL.pack "abc", TL.pack "def")
     , TL.break (== 'd') mc == (TL.pack "abc", TL.pack "def")
-    , Prelude.all (not . T.null) (TL.toChunks (fst (TL.span (< 'a') mc)))
-    , Prelude.all (not . T.null) (TL.toChunks (TL.filter (== 'e') mc))
+    , not (Prelude.any T.null (TL.toChunks (fst (TL.span (< 'a') mc))))
+    , not (Prelude.any T.null (TL.toChunks (TL.filter (== 'e') mc)))
     , TL.null (TL.filter (const False) mc)
     , TL.zipWith max (TL.pack "azc") (TL.pack "byd") == TL.pack "bzd"
-    , TL.foldl1 (\a b -> if a > b then a else b) mc == 'f'
-    , TL.foldr1 (\a b -> if a < b then a else b) mc == 'a'
+    , TL.foldl1 max mc == 'f'
+    , TL.foldr1 min mc == 'a'
     , TL.foldr1 const inf == 'x'
     , TL.scanl1 max (TL.pack "bacd") == TL.pack "bbcd"
     , TL.scanr1 max (TL.pack "bacd") == TL.pack "dddd"
