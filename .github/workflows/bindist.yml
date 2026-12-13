@@ -1,0 +1,171 @@
+name: MicroHs binary distribution
+# Build binary distributions (e.g., for ghcup) when a version tag is pushed,
+# and attach them to the GitHub release for the tag, together with the
+# entry for ghcup's metadata, see .github/ghcup-entry.sh.
+# A distribution is the contents of ~/.mcabal after 'make install',
+# see .github/bindist.sh.
+# Running the workflow by hand builds the distributions without releasing them.
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+# The names of the variables have a prefix, since environment variables are
+# case insensitive on Windows, where MSVC sets, e.g., Platform.
+env:
+  # The tag the version must agree with, if any.
+  BINDIST_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+jobs:
+  bindist:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Older Ubuntu, so the binaries work with older glibc versions too.
+          - os: ubuntu-22.04
+            platform: x86_64-linux
+          - os: ubuntu-22.04-arm
+            platform: aarch64-linux
+          - os: macos-15
+            platform: aarch64-darwin
+          - os: macos-15-intel
+            platform: x86_64-darwin
+          - os: windows-latest
+            platform: x86_64-windows
+    runs-on: ${{ matrix.os }}
+    env:
+      BINDIST_PLATFORM: ${{ matrix.platform }}
+      # Make the macOS binaries, and eval.o, usable on older macOS versions.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+
+    - name: set up MSVC
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@v1
+
+    - name: make install
+      if: runner.os != 'Windows'
+      run: make install
+
+    - name: make tarball and test it
+      if: runner.os != 'Windows'
+      run: sh .github/bindist.sh "$BINDIST_PLATFORM" "$BINDIST_TAG"
+
+    - name: nmake install
+      if: runner.os == 'Windows'
+      run: nmake -f Makefile.windows install
+
+    # Only tar and checksums in bash: on Windows, Git Bash has its own link
+    # on the PATH before MSVC's link.exe, so C compilation happens in cmd.
+    - name: make tarball (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: MCABAL="$(cygpath -u "$USERPROFILE")/.mcabal" NOCOMPILE=1 sh .github/bindist.sh "$BINDIST_PLATFORM" "$BINDIST_TAG"
+
+    - name: test tarball (Windows)
+      if: runner.os == 'Windows'
+      shell: cmd
+      run: cd bindist-test\work && ..\inst\bin\mhs Example -oEx.exe && Ex.exe
+
+    - name: upload tarball
+      uses: actions/upload-artifact@v4
+      with:
+        name: bindist-${{ matrix.platform }}
+        path: dist/
+        if-no-files-found: error
+
+  # Linux distributions built in containers: for musl (Alpine) and for 32 bit x86.
+  # A linux/386 container runs natively on x86_64.
+  bindist-container:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            image: alpine:3.20
+            arch: linux/amd64
+            platform: x86_64-linux-musl
+          - os: ubuntu-24.04-arm
+            image: alpine:3.20
+            arch: linux/arm64
+            platform: aarch64-linux-musl
+          - os: ubuntu-24.04
+            image: alpine:3.20
+            arch: linux/386
+            platform: i386-linux-musl
+          - os: ubuntu-24.04
+            image: debian:12
+            arch: linux/386
+            platform: i386-linux
+    runs-on: ${{ matrix.os }}
+    env:
+      BINDIST_PLATFORM: ${{ matrix.platform }}
+    steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+
+    - name: make install, make tarball and test it (${{ matrix.image }}, ${{ matrix.arch }})
+      run: |
+        docker run --rm --platform ${{ matrix.arch }} -v "$PWD:/src" -w /src -e BINDIST_PLATFORM -e BINDIST_TAG \
+          ${{ matrix.image }} sh -ec '
+            if command -v apk > /dev/null; then
+              apk add --no-cache build-base
+            else
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends gcc libc6-dev make
+            fi
+            make install
+            sh .github/bindist.sh "$BINDIST_PLATFORM" "$BINDIST_TAG"
+          '
+
+    - name: upload tarball
+      uses: actions/upload-artifact@v4
+      with:
+        name: bindist-${{ matrix.platform }}
+        path: dist/
+        if-no-files-found: error
+
+  release:
+    needs: [ bindist, bindist-container ]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+
+    - name: download tarballs
+      uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
+
+    # The entry to add to ghcup's metadata for the release, see the script.
+    - name: make ghcup metadata entry
+      run: |
+        VERSION="${BINDIST_TAG#v}"
+        sh .github/ghcup-entry.sh "$VERSION" \
+          "https://github.com/$GITHUB_REPOSITORY/releases/download/$BINDIST_TAG" dist \
+          > "dist/mhs-$VERSION-ghcup.yaml"
+        cat "dist/mhs-$VERSION-ghcup.yaml"
+
+    # Create the release if there is none for the tag, with the release
+    # notes from RELEASE-<tag>.md when there is such a file.
+    - name: add tarballs to release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if ! gh release view "$BINDIST_TAG" > /dev/null 2>&1; then
+          if [ -f "RELEASE-$BINDIST_TAG.md" ]; then
+            NOTES=(--notes-file "RELEASE-$BINDIST_TAG.md")
+          else
+            NOTES=(--notes "MicroHs $BINDIST_TAG")
+          fi
+          gh release create "$BINDIST_TAG" --verify-tag --title "MicroHs $BINDIST_TAG" "${NOTES[@]}"
+        fi
+        gh release upload "$BINDIST_TAG" dist/* --clobber

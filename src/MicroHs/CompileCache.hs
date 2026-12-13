@@ -1,6 +1,6 @@
 module MicroHs.CompileCache(
   CModule,
-  Cache, addWorking, getWorking, emptyCache, deleteFromCache, workToDone, addBoot, getBoots,
+  Cache, addWorking, getWorking, emptyCache, deleteFromCache, workToDone, addBoot, getBoots, lookupBoot,
   cachedModules, cachedModuleNames, cachedNonPkgModuleNames,
   lookupCache, lookupCacheChksum, getImportDeps,
   addPackage, getCompMdls, getPathPkgs, getPkgs, getEmbedPkgs,
@@ -45,7 +45,7 @@ chksumOf _ = undefined
 
 data Cache = Cache {
   working :: [IdentModule],             -- modules currently being processed (used to detected circular imports)
-  boots   :: [IdentModule],             -- modules where only the boot version has been compiled
+  boots   :: [(IdentModule, TModule [LDef])], -- modules where only the boot version has been compiled, and the compiled boot module
   cache   :: M.Map CacheEntry,          -- cached compiled modules
   others  :: [TModule [LDef]],          -- invisible package modules
   pkgs    :: [(Maybe FilePath, Package)], -- loaded packages, no filename for embedded
@@ -79,11 +79,16 @@ deleteFromCache mn c =
       let insts = [ i | (i, _) <- tBindingsOf (tModuleOf e), isInstId i ]
       in  c{ cache = M.delete mn (cache c), tables = deleteModuleGlobTables mn insts (tables c) }
 
-addBoot :: IdentModule -> Cache -> Cache
-addBoot mn c = c{ boots = mn : boots c }
+-- Remember a compiled boot module, so it is compiled once rather than for every
+-- {-# SOURCE #-} import until the real module has been compiled.
+addBoot :: TModule [LDef] -> Cache -> Cache
+addBoot t c = c{ boots = (tModuleName t, t) : boots c }
 
 getBoots :: Cache -> [IdentModule]
-getBoots = boots
+getBoots = map fst . boots
+
+lookupBoot :: IdentModule -> Cache -> Maybe (TModule [LDef])
+lookupBoot mn c = lookup mn (boots c)
 
 getWorking :: Cache -> [IdentModule]
 getWorking = working
@@ -98,7 +103,7 @@ addWorking mn c =
 
 workToDone :: CModule -> Cache -> Cache
 workToDone (t, i, k) c@(Cache{ working = _mn:ws, boots = bs, cache = m }) =
-  c{ working = ws, boots = filter (/= mn) bs, cache = M.insert mn (CompMdl t i k) m }
+  c{ working = ws, boots = filter ((/= mn) . fst) bs, cache = M.insert mn (CompMdl t i k) m }
   -- The identifier in _mn is from the place of use (=import), but we want the cache
   -- to contain the identifier from the place of definition.
   where mn = tModuleName t
@@ -149,7 +154,7 @@ addPackage mf p c = c{
 -- must not be read.
 -- Change cacheFormat when the layout of the cache changes.
 cacheFormat :: Int
-cacheFormat = 1
+cacheFormat = 2
 
 -- The first line of the cache file, for a compiler version.
 cacheHeader :: String -> BS.ByteString

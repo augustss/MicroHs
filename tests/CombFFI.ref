@@ -1,0 +1,6 @@
+CombFFI = ImpJS Safe "$1 + 1" :: Int -> IO Int
+CombFFI = ImpJS Safe "$1" :: JSVal -> IO JSVal
+CombFFI = ImpJS Unsafe "$1 + 1" :: Int -> IO Int
+CombFFI = ImpJS Unsafe "$1 + 1" :: Int -> Int
+abs = ImpStatic [] IFunc "abs" :: Int -> Int
+labs = ImpStatic [] IFunc "labs" :: Int -> IO Int

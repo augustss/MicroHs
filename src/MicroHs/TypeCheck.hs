@@ -4,7 +4,7 @@
 module MicroHs.TypeCheck(
   typeCheck,
   TModule(..), showTModule,
-  GlobTables, emptyGlobTables, mergeGlobTables, deleteModuleGlobTables,
+  GlobTables(..), emptyGlobTables, mergeGlobTables, deleteModuleGlobTables,
   impossible, impossibleShow,
   mkClassConstructor,
   mkSuperSel,
@@ -21,7 +21,6 @@ import Control.Applicative
 import Control.Monad
 import qualified Data.ByteString.Char8 as BS
 import Data.Char
-import Data.Function
 import Data.List
 import Data.Maybe
 import MicroHs.Builtin
@@ -154,11 +153,23 @@ typeCheck flags globs impt aimps (EModule mn exps defs) =
            ctbl  = classTable tcs
            dflts = M.fromList $ filter ((`elem` ds) . fst) $ M.toList $ defaults tcs
                  where ds = [ tyQIdent $ expLookup ti (typeTable tcs) | ExpDefault ti <- exps ]
-         in  ( tModule mn (nubBy ((==) `on` fst) (concat fexps)) (concat texps) (concat vexps) dflts tds
+         in  ( tModule mn (nubFixDefs (concat fexps)) (concat texps) (concat vexps) dflts tds
              , GlobTables { gSynTable = sexps, gDataTable = dexps, gClassTable = ctbl, gInstInfo = iexps }
              , (typeTable tcs, valueTable tcs)
              , tcs
              )
+
+-- Keep the first fixity of each identifier, in order.
+-- Same as nubBy ((==) `on` fst), which is quadratic, and the list has the
+-- fixities of all the imported modules.
+nubFixDefs :: [FixDef] -> [FixDef]
+nubFixDefs = go M.empty
+  where
+    go _ [] = []
+    go seen (d@(i, _) : ds) =
+      case M.lookup i seen of
+        Just _  -> go seen ds
+        Nothing -> d : go (M.insert i () seen) ds
 
 -- A hack to force evaluation of errors.
 -- This should be redone to all happen in the T monad.
@@ -410,7 +421,7 @@ eqInstDict (InstDict e _) (InstDict e' _) = eqExpr e e'
 
 -- Identifier should only be seen with it's qualified name.
 isInstId :: Ident -> Bool
-isInstId i = (instPrefix ++ uniqIdentSep) `isPrefixOf` unIdent i
+isInstId = isPrefixIdent (instPrefix ++ uniqIdentSep)
 
 mkInstId :: SLoc -> EType -> Ident
 mkInstId loc ct = mkIdentSLoc loc $ instPrefix ++ uniqIdentSep ++ clsTy
@@ -2551,7 +2562,7 @@ patBindPrefix :: String
 patBindPrefix = "pb"
 
 isPatBindVar :: Ident -> Bool
-isPatBindVar = isPrefixOf (patBindPrefix ++ uniqIdentSep) . unIdent
+isPatBindVar = isPrefixIdent (patBindPrefix ++ uniqIdentSep)
 
 getAts :: EPat -> ([Ident], EPat)
 getAts (EAt x p) = (x:xs, p') where (xs, p') = getAts p
@@ -4167,7 +4178,7 @@ combineTySubsts = combs []
 getBestMatches :: [(Int, (Expr, [EConstraint], [Improve]))] -> [(Expr, [EConstraint], [Improve])]
 getBestMatches [] = []
 getBestMatches ams =
-  let isDictArg (EVar i) = (adictPrefix ++ uniqIdentSep) `isPrefixOf` unIdent i
+  let isDictArg (EVar i) = isPrefixIdent (adictPrefix ++ uniqIdentSep) i
       isDictArg _ = True
       (args, insts) = partition (\ (_, (ei, _, _)) -> isDictArg ei) ams
       pick ms =

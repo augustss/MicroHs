@@ -64,8 +64,8 @@ module System.Directory(
   , setPermissions
   , copyPermissions
 
---  , getAccessTime
---  , getModificationTime
+  , getAccessTime
+  , getModificationTime
 --  , setAccessTime
 --  , setModificationTime
 
@@ -81,6 +81,7 @@ import Data.Integer
 import Data.Maybe(listToMaybe)
 import Foreign.C.Error
 import Foreign.C.String
+import Foreign.C.Types(CTime)
 import Foreign.Marshal.Alloc
 import Foreign.Ptr
 import System.IO
@@ -101,6 +102,8 @@ foreign import ccall "getcwd"   c_getcwd   :: CString -> Int -> IO CString
 foreign import ccall "get_permissions"   c_getPermissions   :: CString -> IO Int
 foreign import ccall "set_permissions"   c_setPermissions   :: CString -> Int -> IO Int
 foreign import ccall "get_file_size"     c_getFileSize      :: CString -> IO Int64
+foreign import ccall "get_file_mtime"    c_getFileMTime     :: CString -> IO CTime
+foreign import ccall "get_file_atime"    c_getFileATime     :: CString -> IO CTime
 foreign import ccall "rmdir"             c_rmdir            :: CString -> IO Int
 foreign import ccall "rename_path"       c_renamePath       :: CString -> CString -> Int -> IO Int
 foreign import ccall "canon_path"        c_canonPath        :: CString -> IO CString
@@ -344,6 +347,14 @@ copyPermissions src dst = getPermissions src >>= setPermissions dst
 
 getFileSize :: FilePath -> IO Integer
 getFileSize fp = toInteger <$> withCAString fp (throwErrnoIfMinus1 "getFileSize" . c_getFileSize)
+
+-- The times are seconds since the epoch, a CTime rather than the
+-- UTCTime of GHC's directory package.
+getModificationTime :: FilePath -> IO CTime
+getModificationTime fp = withCAString fp (throwErrnoIfMinus1 "getModificationTime" . c_getFileMTime)
+
+getAccessTime :: FilePath -> IO CTime
+getAccessTime fp = withCAString fp (throwErrnoIfMinus1 "getAccessTime" . c_getFileATime)
 
 -- Resolves symlinks and makes the path absolute, like realpath(3).
 -- For a path that does not exist (or if the call fails) it falls back

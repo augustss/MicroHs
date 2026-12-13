@@ -5,6 +5,7 @@
 *~
 *.comb
 bin/*
+libexec/*
 tests/*.tmp
 tests/*.out
 tests/*.h
@@ -18,7 +19,6 @@ dist-newstyle/
 dist/
 .mhsi
 .mhscache
-*.js
 *.wasm
 /tags
 .hpc/*
@@ -31,3 +31,4 @@ generated/mhs-stage*.c
 benchmarks/*.exe
 benchmarks/build/
 benchmarks/results/
+!src/runtime/web/*.js

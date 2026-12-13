@@ -116,8 +116,8 @@ instance (Generic1 f, Applicative (Rep1 f)) => Applicative (Generically1 f) wher
 
   liftA2 :: (a1 -> a2 -> a3)
          -> (Generically1 f a1 -> Generically1 f a2 -> Generically1 f a3)
-  liftA2 (·) (Generically1 as) (Generically1 bs) = Generically1
-    (to1 (liftA2 (·) (from1 as) (from1 bs)))
+  liftA2 op (Generically1 as) (Generically1 bs) = Generically1
+    (to1 (liftA2 op (from1 as) (from1 bs)))
 
 -- | @since base-4.17.0.0
 instance (Generic1 f, Alternative (Rep1 f)) => Alternative (Generically1 f) where

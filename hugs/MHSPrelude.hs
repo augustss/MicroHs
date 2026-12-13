@@ -13,6 +13,7 @@ module MHSPrelude(
   Word,
   (<$>), Applicative(..), (*>), (<*), (>=>), (<=<),
   Exc.evaluate,
+  unsafeShiftR,
   ) where
 import Hugs.Prelude()
 import Prelude hiding(catch, fail)
@@ -21,6 +22,7 @@ import Control.Arrow(first, second)
 import Control.Applicative
 import qualified Control.Exception as Exc
 --import Control.Monad.Fail
+import Data.Bits
 import Data.ByteString(ByteString)
 import Data.Dynamic
 import Data.Int
@@ -338,3 +340,6 @@ isRight (Right _) = True
 
 rights :: [Either a b] -> [b]
 rights es = [ b | Right b <- es ]
+
+unsafeShiftR :: Bits a => a -> Int -> a
+unsafeShiftR = shiftR
