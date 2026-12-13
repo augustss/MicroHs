@@ -10146,11 +10146,55 @@ from_t mhs_mpz_abs(int s) { mpz_abs(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1)); return 
 from_t mhs_mpz_add(int s) { mpz_add(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1), mhs_to_Ptr(s, 2)); return mhs_from_Unit(s, 3); }
 from_t mhs_mpz_and(int s) { mpz_and(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1), mhs_to_Ptr(s, 2)); return mhs_from_Unit(s, 3); }
 from_t mhs_mpz_cmp(int s) { return mhs_from_Int(s, 2, mpz_cmp(mhs_to_Ptr(s, 0), mhs_to_Ptr(s, 1))); }
+#if WANT_GMP && (WANT_FLOAT64 || WANT_FLOAT32)
+/* GMP's mpz_get_d truncates toward zero; round to nearest even per IEEE-754. */
+static double
+mpz_get_ieee(mpz_srcptr x, int prec, int max_bits)
+{
+  int sgn = mpz_sgn(x);
+  if (sgn == 0)
+    return 0.0;
+  size_t bits = mpz_sizeinbase(x, 2);
+  if ((int)bits <= prec)
+    return mpz_get_d(x);
+  if ((int)bits > max_bits)
+    return sgn < 0 ? -INFINITY : INFINITY;
+  mp_bitcnt_t shift = bits - (size_t)prec;
+  mpz_t q;
+  mpz_init(q);
+  if (sgn < 0)
+    mpz_neg(q, x);
+  else
+    mpz_set(q, x);
+  int half = mpz_tstbit(q, shift - 1);
+  int sticky = (shift > 1) && (mpz_scan1(q, 0) < shift - 1);
+  mpz_tdiv_q_2exp(q, q, shift);
+  int odd = mpz_tstbit(q, 0);
+  double d = mpz_get_d(q);  /* exact: q has prec <= 53 bits */
+  mpz_clear(q);
+  if (half && (sticky || odd))
+    d += 1.0;               /* exact: 2^(prec-1) <= d <= 2^prec */
+  d = ldexp(d, (int)shift);
+  return sgn < 0 ? -d : d;
+}
+#endif
 #if WANT_FLOAT64
-from_t mhs_mpz_get_d(int s) { return mhs_from_Double(s, 1, mpz_get_d(mhs_to_Ptr(s, 0))); }
+from_t mhs_mpz_get_d(int s) { return mhs_from_Double(s, 1,
+#if WANT_GMP
+  mpz_get_ieee(mhs_to_Ptr(s, 0), 53, 1024)
+#else
+  mpz_get_d(mhs_to_Ptr(s, 0))
+#endif
+); }
 #endif  /* WANT_FLOAT64 */
 #if WANT_FLOAT32
-from_t mhs_mpz_get_f(int s) { return mhs_from_Float(s, 1, (float)mpz_get_d(mhs_to_Ptr(s, 0))); }
+from_t mhs_mpz_get_f(int s) { return mhs_from_Float(s, 1,
+#if WANT_GMP
+  (float)mpz_get_ieee(mhs_to_Ptr(s, 0), 24, 128)
+#else
+  (float)mpz_get_d(mhs_to_Ptr(s, 0))
+#endif
+); }
 #endif  /* WANT_FLOAT32 */
 #if WANT_INT64 && WORD_SIZE == 64 && LONG_MAX < INT64_MAX
 /* LLP64: Int and Word are wider than the long the GMP interface takes. */
