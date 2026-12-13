@@ -1,10 +1,10 @@
-module MicroHs.Deriving(deriveStrat, expandField, expandSyn, expandSyn', expandTup, mkGetName, getPrefix, etaReduce, mkTypeableInst, newtypeArg) where
+module MicroHs.Deriving(deriveStrat, expandField, expandSyn, expandSyn', expandTup, expandTup', classSetNames, mkGetName, getPrefix, etaReduce, mkTypeableInst, newtypeArg) where
 import qualified Prelude(); import MHSPrelude
 import Control.Monad
 import Data.Char
 import Data.Function
 import Data.List
-import Data.Maybe(fromMaybe)
+import Data.Maybe(fromMaybe, maybeToList)
 import MicroHs.Builtin
 import MicroHs.Error(mhsError)
 import MicroHs.Expr
@@ -812,6 +812,12 @@ expandSyn' syns = esyn
 -- Convert a Set of Classes to a list while expanding synonyms.
 expandTup :: EType -> T [EType]
 expandTup t = flattenTup <$> expandSyn t
+
+-- Pure variant of expandTup: expand synonyms with the given synonym table.
+-- For use outside the T monad (which is needed to report errors).
+expandTup' :: SynTable -> EType -> [EType]
+expandTup' syns = flattenTup . expandSyn' syns
+
 -- Flatten nested constraint tuples into single-class constraints.
 -- Synonyms must already have been expanded.
 flattenTup :: EType -> [EType]
@@ -819,6 +825,11 @@ flattenTup t =
   case getExprTuple t of
     Just xs -> concatMap flattenTup xs
     Nothing -> [t]
+
+-- The class names of the given constraints: [C a, D b] ~> [C, D]
+classSetNames :: [EType] -> [Ident]
+classSetNames cs = [ qi | c <- cs, (qi, _) <- maybeToList (getAppM c) ]
+
 -- Replace the innermost constraint of 'forall vs. ctx => cc' with 'nc'.
 replaceHead :: EConstraint -> EConstraint -> EConstraint
 replaceHead nc = go

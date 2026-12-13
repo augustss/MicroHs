@@ -40,6 +40,7 @@ Class
 Eq
 Floating
 Default
+DfltSet
 Multi
 Exists
 TypeEq

@@ -130,7 +130,7 @@ typeCheck flags globs impt aimps (EModule mn exps defs) =
            iexps = instTable tcs
            ctbl  = classTable tcs
            dflts = M.fromList $ filter ((`elem` ds) . fst) $ M.toList $ defaults tcs
-                 where ds = [ tyQIdent $ expLookup ti (typeTable tcs) | ExpDefault ti <- exps ]
+                 where ds = concat [ expDefaults sexps (typeTable tcs) ctbl ti | ExpDefault ti <- exps ]
          in  ( tModule mn (nubBy ((==) `on` fst) (concat fexps)) (concat texps) (concat vexps) dflts tds
              , GlobTables { gSynTable = sexps, gDataTable = dexps, gClassTable = ctbl, gInstInfo = iexps }
              , (typeTable tcs, valueTable tcs)
@@ -242,6 +242,18 @@ expLookup i m = either throw id $ stLookup "export" i m
 tyQIdent :: Entry -> Ident
 tyQIdent (Entry (EVar qi) _) = qi
 tyQIdent _ = error "tyQIdent"
+
+-- The classes whose defaults a 'default CLS' export item exports.
+-- Class sets expand to all their member classes (like setDefault does).
+expDefaults :: SynTable -> SymTab -> ClassTable -> Ident -> [Ident]
+expDefaults syns tys ctbl ti = map clsHead cs
+  where qi = tyQIdent $ expLookup ti tys
+        -- Apply the name to a dummy argument so expansion yields class applications.
+        cs = expandTup' syns $ EApp (EVar qi) (EVar dummyIdent)
+        clsHead c =
+          case getAppM c of
+            Just (q, _) | isJust (M.lookup q ctbl) -> q
+            _ -> errorMessage (getSLoc ti) $ "not a class " ++ showEType c
 
 eVarI :: SLoc -> String -> Expr
 eVarI loc = EVar . mkIdentSLoc loc
@@ -1019,8 +1031,11 @@ bootExportable _ = True
 setDefault :: [EDef] -> T ()
 setDefault defs = do
   tys <- gets typeTable
-  ds <- sequence [ do { ts' <- mapM expandSyn ts; return (tyQIdent $ expLookup c tys, ts') }
-                 | Default (Just c) ts <- defs ]
+  ds <- concat <$> sequence [ do
+    ts' <- mapM expandSyn ts
+    cs <- expandTup (EApp (EVar $ tyQIdent $ expLookup c tys) (EVar dummyIdent))
+    return [ (qi, ts') | qi <- classSetNames cs ]
+    | Default (Just c) ts <- defs ]
   dflts <- gets defaults
   let dflts' = foldr (uncurry M.insert) dflts ds
 --  traceM $ "Active defaults " ++ show (M.toList dflts')
