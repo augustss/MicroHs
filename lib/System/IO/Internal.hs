@@ -140,16 +140,20 @@ addTransducer trans h@(Handle _ st desc) =
 ----------------------------------------
 
 instance Functor IO where
-  fmap f ioa   = ioa `primBind` \ a -> primReturn (f a)
+  fmap f ioa       = ioa `primBind` \ a -> primReturn (f a)
+  a <$ iob         = iob `primThen` primReturn a
 
 instance Applicative IO where
-  pure         = primReturn
-  (*>)         = primThen
-  (<*>)        = ap
+  pure             = primReturn
+  iof <*> ioa      = iof `primBind` \ f -> ioa `primBind` \ a -> primReturn (f a)
+  (*>)             = primThen
+  ioa <* iob       = ioa `primBind` \ a -> iob `primThen` primReturn a
+  liftA2 f ioa iob = ioa `primBind` \ a -> iob `primBind` \ b -> primReturn (f a b)
 
 instance Monad IO where
-  (>>=)        = primBind
-  (>>)         = primThen
+  (>>=)            = primBind
+  (>>)             = primThen
+  return           = primReturn
 
 instance MonadFail IO where
   fail         = error

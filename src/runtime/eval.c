@@ -3249,7 +3249,7 @@ struct {
   { "bsconcat", T_BSCONCAT, 1 },
   /* IO primops */
   { "IO.>>=", T_IO_BIND, 3 },
-  { "IO.>>", T_IO_THEN, 2 },
+  { "IO.>>", T_IO_THEN, 3 },
   { "IO.return", T_IO_RETURN, 3 },
   { "IO.serialize", T_IO_SERIALIZE, 3 },
   { "IO.print", T_IO_PRINT, 3 },
@@ -8716,12 +8716,17 @@ evali(struct engine *eng, NODEPTR an)
   case T_BB:   if (!HASNARGS(4)) {
                  struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; GCRED_COUNT(eng->red_bb); GOAP(combB, mk_ap_node(p0, x, y));             /* B' x y = B (x y) */
                } else {
-                 struct node *p0, *p1; ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, y, mk_ap_node(p1, z, w));                       /* B' x y z w = x y (z w) */
+                 struct node *p0, *p1; ALLOC2(p0, p1);
+                 NODEPTR bxy = TOP(1), p0n; p0n.node_ptr = p0; POPARG4;
+                 FUN(bxy) = combB; ARG(bxy) = p0n;                                                                              /* share B' x y = B (x y) */
+                 GOAP2_P(p0, x, y, mk_ap_node(p1, z, w));                                                                       /* B' x y z w = x y (z w) */
                }
   case T_Z:    if (!HASNARGS(3)) {
                  struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; GCRED_COUNT(eng->red_z); GOAP(combK, mk_ap_node(p0, x, y));              /* Z x y = K (x y) */
                } else {
-                 CHKARG3; GOAP(x, y);                                                                                           /* Z x y z = x y */
+                 CHECK(3); NODEPTR zxy = TOP(1); POPARG3;
+                 FUN(zxy) = combK; ARG(zxy) = n;                                                                                /* share Z x y = K (x y) */
+                 GOAP(x, y);                                                                                                    /* Z x y z = x y */
                }
   t_c:
   case T_C:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP2_P(p0, x, z, y); }                                       /* C x y z = x z y */
@@ -8884,10 +8889,10 @@ evali(struct engine *eng, NODEPTR an)
   case T_IO_THEN:
     {
       struct node *p0, *p1;
-      CHECK(2);
+      CHECK(3);
       ALLOC2(p0, p1);
-      POPARG2;
-      GOAP2_P(p0, combIOBIND, x, mk_ap_node(p1, combK, y));
+      POPARG3;
+      GOAP2_P(p0, x, z, mk_ap_node(p1, combK, y));
     }
 
   /* The scrutinee is the last argument:

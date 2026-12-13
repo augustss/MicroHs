@@ -61,6 +61,7 @@ instance Num Int16 where
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i16 (_integerToInt i)
   _fromInt = i16
+  _fromWord = i16 . primWordToInt
 
 instance Integral Int16 where
   quot = bin16 primIntQuot

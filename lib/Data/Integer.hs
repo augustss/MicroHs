@@ -57,6 +57,8 @@ instance Num Integer where
       EQ -> zeroI
       GT -> oneI
   fromInteger x = x
+  _fromInt = _intToInteger
+  _fromWord = _wordToInteger
 
 instance Integral Integer where
   quotRem x y =

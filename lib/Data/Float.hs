@@ -41,6 +41,8 @@ instance Num Float where
       EQ ->  0.0
       GT ->  1.0
   fromInteger = _integerToFloat
+  _fromInt = primFloatFromInt
+  _fromWord = primFloatFromWord
 
 instance Fractional Float where
   (/) = primFloatDiv
