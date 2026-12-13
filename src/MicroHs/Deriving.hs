@@ -1,4 +1,4 @@
-module MicroHs.Deriving(deriveStrat, expandField, mkGetName, getPrefix, etaReduce, mkTypeableInst) where
+module MicroHs.Deriving(deriveStrat, expandField, expandSyn, expandSyn', expandTup, mkGetName, getPrefix, etaReduce, mkTypeableInst) where
 import qualified Prelude(); import MHSPrelude
 import Control.Monad
 import Data.Char
@@ -753,6 +753,71 @@ getViaM narg (_, iks) con =
 
 getVia :: Int -> LHS -> Constr -> T EType
 getVia narg lhs con = maybe (tcError (getSLoc lhs) "Bad newtype deriving") return $ getViaM narg lhs con
+
+-- Synonyms are expanded after kind checking.
+-- There should be no synonyms in any of the symbol tables (except synTable).
+expandSyn :: HasCallStack =>
+             EType -> T EType
+--expandSyn at | trace ("expandSyn: " ++ show at) False = undefined
+expandSyn at = do
+  syns <- gets synTable
+  let
+    rt = expandSyn' syns at
+    -- Check that there are no unexpanded synonyms left
+    chk (EApp f a) = do chk f; chk a
+    chk (EVar i) =
+      case M.lookup i syns of
+        Nothing -> return ()
+        _ -> tcError (getSLoc i) $ "bad synonym use: " ++ showIdent i ++ " in " ++ showEType at
+    chk (EUVar _) = return ()
+    chk (EForall _ _ t) = chk t
+    chk (ELit _ _) = return ()
+    chk _ = impossible
+  chk rt
+  return rt
+
+expandSyn' :: HasCallStack =>
+              SynTable -> EType -> EType
+expandSyn' syns = esyn
+  where
+    esyn = syn []
+    -- Expand synonyms that have enough arguments
+    syn ts t =
+      case t of
+        EApp f a -> syn (esyn a : ts) f
+        EVar i ->
+          case M.lookup i syns of
+            Nothing -> eApps t ts
+            Just (EForall _ vks tt) ->
+              let is = map idKindIdent vks
+                  s = zip is ts
+                  lis = length is
+                  lts = length ts
+              in  if lis > lts then
+                    eApps t ts
+                  else
+                    -- Too few arguments, just leave it alone
+                    syn (drop lis ts) (subst s tt)
+            Just _ -> impossible
+        EUVar _ -> eApps t ts
+        ESign a _ -> syn ts a   -- Throw away signatures, they don't affect unification
+        EForall b iks tt | null ts -> EForall b iks (esyn tt)
+        ELit _ (LStr _) -> t
+        ELit _ (LInteger _) -> t
+        _ -> impossiblePP t
+
+
+-- Convert a Set of Classes to a list while expanding synonyms.
+expandTup :: EType -> T [EType]
+expandTup t = flattenTup <$> expandSyn t
+
+-- Flatten nested constraint tuples into single-class constraints.
+-- Synonyms must already have been expanded.
+flattenTup :: EType -> [EType]
+flattenTup t =
+  case getExprTuple t of
+    Just xs -> concatMap flattenTup xs
+    Nothing -> [t]
 
 newtypeDer :: StandM -> Int -> LHS -> Constr -> EConstraint -> EType -> T [EDef]
 newtypeDer mctx narg lhs@(_tycon, iks) _con acls viaty = do
