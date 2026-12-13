@@ -1535,9 +1535,9 @@ SYM(L_jit_resume):
     cmp  x9, x8, lsl #3
     b.lt L_evala_ret
 
-    cmp  w8, #2
-    b.ne 1f
-    ldr  x9, [rstack_ptr], #8          /* pop AP(knode, c), leaving redex on stack */
+    cmp  w8, #1
+    b.eq 1f
+    ldr  x9, [rstack_ptr], #8          /* pop AP(knode, c); the spine with the function's arguments stays */
     ldr  rn, [x9, #8]                  /* rn = c */
     b    2f
 1:  ldr  x9, [rstack_ptr]              /* peek redex = AP(knode, c) */

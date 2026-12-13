@@ -3444,8 +3444,15 @@ jit_checkpoint_frames(void)
     bool self_loop = (site->js_flags & JSF_SELF_LOOP) != 0;
     uint16_t depth = site->js_depth;
     uint8_t ncpush = site->js_cpush;
-    bool two_arg = (arity >= 1 && !self_loop);
-    uint16_t n_slots = two_arg ? (uint16_t)(arity - 1 + depth) : (uint16_t)(depth - 1);
+    /* A function that is not a loop has its arguments in the spine cells that
+     * are on the stack below its own slots, the redex last.  Its continuation
+     * takes the arguments again, after c: the redex becomes k c a_1 ... a_n,
+     * so the evaluator pushes a spine with the arguments when it enters k.
+     * The applications are new cells (all but the last, the redex): the old
+     * spine cells can be shared, and one that gets hot while this thread waits
+     * is made an indirection to its code (see jit_hot). */
+    bool spine_args = (arity >= 1 && !self_loop);
+    uint16_t n_slots = spine_args ? depth : (uint16_t)(depth - 1);
     gc_check((size_t)(arity + 2 + ncpush));
 
     NODEPTR *stk = f->jf_stk;
@@ -3455,7 +3462,7 @@ jit_checkpoint_frames(void)
     kjd->jd_code = (void *)L_jit_resume;
     kjd->jd_size = 0;
     kjd->jd_marked = 0;
-    kjd->jd_arity = two_arg ? 2u : 1u;
+    kjd->jd_arity = spine_args ? arity + 1u : 1u;
     kjd->jd_nrefs = (uint32_t)nrefs;
     kjd->jd_orig = NIL_NODEPTR;
     kjd->jd_aux = (char *)jd->jd_code + site->js_resume_off;
@@ -3464,11 +3471,9 @@ jit_checkpoint_frames(void)
     kjd->jd_aux3 = ncpush;
 
     NODEPTR redex;
-    if (two_arg) {
-      for (uint32_t i = 0; i < arity - 1; i++)
-        kjd->jd_refs[i] = new_ap(combI, ARG(stk[depth + arity - 2 - i]));
+    if (spine_args) {
       for (uint16_t j = 0; j < depth; j++)
-        kjd->jd_refs[arity - 1 + j] = stk[depth - 1 - j];
+        kjd->jd_refs[j] = stk[depth - 1 - j];
       redex = stk[depth + arity - 1];
     } else {
       redex = stk[depth - 1];
@@ -3492,9 +3497,11 @@ jit_checkpoint_frames(void)
     all_jits = kjd;
     NODEPTR knode = alloc_node(D_JIT);
     JIT(knode) = kjd;
-    if (two_arg) {
-      NODEPTR inner = new_ap(knode, c);
-      FUN(redex) = inner;
+    if (spine_args) {
+      NODEPTR fn = new_ap(knode, c);
+      for (uint32_t i = 0; i + 1 < arity; i++)
+        fn = new_ap(fn, ARG(stk[depth + i]));
+      FUN(redex) = fn;              /* ARG(redex) is a_n already */
     } else {
       FUN(redex) = knode;
       ARG(redex) = c;

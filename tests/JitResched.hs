@@ -1,13 +1,15 @@
 -- Preemption, blocking IO, and exception handling across JIT frames.
 -- Exercises on-demand C-stack checkpointing on resched() (self-loops,
 -- case scrutinees, multi-arg functions, unboxed Int/Double saves, seq,
--- arity-0 CAFs, shared thunks, blocking takeMVar, and try/catch).
+-- arity-0 CAFs, shared thunks, blocking takeMVar, try/catch, and a GC with
+-- reductions while a function is suspended).
 module JitResched(main) where
 import Control.Concurrent
 import Control.Exception
 import Data.Bits((.&.))
 import Data.IORef
 import Mhs.CompileC(compile)
+import System.Mem(performGCWithReduction)
 
 -- Self-loop (32-bit safe accumulator; 400000 iterations > 4 default slices).
 sumMod :: Int -> Int -> Int
@@ -113,6 +115,16 @@ spinner done = go
       d <- readIORef done
       if d then return () else yield >> go
 
+-- Does a GC with reductions each time it runs, i.e., while the other threads
+-- are suspended.
+gcSpinner :: IORef Bool -> IO ()
+gcSpinner done = go
+  where
+    go :: IO ()
+    go = do
+      d <- readIORef done
+      if d then return () else performGCWithReduction >> yield >> go
+
 main :: IO ()
 main = do
   done <- newIORef False
@@ -185,6 +197,14 @@ main = do
   cb <- takeMVar res2
   cnt2 <- readIORef ref2
   print (cb, cnt2)
+
+  -- GCs with reductions while multi-argument functions are suspended: what
+  -- a continuation keeps must not be something that the GC reduces.
+  gcDone <- newIORef False
+  _ <- forkIO (gcSpinner gcDone)
+  print (cFour (sumMod 0 150000) 250000 250000 (sumMod 0 150000))
+  print (cNested 250000 250000)
+  writeIORef gcDone True
 
   writeIORef done True
   yield
