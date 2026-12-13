@@ -3394,26 +3394,36 @@ new_ap(NODEPTR f, NODEPTR a)
 }
 
 #if WANT_JIT
+/* Find the call site that the frame f returns to, and its function.
+ * A compiled function keeps its own node in one of its slots, so the function
+ * is on the node stack, at most as many entries from where the frame's call
+ * was made as the function has pushed.  Its node is the first one of a
+ * compiled function that has the return address in its code; the search ends
+ * where the call of the frame outside f was made, so all the frames together
+ * look at each stack entry once. */
 static const struct jit_site *
-jit_find_site(void *ret_pc, struct jit_desc **out_jd)
+jit_find_site(const struct jit_frame *f, struct jit_desc **out_jd)
 {
-  uintptr_t pc = (uintptr_t)ret_pc;
-  for (struct jit_desc *jd = all_jits; jd; jd = jd->jd_next) {
-    if (jd->jd_size == 0 || !jd->jd_aux)
+  uintptr_t pc = (uintptr_t)f->jf_ret_pc;
+  NODEPTR *end = f->jf_prev ? f->jf_prev->jf_stk : stack_bot;
+  for (NODEPTR *p = f->jf_stk; p < end; p++) {
+    NODEPTR n = *p;
+    if (is_VIRT(n) || is_AP(FUN(n)) || get_DATA_TAG(FUN(n)) != D_JIT)
       continue;
+    struct jit_desc *jd = JIT(n);
     uintptr_t base = (uintptr_t)jd->jd_code;
-    if (pc > base && pc <= base + jd->jd_size) {
-      uint32_t off = (uint32_t)(pc - base);
-      const struct jit_site *sites = (const struct jit_site *)jd->jd_aux;
-      uint32_t n = jd->jd_aux1;
-      for (uint32_t i = 0; i < n; i++) {
-        if (sites[i].js_ret_off == off) {
-          *out_jd = jd;
-          return &sites[i];
-        }
+    if (jd->jd_size == 0 || !jd->jd_aux || pc <= base || pc > base + jd->jd_size)
+      continue;
+    uint32_t off = (uint32_t)(pc - base);
+    const struct jit_site *sites = (const struct jit_site *)jd->jd_aux;
+    uint32_t nsites = jd->jd_aux1;
+    for (uint32_t i = 0; i < nsites; i++) {
+      if (sites[i].js_ret_off == off) {
+        *out_jd = jd;
+        return &sites[i];
       }
-      return NULL;
     }
+    return NULL;
   }
   return NULL;
 }
@@ -3425,7 +3435,7 @@ jit_checkpoint_frames(void)
 {
   for (struct jit_frame *f = jit_frame_top; f; f = f->jf_prev) {
     struct jit_desc *jd = NULL;
-    const struct jit_site *site = jit_find_site(f->jf_ret_pc, &jd);
+    const struct jit_site *site = jit_find_site(f, &jd);
     if (!site)
       continue;
     uint32_t arity = jd->jd_arity;
