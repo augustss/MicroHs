@@ -2493,7 +2493,6 @@ gc_check(struct engine *eng, size_t k)
   eng_gc_check(eng, k);
 }
 
-
 /* Add the thread to the tail of runq */
 void
 add_q_tail(struct mqueue *q, struct mthread *mt)
@@ -11189,7 +11188,7 @@ mk_ap_node(struct node *p, NODEPTR f, NODEPTR a)
 ASM_EXTERN NOINLINE NODEPTR
 ev_constr_alloc(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *be, int fidx, int nn)
 {
-  if (UNLIKELY((size_t)(nn - 1) >= eng->num_free + (counter_t)(be - bp))) {
+  if (UNLIKELY((size_t)(nn - 1) >= eng->num_free + (counter_t)(be - bp) || (!eng->gc_depth && eng->num_free < eng->gc_free_floor))) {
     eng->stack_ptr = sp;
     eng->bump_ptr = bp;
     eng->bump_end = be;
