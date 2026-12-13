@@ -472,7 +472,7 @@ unwords :: [Text] -> Text
 unwords = intercalate (singleton ' ')
 
 foldr :: (Char -> a -> a) -> a -> Text -> a
-foldr f = foldrChunks (\ c acc -> T.foldr f acc c)
+foldr f = foldrChunks (flip (T.foldr f))
 
 lines :: Text -> [Text]
 lines = L.map pack . L.lines . unpack
