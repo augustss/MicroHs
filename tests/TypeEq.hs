@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedRecordDot #-}
 module TypeEq(main) where
 
 foo :: forall a . (a ~ Bool) => a -> a
@@ -72,6 +73,23 @@ splat t = go t []
     go (Alt l r) ts = go l (go r ts)
     go t ts = t:ts
 
+-- #449: the case scrutinee's type comes from HasField.
+data Pat a where
+  PDouble :: Pat Double
+  PInt :: Pat Int
+  PBool :: Pat Bool
+
+data MondoPat a b = MondoPat
+  { pat :: Pat a
+  , patToControl :: [a] -> b
+  }
+
+fromInt :: MondoPat a b -> Maybe ([Int] -> b)
+fromInt mpat = case mpat.pat of
+  PDouble -> Just (mpat.patToControl . map fromIntegral)
+  PInt -> Just mpat.patToControl
+  _ -> Nothing
+
 main :: IO ()
 main = do
   print (foo True)
@@ -80,3 +98,6 @@ main = do
   print (unFoo (Foo (2::Int)))
   print (toList (Branch (Leaf (1::Int)) (Branch (Leaf 2) (Leaf 3))))
   print (splat (Alt (Pure 'a') (Pure 'b')))
+  print (fmap ($ [1,2]) (fromInt (MondoPat PDouble sum)))
+  print (fmap ($ [1,2]) (fromInt (MondoPat PInt sum)))
+  print (fmap ($ [1,2]) (fromInt (MondoPat PBool or)))

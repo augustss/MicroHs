@@ -38,12 +38,13 @@ jobs:
 
   # Build on a 32 bit little endian platform
   build-hackage-x86:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04          # traditional sudo
     steps:
     # mhs
     - uses: jirutka/setup-alpine@v1
       with:
         arch: x86
+        branch: v3.20   # avoid apk v3 / BAD signature with old apk.static
         packages: >
           build-base
           gcc

@@ -17,8 +17,14 @@ class Num a where
   abs :: a -> a
   signum :: a -> a
   fromInteger :: Integer -> a
+  -- Used by fromIntegral to avoid going through Integer.
+  -- Must be the same as fromInteger . _intToInteger / _wordToInteger.
+  _fromInt :: Int -> a
+  _fromWord :: Word -> a
   negate x = 0 - x
   x - y = x + negate y
+  _fromInt i = fromInteger (_intToInteger i)
+  _fromWord w = fromInteger (_wordToInteger w)
 
 subtract :: forall a . Num a => a -> a -> a
 subtract x y = y - x

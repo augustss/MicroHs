@@ -4,6 +4,7 @@ import qualified Data.ByteString as BS
 import Data.Char
 import Data.List
 import Data.Maybe
+import Data.Version
 import Data.Word
 import Foreign.Storable
 import Foreign.Marshal.Utils
@@ -12,9 +13,13 @@ import System.Directory
 import System.Environment
 import System.FilePath
 import System.Process
+import System.IO.Serialize
 import System.IO.TimeMilli
 import Text.Printf
 import MicroHs.Config
+import MicroHs.Ident(showIdent)
+import MicroHs.Package
+import MicroHs.TypeCheck(tModuleName)
 
 type CConf = [(Key, Value)]
 
@@ -33,7 +38,8 @@ main = do
       exe | target flags == "windows" = "exe"
           | otherwise                 =  ""
       inst = fromMaybe (home </> ".mcabal") (instDirM flags)
-      flags' = flags { exeSuffix = exe, cconf = cc, instDir = inst, conf = confText }
+      flags' = flags { exeSuffix = exe, cconf = cc, instDir = inst, conf = confText
+                     , libraries = getLibraries conf }
 
   install flags'
 
@@ -51,24 +57,29 @@ install flags = do
   time "mkConf" $ mkConf flags'
   time "copyRTS" $ copyRTS flags'
   time "copyBase" $ copyBase flags'
+  time "registerBase" $ registerBase flags'
   time "checkPath" $ checkPath flags'
   time "pgo" $ optMhs flags'
 
+-- The programs go in bin, except cpphs, which goes in libexec next to it.
+-- It is mhs that runs cpphs, and it looks for it there, so cpphs does not
+-- have to be in the PATH.
 instBin :: Flags -> IO ()
 instBin flags = do
-  let mCabal = instDir flags
-      mcabalBin = mCabal </> "bin"
-      exes = ["mhs", "cpphs", "mcabal", "tester"]
-  mkdir flags "bin"
-  mapM_ (buildBin flags) exes
-  mkdir flags mcabalBin
-  mapM_ (cpbin flags mcabalBin) exes
+  let exes = [ ("bin", pgm) | pgm <- ["mhs", "mcabal", "tester", "mhs-lsp"] ] ++ [("libexec", "cpphs")]
+      dirs = nub (map fst exes)
+  mapM_ (mkdir flags) dirs
+  time "compileEval" $ compileEval flags
+  mapM_ (uncurry (buildBin flags)) exes
+  mapM_ (mkdir flags . (instDir flags </>)) dirs
+  mapM_ (uncurry (cpbin flags)) exes
 
+-- Copy a program from a directory here to the same directory of the installation.
 cpbin :: Flags -> FilePath -> String -> IO FilePath
-cpbin flags mcabalBin pgm = do
-  let exe = pgm <.> exeSuffix flags
-      dst = mcabalBin </> exe
-  copy flags ("bin" </> exe) dst
+cpbin flags dir pgm = do
+  let exe = dir </> pgm <.> exeSuffix flags
+      dst = instDir flags </> exe
+  copy flags exe dst
   return dst
 
 mkMachdep :: Flags -> IO ()
@@ -89,6 +100,37 @@ copyRTS flags = do
   time "mkdir eData" $ mkdir flags mData
   time "copy mhs.conf" $ copy flags "mhs.conf" (mData </> "mhs.conf")
   time "copyDir" $ copyDir flags rts (mData </> rts)
+  time "instEval" $ instEval flags (mData </> rts)
+
+-- The runtime, eval.c, compiled to an object file, see compileEval.
+evalObj :: FilePath
+evalObj = "bin" </> "eval.o"
+
+-- Compile the runtime, eval.c, to eval.o.  Compiling eval.c takes a while,
+-- so it is done once, here: the programs are linked with eval.o (see buildBin),
+-- and so are the programs that the installed mhs makes (see instEval).
+compileEval :: Flags -> IO ()
+compileEval flags = do
+  let ccf = cconf flags
+      rts = "src" </> "runtime"
+  cc flags [get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
+            "-c", rts </> "eval.c", getD ccf "-o" "cobj" ++ evalObj]
+
+-- Install eval.o next to the installed eval.c.  mhs links with eval.o
+-- instead of compiling eval.c when eval.o is not older than eval.c, the
+-- target is the default one, and there are no extra C flags (see
+-- mainCompileC in MicroHs.Main).  So it is only installed for the default
+-- target.  It is copied after eval.c, so it is not the older one.
+-- An old eval.o is removed first, copyDir may have brought one.
+instEval :: Flags -> FilePath -> IO ()
+instEval flags rts = do
+  let evalO = rts </> "eval.o"
+  old <- doesFileExist evalO
+  when old $ do
+    msg flags $ "rm " ++ evalO
+    unless (dryRun flags) $ removeFile evalO
+  when (target flags == target defaultFlags) $
+    copy flags evalObj evalO
 
 copyBase :: Flags -> IO ()
 copyBase flags = do
@@ -96,6 +138,74 @@ copyBase flags = do
   mkdir flags mCabalMhs
   out <- mhsOut flags ["-Q", "generated" </> "base.pkg", mCabalMhs]
   msg flags out
+
+-- Packages from Hackage depend on base-4.x, and on bytestring, text, etc.,
+-- whose modules are part of the base of mhs.  Say so in Cabal registration
+-- files next to the installed packages: one for base, and one for each
+-- library bundled with it, which depends on base and has no package file
+-- of its own.  Tools like cabal can then read them instead of keeping a
+-- table of their own.  The libraries are given by the [library] sections
+-- of the config file.
+registerBase :: Flags -> IO ()
+registerBase flags = do
+  pkg <- readSerialized ("generated" </> "base.pkg") :: IO Package
+  let mCabalMhs = instDir flags </> ("mhs-" ++ version flags)
+      pkgDir = mCabalMhs </> "packages"
+      baseName = showIdent (pkgName pkg)
+      baseId = baseName ++ "-" ++ showVersion (pkgVersion pkg)
+      (bases, libs) = partition ((== baseName) . libName) (libraries flags)
+      base =
+        case bases of
+          [b] | isNothing (libModules b) -> b
+              | otherwise -> error $ "The [library] for " ++ baseName ++ " cannot have modules"
+          _ -> error $ "There must be exactly one [library] for " ++ baseName
+      prefixes l = fromMaybe (error $ "The [library] for " ++ libName l ++ " has no modules") (libModules l)
+      modules = map (showIdent . tModuleName)
+      exported = modules (pkgExported pkg)
+      bundles ps m = any (\ p -> m == p || (p ++ ".") `isPrefixOf` m) ps
+      isBundled m = any (\ l -> bundles (prefixes l) m) libs
+      register pid flds = do
+        let file = mCabalMhs </> pid <.> "conf"
+        msg flags $ "create " ++ file
+        unless (dryRun flags) $
+          writeFile file $ unlines [ showField f | f@(_, vs) <- flds, not (null vs) ]
+  register baseId
+    [ ("name", [baseName]), ("version", [libVersion base]), ("id", [baseId]), ("key", [baseId])
+    , ("exposed", ["True"])
+    , ("exposed-modules", filter (not . isBundled) exported)
+    , ("hidden-modules", modules (pkgOther pkg))
+    , ("library-dirs", [pkgDir])
+    , ("ld-options", pkgOptl pkg)
+    ]
+  forM_ libs $ \ l -> do
+    let pid = libName l ++ "-" ++ libVersion l
+    register pid
+      [ ("name", [libName l]), ("version", [libVersion l]), ("id", [pid]), ("key", [pid])
+      , ("exposed", ["True"])
+      , ("exposed-modules", filter (bundles (prefixes l)) exported)
+      , ("depends", [baseId])
+      ]
+  where
+    showField (k, [v]) = k ++ ": " ++ v
+    showField (k, vs)  = k ++ ":" ++ concatMap ("\n  " ++) vs
+
+-- A [library] section of the config file.
+data Library = Library
+  { libName    :: String
+  , libVersion :: String
+  , libModules :: Maybe [String]    -- module prefixes, none for base
+  }
+  deriving (Show)
+
+getLibraries :: Config -> [Library]
+getLibraries cnf = [ library kvs | ("library", kvs) <- cnf ]
+  where
+    library kvs =
+      case [ k | (k, _) <- kvs, k `notElem` ["name", "version", "modules"] ] of
+        [] -> Library { libName = field "name", libVersion = field "version"
+                      , libModules = words <$> lookup "modules" kvs }
+        ks -> error $ "Unknown keys in [library]: " ++ unwords ks
+      where field k = fromMaybe (error $ "Missing key in [library]: " ++ k) $ lookup k kvs
 
 checkPath :: Flags -> IO ()
 checkPath flags = do
@@ -108,15 +218,20 @@ checkPath flags = do
   unless (norm bin `elem` paths) $
     putStrLn $ "Please add " ++ bin ++ " to your PATH"
 
-buildBin :: Flags -> String -> IO ()
-buildBin flags pgm = do
+-- Build a program from its generated C file.  It is linked with the eval.o
+-- made by compileEval.  With extra flags, i.e., for PGO, eval.c has to be
+-- compiled with them, so then it is compiled here.
+buildBin :: Flags -> FilePath -> String -> IO ()
+buildBin flags dir pgm = do
   let src = "generated" </> pgm <.> ".c"
-      dst = "bin" </> pgm <.> exeSuffix flags
+      dst = dir </> pgm <.> exeSuffix flags
       ccf = cconf flags
       rts = "src" </> "runtime"
+      eval | null (xflags flags) = evalObj
+           | otherwise           = rts </> "eval.c"
   time ("buildBin " ++ pgm) $
    cc flags [xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
-             rts </> "main.c", rts </> "eval.c",
+             rts </> "main.c", eval,
              src, get ccf "cclibs", getD ccf "-o" "cout" ++ dst]
 
 mhsOut :: Flags -> [String] -> IO String
@@ -192,7 +307,12 @@ copyDir flags src dst = do
   let one file = do
         d <- doesDirectoryExist (src </> file)
         (if d then copyDir else copy) flags' (src </> file) (dst </> file)
-  mapM_ one =<< listDirectory src
+  mapM_ one . filter (not . editorJunk) =<< listDirectory src
+
+-- Files that editors leave behind: Emacs backups (foo~), auto-saves (#foo#),
+-- and locks (.#foo, a link to nowhere).
+editorJunk :: FilePath -> Bool
+editorJunk f = "~" `isSuffixOf` f || ("#" `isPrefixOf` f && "#" `isSuffixOf` f) || ".#" `isPrefixOf` f
 
 splitOn :: String -> String -> [String]
 splitOn d = loop []
@@ -228,6 +348,7 @@ data Flags = Flags
   , cconf     :: CConf
   , version   :: String
   , conf      :: String
+  , libraries :: [Library]
   , xflags    :: String
   }
   deriving (Show)
@@ -250,6 +371,7 @@ defaultFlags =
     , cconf     = undefined
     , version   = undefined
     , conf      = undefined
+    , libraries = undefined
     , xflags    = ""
     }
 
@@ -289,17 +411,15 @@ time s ioa = do
 optMhs :: Flags -> IO ()
 optMhs flags | not (pgo flags) = return ()
              | otherwise = do
-  let mCabal = instDir flags
-      mcabalBin = mCabal </> "bin"
   mpf <- pgoFlags flags
   case mpf of
     Nothing -> putStrLn "Not clang nor gcc, so no PGO"
     Just (genFlag, useFlag, merge) -> do
       putStrLn "*** Doing Profile Guided Optimization..."
       -- Build with flag to generate profile info
-      buildBin flags{xflags = genFlag} "mhs"
+      buildBin flags{xflags = genFlag} "bin" "mhs"
       -- Copy to target location
-      mhs <- cpbin flags mcabalBin "mhs"
+      mhs <- cpbin flags "bin" "mhs"
       -- Invoke mhs, compiling itself
       let mhsArgs = ["-i", "-imhs", "-isrc", "MicroHs.Main"]
       msg flags $ unwords (mhs : mhsArgs)
@@ -307,9 +427,9 @@ optMhs flags | not (pgo flags) = return ()
       -- Extra profile processing
       merge
       -- Compile again with profiling info
-      buildBin flags{xflags = useFlag} "mhs"
+      buildBin flags{xflags = useFlag} "bin" "mhs"
       -- And install it again
-      _ <- cpbin flags mcabalBin "mhs"
+      _ <- cpbin flags "bin" "mhs"
       return ()
 
 pgoFlags :: Flags -> IO (Maybe (String, String, IO ()))
@@ -317,7 +437,9 @@ pgoFlags flags = do
   -- figure out which C compiler this is
   let c = get (cconf flags) "cc"
   out <- readProcess c ["--version"] ""
-  if "gcc" `isInfixOf` out then
+  -- The first line has the name gcc was invoked by, e.g., "cc (Ubuntu 13.3.0) 13.3.0",
+  -- so look for the copyright line instead.
+  if "Free Software Foundation" `isInfixOf` out then
     return $ Just ("-fprofile-generate -flto=auto", "-fprofile-use -flto=auto", return ())
    else if "clang" `isInfixOf` out then
     return $ Just ("-fprofile-generate -flto=full", "-fprofile-use=mhs.profdata -flto=full",

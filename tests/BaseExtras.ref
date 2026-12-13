@@ -1,0 +1,9 @@
+<function>
+Nothing
+"fallback"
+Just ""
+Just ""
+Just "second"
+Nothing
+(42,[10,20,30,40],[1,2,0])
+2

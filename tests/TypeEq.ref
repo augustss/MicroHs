@@ -4,3 +4,6 @@ False
 2
 [1,2,3]
 [Pure 'a',Pure 'b']
+Just 3.0
+Just 3
+Nothing

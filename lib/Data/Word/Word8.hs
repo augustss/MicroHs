@@ -51,11 +51,14 @@ instance Num Word8 where
   abs x = x
   signum x = if x == 0 then 0 else 1
   fromInteger i = w8 (_integerToWord i)
+  _fromInt = w8 . primIntToWord
+  _fromWord = w8
 
 instance Integral Word8 where
   quot = bin8 primWordQuot
   rem  = bin8 primWordRem
   toInteger = _wordToInteger . unW8
+  _fromIntegral = _fromWord . unW8
 
 instance Bounded Word8 where
   minBound = w8 0
@@ -102,6 +105,7 @@ instance Bits Word8 where
   bitSizeMaybe _ = Just 8
   bitSize _ = 8
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount = primWordPopcount . unW8
   zeroBits = 0

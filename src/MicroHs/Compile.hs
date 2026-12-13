@@ -2,6 +2,7 @@
 -- See LICENSE file for full license.
 module MicroHs.Compile(
   compileCacheTop,
+  compileModuleCached,
   compileModuleP,
   compileToCombinators,
   compileInteractive,
@@ -30,6 +31,7 @@ import System.IO
 import System.IO.MD5
 import System.IO.Serialize
 import System.IO.TimeMilli
+import System.Info(os, arch)
 import System.Process
 import MicroHs.Abstract
 import MicroHs.Builtin
@@ -50,7 +52,7 @@ import MicroHs.SymTab
 import MicroHs.TCMonad(TCState)
 import MicroHs.TypeCheck
 import MicroHs.Version
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 
 mhsVersion :: String
 mhsVersion = showVersion version
@@ -84,11 +86,15 @@ loadEmbedded flags ach =
 getCached :: Flags -> IO Cache
 getCached flags | not (readCache flags) = return emptyCache
 getCached flags = do
-  mcash <- loadCached (cacheName flags)
+  mcash <- loadCached mhsVersion (cacheName flags)
   case mcash of
-    Nothing ->
+    NoCacheFile ->
       return emptyCache
-    Just cash -> do
+    OtherCompiler -> do
+      when (verbosityGT flags 0) $
+        putStrLn $ "Ignoring saved cache " ++ show (cacheName flags) ++ ", it was written by another compiler"
+      return emptyCache
+    LoadedCache cash -> do
       when (loading flags || verbosityGT flags 0) $
         putStrLn $ "Loading saved cache " ++ show (cacheName flags)
       validateCache flags cash
@@ -98,7 +104,7 @@ maybeSaveCache flags cash =
   when (writeCache flags) $ do
     when (verbosityGT flags 0) $
       putStrLn $ "Saving cache " ++ show (cacheName flags)
-    saveCache (cacheName flags) cash
+    saveCache mhsVersion (cacheName flags) cash
 
 -- Load the real modules for imported boot modules.
 -- Doing so can result in more boot imports, so we recurse.
@@ -145,7 +151,13 @@ compileModuleCached flags impt mn = do
   case lookupCache mn cash of
     Nothing ->
       case impt of
-        ImpBoot -> compileBootModule flags mn
+        ImpBoot ->
+          case lookupBoot mn cash of
+            Just tm -> do
+              when (verbosityGT flags 1) $
+                putStrLnInd $ "importing cached boot " ++ showIdent mn
+              return (tm, noSymbols, 0)
+            Nothing -> compileBootModule flags mn
         ImpNormal -> do
           when (verbosityGT flags 1) $ do
             ms <- gets getWorking
@@ -208,9 +220,9 @@ compileModule flags impt mn pathfn file = do
     liftIO $ putStrLn $ "parsing: " ++ pathfn
   let pmdl@(EModule mnn _ _) = parseDie pTop pathfn file
   -- Remember the module under the name from the parsed file.
-  modify $ case impt of
-             ImpNormal -> addWorking mnn
-             ImpBoot   -> addBoot    mnn
+  -- A boot module is remembered when it has been compiled, see below.
+  when (impt == ImpNormal) $
+    modify $ addWorking mnn
   t2 <- liftIO (seq pmdl getTimeMilli)
   dumpIf flags Dparse $
     liftIO $ putStrLn $ "parsed:\n" ++ prettyShow pmdl
@@ -236,7 +248,12 @@ compileModule flags impt mn pathfn file = do
 
   case impt of
     ImpNormal -> modify $ workToDone (cmdl, map snd imported, chksum)
-    ImpBoot   -> return ()
+    ImpBoot   -> modify $ addBoot cmdl
+  -- It is possible to do a GC with reductions (System.Mem.performGCWithReduction)
+  -- here, after the first module has been compiled.  By then many CAFs and partial
+  -- applications in the compiler have been evaluated, and the GC simplifies them.
+  -- In a self-compile it saves about 0.5% of the instructions, which is too little
+  -- to bother.
   return (cmdl, syms, tThis + tImp)
 
 compileModuleP :: Flags -> ImpType -> EModule -> CM ((TModule [LDef], Symbols, [(ImpType, IdentModule)], Time, Time), TCState)
@@ -397,7 +414,7 @@ hasLangCPP fn = do
       scanFor s (_:cs) = scanFor s cs
       scanFor' _ [] = False
       scanFor' s ('#':'-':'}':cs) = scanFor s cs
-      scanFor' s (' ':cs) | s `isPrefixOf` cs = True
+      scanFor' s (c:cs) | (c == ' ' || c == ',') && s `isPrefixOf` cs = True
       scanFor' s (_:cs) = scanFor' s cs
   scanFor "cpp" . map toLower <$> readFile fn
 
@@ -463,19 +480,45 @@ runPreString flags pgm args fn ifile = do
 mhsDefines :: [String]
 mhsDefines =
   [ "-D__MHS__"                                 -- We are MHS
+  -- The same symbols as GHC, e.g., darwin_HOST_OS and aarch64_HOST_ARCH.
+  -- The compiled program runs where the compiler does, so BUILD is HOST.
+  , "-D" ++ sym os   ++ "_HOST_OS"
+  , "-D" ++ sym arch ++ "_HOST_ARCH"
+  , "-D" ++ sym os   ++ "_BUILD_OS"
+  , "-D" ++ sym arch ++ "_BUILD_ARCH"
   ]
+  where sym = map (\ c -> if isAlphaNum c then c else '_')
 
 runCPP :: Flags -> FilePath -> FilePath -> IO ()
 runCPP flags infile outfile = do
-  mcpphs <- lookupEnv "MHSCPPHS"
+  cpphs <- getCpphs
   let datadir = mhsdir flags
-      cpphs = fromMaybe "cpphs" mcpphs
       mhsIncludes = ["-I" ++ datadir </> "src/runtime"]
       args = mhsDefines ++ cppArgs flags ++ mhsIncludes
       cmd = unwords $ map quote $ [cpphs, "--strip"] ++ args ++ [infile, "-O" ++ outfile]
   when (verbosityGT flags 1) $
     putStrLn $ "Run cpphs: " ++ show cmd
   callCommand cmd
+
+-- The preprocessor to run: $MHSCPPHS if it is set, otherwise the cpphs
+-- that comes with mhs.  That one is in the libexec directory next to the
+-- bin directory of the compiler, i.e., libexec/cpphs when running inplace
+-- and ~/.mcabal/libexec/cpphs when installed, so it does not have to be
+-- in the PATH.  If it is not there, e.g., for a compiler that was installed
+-- in some other way, use the cpphs in the PATH.
+getCpphs :: IO FilePath
+getCpphs = do
+  mcpphs <- lookupEnv "MHSCPPHS"
+  case mcpphs of
+    Just cpphs -> return cpphs
+    Nothing -> do
+      binDir <- getBinDir
+      let cpphs = binDir </> ".." </> "libexec" </> "cpphs"
+          -- On Windows the file has a suffix, which is not needed to run it.
+          file | _isWindows = cpphs <.> "exe"
+               | otherwise  = cpphs
+      exists <- doesFileExist file
+      return $ if exists then cpphs else "cpphs"
 
 -- Quote one shell word, closing and reopening quotes around single quotes.
 quote :: String -> String
@@ -600,23 +643,32 @@ unlit fn = unlines . un 1 True . lines
 
 ---------------
 
+-- The source directories of the library: lib, and lib/libmhs, with the
+-- modules that the compiler uses too.
+libDirs :: FilePath -> [FilePath]
+libDirs lib = [lib, lib </> "libmhs"]
+
+-- The directory of the running executable.
+getBinDir :: IO FilePath
+getBinDir = takeDirectory <$> catch getExecutablePath (\ (_ :: SomeException) -> getProgName)
+
 getPaths :: IO (FilePath, [FilePath], Maybe FilePath)
 getPaths = do
   mdir <- lookupEnv "MHSDIR"
   let srcs = ["."]
   case mdir of
     -- If MHSDIR is set, use that and no package directories
-    Just dir -> return (dir, srcs ++ [dir </> "lib"], Nothing)
+    Just dir -> return (dir, srcs ++ libDirs (dir </> "lib"), Nothing)
     Nothing -> do
       -- There are two scenarios: either we are running inplace or installed
-      binDir <- takeDirectory <$> catch getExecutablePath (\ (_ :: SomeException) -> getProgName) -- ~/.mcabal/bin
+      binDir <- getBinDir                                                              -- ~/.mcabal/bin
       let upDir = binDir </> ".."
       inplace <- doesFileExist (upDir </> "src/runtime/eval.c")
       if inplace then do
         let libDir = upDir </> "lib"
             nogmpDir | not (wantGMP || wantImath) = [libDir </> "no-gmp"]
                      | otherwise                  = []
-        return (upDir, srcs ++ nogmpDir ++ [libDir], Nothing)
+        return (upDir, srcs ++ nogmpDir ++ libDirs libDir, Nothing)
        else do
         let pkgDir = upDir </> "mhs-" ++ mhsVersion                                   -- ~/.mcabal/bin/../mhs-VERSION
             mhsDir = pkgDir </> "packages" </> "MicroHs-" ++ mhsVersion </> "data"    -- ~/.mcabal/bin/../mhs-VERSION/packages/MicroHs-VERSION/data

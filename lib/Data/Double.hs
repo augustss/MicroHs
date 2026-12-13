@@ -43,6 +43,8 @@ instance Num Double where
       EQ ->  0.0
       GT ->  1.0
   fromInteger = _integerToDouble
+  _fromInt = primDoubleFromInt
+  _fromWord = primDoubleFromWord
 
 instance Fractional Double where
   (/) = primDoubleDiv
@@ -86,6 +88,8 @@ instance Enum Double where
   pred x = x - 1
   toEnum n = fromIntegral n
   fromEnum = fromInteger . truncate
+  -- NOTE: this intentionally differs from the Haskell Report.
+  -- Use fractionalEnumFrom etc. to get the Report behavior.
   enumFrom = numericEnumFrom
   enumFromThen = numericEnumFromThen
   enumFromTo = numericEnumFromTo

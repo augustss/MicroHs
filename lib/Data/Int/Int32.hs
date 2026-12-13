@@ -60,11 +60,14 @@ instance Num Int32 where
   abs x = x
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i32 (_integerToInt i)
+  _fromInt = i32
+  _fromWord = i32 . primWordToInt
 
 instance Integral Int32 where
   quot = bin32 primIntQuot
   rem  = bin32 primIntRem
   toInteger = _intToInteger . unI32
+  _fromIntegral = _fromInt . unI32
 
 instance Bounded Int32 where
   minBound = -maxBound - 1
@@ -111,6 +114,7 @@ instance Bits Int32 where
   bitSizeMaybe _ = Just 32
   bitSize _ = 32
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount (I32 x) = primWordPopcount (primIntToWord x `primWordAnd` (0xffffffff::Word))
   zeroBits = 0

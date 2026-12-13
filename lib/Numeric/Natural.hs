@@ -7,6 +7,7 @@ import Control.Exception
 import Data.Bits.Base
 import Data.Coerce
 import Data.Integer
+import Data.Integer_Type(_intToInteger, _wordToInteger)
 import Data.Ix
 import Data.Real
 import Text.Read
@@ -32,6 +33,9 @@ instance Num Natural where
   signum x = if x > 0 then 1 else 0
   fromInteger x | x < 0 = throw Underflow
                 | otherwise = N x
+  _fromInt i | i < 0 = throw Underflow
+             | otherwise = N (_intToInteger i)
+  _fromWord = N . _wordToInteger
 
 instance Enum Natural where
   succ n = n + 1

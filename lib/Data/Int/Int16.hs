@@ -60,11 +60,14 @@ instance Num Int16 where
   abs x = x
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i16 (_integerToInt i)
+  _fromInt = i16
+  _fromWord = i16 . primWordToInt
 
 instance Integral Int16 where
   quot = bin16 primIntQuot
   rem  = bin16 primIntRem
   toInteger = _intToInteger . unI16
+  _fromIntegral = _fromInt . unI16
 
 instance Bounded Int16 where
   minBound = -maxBound - 1
@@ -111,6 +114,7 @@ instance Bits Int16 where
   bitSizeMaybe _ = Just 16
   bitSize _ = 16
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount (I16 x) = primWordPopcount (primIntToWord x `primWordAnd` (0xffff::Word))
   zeroBits = 0

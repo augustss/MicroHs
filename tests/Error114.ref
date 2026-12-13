@@ -1,0 +1,7 @@
+./Error114.hs:12:5: error: type mismatch
+    expected: Int
+    actual:   Age
+   |
+12 | s = coerce
+   |     ^
+

@@ -243,6 +243,7 @@ closedir(DIR *d)
 }
 
 #define MKDIR(s, m) mkdir(s)
+#define RMDIR(s) _rmdir(s)
 
 int
 setenv(const char *name, const char *value, int overwrite)
@@ -348,6 +349,28 @@ get_file_size(const char *path)
   return st.st_size;
 }
 
+char *
+canon_path(const char *path)
+{
+  size_t len = strlen(path) + 1024;
+  char *buf = malloc(len);
+  char *r;
+  if (buf == NULL)
+    return NULL;
+  r = _fullpath(buf, path, len);
+  if (r == NULL)
+    free(buf);
+  return r;
+}
+
+int
+rename_path(const char *old, const char *new, int replace)
+{
+  if (replace)
+    return MoveFileExA(old, new, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+  return rename(old, new);
+}
+
 int64_t
 get_fd_size(int fd)
 {
@@ -372,3 +395,33 @@ get_FILE_size(FILE *f)
 #endif  /* WANT_STDIO */
 
 #endif  /* defined(WANT_DIR) */
+
+#if WANT_FILE_TIME
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <time.h>
+
+/* The time of the last modification of a file, -1 on error */
+time_t
+get_file_mtime(const char *path)
+{
+  struct _stat64 st;
+
+  if (_stat64(path, &st) < 0) {
+    return -1;
+  }
+  return (time_t)st.st_mtime;
+}
+
+/* The time of the last access of a file, -1 on error */
+time_t
+get_file_atime(const char *path)
+{
+  struct _stat64 st;
+
+  if (_stat64(path, &st) < 0) {
+    return -1;
+  }
+  return (time_t)st.st_atime;
+}
+#endif  /* WANT_FILE_TIME */

@@ -7,17 +7,18 @@ import Control.Applicative hiding ((*>), (<*))
 import Control.Monad
 import Control.Monad.Fail
 import Data.Char
+import Data.Either
 import Data.List
 import Data.Maybe
-import Text.ParserComb as P
-import MicroHs.Builtin(builtinMdl)
+import Mhs.Text.ParserComb as P
+import MicroHs.Builtin(builtinMdl, mkBuiltin)
 --import MicroHs.Error(MhsError(MhsSyntaxError))
 import MicroHs.Lex
 import MicroHs.List
 import MicroHs.Expr hiding (getSLoc)
 import qualified MicroHs.Expr as E
 import MicroHs.Ident
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 --import Debug.Trace
 
 -- Hugs can't define the efficient *>
@@ -412,7 +413,7 @@ pDef =
   <|> Type         <$> (pKeyword "type"     *> pLHS) <*> (equal *> pType)
   <|> Import       <$> (pKeyword "import"   *> pImportSpec)
   <|> ForImp       <$> (pKeyword "foreign"  *> pKeyword "import" *> pCallConv)
-                        <*> (optional pSafety *> optional pString) <*> pLIdent <*> (dcolon *> pType)
+                        <*> (pSafety <|> pure Safe) <*> optional pString <*> pLIdent <*> (dcolon *> pType)
   <|> ForExp       <$> (pKeyword "foreign"  *> pKeyword "export" *> pCallConv)
                         <*> optional pString <*> pFExpr <*> (dcolon *> pType)
   <|> Class        <$> (pKeyword "class"    *> pContext) <*> pLHS <*> pFunDeps     <*> pWhere pClsBind
@@ -422,8 +423,7 @@ pDef =
   <|> mkPattern    <$> (pKeyword "pattern"  *> pPatSyn)
   <|> Sign         <$> (pKeyword "pattern"  *> sepEndBy1 pUIdentSym comma <* dcolon) <*> pType
   <|> StandDeriving<$> (pKeyword "deriving" *> pStrat) <*> pure 0 <*> (pKeyword "instance" *> pType)
-  <|> noop         <$  (pKeyword "type"     <* pKeyword "role" <* pTypeIdentSym <*
-                                               some (pKeyword "nominal" <|> pKeyword "phantom" <|> pKeyword "representational"))
+  <|> roleInstance <$> (pKeyword "type"     *> pKeyword "role" *> pTypeIdentSym) <*> some pRole
   where
     pFunDeps = (bar *> sepSEBy1 pFunDep comma) <|> pure []
     pFunDep = (,) <$> some pLIdent <*> (pSRArrow *> some pLIdent)
@@ -432,13 +432,12 @@ pDef =
     clsSym = do s <- pUIdentSym <|> pLIdentSymbol; guard (unIdent s /= "()"); return s
 
     mkPattern (lhs, pat, meqn) = Pattern lhs pat meqn
-    noop = Infix (AssocLeft, 0) []        -- harmless definition
 
     pStrat = (DerVia <$> (pKeyword "via" *> pType)) <|> pSimpleStrat
 
     pFExpr = EVar <$> (pLQIdentSym <|> pUQIdentSym)
 
-    pSafety = pKeyword "unsafe" <|> pKeyword "safe" <|> pKeyword "interruptible"
+    pSafety = (Unsafe <$ pKeyword "unsafe") <|> (Safe <$ pKeyword "safe") <|> (Interruptible <$ pKeyword "interruptible")
 
 pCallConv :: P CallConv
 pCallConv = (Cccall <$ pKeyword "ccall") <|> (Ccapi <$ pKeyword "capi") <|> (Cjavascript <$ pKeyword "javascript")
@@ -535,6 +534,34 @@ pSimpleStrat = (DerStock <$ pKeyword "stock") <|> (DerNewtype <$ pKeyword "newty
            <|> (DerAnyClass <$ pKeyword "anyclass") <|> pure DerNone
 
 -- List has 0 or 1 elements
+data Role = RNominal | RRepresentational | RPhantom
+
+pRole :: P Role
+pRole = (RNominal <$ pKeyword "nominal") <|> (RRepresentational <$ pKeyword "representational") <|> (RPhantom <$ pKeyword "phantom")
+
+-- A role annotation 'type role T r1 ... rn' is turned into an instance
+--   instance (c1, ..., cn) => Coercible (T a1 ... an) (T b1 ... bn)
+-- where ci is 'ai ~ bi' for nominal, 'Coercible ai bi' for representational,
+-- and absent for phantom.
+roleInstance :: Ident -> [Role] -> EDef
+roleInstance t rs =
+  let loc = E.getSLoc t
+      vars c = [ EVar (mkIdentSLoc loc (c : show i)) | i <- [1 .. length rs] ]
+      as = vars 'a'
+      bs = vars 'b'
+      coercible = eAppI2 (mkBuiltin loc "Coercible")
+      ctx = [ c | (r, a, b) <- zip3 rs as bs, c <- role r a b ]
+      role RNominal a b = [eAppI2 (mkIdentSLoc loc "~") a b]
+      role RRepresentational a b = [coercible a b]
+      role RPhantom _ _ = []
+      hd = coercible (eApps (EVar t) as) (eApps (EVar t) bs)
+      implies c = eAppI2 (mkIdentSLoc loc "=>") c hd
+      inst = case ctx of
+               []  -> hd
+               [c] -> implies c
+               _   -> implies (ETuple ctx)
+  in  Instance inst [] []
+
 pContext :: P [EConstraint]
 pContext = (pCtx <* pDRArrow) <|> pure []
   where
@@ -874,15 +901,17 @@ pOperComma = pOper <|> pComma
 pOperCommaNoMinus :: P Ident
 pOperCommaNoMinus = guardM pOperComma (/= mkIdent "-")
 
--- XXX combine pUpdate and pSelects
+-- Updates and selections can be mixed, as in GHC: e.a{x = 1}.b
+-- A run of selections becomes one ESelect.
 pAExpr :: P Expr
 pAExpr = do
   ee <- pAExpr'
-  us <- many pUpdate
-  ss <- many pSelect
-  let sel e | null ss = e
-            | otherwise = EApp (ESelect ss) e
-  pure $ sel (foldl EUpdate ee us)
+  ps <- many (Left <$> pUpdate <|> Right <$> pSelect)
+  let post e [] = e
+      post e (Left us : r) = post (EUpdate e us) r
+      post e r = let (ss, r') = span isRight r
+                 in  post (EApp (ESelect (rights ss)) e) r'
+  pure $ post ee ps
 
 pUpdate :: P [EField]
 pUpdate = pSpec '{' *> sepSEBy pEField comma <* pSpec '}'
@@ -906,7 +935,7 @@ pAExpr' =
   <|> (lpar *> (ESectL <$> pExprOp) <*> (pOperComma <* rpar))
   <|> (lpar *> (ESectR <$> pOperCommaNoMinus) <*> (pExprOp <* rpar))
   <|> (lpar *> (ESelect <$> some pSelect <* rpar))
-  <|> (pKeyword "_primitive" *> (ELit noSLoc . LPrim <$> pString))
+  <|> (pKeyword "_primitive" *> (ELit noSLoc . LPrim . mkPrimOp <$> pString))
   <|> (pSpec '@' *> (ETypeArg <$> pAType))
   <|> (pSpec 'L' *> (uTuple <$> sepBy pExpr comma <* pSpec 'R'))
   <|> pUSummand pExpr
@@ -922,8 +951,8 @@ pListish = do
       ((\ es -> LList (e1:e2:es)) <$> (some (comma *> pExpr) <* optional comma) )
        <|> (LFromThenTo e1 e2 <$> (pSymbol ".." *> pExpr))
        <|> (LFromThen e1 e2 <$ pSymbol "..")
-       <|> pure (LList [e1,e2])
-  (comma *> pMore)
+       <|> (LList [e1,e2] <$ optional comma)     -- [e1, e2,]
+  (comma *> (pMore <|> pure (LList [e1])))        -- [e1,]
    <|> (LCompr e1 <$> (bar *> sepSEBy1 pStmt comma))
    <|> (LFromTo e1 <$> (pSymbol ".." *> pExpr))
    <|> (LFrom e1 <$ pSymbol "..")

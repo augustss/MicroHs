@@ -12,6 +12,10 @@
 Hello
 # IOTest        IOTest.ref
 Serdes
+SerdesDescr
+Reflect
+Extract
+FullLaziness
 StringTest
 LargeGetLine
 ListTest
@@ -27,6 +31,7 @@ RecordBind
 LitMatch
 Word
 Integer
+FromIntegral
 Enum
 MutRec
 LocalPoly
@@ -83,6 +88,7 @@ OrPat
 PartRed
 PatSyn
 Coerce
+Roles
 PatBind
 NumUnder
 LocalFix
@@ -91,6 +97,7 @@ Do
 Via
 ByteStringIO
 BitCount
+Rotate
 Bounded
 Typeable
 Storable
@@ -103,8 +110,10 @@ Block
 Fork
 # Concur        Concur.ref
 MVar
+STM
+BaseExtras
 Delay
-ThrSt
+ThrSt = ThrSt.err - -r
 Throw
 ThrowMVar
 ThrowToSync
@@ -125,5 +134,10 @@ MD5
 Interpolate
 ExtraComma
 InterleaveIO
+CreateDir
+Directory
+FilePath
+IOEFileName
+RnfNoErr
 DerivingBuiltin  - - -
 -                itest.ref   -   itest.in   --stdin -q

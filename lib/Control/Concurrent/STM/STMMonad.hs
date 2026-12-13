@@ -57,6 +57,7 @@ data STM a = Return a
            | Retry  
            | forall b. OrElse (STM b) (STM b) (b -> STM a) 
            | forall e. Exception e => Throw e
+           | forall e b. Exception e => Catch (STM b) (e -> STM b) (b -> STM a)
 
 
 instance Functor STM where
@@ -78,6 +79,7 @@ instance Monad STM where
       WriteTVar v x cont -> WriteTVar v x (cont >>= f)
       OrElse a1 a2 cont -> OrElse a1 a2 (cont >=> f)
       Throw e -> Throw e
+      Catch a h cont -> Catch a h (cont >=> f)
       
 
 -- | 'newTVar' creates a new 'TVar' in the 'STM' monad
@@ -104,7 +106,7 @@ throwSTM :: Exception e => e -> STM a
 throwSTM e = Throw e
 
 catchSTM :: Exception e => STM a -> (e -> STM a) -> STM a
-catchSTM act handle = error "catchSTM: not implemented yet"
+catchSTM act handle = Catch act handle return
 
 -- | 'orElse' composes two transactions: 
 -- 
@@ -144,15 +146,16 @@ newTVarIO x = atomically (newTVar x)
 atomically :: STM a -> IO a
 atomically act =
   do
-    mid <- myThreadId
     tlog <- emptyTLOG
-    catch (performSTM tlog act) 
-          (\e -> case e of
-                   RetryException   ->  do
-                                          uninterruptibleMask_ ( do 
-                                                   globalRetry tlog)
-                                          atomically act
-                   other -> putStrLn ("other exception" ++ show mid) >> error "error")
+    catch (performSTM tlog act)
+          (\ (e :: SomeException) ->
+             case fromException e of
+               Just RetryException -> do
+                 uninterruptibleMask_ (globalRetry tlog)
+                 atomically act
+               Nothing -> do
+                 uninterruptibleMask_ (globalRetry tlog)
+                 throwIO e)
 
 
 performSTM :: TLOG -> STM a -> IO a
@@ -161,8 +164,7 @@ performSTM tlog act =
     Return a -> do
                commit tlog
                return a
-    Retry  -> do
-               waitForExternalRetry -- forever until a retry-exception is received
+    Retry  -> waitForExternalRetry
     NewTVar x cont -> do
                        tv <- newTVarWithLog tlog x
                        performSTM tlog (cont tv) 
@@ -174,46 +176,82 @@ performSTM tlog act =
                            performSTM tlog cont 
     OrElse act1 act2 cont -> do           
                               orElseWithLog tlog -- adjust for left orElse
-                              resl <- performOrElseLeft tlog act1
+                              resl <- performLeft tlog act1
                               case resl of
-                                Just a -> performSTM tlog (cont a) 
-                                Nothing -> do
-                                            orRetryWithLog tlog
-                                            performSTM tlog (act2 >>= cont) 
-    Throw e -> throw e
-                                
-performOrElseLeft :: TLOG -> STM a -> IO (Maybe a)
-performOrElseLeft tlog  act = 
-   case act of 
-    Return a -> do
-               return $ Just a
-    Retry  -> do
-               return Nothing
+                                Right a -> do
+                                             orCommitWithLog tlog
+                                             performSTM tlog (cont a)
+                                Left Nothing -> do
+                                             orRetryWithLog tlog
+                                             performSTM tlog (act2 >>= cont)
+                                Left (Just se) -> do
+                                             orRetryWithLog tlog
+                                             throwIO se
+    Throw e -> throwIO e
+    Catch act1 h cont -> do
+                           orElseWithLog tlog
+                           resl <- performLeft tlog act1
+                           case resl of
+                             Right a -> do
+                                          orCommitWithLog tlog
+                                          performSTM tlog (cont a)
+                             Left Nothing -> do
+                                          orRetryWithLog tlog
+                                          waitForExternalRetry
+                             Left (Just se) -> do
+                                          orRetryWithLog tlog
+                                          case fromException se of
+                                            Just e  -> performSTM tlog (h e >>= cont)
+                                            Nothing -> throwIO se
+
+performLeft :: TLOG -> STM a -> IO (Either (Maybe SomeException) a)
+performLeft tlog act =
+  case act of
+    Return a -> return (Right a)
+    Retry    -> return (Left Nothing)
     NewTVar x cont -> do
                        tv <- newTVarWithLog tlog x
-                       performOrElseLeft tlog (cont tv)
-    ReadTVar x cont -> do 
+                       performLeft tlog (cont tv)
+    ReadTVar x cont -> do
                         res <- readTVarWithLog tlog x
-                        performOrElseLeft tlog (cont res)
+                        performLeft tlog (cont res)
     WriteTVar v x cont -> do
                            writeTVarWithLog tlog v x
-                           performOrElseLeft tlog cont 
-    OrElse act1 act2 cont -> do           
-                              orElseWithLog tlog -- adjust for left orElse
-                              resl <- performOrElseLeft tlog act1
+                           performLeft tlog cont
+    OrElse act1 act2 cont -> do
+                              orElseWithLog tlog
+                              resl <- performLeft tlog act1
                               case resl of
-                                Just a -> performOrElseLeft tlog (cont a) 
-                                Nothing -> do
-                                            orRetryWithLog tlog
-                                            performOrElseLeft tlog (act2 >>= cont) 
+                                Right a -> do
+                                             orCommitWithLog tlog
+                                             performLeft tlog (cont a)
+                                Left Nothing -> do
+                                             orRetryWithLog tlog
+                                             performLeft tlog (act2 >>= cont)
+                                Left (Just se) -> do
+                                             orRetryWithLog tlog
+                                             return (Left (Just se))
+    Throw e -> return (Left (Just (toException e)))
+    Catch act1 h cont -> do
+                           orElseWithLog tlog
+                           resl <- performLeft tlog act1
+                           case resl of
+                             Right a -> do
+                                          orCommitWithLog tlog
+                                          performLeft tlog (cont a)
+                             Left Nothing -> do
+                                          orRetryWithLog tlog
+                                          return (Left Nothing)
+                             Left (Just se) -> do
+                                          orRetryWithLog tlog
+                                          case fromException se of
+                                            Just e  -> performLeft tlog (h e >>= cont)
+                                            Nothing -> return (Left (Just se))
 
-                                            
-waitForExternalRetry = 
- do
+
+waitForExternalRetry :: IO a
+waitForExternalRetry = do
   x <- newEmptyMVar
-  wait x
-   where wait x  =  
-            catch (takeMVar x >> return undefined) 
-                  (\e -> case e of BlockedIndefinitelyOnMVar -> putStrLn "BLOCKED IN RETRYWAT" >> wait x
-                                   _ -> throw e)
+  catch (takeMVar x >> error "waitForExternalRetry: impossible")
+        (\ BlockedIndefinitelyOnMVar -> throwIO BlockedIndefinitelyOnSTM)
     

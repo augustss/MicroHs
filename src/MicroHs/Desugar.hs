@@ -2,6 +2,7 @@
 -- See LICENSE file for full license.
 {-# OPTIONS_GHC -Wno-incomplete-uni-patterns -Wno-unused-imports -Wno-dodgy-imports #-}
 module MicroHs.Desugar(
+  JSKind(..), jsKind, jsAsync, repType,
   desugar,
   LDef, showLDefs,
   encodeInteger,
@@ -25,7 +26,7 @@ import MicroHs.List
 import MicroHs.Names
 import MicroHs.State as S
 import MicroHs.TypeCheck
-import Text.PrettyPrint.HughesPJLiteClass(prettyShow)
+import Mhs.Text.PrettyPrint.HughesPJLiteClass(prettyShow)
 
 type LDef = (Ident, Exp)
 
@@ -45,9 +46,18 @@ dsDef flags mn ffiNo adef =
                  map fst (either id (map snd) ets)   -- strict flags
           in (qualIdent mn c, encConstr i n ss)
       in  zipWith dsConstr [0::Int ..] cs
-    Newtype _ (Constr _ _ c _ _) _ -> [ (qualIdent mn c, Lit (LPrim "I")) ]
+    Newtype _ (Constr _ _ c _ _) _ -> [ (qualIdent mn c, Lit (LPrim PI)) ]
     Fcn f eqns -> [(f, wrapTick (useTicks flags) f $ dsEqns (getSLoc f) eqns)]
-    ForImp cc ie i t -> [(i, ccall t $ Lit $ mkForImp mn ffiNo cc ie i t)]
+    ForImp cc sf ie i at ->
+      -- An explicit forall (as GHC allows) does not change the C type.
+      let dropForalls (EForall _ _ ty) = dropForalls ty
+          dropForalls ty = ty
+          t = dropForalls at
+          imp = Lit $ mkForImp mn ffiNo cc sf ie i t
+      in  case cc of
+            Cjavascript | jsAsync sf (fromMaybe "" ie) -> [(i, jsAwait t imp)]
+                        | jsIsWrapper (fromMaybe "" ie) -> [(i, jsWrapper t imp)]
+            _                                          -> [(i, ccall t imp)]
     -- Foreign exports don't fit very well into the desugared syntax.
     -- We represent
     --   foreign export "foo" bar :: ty
@@ -69,6 +79,83 @@ dsDef flags mn ffiNo adef =
           zipWith (\ i x -> (i, Lam f $ App (Var f) (lams xs $ Var x))) (supers ++ meths) xs
     _ -> []
 
+-- An asynchronous JavaScript import (see jsAsync)
+--   foreign import javascript [safe|interruptible] "code" f :: a1 -> ... -> an -> IO r
+-- (also one without a safety annotation) is compiled (MicroHs.FFI) into a C function
+-- that returns the Promise of the (async) JavaScript code as a JSVal.  Wrap it so that
+-- the thread then waits for the Promise with the IO.jsawait primitive, which converts
+-- the settled value to r (the kind number says how); Mhs.Wasm.Prim._jsAwaitResult
+-- then returns it or throws a JSException:
+--   ^f  -->  B^n (\ m -> m >>= IO.jsawait kind >>= _jsAwaitResult) ^f
+-- i.e., \ x1 ... xn -> ^f x1 ... xn >>= IO.jsawait kind >>= _jsAwaitResult
+jsAwait :: EType -> Exp -> Exp
+jsAwait t f =
+  case getArrows t of
+    (as, EApp (EVar io) r) | io == identIO ->
+      let m = mkIdent "$m"
+          bind a = App (App (litPrim "IO.>>=") a)
+          g = Lam m $ Var m `bind` App (litPrim "IO.jsawait") (Lit (LInt (jsAwaitKind r))) `bind` Var jsAwaitResult
+      in  App (iterate (App (Lit (LPrim PB))) g !! length as) f
+    _ -> errorMessage (getSLoc t) "foreign import javascript: only an unsafe (synchronous) import can return a type that is not IO"
+
+-- A callback
+--   foreign import javascript "wrapper [sync]" mk :: (JSVal -> ... -> IO r) -> IO JSVal
+-- The runtime runs the Haskell function as an IO action, and making the callback is
+-- one; MicroHs.FFI checks the rest of the type.
+jsWrapper :: EType -> Exp -> Exp
+jsWrapper t imp =
+  case getArrows t of
+    ([ft], EApp (EVar io) _) | io == identIO, (_, EApp (EVar io') _) <- getArrows ft, io' == identIO -> ccall t imp
+    _ -> errorMessage (getSLoc t) "foreign import javascript \"wrapper\": the type must be (JSVal -> ... -> IO r) -> IO JSVal"
+
+-- Is a JavaScript import asynchronous?  As in GHC's WebAssembly backend, an import
+-- is asynchronous unless it is unsafe: safe, interruptible, and an import without a
+-- safety annotation (which is safe, as in the Haskell report) are all asynchronous.
+-- A "wrapper" import makes a callback; it runs no JavaScript code of its own.
+jsAsync :: Safety -> String -> Bool
+jsAsync sf s = sf /= Unsafe && not (jsIsWrapper s)
+
+jsIsWrapper :: String -> Bool
+jsIsWrapper s = s `elem` ["wrapper", "wrapper sync"]
+
+-- Mhs.Builtin imports Mhs.Wasm.Prim, so this is always there.
+jsAwaitResult :: Ident
+jsAwaitResult = qualIdent (mkIdent "Mhs.Wasm.Prim") (mkIdent "_jsAwaitResult")
+
+-- The kind number IO.jsawait gets: the constructor index of JSKind, which
+-- mhs_js_settle in jsffi.c decodes (0 = JSVal, ..., 7 = ()).
+jsAwaitKind :: EType -> Int
+jsAwaitKind = fromEnum . jsKind . repType
+
+-- Replace the newtypes for C types by the types that represent them
+-- (the type checker keeps them, see cNewtypes).
+repType :: EType -> EType
+repType (EApp f a) = EApp (repType f) (repType a)
+repType t@(EVar i) | Just (_, r) <- lookup (unIdent i) cNewtypes = EVar (mkIdentSLoc (getSLoc i) r)
+                   | otherwise = t
+repType t = t
+
+-- Types allowed in 'foreign import javascript' (also used by MicroHs.FFI).
+-- The order is the one mhs_js_settle in jsffi.c expects.
+data JSKind = KJSVal | KInt | KWord | KBool | KDouble | KFloat | KPtr | KUnit
+  deriving (Eq, Enum)
+
+jsKind :: EType -> JSKind
+jsKind (EApp (EVar ptr) _) | ptr == identPtr = KPtr
+jsKind (EVar i) | Just k <- lookup (unIdent i) jsKinds = k
+jsKind t = errorMessage (getSLoc t) $ "Not a valid JavaScript FFI type: " ++ showEType t
+
+jsKinds :: [(String, JSKind)]
+jsKinds =
+  [ ("Primitives.JSVal",    KJSVal)
+  , ("Data.Bool_Type.Bool", KBool)
+  , ("Primitives.Int",      KInt)
+  , ("Primitives.Word",     KWord)   -- also Char, which is a newtype of Word
+  , ("Primitives.Double",   KDouble)
+  , ("Primitives.Float",    KFloat)
+  , ("()",                  KUnit)
+  ]
+
 -- Code for a 'foreign import'.
 -- If the function is impure then wrap a performIO around the call.
 ccall :: EType -> Exp -> Exp
@@ -80,7 +167,7 @@ ccall t f =
       -- pure function, need a performIO.
       --   ^f  -->  \ x1 ... xn -> performIO (^f x1 ... xn)
       let xs = map (\ i -> mkIdent $ '_' : show i) [1..length as]
-          perf = Lit $ LPrim "IO.performIO"
+          perf = litPrim "IO.performIO"
           call = App perf $ apps f (map Var xs)
       in  foldr Lam call xs
 
@@ -162,13 +249,17 @@ dsBinds ads ret =
     avs = concatMap allVarsBind ads
     pvs = newVars "$p" avs
     mvs = newVars "$m" avs
-    ds = concat $ zipWith dsBind pvs ads
+    -- Only a pattern binding uses its identifier from pvs, and each one
+    -- costs a pass over avs, so they are only made when needed.
+    ds = concat $ zipWithLS dsBind pvs ads
     node ie@(i, e) = (ie, i, freeVars e)
     gr = map node $ checkDup ds
     asccs = stronglyConnComp gr
+    dicts = [ i | b@(Fcn i _) <- ads, isDictBind b ]
     loop _ [] = ret
-    loop vs (AcyclicSCC (i, e) : sccs) =
-      letE i e $ loop vs sccs
+    loop vs (AcyclicSCC (i, e) : sccs)
+      | i `elem` dicts = substExp i e $ loop vs sccs
+      | otherwise      = letE i e $ loop vs sccs
     loop vs (CyclicSCC [(i, e)] : sccs) =
       case lazier (i, e) of
         (i', e')
@@ -179,6 +270,31 @@ dsBinds ads ret =
       mutualRec v ies (loop vs sccs)
   in loop mvs asccs
 
+-- Is this the binding of a dictionary that is built from other dictionaries,
+-- by selecting a superclass or a constraint in a tuple of constraints, or by
+-- applying an instance?  E.g.,
+--   dict$19 = (\ (_, $x) -> $x) adict$3
+--   dict$23 = inst$Data.Eq.Eq@(Data.List_Type.[]@a) adict$4
+-- The type checker binds a solved constraint where it is solved, often
+-- inside a lambda.  As a let there, a method selection on it, e.g.,
+-- (+) dict$19, would be redone at every call of the lambda.  So these
+-- bindings are substituted, like variables: then (+) (sel adict$3) is free
+-- in the lambda, and the translation to combinators shares it.  A dictionary
+-- that is used in several places is then built once for each.
+-- XXX A better way would be let floating: move each dictionary binding out
+-- to where the variables it uses are bound.  That shares the dictionary
+-- without building it once for every use.
+isDictBind :: EBind -> Bool
+isDictBind (Fcn i [Eqn [] (EAlts [([], ae)] [])]) = isPrefixIdent dictPrefixDollar i && dict ae
+  where dict (EVar _) = True
+        dict (EApp f e) = dfun f && dict e
+        dict _ = False
+        dfun (EVar s) = "$super" `isInfixOf` unIdent s || isPrefixIdent "inst$" s
+        dfun (EApp f e) = dfun f && dict e
+        dfun (ELam _ [Eqn [ETuple _] (EAlts [([], EVar _)] [])]) = True
+        dfun _ = False
+isDictBind _ = False
+
 letE :: Ident -> Exp -> Exp -> Exp
 letE i e b = eLet i e b          -- do some minor optimizations
              --App (Lam i b) e
@@ -186,7 +302,7 @@ letE i e b = eLet i e b          -- do some minor optimizations
 -- Do a single recursive definition 'let i = e in b'
 -- by 'let i = Y (\i.e) in b'
 letRecE :: Ident -> Exp -> Exp -> Exp
-letRecE i e b = letE i (App (Lit (LPrim "Y")) (Lam i e)) b
+letRecE i e b = letE i (App (Lit (LPrim PY)) (Lam i e)) b
 
 -- Do mutual recursion by tupling up all the definitions.
 --  let f = ... g ...
@@ -202,6 +318,9 @@ letRecE i e b = letE i (App (Lit (LPrim "Y")) (Lam i e)) b
 --        g = sel_1_2 v
 --    in  body
 mutualRec :: Ident -> [LDef] -> Exp -> Exp
+mutualRec _ ies _ | length ies > maxFields =
+  errorMessage (getSLoc (fst (head ies))) $
+    "too many mutually recursive local definitions, " ++ show (length ies) ++ ", the maximum is " ++ show maxFields
 mutualRec v ies body =
   let (is, es) = unzip ies
       n = length is
@@ -299,11 +418,23 @@ dsPat apat =
     ELazy b pat -> ELazy b (dsPat pat)
     _ -> impossible
 
+-- The identifiers s1, s2, ... that are not in is.
+-- Only the identifiers that start with s can be one of them, so the others
+-- are dropped first.  Otherwise each new identifier is compared with all
+-- of is, which is quadratic when there are many, as in dsBinds.
 newVars :: String -> [Ident] -> [Ident]
-newVars s is = deleteAllsBy (==) [ mkIdent (s ++ show i) | i <- [1::Int ..] ] is
+newVars s is = deleteAllsBy (==) [ mkIdent (s ++ show i) | i <- [1::Int ..] ] (filter (isPrefixIdent s) is)
 
 newVar :: [Ident] -> Ident
 newVar = head . newVars "$v"
+
+-- Like zipWith, but lazy in the first list: its spine is only evaluated
+-- as far as the elements that are used.  The first list must be at least
+-- as long as the second.
+-- XXX This should be moved to a module with list functions.
+zipWithLS :: forall a b c . (a -> b -> c) -> [a] -> [b] -> [c]
+zipWithLS _ _ [] = []
+zipWithLS f ~(x : xs) (y : ys) = f x y : zipWithLS f xs ys
 
 showLDefs :: [LDef] -> String
 showLDefs = unlines . map showLDef
@@ -381,7 +512,7 @@ dsLazy (ps, sub, rhs) =
   in  (ps', sub, \ d -> dsBinds (reverse rbs) $ foldr eSeq (rhs d) (reverse ris))
 
 eSeq :: Exp -> Exp -> Exp
-eSeq e1 e2 = App (App (Lit (LPrim "seq")) e1) e2
+eSeq e1 e2 = App (App (litPrim "seq") e1) e2
 
 -- XXX quadratic.  but only used for short lists
 groupEq :: forall a . (a -> a -> Bool) -> [a] -> [[a]]
@@ -508,10 +639,11 @@ eLet i e b =
     case b of
       Var j | i == j -> e
       _ ->
-        case filter (== i) (freeVars b) of
+        case filter (== i) (allVarsExp b) of  -- allVarsExp is much faster than freeVars
           []  -> b                -- no occurences, no need to bind
           -- The single use substitution is essential for performance.
-          [_] -> substExp i e b   -- single occurrence, substitute  XXX could be worse if under lambda
+          [_] -> substExp i e b   -- single occurrence, substitute  XXX could be worse if under lambda,
+                                  -- see the note on Z in MicroHs.Abstract
           _   -> App (Lam i b) e  -- just use a beta redex
 
 -- Change from x to y inside e.
@@ -613,9 +745,9 @@ lazier def = def
 -- "wrapper"
 -- When the calling convention is ccall the 'expr' has to be a name,
 -- with capi it can be any C expression.
-parseImpEnt :: SLoc -> CallConv -> String -> String -> ImpEnt
-parseImpEnt _ Cjavascript _ s = ImpJS s
-parseImpEnt loc _cc ui s =
+parseImpEnt :: SLoc -> CallConv -> Safety -> String -> String -> ImpEnt
+parseImpEnt _ Cjavascript sf _ s = ImpJS sf s
+parseImpEnt loc _cc _ ui s =
   case words s of
     ["dynamic"] -> ImpDynamic
     ["wrapper"] -> ImpWrapper
@@ -634,16 +766,18 @@ parseImpEnt loc _cc ui s =
 badForImp :: SLoc -> a
 badForImp loc = errorMessage loc "bad foreign import"
 
-mkForImp :: IdentModule -> Int -> CallConv -> Maybe String -> Ident -> EType -> Lit
-mkForImp _ _ Cjavascript Nothing i _ = badForImp (getSLoc i)
-mkForImp mn no cc ms i ty =
+mkForImp :: IdentModule -> Int -> CallConv -> Safety -> Maybe String -> Ident -> EType -> Lit
+mkForImp _ _ Cjavascript _ Nothing i _ = badForImp (getSLoc i)
+mkForImp mn no cc sf ms i ty =
   let cty = CType ty
       loc = getSLoc i
       ui  = unIdent (unQualIdent i)
       isValidC (c:cs) = isAlpha c && all (\ d -> isAlphaNum d || d == '_') cs
       isValidC _ = False
-      impent = parseImpEnt loc cc ui $ fromMaybe "" ms
-      fno = show no
+      impent = parseImpEnt loc cc sf ui $ fromMaybe "" ms
+      -- The number is only unique within a module, so qualify it with the module name.
+      -- It comes first, so the name cannot be a C identifier, which isValidC names are.
+      fno = show no ++ "_" ++ map (\ c -> if isAlphaNum c then c else '_') (unIdent mn)
       cid =
         case impent of
           ImpStatic _ _ n ->
@@ -685,9 +819,9 @@ optCase ae = opt [] ae
         linear var ((k, rhs):kes) dflt = encIf (eqInt k var) rhs (linear var kes dflt)
 
         eqInt :: Int -> Exp -> Exp
-        eqInt i x = app2 (Lit (LPrim "==")) (Lit (LInt i)) x
+        eqInt i x = app2 (litPrim "==") (Lit (LInt i)) x
         gtInt :: Int -> Exp -> Exp
-        gtInt i x = app2 (Lit (LPrim ">")) (Lit (LInt i)) x
+        gtInt i x = app2 (litPrim ">") (Lit (LInt i)) x
 
 -- Switch to binary search with >= binLimit arms
 -- Experimentally, this seems to be the sweet spot.

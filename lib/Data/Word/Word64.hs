@@ -30,6 +30,8 @@ instance Num Word64 where
   abs x = x
   signum x = if x == 0 then 0 else 1
   fromInteger i = _integerToWord64 i
+  _fromInt = primInt64ToWord64 . primIntToInt64
+  _fromWord = primWordToWord64
 
 instance Integral Word64 where
   quot = primWord64Quot
@@ -90,6 +92,7 @@ instance Bits Word64 where
   bitSizeMaybe _ = Just 64
   bitSize _ = 64
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount = primWord64Popcount
   zeroBits = 0

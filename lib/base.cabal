@@ -1,6 +1,6 @@
 cabal-version:  3.0
 name:           base
-version:        0.16.12.0
+version:        0.17.11.0
 license:        Apache-2.0
 license-file:   LICENSE
 maintainer:     lennart@augustsson.net
@@ -17,9 +17,9 @@ flag gmp
 
 library base
     if flag(gmp)
-      hs-source-dirs: gmp .
+      hs-source-dirs: gmp . libmhs
     else
-      hs-source-dirs: .
+      hs-source-dirs: . libmhs
     exposed-modules:
         Control.Applicative
         Control.Arrow
@@ -163,17 +163,20 @@ library base
         Foreign.C.Error
         Foreign.C.String
         Foreign.C.Types
+        Foreign.Concurrent
         Foreign.ForeignPtr
         Foreign.ForeignPtr.Unsafe
         Foreign.Marshal
         Foreign.Marshal.Alloc
         Foreign.Marshal.Array
         Foreign.Marshal.Error
+        Foreign.Marshal.Pool
         Foreign.Marshal.Utils
         Foreign.Ptr
         Foreign.StablePtr
         Foreign.Storable
         GHC.Generics
+        GHC.Wasm.Prim
         Math.NumberTheory.Logarithms
         Mhs.Arr
         Mhs.Array
@@ -181,7 +184,14 @@ library base
         Mhs.MutArr
         Mhs.MutUArr
         Mhs.UArr
+        Mhs.Wasm.Prim
         Mhs.Print
+        Mhs.Reflect
+        Mhs.Extract
+        Mhs.WordMap
+        Mhs.Text.ParserComb
+        Mhs.Text.PrettyPrint.HughesPJLite
+        Mhs.Text.PrettyPrint.HughesPJLiteClass
         Numeric
         Numeric.FormatFloat
         Numeric.Natural
@@ -193,7 +203,9 @@ library base
         System.CPUTime
         System.Directory
         System.Environment
+        System.Environment.Blank
         System.Exit
+        System.FilePath
         System.IO
         System.IO.FD
         System.IO.Error
@@ -218,7 +230,16 @@ library base
         Text.Read
         Text.Read.Lex
         Text.Show
+        Text.Show.Functions
         Unsafe.Coerce
+        -- These should not be exported, but some modules use them
+        Control.Monad.ST_Type
+        Data.ByteString.Internal
+        Data.ByteString.Lazy.Internal
+        MiniPrelude
+        System.IO.Base
+        -- temporarily
+        Primitives
 
     other-modules:
         Control.Concurrent.STM.Internal
@@ -232,13 +253,13 @@ library base
         Control.Exception.Internal.Set
         Control.Exception.Internal.TVar
         Control.Exception.Internal.TransactionLog
-        Control.Monad.ST_Type
+--        Control.Monad.ST_Type
         Data.Bits.Base
         Data.Bool_Type
         Data.ByteString.Builder.ASCII
         Data.ByteString.Builder.Internal
-        Data.ByteString.Internal
-        Data.ByteString.Lazy.Internal
+--        Data.ByteString.Internal
+--        Data.ByteString.Lazy.Internal
         Data.Char_Type
         Data.Data_Class
         Data.Foldable.Internal
@@ -256,11 +277,11 @@ library base
         Data.Ratio_Type
         Data.Text.Internal
         Foreign.ForeignPtr_Type
-        MiniPrelude
+--        MiniPrelude
         Numeric.Read
         Numeric.Show
-        Primitives
-        System.IO.Base
+--        Primitives
+--        System.IO.Base
         System.IO.Internal
         System.IO.Open
         System.IO_Handle

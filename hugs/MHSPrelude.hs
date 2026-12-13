@@ -13,6 +13,7 @@ module MHSPrelude(
   Word,
   (<$>), Applicative(..), (*>), (<*), (>=>), (<=<),
   Exc.evaluate,
+  unsafeShiftR,
   ) where
 import Hugs.Prelude()
 import Prelude hiding(catch, fail)
@@ -21,6 +22,7 @@ import Control.Arrow(first, second)
 import Control.Applicative
 import qualified Control.Exception as Exc
 --import Control.Monad.Fail
+import Data.Bits
 import Data.ByteString(ByteString)
 import Data.Dynamic
 import Data.Int
@@ -33,6 +35,7 @@ import Data.Text(Text, append, pack)
 import Data.Typeable
 import Data.Word
 import Data.Version
+import qualified GHC.Exts as Exts
 import Debug.Trace
 import System.Directory (getDirectoryContents)
 import System.IO
@@ -197,6 +200,9 @@ wantImath = False
 compiledWithMhs :: Bool
 compiledWithMhs = False
 
+-- A value of unknown type.
+type AnyType = Exts.Any
+
 -------- Control.DeepSeq ------
 
 -- NFData class and instances for primitive types.
@@ -327,3 +333,13 @@ instance Typeable MhsError where
 
 data SLoc = SLoc FilePath Int Int
   deriving (Show, Eq)
+
+isRight :: forall a b . Either a b -> Bool
+isRight (Left  _) = False
+isRight (Right _) = True
+
+rights :: [Either a b] -> [b]
+rights es = [ b | Right b <- es ]
+
+unsafeShiftR :: Bits a => a -> Int -> a
+unsafeShiftR = shiftR

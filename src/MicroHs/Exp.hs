@@ -3,23 +3,22 @@
 -- See LICENSE file for full license.
 module MicroHs.Exp(
   Exp(..),
-  PrimOp,
   substExp,
   app2, app3,
   allVarsExp, freeVars,
   lams, apps,
   mkForExp, getForExp, IsJavascript,
+  litPrim,
   ) where
 import qualified Prelude(); import MHSPrelude
 import Data.Char
 import Data.List
 import MicroHs.Ident
-import MicroHs.Expr(Lit(..), showLit, CType(..))
+import MicroHs.Expr(Lit(..), PrimOp(..), showLit, CType(..), lPrim)
+import MicroHs.Lex(readInt)
 import MicroHs.List
-import Text.PrettyPrint.HughesPJLiteClass
+import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import Debug.Trace
-
-type PrimOp = String
 
 data Exp
   = Var Ident
@@ -33,6 +32,10 @@ instance NFData Exp where
   rnf (App a b) = rnf a `seq` rnf b
   rnf (Lam a b) = rnf a `seq` rnf b
   rnf (Lit a) = rnf a
+
+-- A primitive that has no constructor of its own.
+litPrim :: String -> Exp
+litPrim = Lit . lPrim
 
 app2 :: Exp -> Exp -> Exp -> Exp
 app2 f a1 a2 = App (App f a1) a2
@@ -65,11 +68,10 @@ substExp si se ae =
                  ae
                else if i `elem` freeVars se then
                  let
-                   fe = allVarsExp e
-                   ase = allVarsExp se
-                   j = head [ v | n <- enumFrom (0::Int),
-                              let { v = mkIdent ("a" ++ show n) },
-                              v `notElem` ase, v `notElem` fe, v /= si ]
+                   index v = case unIdent v of
+                               'a' : ds@(_:_) | all isDigit ds -> readInt ds
+                               _ -> -1 :: Int
+                   j = mkIdent ("a" ++ show (1 + maximum (map index (si : allVarsExp se ++ allVarsExp e))))
                  in
                    --trace ("substExp " ++ show [si, i, j]) $
                    Lam j (substExp si se (substExp i (Var j) e))
@@ -106,9 +108,9 @@ type IsJavascript = Bool
 mkForExp :: IsJavascript -> Exp -> CType -> Exp
 mkForExp js e t = app2 cfe e cty
   where cty = Lit $ LCType t
-        cfe = Lit $ LPrim $ if js then "FEJS" else "FE"
+        cfe = litPrim $ if js then "FEJS" else "FE"
 
 getForExp :: Exp -> Maybe (IsJavascript, Exp, CType)
-getForExp (App (App (Lit (LPrim "FE")) e) (Lit (LCType t))) = Just (False, e, t)
-getForExp (App (App (Lit (LPrim "FEJS")) e) (Lit (LCType t))) = Just (True, e, t)
+getForExp (App (App (Lit (LPrim (POther "FE"))) e) (Lit (LCType t))) = Just (False, e, t)
+getForExp (App (App (Lit (LPrim (POther "FEJS"))) e) (Lit (LCType t))) = Just (True, e, t)
 getForExp _ = Nothing

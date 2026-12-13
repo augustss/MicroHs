@@ -51,11 +51,14 @@ instance Num Word16 where
   abs x = x
   signum x = if x == 0 then 0 else 1
   fromInteger i = w16 (_integerToWord i)
+  _fromInt = w16 . primIntToWord
+  _fromWord = w16
 
 instance Integral Word16 where
   quot = bin16 primWordQuot
   rem  = bin16 primWordRem
   toInteger = _wordToInteger . unW16
+  _fromIntegral = _fromWord . unW16
 
 instance Bounded Word16 where
   minBound = w16 0
@@ -102,6 +105,7 @@ instance Bits Word16 where
   bitSizeMaybe _ = Just 16
   bitSize _ = 16
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount = primWordPopcount . unW16
   zeroBits = 0

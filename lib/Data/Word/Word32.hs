@@ -51,11 +51,14 @@ instance Num Word32 where
   abs x = x
   signum x = if x == 0 then 0 else 1
   fromInteger i = w32 (_integerToWord i)
+  _fromInt = w32 . primIntToWord
+  _fromWord = w32
 
 instance Integral Word32 where
   quot = bin32 primWordQuot
   rem  = bin32 primWordRem
   toInteger = _wordToInteger . unW32
+  _fromIntegral = _fromWord . unW32
 
 instance Bounded Word32 where
   minBound = w32 0
@@ -102,6 +105,7 @@ instance Bits Word32 where
   bitSizeMaybe _ = Just 32
   bitSize _ = 32
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount = primWordPopcount . unW32
   zeroBits = 0

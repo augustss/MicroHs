@@ -28,7 +28,7 @@ CCSANITIZE= -fsanitize=undefined -fsanitize=address -fsanitize=pointer-compare -
 CCEVAL= $(CC) $(CCWARNS) $(CCOPTS) $(MHSGMPCCFLAGS) $(RTSINC) $(MAINC) $(RTS)/eval.c
 #
 GHC= ghc
-GHCINCS= -ighc -isrc
+GHCINCS= -ighc -isrc -ilib/libmhs
 GHCWARNS= -Wall -Wno-unrecognised-warning-flags -Wno-x-partial -Wno-deprecations
 GHCOPTS= -O
 GHCEXTS= -XScopedTypeVariables -XTypeSynonymInstances -XMultiParamTypeClasses -XFlexibleInstances
@@ -42,19 +42,23 @@ GHCFLAGS= $(GHCEXTS) $(GHCINCS) $(GHCWARNS) $(GHCOPTS) $(GHCTOOL) $(GHCPKGS) $(G
 # Hugs
 HUGS= runhugs
 FFIHUGS= ffihugs
-HUGSINCS= '+Phugs:mhs:src:{Hugs}/packages/*:hugs/obj' -98 +o +w
+HUGSINCS= '+Phugs:mhs:src:lib/libmhs:{Hugs}/packages/*:hugs/obj' -98 +o +w
+#
+TIME=time
 
 #
 NODE=node
 #NODEFLAGS=--stack_size=8192
 #
-MHSINCNP= -i $(MHSGMP) -imhs -isrc -ilib
+# The modules of base that the compiler uses too
+LIBMHS= $(wildcard lib/libmhs/*/*.hs lib/libmhs/*/*/*.hs lib/libmhs/*/*/*/*.hs)
+MHSINCNP= -i $(MHSGMP) -imhs -isrc -ilib -ilib/libmhs
 MHSINC=$(MHSINCNP)
 MAINMODULE=MicroHs.Main
 #
 .PHONY:	clean bootstrap install ghcgen newmhs newmhsz cachelib timecompile exampletest cachetest runtest runtestmhs everytest everytestmhs nfibtest info install minstall installmsg
 
-all:	bin/mhs bin/cpphs bin/mcabal
+all:	bin/mhs libexec/cpphs bin/mcabal
 
 newmhs:	ghcgen mhs.conf
 	$(CCEVAL) generated/mhs.c $(CCLIBS) -o bin/mhs
@@ -73,10 +77,12 @@ bin/mhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h mhs.conf #generated/mhs.c
 	@mkdir -p bin
 	$(CCEVAL) generated/mhs.c $(CCLIBS) -o bin/mhs
 
-# Compile cpphs from distribution, with C compiler
-bin/cpphs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/cpphs.c
-	@mkdir -p bin
-	$(CCEVAL) generated/cpphs.c $(CCLIBS) -o bin/cpphs
+# Compile cpphs from distribution, with C compiler.
+# It is in libexec, next to bin, where mhs looks for it,
+# so it does not have to be in the PATH.
+libexec/cpphs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/cpphs.c
+	@mkdir -p libexec
+	$(CCEVAL) generated/cpphs.c $(CCLIBS) -o libexec/cpphs
 
 # Compile mcabal from distribution, with C compiler
 bin/mcabal:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*/*.h #generated/mcabal.c
@@ -127,17 +133,17 @@ bin/mhs.js:	mhs.js
 
 #######################
 # Compile mhs with ghc
-bin/gmhs:	src/*/*.hs ghc/*.hs ghc/*/*.hs ghc/*/*/*.hs
+bin/gmhs:	src/*/*.hs ghc/*.hs ghc/*/*.hs ghc/*/*/*.hs $(LIBMHS)
 	@mkdir -p bin
 	$(GHC) $(GHCFLAGS) $(RTSINC) $(MAINMODULE) -o bin/gmhs
 
 # Compile mhs with ghc, with code coverage
-bin/cmhs:	src/*/*.hs ghc/*.hs ghc/*/*.hs
+bin/cmhs:	src/*/*.hs ghc/*.hs ghc/*/*.hs $(LIBMHS)
 	@mkdir -p bin
 	$(GHC) $(GHCFLAGS) $(RTSINC) -fhpc $(MAINMODULE) -o bin/cmhs
 
 # Generate distribution C file
-generated/mhs.c:	bin/mhs src/*/*.hs
+generated/mhs.c:	bin/mhs src/*/*.hs $(LIBMHS)
 	@mkdir -p generated
 	bin/mhs -z $(MHSINC) $(MAINMODULE) -ogenerated/mhs.c
 
@@ -149,7 +155,11 @@ generated/tester.c:	bin/mhs Tools/Tester.hs
 	@mkdir -p generated
 	bin/mhs -z $(MHSINC) -iTools Tester -ogenerated/tester.c
 
-ghcgen:	bin/gmhs src/*/*.hs lib/*.hs lib/*/*.hs lib/*/*/*.hs
+generated/mhs-lsp.c:	bin/mhs src/*/*.hs $(LIBMHS)
+	@mkdir -p generated
+	bin/mhs -z $(MHSINC) LSP.Main -ogenerated/mhs-lsp.c
+
+ghcgen:	bin/gmhs src/*/*.hs lib/*.hs lib/*/*.hs lib/*/*/*.hs $(LIBMHS)
 	bin/gmhs $(MHSINC) $(MAINMODULE) -ogenerated/mhs.c
 
 # This doesn't keep MicroCabal updated.  I'm not sure how to do it
@@ -172,14 +182,14 @@ bootstrap:	bin/mhs-stage2
 	cp generated/mhs-stage2.c generated/mhs.c
 
 # Build stage1 compiler with existing compiler
-bin/mhs-stage1:	bin/mhs src/*/*.hs
+bin/mhs-stage1:	bin/mhs src/*/*.hs $(LIBMHS)
 	@mkdir -p generated
 	@echo "*** Build stage1 compiler, using bin/mhs"
 	bin/mhs -z $(MHSINC) $(MAINMODULE) -ogenerated/mhs-stage1.c
 	$(CCEVAL) generated/mhs-stage1.c $(CCLIBS) -o bin/mhs-stage1
 
 # Build stage2 compiler with stage1 compiler, and compare
-bin/mhs-stage2:	bin/mhs-stage1 src/*/*.hs
+bin/mhs-stage2:	bin/mhs-stage1 src/*/*.hs $(LIBMHS)
 	@mkdir -p generated
 	@echo "*** Build stage2 compiler, with stage1 compiler"
 	bin/mhs-stage1 -z $(MHSINC) $(MAINMODULE) -ogenerated/mhs-stage2.c
@@ -192,7 +202,7 @@ cpphssrc/malcolm-wallace-universe/.git:
 	git submodule update --init --depth 1 cpphssrc/malcolm-wallace-universe
 
 # Use this cpphs for bootstrapping
-USECPPHS=bin/cpphs
+USECPPHS=libexec/cpphs
 
 bootstrapcpphs: bin/mhs cpphssrc/malcolm-wallace-universe/.git
 	MHSCPPHS=$(USECPPHS) bin/mhs -z -XCPP '-DMIN_VERSION_base(x,y,z)=((x)<4||(x)==4&&(y)<19||(x)==4&&(y)==19&&(z)<=1)' -icpphscompat -icpphssrc/malcolm-wallace-universe/polyparse-1.12/src -icpphssrc/malcolm-wallace-universe/cpphs-1.20.9 cpphssrc/malcolm-wallace-universe/cpphs-1.20.9/cpphs.hs -ogenerated/cpphs.c
@@ -201,15 +211,12 @@ mhs.conf: mhs.conf.in
 	sed -e "s,%GMPFLAGS,$(MHSGMPCCFLAGS)," -e "s,%GMPLIBS,$(MHSGMPCCLIBS)," mhs.conf.in > mhs.conf
 
 # Run test examples with ghc-compiled compiler
-runtest:	bin/mhseval bin/gmhs tests/*.hs
+runtest:	tests/*.hs
 	cd tests; $(MAKE) alltest
 
 # Run test examples with mhs-compiled compiler
 runtestmhs: bin/mhseval bin/mhs
-	cd tests; $(MAKE) MHS=../bin/mhs cache; $(MAKE) MHS="../bin/mhs +RTS -H4M -RTS -CR" alltest interactivetest
-
-runitestmhs: bin/mhseval bin/mhs
-	cd tests; $(MAKE) MHS=../bin/mhs cache; $(MAKE) MHS="../bin/mhs +RTS -H4M -RTS -CR" interactivetest
+	cd tests; $(MAKE) MHS=../bin/mhs cache; $(MAKE) MHS="../bin/mhs +RTS -H4M -RTS -CR" alltest
 
 # Run test examples with sanitized mhs-compiled compiler
 runtestsan: bin/mhsevalsane sanitizemhs
@@ -220,14 +227,15 @@ runtestgsan: bin/mhsevalsane bin/gmhs
 	cd tests; $(MAKE) EVAL="../bin/mhsevalsane +RTS -H1M -RTS" info test errtest
 
 # Run test examples going via JavaScript
-runtestemscripten: bin/mhseval bin/mhs bin/cpphs bin/tester
-	cd tests; $(MAKE) MHS=../bin/mhs cache; MHSDIR=.. $(MAKE) MHSTARGET="-temscripten" MHS="../bin/mhs -CR -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" info test errtest testpipenonblockioem testjsflag testjsbits
+runtestemscripten: bin/mhseval bin/mhs libexec/cpphs bin/tester
+	cd tests; $(MAKE) MHS=../bin/mhs cache; MHSDIR=.. $(MAKE) MHSTARGET="-temscripten" MHS="../bin/mhs -CR -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" info test errtest testpipenonblockioem testjsflag testjsbits testforimpjs testjsval testbrowserrts testjscallback testjsdeadlock testjsdeadlockfree testjswebinput testjsrnf testjsshowyield testjsslice testjsdeepdie testjsblockedcallback testjsexportblocked testjsexittimer testjsexitcallback testjsfinalizedead testjstrap testjsstopbare
+	cd tests; $(MAKE) MHS=../bin/mhs testforexpjs
 
 runtestinstemscripten:
 	cd tests; $(MAKE) MHSTARGET="-temscripten" MHS="mhs.js -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" test
 
 # Run test examples going with tcc
-runtesttcc: bin/mhseval bin/mhs bin/cpphs
+runtesttcc: bin/mhseval bin/mhs libexec/cpphs
 	cd tests; MHSDIR=.. $(MAKE) MHSTARGET="-ttcc" MHSOUTPUT="-oa.out" EVAL="./a.out" info test errtest
 
 
@@ -240,29 +248,29 @@ bin/umhs: bin/mhs
 timecompile: bin/mhs
 	@date
 	@git rev-parse HEAD
-	time bin/mhs +RTS -v -RTS $(MHSINC) $(MAINMODULE)
+	$(TIME) bin/mhs +RTS -v -RTS $(MHSINC) $(MAINMODULE)
 
 #
 timecachecompile: bin/mhs
 	@-rm -f .mhscache
-	time bin/mhs +RTS -v -RTS -CW AllOfLib
-	time bin/mhs +RTS -v -RTS -CR -s $(MHSINC) $(MAINMODULE)
+	$(TIME) bin/mhs +RTS -v -RTS -CW AllOfLib
+	$(TIME) bin/mhs +RTS -v -RTS -CR -s $(MHSINC) $(MAINMODULE)
 
 #
 timemhscompile:
 	@date
 	@git rev-parse HEAD
-	time mhs +RTS -v -RTS -z -imhs -isrc $(MAINMODULE)
+	$(TIME) mhs +RTS -v -RTS -z -imhs -isrc $(MAINMODULE)
 
 timegmhscompile:
 	@date
 	@git rev-parse HEAD
-	time bin/gmhs -imhs -isrc $(MAINMODULE)
+	$(TIME) bin/gmhs -imhs -isrc $(MAINMODULE)
 
 timeghccompile:
 	@date
 	@git rev-parse HEAD
-	time $(GHC) -fforce-recomp $(GHCFLAGS) -O0 $(MAINMODULE) -o bin/gmhs
+	$(TIME) $(GHC) -fforce-recomp $(GHCFLAGS) -O0 $(MAINMODULE) -o bin/gmhs
 
 #
 cachelib:
@@ -271,16 +279,16 @@ cachelib:
 
 #
 clean:
-	rm -rf src/*/*.hi src/*/*.o *.comb *.js *.tmp *~ bin/* a.out $(GHCOUTDIR) Tools/*.o Tools/*.hi dist-newstyle generated/*-stage* .mhscache .mhscache dist-mcabal Interactive.hs .mhsi lib/*.pkg lib/dist-mcabal mhs.conf *.gcda *.gcno *.profraw
+	rm -rf src/*/*.hi src/*/*.o *.comb *.js *.tmp *~ bin/* libexec/* a.out $(GHCOUTDIR) Tools/*.o Tools/*.hi dist-newstyle generated/*-stage* .mhscache .mhscache dist-mcabal Interactive.hs .mhsi lib/*.pkg lib/dist-mcabal mhs.conf *.gcda *.gcno *.profraw
 	cd tests; $(MAKE) clean
 	-cabal clean
 	-git submodule deinit cpphssrc/malcolm-wallace-universe
 	-git submodule deinit MicroCabal
 
 oldinstall:
-	mkdir -p $(PREFIX)/bin
+	mkdir -p $(PREFIX)/bin $(PREFIX)/libexec
 	cp bin/mhs $(PREFIX)/bin
-	-cp bin/cpphs $(PREFIX)/bin
+	-cp libexec/cpphs $(PREFIX)/libexec
 	mkdir -p $(PREFIX)/lib/mhs/$(RTS)
 	cp -r lib $(PREFIX)/lib/mhs
 	cp -r $(RTS)/* $(PREFIX)/lib/mhs/$(RTS)
@@ -290,9 +298,9 @@ oldinstall:
 	@echo "*** Set environment variable MHSDIR to $(PREFIX)/lib/mhs"
 	@echo "***"
 
-everytest:	bin/mhs bin/cpphs bin/mhseval bin/tester exampletest cachetest runtest bootstrap nfibtest
+everytest:	bin/mhs libexec/cpphs bin/mhseval bin/tester exampletest cachetest runtest bootstrap nfibtest
 
-#everytestmhs:	bin/mhs bin/cpphs bin/mhseval exampletest info cachetest bootstrap runtestmhs nfibtest
+#everytestmhs:	bin/mhs libexec/cpphs bin/mhseval exampletest info cachetest bootstrap runtestmhs nfibtest
 everytestmhs:	everytest
 
 bootcombtest:	bin/gmhs bin/mhseval
@@ -313,7 +321,7 @@ examplejs: bin/mhs Example.hs
 info:	bin/mhs
 	bin/mhs -r -itests Info
 
-cachetest:	bin/mhs bin/cpphs bin/mhseval Example.hs
+cachetest:	bin/mhs libexec/cpphs bin/mhseval Example.hs
 	rm -f .mhscache
 	bin/mhs -CW AllOfLib
 	bin/mhs -CR Example && bin/mhseval
@@ -325,21 +333,22 @@ nfibtest: bin/mhs bin/mhseval
 
 ######
 
-VERSION=0.16.12.0
-HVERSION=0,16,12,0
+VERSION=0.17.11.0
+HVERSION=0,17,11,0
 MCABAL=$(HOME)/.mcabal
 MCABALMHS=$(MCABAL)/mhs-$(VERSION)
 MDATA=$(MCABALMHS)/packages/mhs-$(VERSION)/data
 MRUNTIME=$(MDATA)/$(RTS)
 MCABALBIN=$(MCABAL)/bin
+MCABALLIBEXEC=$(MCABAL)/libexec
 BASE=base-$(VERSION)
 $(MCABALBIN)/mhs: bin/mhs $(RTS)/*.[ch] mhs.conf machdep
 	@mkdir -p $(MCABALBIN)
 	bin/mhs -z $(MHSINCNP) $(MAINMODULE) -o$(MCABALBIN)/mhs
 
-$(MCABALBIN)/cpphs: bin/cpphs
-	@mkdir -p $(MCABALBIN)
-	cp bin/cpphs $(MCABALBIN)
+$(MCABALLIBEXEC)/cpphs: libexec/cpphs
+	@mkdir -p $(MCABALLIBEXEC)
+	cp libexec/cpphs $(MCABALLIBEXEC)
 
 $(MCABALBIN)/mcabal: bin/mcabal
 	@mkdir -p $(MCABALBIN)
@@ -350,6 +359,7 @@ preparedist:	newmhsz bootstrapcpphs
 	$(MAKE) generated/mcabal.c
 	$(MAKE) generated/install.c
 	$(MAKE) generated/tester.c
+	$(MAKE) generated/mhs-lsp.c
 	$(MAKE) generated/mhseval.js
 	$(MAKE) generated/base.pkg
 
@@ -364,8 +374,10 @@ installmsg:
 	@echo "* Installing MicroHs $(VERSION)"
 	@echo "*  Binaries (in $(MCABALBIN)):"
 	@echo '*    mhs     - MicroHs compiler'
-	@echo '*    cpphs   - C preprocessor'
 	@echo '*    mcabal  - cabal for MicroHs'
+	@echo '*    mhs-lsp - language server'
+	@echo "*  Programs run by mhs (in $(MCABALLIBEXEC)):"
+	@echo '*    cpphs   - C preprocessor'
 	@echo '*  Libraries:'
 	@echo '*    base (bytestring, deepseq, directory, hashable, text, stm)'
 	@echo '*  Configuration (in $(MDATA)):'
@@ -376,10 +388,12 @@ installmsg:
 minstall: bin/install
 	bin/install -i$(MCABAL) GMPFLAGS=$(MHSGMPCCFLAGS) GMPLIBS=$(MHSGMPCCLIBS)
 
-oldminstall:	bin/mhs bin/cpphs bin/mcabal machdep
+oldminstall:	bin/mhs libexec/cpphs bin/mcabal machdep
 	@mkdir -p $(MCABALBIN)
+	@mkdir -p $(MCABALLIBEXEC)
 	@mkdir -p $(MRUNTIME)
-	cp bin/mhs bin/cpphs bin/mcabal $(MCABALBIN)
+	cp bin/mhs bin/mcabal $(MCABALBIN)
+	cp libexec/cpphs $(MCABALLIBEXEC)
 	cp mhs.conf $(MDATA)
 	cp -r $(RTS)/* $(MRUNTIME)
 	@mkdir -p $(MCABALMHS)
@@ -393,10 +407,12 @@ machdep:
 	$(CC) Tools/machdep.c -o machdep.exe && ./machdep.exe > $(RTS)/MachDeps.h && rm machdep.exe
 
 # Install with recompiling
-slowinstall:	bin/cpphs bin/mcabal bin/mhs machdep
+slowinstall:	libexec/cpphs bin/mcabal bin/mhs machdep
 	@mkdir -p $(MCABALBIN)
+	@mkdir -p $(MCABALLIBEXEC)
 	@mkdir -p $(MRUNTIME)
-	cp bin/cpphs bin/mcabal $(MCABALBIN)
+	cp bin/mcabal $(MCABALBIN)
+	cp libexec/cpphs $(MCABALLIBEXEC)
 	cp mhs.conf $(MDATA)
 	cp -r $(RTS)/* $(MRUNTIME)
 	bin/mhs -z $(MHSINCNP) $(MAINMODULE) -o$(MCABALBIN)/mhs
@@ -417,7 +433,7 @@ llvmpgo:
 #####
 # Hugs
 HUGS= runhugs
-HUGSINCS= '+Phugs:src:{Hugs}/packages/*:hugs/obj' -98 +o +w -h100m
+HUGSINCS= '+Phugs:src:lib/libmhs:{Hugs}/packages/*:hugs/obj' -98 +o +w -h100m
 
 generated/hmhs.c:
 	@mkdir -p generated

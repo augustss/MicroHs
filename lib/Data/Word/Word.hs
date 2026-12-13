@@ -32,11 +32,14 @@ instance Num Word where
   abs x = x
   signum x = if x == 0 then 0 else 1
   fromInteger = _integerToWord
+  _fromInt = primIntToWord
+  _fromWord w = w
 
 instance Integral Word where
   quot = primWordQuot
   rem  = primWordRem
   toInteger = _wordToInteger
+  _fromIntegral = _fromWord
 
 instance Bounded Word where
   minBound = 0::Word
@@ -140,6 +143,7 @@ instance Bits Word where
   bitSizeMaybe _ = Just _wordSize
   bitSize _ = _wordSize
   bit = bitDefault
+  rotate = rotateDefault
   testBit = testBitDefault
   popCount = primWordPopcount
   zeroBits = 0

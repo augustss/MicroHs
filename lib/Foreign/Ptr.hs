@@ -11,10 +11,10 @@ module Foreign.Ptr(
   castFunPtrToPtr,
   castPtrToFunPtr,
   freeHaskellFunPtr,
-  IntPtr,
+  IntPtr(..),
   ptrToIntPtr,
   intPtrToPtr,
-  WordPtr,
+  WordPtr(..),
   ptrToWordPtr,
   wordPtrToPtr,
   ) where

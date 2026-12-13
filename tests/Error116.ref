@@ -1,0 +1,5 @@
+./Error116.hs:7:5: error: no instance for (Coercible Char Word8)
+  |
+7 | x = coerce 'a'
+  |     ^
+

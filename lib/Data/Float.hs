@@ -41,6 +41,8 @@ instance Num Float where
       EQ ->  0.0
       GT ->  1.0
   fromInteger = _integerToFloat
+  _fromInt = primFloatFromInt
+  _fromWord = primFloatFromWord
 
 instance Fractional Float where
   (/) = primFloatDiv
@@ -84,6 +86,8 @@ instance Enum Float where
   pred x = x - 1
   toEnum n = fromIntegral n
   fromEnum = fromInteger . truncate
+  -- NOTE: this intentionally differs from the Haskell Report.
+  -- Use fractionalEnumFrom etc. to get the Report behavior.
   enumFrom = numericEnumFrom
   enumFromThen = numericEnumFromThen
   enumFromTo = numericEnumFromTo

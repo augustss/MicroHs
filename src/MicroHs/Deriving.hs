@@ -37,7 +37,7 @@ deriveStrat mctx newt lhs cs strat (narg, acls) =  -- narg is the number of argu
     DerStock                      -> deriveNoHdr mctx narg lhs cs  cls
     DerNewtype | newt             -> newtypeDerVia mctx narg lhs c acls =<< getVia narg lhs c
     DerAnyClass                   -> anyclassDer mctx narg lhs     cls
-    DerVia via | newt             -> newtypeDer  mctx narg lhs  c acls via
+    DerVia via                    -> newtypeDer  mctx narg lhs  c acls via
     _                             -> cannotDerive lhs cls
   -- A tuple head (class set) yields the tuple constructor from getAppCon, which is
   -- never in this list, so class sets always take the newtype-deriving path.
@@ -855,6 +855,9 @@ newtypeDerVia mctx narg lhs@(_, iks) con acls viaty = newtypeDer mctx narg lhs c
             = subst (zip (map idKindIdent (dropEnd narg iks)) args) viaty
           | otherwise = viaty
 
+identCoerce :: Ident
+identCoerce = mkBuiltin noSLoc "coerce"
+
 newtypeDer :: StandM -> Int -> LHS -> Constr -> EConstraint -> EType -> T [EDef]
 newtypeDer mctx narg lhs@(_tycon, iks) _con acls viaty = do
   let loc = getSLoc scls
@@ -925,7 +928,7 @@ newtypeDer mctx narg lhs@(_tycon, iks) _con acls viaty = do
                       _ -> mty
               msign = Sign [mi] (qvar nty)
               qmi = EQVar (EVar $ qualIdent clsQual mi) amty   -- Use a qualified name for the method
-              body = Fcn mi [eEqn [] $ eAppI2 (mkBuiltin loc "coerce") (ETypeArg $ qvar vty) qmi]
+              body = Fcn mi [eEqn [] $ eAppI2 (setSLocIdent loc identCoerce) (ETypeArg $ qvar vty) qmi]
 --        traceM $ "mkMethod: mi=" ++ show mi ++ "\n  mty=" ++ show mty ++ "\n  tvs=" ++ show tvs ++ "\n  newtys=" ++ show newtys ++ "\n  viaty=" ++ show viaty ++ "\n  nty=" ++ show nty ++ "\n  vty=" ++ show vty
           unless (length tvs == length newtys) $
             mhsError "mkMethod: arity"
