@@ -1318,7 +1318,8 @@ bits_t *free_map;             /* 1 bit per node, 0=free, 1=used */
 heapoffs_t free_map_nwords;
 heapoffs_t next_scan_index;
 
-int want_gc_red = 0;
+enum gc_red { gc_red_never, gc_red_startup, gc_red_pow2, gc_red_always };
+enum gc_red want_gc_red = gc_red_pow2;
 
 NORETURN void
 memerr(void)
@@ -1593,6 +1594,7 @@ void pp(FILE*, NODEPTR);
 /* Needed during reduction */
 NODEPTR intTable[HIGH_INT - LOW_INT];
 
+#define combS               mk_TAG(T_S)
 #define combK               mk_TAG(T_K)
 #define combA               mk_TAG(T_A)
 #define combI               mk_TAG(T_I)
@@ -1602,9 +1604,11 @@ NODEPTR intTable[HIGH_INT - LOW_INT];
 #define combU               mk_TAG(T_U)
 #define combK2              mk_TAG(T_K2)
 #define combK3              mk_TAG(T_K3)
+#define combK4              mk_TAG(T_K4)
 #define combBB              mk_TAG(T_BB)
 #define combCC              mk_TAG(T_CC)
 #define combP               mk_TAG(T_P)
+#define combR               mk_TAG(T_R)
 #define combIOBIND          mk_TAG(T_IO_BIND)
 #define combIORETURN        mk_TAG(T_IO_RETURN)
 #define combIOTHEN          mk_TAG(T_IO_THEN)
@@ -3708,6 +3712,7 @@ init_nodes(void)
 
 #if GCRED
 counter_t red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp;
+counter_t red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c;
 #endif
 counter_t red_bb, red_k4, red_k3, red_k2, red_ccb, red_z, red_r;
 
@@ -3718,6 +3723,8 @@ void mark(NODEPTR *np);
 void mark_mvar(struct mvar *mv);
 void mark_thread(struct mthread *mt);
 void mark_parse(void);
+struct parse_ctx;
+extern struct parse_ctx *cur_parse_ctx;
 
 /* Follow indirections */
 static INLINE NODEPTR
@@ -3903,24 +3910,7 @@ mark_mvar(struct mvar *mv)
 }
 
 #if GCRED
-/* The evaluation stack pointer when the GC started.
- * The mark phase pushes on the same stack, so stack_ptr cannot be used by gc_red_ok(). */
-NODEPTR *gc_eval_stack_ptr;
-
-/*
- * Only allow GC reductions when the node is not near the top of the stack.
- * The reason is that when GC is triggered we are just starting a reduction
- * and the combinator at the left-bottom of the spine is being reduced.
- * If a GC reduction removes this combinator, then bad things happen.
- */
-static int
-gc_red_ok(NODEPTR n)
-{
-  for (NODEPTR *s = gc_eval_stack_ptr; s < stack_bot && s - gc_eval_stack_ptr <= 5; s++)
-    if (n.node_ptr == s->node_ptr)
-      return 0;
-  return 1;
-}
+static int do_gc_red;
 
 /*
  * Try to do a reduction of the application node n during GC.
@@ -3997,6 +3987,56 @@ gc_reduce(NODEPTR n)
       }
     }
     break;
+  case T_SS:
+    if (argt == T_I) {
+      /* S' I --> S */
+      r = combS;
+      COUNT(red_ssi);
+      goto red;
+    }
+    break;
+  case T_BB:
+    if (argt == T_I) {
+      /* B' I --> B */
+      r = combB;
+      COUNT(red_bbi);
+      goto red;
+    }
+    break;
+  case T_Z:
+    if (argt == T_I) {
+      /* Z I --> K */
+      r = combK;
+      COUNT(red_zi);
+      goto red;
+    }
+    if (argt == T_K) {
+      /* Z K --> K2 */
+      r = combK2;
+      COUNT(red_zk);
+      goto red;
+    }
+    if (argt == T_K2) {
+      /* Z K2 --> K3 */
+      r = combK3;
+      COUNT(red_zk);
+      goto red;
+    }
+    if (argt == T_K3) {
+      /* Z K3 --> K4 */
+      r = combK4;
+      COUNT(red_zk);
+      goto red;
+    }
+    break;
+  case T_K:
+    if (argt == T_I) {
+      /* K I --> A */
+      r = combA;
+      COUNT(red_ki);
+      goto red;
+    }
+    break;
   case T_B:
     if (argt == T_I) {
       /* B I --> I */
@@ -4004,8 +4044,32 @@ gc_reduce(NODEPTR n)
       COUNT(red_bi);
       goto red;
     }
+    if (argt == T_K) {
+      /* B K --> Z */
+      r = combZ;
+      COUNT(red_bk);
+      goto red;
+    }
+    if (argt == T_B) {
+      /* B B --> B' */
+      r = combBB;
+      COUNT(red_b_b);
+      goto red;
+    }
     break;
   case T_C:
+    if (argt == T_I) {
+      /* C I --> U */
+      r = combU;
+      COUNT(red_ci);
+      goto red;
+    }
+    if (argt == T_C) {
+      /* C C --> R */
+      r = combR;
+      COUNT(red_c_c);
+      goto red;
+    }
     if (funargt == T_C) {
       /* C (C x) --> x */
       r = indir(&ARG(arg));
@@ -4026,7 +4090,7 @@ gc_reduce(NODEPTR n)
 
  red:
   /* Don't create an indirection loop, e.g., for x = I x */
-  if (r.node_bits == n.node_bits || !gc_red_ok(n))
+  if (r.node_bits == n.node_bits)
     return NIL_NODEPTR;
   set_IND(n, r);
   return r;
@@ -4116,7 +4180,7 @@ mark(NODEPTR *np)
   const heapoffs_t h_start = heap_start;
   bits_t * const h_fmap = free_map;
 #if GCRED
-  const int h_gc_red = want_gc_red;
+  const int h_gc_red = do_gc_red;
 #endif
   counter_t marked = 0;
   NODEPTR n;
@@ -4348,7 +4412,54 @@ gc(void)
   gc_mark_time -= GETTIMEMILLI();
   mark_all_free();
 #if GCRED
-  gc_eval_stack_ptr = stack_ptr;
+  if (cur_parse_ctx) {
+    do_gc_red = 0;
+  } else {
+    switch (want_gc_red) {
+    case gc_red_never:   do_gc_red = 0; break;
+    case gc_red_startup: do_gc_red = 0; break;
+    case gc_red_pow2:    do_gc_red = (num_gc & (num_gc - 1)) == 0; break;
+    case gc_red_always:  do_gc_red = 1; break;
+    }
+  }
+  if (do_gc_red) {
+    /*
+     * Pre-mark all AP nodes on the evaluation stack so that mark() will
+     * never visit or gc_reduce() them (even if reached from elsewhere in
+     * the heap).  Any node on the evaluation stack may belong to an active
+     * reduction spine (including outer frames waiting on nested evali/strict
+     * ops); turning it into an indirection would corrupt that frame.
+     */
+    for (sp = stack_bot; sp > stack_ptr; ) {
+      NODEPTR n = indir(--sp);
+      struct node *p = get_node_ptr(n);
+      if (p) {
+        if (p < cells || p >= cells + heap_size)
+          ERR("bad n");
+        heapoffs_t idx = (heapoffs_t)(p - cells);
+        if (idx >= heap_start && is_AP(FUN(n))) {
+          bits_t *fp = &free_map[idx / BITS_PER_WORD];
+          bits_t mask = (bits_t)1 << (idx % BITS_PER_WORD);
+          if (*fp & mask) {
+            *fp &= ~mask;
+            num_marked++;
+          }
+        }
+      }
+    }
+    /* Mark children of pre-marked stack APs, and mark non-AP stack slots normally. */
+    for (sp = stack_bot; sp > stack_ptr; ) {
+      NODEPTR *slot = --sp;
+      NODEPTR n = *slot;
+      struct node *p = get_node_ptr(n);
+      if (p && (heapoffs_t)(p - cells) >= heap_start && is_AP(FUN(n))) {
+        mark(&FUN(n));
+        mark(&ARG(n));
+      } else {
+        mark(slot);
+      }
+    }
+  } else
 #endif
   /* Mark everything reachable from the stack */
   for (sp = stack_bot; sp > stack_ptr; )
@@ -8111,8 +8222,8 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     CHECK(2);
     {
       int red = evalint(STKARG(0));
-      int oldred = want_gc_red;
-      want_gc_red = red;
+      enum gc_red oldred = want_gc_red;
+      want_gc_red = red ? gc_red_always : gc_red_never;
       gc();
       want_gc_red = oldred;
     }
@@ -10815,10 +10926,14 @@ MHS_INIT_ARGS(
 
   /* GC unused stuff, nice for -o */
   PUSH(prog);
-  want_gc_red = 1;
-  gc();
-  gc();                         /* this finds some more GC reductions */
-  want_gc_red = 0;              /* can be enabled, but it is rarely a win */
+  {
+    enum gc_red oldred = want_gc_red;
+    if (want_gc_red != gc_red_never)
+      want_gc_red = gc_red_always;
+    gc();
+    gc();                         /* this finds some more GC reductions */
+    want_gc_red = oldred;
+  }
   prog = POPTOP();
   return prog;
 }
@@ -10991,8 +11106,11 @@ main_finish(void)
 #endif  /* WANT_KPERF */
 #if GCRED
     PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter", flip=%"PRIcounter","
-          " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter"\n",
-          red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp);
+          " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter","
+          " S'I=%"PRIcounter", B'I=%"PRIcounter", ZI=%"PRIcounter", ZK=%"PRIcounter", CI=%"PRIcounter", KI=%"PRIcounter","
+          " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter"\n",
+          red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp,
+          red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c);
     PRINT(" special reductions B'=%"PRIcounter" K4=%"PRIcounter" K3=%"PRIcounter" K2=%"PRIcounter" C'B=%"PRIcounter", Z=%"PRIcounter", R=%"PRIcounter"\n",
           red_bb, red_k4, red_k3, red_k2, red_ccb, red_z, red_r);
 #endif
