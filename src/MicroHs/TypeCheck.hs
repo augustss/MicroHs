@@ -1203,17 +1203,23 @@ tcStand st ct = do
      -- It's needed for the number of arguments to "eta reduce",
      -- and also for kind checking the via type.
      -- So find the kind of the last argument to the class
-     (vks, kty) <- do
-       let (cvks, _ctx, cty) = splitContext ct'
-           cls = fst $ getApp cty
-       ctbl <- gets classTable
-       case M.lookup cls ctbl of
-         Just (ClassInfo vks@(_:_) _ _ _ _) -> case last vks of IdKind _ k -> return (cvks, k)
-         _ -> tcError (getSLoc ct) $ "not a class " ++ showIdent cls
+     (cvks, _ctx, scty) <- splitContext <$> expandSyn ct'
+     ctys <- expandTup scty
+     ctbl <- gets classTable
+     ktys <-
+       forM ctys $ \cty -> do
+         let cls = fst $ getApp cty
+         case M.lookup cls ctbl of
+           Just (ClassInfo vks@(_:_) _ _ _ _) -> case last vks of IdKind _ k -> return k
+           _ -> tcError (getSLoc ct) $ "not a class " ++ showIdent cls
+     kty <-
+       case ktys of
+         k : _ -> return k
+         [] -> tcError (getSLoc ct) "empty class set"
      let narg = length $ fst $ getArrows kty
      st' <-
        case st of
-         DerVia t -> DerVia <$> withExtVals (map (\ (IdKind i k) -> (i, k)) vks)
+         DerVia t -> DerVia <$> withExtVals (map (\ (IdKind i k) -> (i, k)) cvks)
                        (tCheckTypeT kty t)   -- make sure the via type has the same kind
          _ -> return st
      pure $ StandDeriving st' narg ct'
@@ -4143,8 +4149,21 @@ standaloneDeriving str narg act = do
 --  traceM ("standaloneDeriving 1 " ++ show (_vks, _ctx, cc))
   (cls, ts, tname) <-
     case getAppM cc of
-      Just (c, ts@(_:_)) | Just (n, _) <- getAppM (last ts) -> return (c, init ts, n)
+      Just (c, ts@(_:_)) | Just (n, _) <- getAppM (newtypeArg cc) -> return (c, init ts, n)
       _ -> tcError (getSLoc act) "malformed standalone deriving"
+  -- All members of a class set must derive for the same type;
+  -- the derived type is the last argument of the last member class.
+  ccs <- expandTup cc
+  tn0 <-
+    case ccs of
+      [] -> tcError (getSLoc cc) "empty class set"
+      _ -> case getAppM (newtypeArg (last ccs)) of
+             Just (n, _) -> return n
+             _ -> tcError (getSLoc cc) "malformed standalone deriving"
+  forM_ ccs $ \ c ->
+    case getAppM (newtypeArg c) of
+      Just (n, _) | n == tn0 -> return ()
+      _ -> tcError (getSLoc c) $ "mismatched derived types: " ++ showEType cc
 --  traceM ("standaloneDeriving 2 " ++ show (act, cls, tname))
   dtable <- gets dataTable
   (lhs, newt, cs) <-
