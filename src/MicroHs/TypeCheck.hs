@@ -1510,6 +1510,11 @@ expandInst :: EDef -> T [EDef]
 expandInst dinst@(Instance act bs extra) = do
   (vks, ctx, uccs) <- splitContext <$> expandSyn act
   ccs <- expandTup uccs
+  -- Split multi-name signatures so every binding has at most one name;
+  -- method attribution is then per-name even for bundled signatures.
+  let bs' = concatMap splitSign bs
+      splitSign (Sign is t) = [ Sign [i] t | i <- is ]
+      splitSign b           = [b]
   (instBinds, defs) <- unzip <$> forM ccs (\ cc -> do
     let loc = getSLoc act
         qiCls = getAppCon cc
@@ -1525,7 +1530,7 @@ expandInst dinst@(Instance act bs extra) = do
         Nothing -> tcError loc $ "not a class " ++ showIdent qiCls
         Just x -> return x
 
-    let lbs = filter ((0 /=) . instBind) bs
+    let lbs = filter ((0 /=) . instBind) bs'
         signs = [ (i, t) | Sign is t <- lbs, i <- is ]
         addSign i e = maybe e (ESign e) $ lookup i signs
         clsMdl = qualOf qiCls                   -- get class's module name
@@ -1556,7 +1561,7 @@ expandInst dinst@(Instance act bs extra) = do
     )
 
   let instBindSum = foldr (\ f b x -> f x + b x) (const 0) instBinds
-  case filter ((1 /=) . instBindSum) bs of
+  case filter ((1 /=) . instBindSum) bs' of
     [] -> return ()
     b:_ -> tcError (getSLoc b) (if instBindSum b < 1
       then "superflous instance binding"

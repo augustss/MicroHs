@@ -1,0 +1,5 @@
+./AmbBind.hs:4:35: error: ambiguous instance binding
+  |
+4 | instance (C1 Int, C2 Int) where { m = 1 }
+  |                                   ^
+
