@@ -66,6 +66,19 @@
 #define strerror_r(errnum, buf, len) strerror_s((buf), (len), (errnum))
 
 /*
+ * Call foreign imports that are marked safe on other OS threads,
+ * so the Haskell threads keep running while the C function does.
+ * This needs <threads.h>, which MSVC has from Visual Studio 2022 17.8.
+ */
+#if !defined(WANT_THREADS)
+#if defined(_MSC_VER) && _MSC_VER < 1938
+#define WANT_THREADS 0
+#else
+#define WANT_THREADS 1
+#endif
+#endif
+
+/*
  * This is Windows
  */
 #define ISWINDOWS 1

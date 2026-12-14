@@ -14,7 +14,7 @@ module MicroHs.Expr(
   Listish(..),
   Lit(..), showLit,
   PrimOp(..), mkPrimOp, primOpName, lPrim,
-  ImpEnt(..), ImpVal(..),
+  ImpEnt(..), ImpVal(..), ffiName,
   CType(..),
   EBind, showEBind, showEBinds,
   Eqn(..),
@@ -141,7 +141,10 @@ data CallConv = Cccall | Ccapi | Cjavascript
 
 instance NFData CallConv where rnf x = x `seq` ()
 
-data Safety = Unsafe | Safe | Interruptible
+-- NoSafety is an import without a safety annotation, which the Haskell report says
+-- is safe.  It is kept apart from Safe, because a C import is only called on
+-- another OS thread when it says safe (or interruptible), see ImpThread.
+data Safety = Unsafe | Safe | Interruptible | NoSafety
   deriving (Eq, Show)
 
 instance NFData Safety where rnf x = x `seq` ()
@@ -457,6 +460,7 @@ data ImpEnt
   | ImpDynamic
   | ImpWrapper
   | ImpJS Safety String
+  | ImpThread ImpEnt                   -- a C function call that can be made on another OS thread
   deriving (Eq, Show)
 
 instance NFData ImpEnt where
@@ -464,6 +468,15 @@ instance NFData ImpEnt where
   rnf ImpDynamic = ()
   rnf ImpWrapper = ()
   rnf (ImpJS a s) = rnf a `seq` rnf s
+  rnf (ImpThread a) = rnf a
+
+-- The name of a foreign import in the FFI table of the runtime: f is a call of f,
+-- &f is the address of f, and @f is a call of f by a function of its own, one
+-- that can make the call on another OS thread.
+ffiName :: ImpEnt -> String -> String
+ffiName (ImpStatic _ IPtr _) f = '&' : f
+ffiName (ImpThread _)        f = '@' : f
+ffiName _                    f = f
 
 data ImpVal = IPtr | IValue | IFunc
   deriving (Eq, Show)
@@ -973,7 +986,7 @@ instance Pretty EDef where
       case mis of
         Nothing -> empty
         Just (h, is) -> text (if h then " hiding" else "") <> parens (ppCommaSep (map (pPrint0 l) is))
-    ForImp cc sf ie i t -> text "foreign import" <+> text (drop 1 $ show cc) <+> text (map toLower $ show sf) <+> maybe empty (text . show) ie <+> pPrint0 l i <+> text "::" <+> pPrint0 l t
+    ForImp cc sf ie i t -> text "foreign import" <+> text (drop 1 $ show cc) <+> (if sf == NoSafety then empty else text (map toLower $ show sf)) <+> maybe empty (text . show) ie <+> pPrint0 l i <+> text "::" <+> pPrint0 l t
     ForExp cc ie e t -> text "foreign export" <+> text (drop 1 $ show cc) <+> maybe empty (text . show) ie <+> pPrint0 l e   <+> text "::" <+> pPrint0 l t
     Infix (a, p) is -> text ("infix" ++ f a) <+> text (show p) <+> ppCommaSep (map (pPrint0 l) is)
       where f AssocLeft = "l"; f AssocRight = "r"; f AssocNone = ""
@@ -1182,8 +1195,7 @@ instance Pretty Lit where
     LBStr s    -> show s
     LPrim p    -> primOpName p
     LExn s     -> s
-    LForImp _ ie s _-> '^' : if isPtr then '&':s else s
-      where isPtr = case ie of ImpStatic _ IPtr _ -> True; _ -> False
+    LForImp _ ie s _-> '^' : ffiName ie s
     LCType (CType t) -> showEType t
     LTick s    -> '!' : s
 

@@ -18,13 +18,17 @@ makeFFI _ forExps exclude dss =
   let ffiImports = nubBy eq [ (ie, n, cRep ie t, mn) | ds <- dss, (_, d) <- ds, Lit (LForImp mn ie n (CType t)) <- [get d] ]
                  where get (App _ a) = a   -- if there is no IO type, we have (App primPerform (LForImp ...))
                        get a = a
-                       eq (_, n, _, _) (_, n', _, _) = n == n'
+                       -- The same C function can be imported in several ways, each with its own FFI name.
+                       eq (ie, n, _, _) (ie', n', _, _) = ffiName ie n == ffiName ie' n'
                        -- Only a call through a pointer needs the C types.
-                       cRep ImpDynamic t = t
-                       cRep _          t = repType t
+                       cRep ImpDynamic     t = t
+                       cRep (ImpThread ie) t = cRep ie t
+                       cRep _              t = repType t
       wrappers = [ t | (ImpWrapper, _, t, _) <- ffiImports]
+      -- The runtime has the functions for its own imports.  It has none that makes the
+      -- call on another OS thread, so there such an import uses the ordinary function.
       imps     = filter ((`notElem` exclude) . impModule) $ filter ((`notElem` runtimeFFI) . impName) ffiImports
-      includes = nub [ inc | (ImpStatic iincs _ _, _, _, _) <- imps, inc <- iincs ]
+      includes = nub [ inc | (ie, _, _, _) <- imps, ImpStatic iincs _ _ <- [unThread ie], inc <- iincs ]
       isJS (ImpJS _ _, _, _, _) = True
       isJS _ = False
       -- JavaScript imports are only compiled for emscripten, so other targets can still compile the code.
@@ -109,15 +113,89 @@ impModule :: (ImpEnt, String, EType, IdentModule) -> IdentModule
 impModule (_, _, _, m) = m
 
 mkEntry :: (ImpEnt, String, EType, IdentModule) -> String
-mkEntry (ImpStatic _ IFunc  _, f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t) ++ ", mhs_" ++ f ++ "},"
-mkEntry (ImpStatic _ IPtr   _, f, _, _) = "{ \"&" ++ f ++ "\", 0, mhs_addr_" ++ f ++ "},"
-mkEntry (ImpStatic _ IValue _, f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t) ++ ", mhs_" ++ f ++ "},"
-mkEntry (ImpJS _ _,            f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t) ++ ", mhs_" ++ f ++ "},"
-mkEntry (ImpDynamic,           f, t, _) = "{ \"" ++ f ++ "\", " ++ show (arity t) ++ ", mhs_" ++ f ++ "},"
-mkEntry _ = undefined
+mkEntry (ie, f, t, _) = "{ \"" ++ ffiName ie f ++ "\", " ++ ar ++ ", " ++ fun ++ "},"
+  where (ar, fun) =
+          case ie of
+            ImpStatic _ IPtr _ -> ("0",            "mhs_addr_" ++ f)
+            ImpThread _        -> (show (arity t), "mhsthr_" ++ f)
+            ImpWrapper         -> undefined
+            _                  -> (show (arity t), "mhs_" ++ f)
+
+unThread :: ImpEnt -> ImpEnt
+unThread (ImpThread ie) = ie
+unThread ie = ie
 
 mkMhsFun :: String -> String -> String
-mkMhsFun fn body = "from_t mhs_" ++ fn ++ "(int s) { " ++ body ++ "; }"
+mkMhsFun fn = mkFun ("mhs_" ++ fn)
+
+mkFun :: String -> String -> String
+mkFun name body = "from_t " ++ name ++ "(int s) { " ++ body ++ "; }"
+
+-- A call of a C function: the types of the arguments and of the result (they name
+-- the mhs_to_ and mhs_from_ functions), and the C code of the call, given the
+-- C code of the arguments.
+type CCall = ([EType], EType, [String] -> String)
+
+-- The function for a call that is made right away:
+--   from_t mhs_f(int s) { return mhs_from_R(s, n, f(mhs_to_T0(s, 0), ...)); }
+mkCall :: String -> CCall -> String
+mkCall name (as, r, call) =
+  let len = length as
+      c = call (zipWith mkArg as [0..])
+  in  mkFun name $
+        if isUnit r then
+          c ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
+        else
+          "return " ++ mkRet r len c
+
+-- The function for a call that can be made on another OS thread, while the Haskell
+-- thread waits (an import marked safe or interruptible), see mhs_ffi_call() in the
+-- runtime.  The arguments and the result go via an array of C values, since only the
+-- OS thread that runs Haskell can use mhs_to_ and mhs_from_:
+--   static void mhsrun_f(union mhs_ffi_val *a) { a[n].i = f((intptr_t)a[0].i, ...); }
+--   from_t mhsthr_f(int s) { union mhs_ffi_val a[n+1]; a[0].i = mhs_to_Int(s, 0); ...;
+--                            mhs_ffi_call(mhsrun_f, a, n); return mhs_from_Int(s, n, (intptr_t)a[n].i); }
+-- A runtime without WANT_THREADS gets the function of mkCall.
+mkThreadCall :: String -> CCall -> String
+mkThreadCall f cc@(as, r, call) =
+  let n = length as
+      slot, get :: EType -> Int -> String
+      slot t i = "a[" ++ show i ++ "]." ++ m where (m, _, _) = slotOf t
+      get t i = from ++ slot t i where (_, _, from) = slotOf t
+      put :: EType -> Int -> String -> String
+      put t i e = slot t i ++ " = " ++ (if null to then e else to ++ "(" ++ e ++ ")") where (_, to, _) = slotOf t
+      c = call (zipWith get as [0..])
+      run | isUnit r  = c
+          | otherwise = put r n c
+      res | isUnit r  = "mhs_from_Unit(s, " ++ show n ++ ")"
+          | otherwise = mkRet r n (get r n)
+      runName = "mhsrun_" ++ f
+      name = "mhsthr_" ++ f
+  in  "#if WANT_THREADS\n" ++
+      "static void " ++ runName ++ "(union mhs_ffi_val *a) { " ++ run ++ "; }\n" ++
+      mkFun name ("union mhs_ffi_val a[" ++ show (n + 1) ++ "]; " ++
+                  concat (zipWith3 (\ t i e -> put t i e ++ "; ") as [0..] (zipWith mkArg as [0..])) ++
+                  "mhs_ffi_call(" ++ runName ++ ", a, " ++ show n ++ "); " ++
+                  "return " ++ res) ++ "\n" ++
+      "#else\n" ++
+      mkCall name cc ++ "\n" ++
+      "#endif"
+
+-- How a C value of the type is kept in a union mhs_ffi_val:
+-- the member, the cast that stores it, and the cast that gets it back.
+-- A member is 64 bits, so that all the bytes of a slot are those of its value.
+slotOf :: EType -> (String, String, String)
+slotOf t =
+  case cTypeHsName t of
+    "Float"  -> ("d", "", "(flt32_t)")
+    "Double" -> ("d", "", "")
+    "Int"    -> ("i", "", "(intptr_t)")
+    "Int64"  -> ("i", "", "")
+    "Word"   -> ("u", "", "(uintptr_t)")
+    "Word64" -> ("u", "", "")
+    "Ptr"    -> ("u", "(uintptr_t)", "(void *)(uintptr_t)")
+    "FunPtr" -> ("u", "(uintptr_t)", "(HsFunPtr)(uintptr_t)")
+    _        -> errorMessage (getSLoc t) $ "Not a valid C type: " ++ showEType t
 
 checkIO :: EType -> EType
 checkIO iot =
@@ -154,17 +232,10 @@ mkHdr (ImpStatic _ IPtr fn, f, iot, _) =
               Nothing -> errorMessage (getSLoc r) "foreign & must be Ptr/FunPtr"
       body = "return " ++ mkRet r 0 (s ++ "&" ++ fn)
   in  mkMhsFun ("addr_" ++ f) body
-mkHdr (ImpStatic _ IFunc fn, f, t, _) =
-  let (as, ior) = getArrows t
-      r = checkIO ior
-      len = length as
-      call = fn ++ "(" ++ intercalate ", " (zipWith mkArg as [0..]) ++ ")"
-      fcall =
-        if isUnit r then
-          call ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
-        else
-          "return " ++ mkRet r len call
-  in  mkMhsFun f fcall
+mkHdr (ImpStatic _ IFunc fn, f, t, _) = mkCall ("mhs_" ++ f) (staticCall fn t)
+mkHdr (ImpThread (ImpStatic _ IFunc fn), f, t, _) = mkThreadCall f (staticCall fn t)
+mkHdr (ImpDynamic, f, t, _) = mkCall ("mhs_" ++ f) (dynamicCall t)
+mkHdr (ImpThread ImpDynamic, f, t, _) = mkThreadCall f (dynamicCall t)
 mkHdr (ImpStatic _ IValue val, f, t, _) =
   let (as, ior) = getArrows t
       r = checkIO ior
@@ -285,9 +356,18 @@ mkHdr (ImpJS sf s, f, ty, _) =
         emjs ++ mkMhsFun f ("int r = " ++ call ++ "; return mhs_from_JSVal(s, " ++ show n ++ ", r)")
       else
         emjs ++ mkMhsFun f fbody
+mkHdr _ = undefined
+
+-- Call the C function fn.
+staticCall :: String -> EType -> CCall
+staticCall fn t =
+  let (as, ior) = getArrows t
+  in  (as, checkIO ior, \ cas -> fn ++ "(" ++ intercalate ", " cas ++ ")")
+
 -- Call the function pointer in the first argument with the other arguments.
 -- The pointer is cast to the exact C type of the function.
-mkHdr (ImpDynamic, f, t, _) =
+dynamicCall :: EType -> CCall
+dynamicCall t =
   let (ats, ior) = getArrows t
       (fpt, as) =
         case ats of
@@ -297,16 +377,10 @@ mkHdr (ImpDynamic, f, t, _) =
                    -> (fp, as')
           _ -> errorMessage (getSLoc t) $ "foreign import dynamic must have type FunPtr ft -> ft: " ++ showEType t
       r = checkIO ior
-      len = length ats
       cfun = cCallTypeName r ++ " (*)(" ++ (if null as then "void" else intercalate ", " (map cCallTypeName as)) ++ ")"
-      call = "((" ++ cfun ++ ")" ++ mkArg fpt 0 ++ ")(" ++ intercalate ", " (zipWith mkArg (map repType as) [1..]) ++ ")"
-      fcall =
-        if isUnit r then
-          call ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
-        else
-          "return " ++ mkRet (repType r) len call
-  in  mkMhsFun f fcall
-mkHdr _ = undefined
+      call (cfp : cas) = "((" ++ cfun ++ ")" ++ cfp ++ ")(" ++ intercalate ", " cas ++ ")"
+      call [] = undefined
+  in  (fpt : map repType as, repType r, call)
 
 -- Replace $1, $2, ... (up to $9) in the code of a "value" or javascript import
 -- by the arguments, numbered from 1 as in GHC.  The function gets the argument

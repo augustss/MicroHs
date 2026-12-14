@@ -23,7 +23,8 @@ CCWARNS= -Wall
 CCOPTS= -O3
 # CCOPTS+=  -flto             # useful, but generates harmless warning with gcc
 # CCOPTS+=  -march=native     # useful on x86, but breaks on some platforms
-CCLIBS= $(MHSGMPCCLIBS) -lm
+# -pthread: the runtime starts OS threads for foreign calls (WANT_THREADS), and some C libraries need the flag.
+CCLIBS= $(MHSGMPCCLIBS) -lm -pthread
 CCSANITIZE= -fsanitize=undefined -fsanitize=address -fsanitize=pointer-compare -fsanitize=pointer-subtract
 CCEVAL= $(CC) $(CCWARNS) $(CCOPTS) $(MHSGMPCCFLAGS) $(RTSINC) $(MAINC) $(RTS)/eval.c
 #

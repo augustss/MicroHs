@@ -1416,6 +1416,9 @@ enum th_state {
   ts_finished,
   ts_died,
   ts_wait_io,   /* not visible to Haskell; must stay after ts_died */
+#if WANT_THREADS
+  ts_wait_ffi,  /* waiting for a foreign call that another OS thread makes, see mhs_ffi_call() */
+#endif
 };
 enum mask_state { mask_unmasked, mask_interruptible, mask_uninterruptible };
 
@@ -1457,6 +1460,10 @@ struct mthread {
 #endif /* WANT_IO_POLL */
 #if defined(CLOCK_INIT)
   CLOCK_T         mt_at;         /* time to wake up when in threadDelay */
+#endif
+#if WANT_THREADS
+  struct ffi_job *mt_ffi;        /* A finished foreign call that another OS thread made for us,
+                                  * until we take its result.  See mhs_ffi_call(). */
 #endif
 };
 struct mthread  *all_threads = 0;   /* all threads */
@@ -1647,10 +1654,17 @@ handle_sigint(int s)
 }
 #endif
 
+#if WANT_THREADS
+static void ffi_check_evaluator(void);
+#endif
+
 /* Run GC and verify at least k nodes are free afterward. */
 static NOINLINE void
 gc_for(size_t k)
 {
+#if WANT_THREADS
+  ffi_check_evaluator();        /* not on an OS thread that makes a foreign call */
+#endif
   gc();
   if (k >= num_free)
     ERR("heap exhausted");
@@ -1808,6 +1822,347 @@ dump_q(const char *s, struct mqueue q)
 }
 #endif  /* THREAD_DEBUG */
 
+#if WANT_THREADS
+/***************** FOREIGN CALLS ON OTHER OS THREADS *****************/
+/*
+ * All Haskell threads run on one OS thread, the evaluator, so while a C function
+ * runs nothing else does.  A foreign import that is marked safe (or interruptible)
+ * is therefore called on another OS thread, a pool thread, when another Haskell
+ * thread could run in the meantime.  The compiler makes the wrapper of such an
+ * import put the arguments in an array of C values and call mhs_ffi_call().
+ *
+ * The Haskell thread waits as it does for a file descriptor: it leaves the run
+ * queue and is rescheduled, which discards its stack.  When the call is done the
+ * thread becomes runnable, executes the import again, and this time mhs_ffi_call()
+ * finds the finished call and returns its result.
+ *
+ * Only the evaluator touches the heap, the stack and the queues of Haskell threads.
+ * A pool thread sees the C values of a call, and the variables that ffi_mtx protects;
+ * there is no lock on the run queue.  The evaluator moves the finished calls to
+ * their Haskell threads in check_ffi().
+ *
+ * A thread that waits for a call is not interrupted: an exception thrown to it is
+ * raised when the call has returned.
+ * The C function cannot call back into Haskell (a foreign export, or apply_sp),
+ * because that would run the evaluator on the pool thread; it is a fatal error.
+ */
+
+/* The most pool threads that wait for a call.  A call for which no thread waits
+ * gets a new thread, and a thread that finds this many waiting already ends. */
+#if !defined(THREAD_MAX_IDLE)
+#define THREAD_MAX_IDLE 4
+#endif
+
+/* The size of the C stack of a pool thread, in bytes. */
+#if !defined(THREAD_STACK_SIZE)
+#define THREAD_STACK_SIZE (1024 * 1024)
+#endif
+
+/* A foreign call for a pool thread. */
+struct ffi_job {
+  struct ffi_job   *fj_next;    /* next in ffi_todo or ffi_done */
+  struct mthread   *fj_thread;  /* the Haskell thread that waits for the call */
+  void            (*fj_run)(union mhs_ffi_val *); /* makes the call */
+  int               fj_nargs;   /* number of arguments */
+  int               fj_errno;   /* errno: what the Haskell thread had, then what the call left */
+  union mhs_ffi_val fj_vals[];  /* the arguments, then the result */
+};
+
+struct ffi_queue {
+  struct ffi_job *fq_head;
+  struct ffi_job *fq_tail;
+};
+
+static mtx_t ffi_mtx;           /* protects the variables from here to ffi_sleeping */
+static cnd_t ffi_work;          /* a pool thread without work waits here */
+static struct ffi_queue ffi_todo = { 0, 0 }; /* the calls to make */
+static struct ffi_queue ffi_done = { 0, 0 }; /* the calls made, until check_ffi() takes them */
+static int ffi_num_todo = 0;    /* length of ffi_todo */
+static int ffi_num_idle = 0;    /* pool threads that wait for work */
+static int ffi_num_threads = 0; /* all pool threads */
+static int ffi_max_threads = 0; /* the most pool threads there have been */
+static bool ffi_sleeping = false; /* the evaluator sleeps until a call is done; wake it */
+#if WANT_IO_POLL
+static int ffi_wake[2];         /* a pipe: the evaluator sleeps in poll(), a byte wakes it */
+#else
+static cnd_t ffi_wake;          /* the evaluator sleeps here */
+#endif
+
+/* Only the evaluator uses these. */
+static bool ffi_active = false; /* ffi_init() has been called */
+static thrd_t ffi_evaluator;    /* the OS thread that called it */
+static int ffi_num_waiting = 0; /* Haskell threads in ts_wait_ffi */
+counter_t num_ffi_thread = 0;   /* foreign calls made by pool threads */
+
+extern bool in_raise;
+
+static void
+ffi_put(struct ffi_queue *q, struct ffi_job *job)
+{
+  job->fj_next = 0;
+  if (q->fq_tail)
+    q->fq_tail->fj_next = job;
+  else
+    q->fq_head = job;
+  q->fq_tail = job;
+}
+
+/* A pool thread: make calls from ffi_todo. */
+static void
+ffi_worker(void)
+{
+  mtx_lock(&ffi_mtx);
+  for (;;) {
+    struct ffi_job *job = ffi_todo.fq_head;
+    if (!job) {
+      if (ffi_num_idle >= THREAD_MAX_IDLE)
+        break;                  /* enough threads wait already, so this one ends */
+      ffi_num_idle++;
+      cnd_wait(&ffi_work, &ffi_mtx);
+      ffi_num_idle--;
+      continue;
+    }
+    ffi_todo.fq_head = job->fj_next;
+    if (!ffi_todo.fq_head)
+      ffi_todo.fq_tail = 0;
+    ffi_num_todo--;
+    mtx_unlock(&ffi_mtx);
+
+    errno = job->fj_errno;
+    job->fj_run(job->fj_vals);
+    job->fj_errno = errno;
+
+    mtx_lock(&ffi_mtx);
+    ffi_put(&ffi_done, job);
+    if (ffi_sleeping) {
+      /* The evaluator has nothing to run: wake it.  Clearing the flag makes this
+       * the only wake-up until the evaluator sleeps again. */
+      ffi_sleeping = false;
+#if WANT_IO_POLL
+      char c = 0;
+      if (write(ffi_wake[1], &c, 1) != 1)
+        ERR("ffi_worker: write");
+#else
+      cnd_signal(&ffi_wake);
+#endif
+    }
+  }
+  ffi_num_threads--;
+  mtx_unlock(&ffi_mtx);
+}
+
+static void
+ffi_init(void)
+{
+  if (mtx_init(&ffi_mtx, mtx_plain) != thrd_success || cnd_init(&ffi_work) != thrd_success)
+    ERR("ffi_init");
+#if WANT_IO_POLL
+  if (pipe(ffi_wake) < 0)
+    ERR("ffi_init: pipe");
+  for (int i = 0; i < 2; i++)
+    (void)fcntl(ffi_wake[i], F_SETFD, FD_CLOEXEC); /* not for the processes we start */
+#else
+  if (cnd_init(&ffi_wake) != thrd_success)
+    ERR("ffi_init");
+#endif
+  ffi_evaluator = thrd_current();
+  ffi_active = true;
+}
+
+/* Give a call to the pool.  Returns false if there is no thread to make it. */
+static bool
+ffi_submit(struct ffi_job *job)
+{
+  bool ok = true;
+
+  mtx_lock(&ffi_mtx);
+  if (ffi_num_todo < ffi_num_idle) {
+    /* A waiting thread is left for this call.  (A thread that has been woken
+     * but has not run yet still counts as waiting, and so does its call as todo.) */
+    cnd_signal(&ffi_work);
+  } else if (thread_create(ffi_worker, THREAD_STACK_SIZE)) {
+    ffi_num_threads++;
+    if (ffi_num_threads > ffi_max_threads)
+      ffi_max_threads = ffi_num_threads;
+  } else if (ffi_num_threads == 0) {
+    ok = false;                 /* no new thread, and none that will get to it later */
+  }
+  if (ok) {
+    ffi_put(&ffi_todo, job);
+    ffi_num_todo++;
+  }
+  mtx_unlock(&ffi_mtx);
+  return ok;
+}
+
+/* Make the Haskell threads runnable whose foreign calls are done. */
+static void
+check_ffi(void)
+{
+  struct ffi_job *job, *next;
+
+  mtx_lock(&ffi_mtx);
+  job = ffi_done.fq_head;
+  ffi_done.fq_head = ffi_done.fq_tail = 0;
+  mtx_unlock(&ffi_mtx);
+  for (; job; job = next) {
+    struct mthread *mt = job->fj_thread;
+    next = job->fj_next;
+    mt->mt_ffi = job;           /* mhs_ffi_call() takes the result from it */
+    ffi_num_waiting--;
+    add_runq_tail(mt);
+#if THREAD_DEBUG
+    if (thread_trace)
+      printf("check_ffi: %d done\n", (int)mt->mt_id);
+#endif  /* THREAD_DEBUG */
+  }
+}
+
+#if WANT_IO_POLL
+/* The evaluator is going to sleep in poll().  Returns false if a call is done
+ * already.  Otherwise the next call that is done writes a byte to ffi_wake. */
+static bool
+ffi_sleep(void)
+{
+  bool r;
+
+  mtx_lock(&ffi_mtx);
+  r = !ffi_done.fq_head;
+  ffi_sleeping = r;
+  mtx_unlock(&ffi_mtx);
+  return r;
+}
+
+/* The evaluator is back from the poll() that followed ffi_sleep(). */
+static void
+ffi_awake(void)
+{
+  bool woken;
+
+  mtx_lock(&ffi_mtx);
+  woken = !ffi_sleeping;        /* a pool thread cleared it, and wrote the byte before it unlocked */
+  ffi_sleeping = false;
+  mtx_unlock(&ffi_mtx);
+  if (woken) {
+    char c;
+    if (read(ffi_wake[0], &c, 1) != 1)
+      ERR("ffi_awake: read");
+  }
+}
+#else  /* WANT_IO_POLL */
+/* The evaluator sleeps until a foreign call is done, or until usecs microseconds
+ * have passed if usecs is not negative.  It can also wake up for no reason. */
+static void
+ffi_wait(int64_t usecs)
+{
+  mtx_lock(&ffi_mtx);
+  if (!ffi_done.fq_head) {
+    ffi_sleeping = true;
+    if (usecs < 0) {
+      (void)cnd_wait(&ffi_wake, &ffi_mtx);
+    } else {
+      struct timespec ts;
+      (void)timespec_get(&ts, TIME_UTC);
+      ts.tv_sec += (time_t)(usecs / 1000000);
+      ts.tv_nsec += (long)(usecs % 1000000) * 1000;
+      if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+      }
+      (void)cnd_timedwait(&ffi_wake, &ffi_mtx, &ts);
+    }
+    ffi_sleeping = false;
+  }
+  mtx_unlock(&ffi_mtx);
+}
+#endif  /* WANT_IO_POLL */
+
+/* Code that needs the evaluator checks that it is not on a pool thread. */
+static void
+ffi_check_evaluator(void)
+{
+  if (ffi_active && !thrd_equal(thrd_current(), ffi_evaluator))
+    ERR("a foreign import marked safe called back into Haskell from another OS thread");
+}
+
+/* Can no other Haskell thread run while mt, the running thread, makes a foreign call?
+ * Then the call can be made on this OS thread.
+ * No thread is runnable, and none waits for a timer, a file descriptor or a
+ * foreign call.  A thread that waits for an MVar waits for another thread to act,
+ * except for the main thread, which a SIGINT interrupts whatever it waits for. */
+static bool
+ffi_alone(struct mthread *mt)
+{
+  if (mt->mt_queue || timeq.mq_head || pollq.mq_head || ffi_num_waiting)
+    return false;
+#if WANT_SIGINT
+  if (mt->mt_id != MAIN_THREAD)
+    return false;
+#endif
+  return true;
+}
+
+/* Make a foreign call, see mhsffi.h. */
+void
+mhs_ffi_call(void (*run)(union mhs_ffi_val *), union mhs_ffi_val *vals, int nargs)
+{
+  struct mthread *mt = runq.mq_head; /* the running thread */
+  size_t size = (size_t)nargs * sizeof *vals;
+  struct ffi_job *job;
+
+  if (mt && mt->mt_ffi) {
+    /* An exception that was thrown to the thread during the call is raised now
+     * that the call has returned, unless it is masked.  It drops the result. */
+    check_thrown(false);
+    /* A call made for this thread is done, and normally this is the second
+     * execution of that call.  The thread can also have got here another way,
+     * e.g., when a thread that shares the redex has reduced it in the meantime;
+     * then the finished call is of no use.  So the result belongs to this call
+     * if the function and the arguments are the same.  The node of the redex
+     * does not identify the call, some primitives make a new one when they are
+     * executed again. */
+    job = mt->mt_ffi;
+    mt->mt_ffi = 0;
+    bool same = job->fj_run == run && job->fj_nargs == nargs && memcmp(job->fj_vals, vals, size) == 0;
+    if (same) {
+      vals[nargs] = job->fj_vals[nargs];
+      errno = job->fj_errno;
+    }
+    FREE(job);
+    if (same)
+      return;
+  }
+
+  if (!mt || in_raise || ffi_alone(mt)) {
+    run(vals);
+    return;
+  }
+
+  if (!ffi_active)
+    ffi_init();
+  job = mmalloc(sizeof *job + size + sizeof *vals);
+  job->fj_thread = mt;
+  job->fj_run = run;
+  job->fj_nargs = nargs;
+  job->fj_errno = errno;
+  memcpy(job->fj_vals, vals, size);
+  job->fj_vals[nargs].u = 0;    /* the result, if run does not store one */
+  if (!ffi_submit(job)) {
+    FREE(job);
+    run(vals);
+    return;
+  }
+  COUNT(num_ffi_thread);
+#if THREAD_DEBUG
+  if (thread_trace)
+    printf("mhs_ffi_call: thread=%d waits\n", (int)mt->mt_id);
+#endif  /* THREAD_DEBUG */
+  (void)remove_q_head(&runq);
+  ffi_num_waiting++;
+  resched(mt, ts_wait_ffi);     /* the thread executes the call again when it is done */
+}
+#endif  /* WANT_THREADS */
+
 /* Check if its time to wake up some threads waiting for a time. */
 void
 check_timeq(void)
@@ -1837,7 +2192,7 @@ check_pollq(int timeout)
 {
 #if WANT_IO_POLL
 #define MAX_POLL_FDS 100
-  struct pollfd fds[MAX_POLL_FDS];
+  struct pollfd fds[MAX_POLL_FDS + 1]; /* the extra one is for ffi_wake */
   int nfds = 0;
   for(struct mthread *mt = pollq.mq_head; mt; mt = mt->mt_queue) {
     if (nfds >= MAX_POLL_FDS)
@@ -1850,7 +2205,24 @@ check_pollq(int timeout)
   if (thread_trace)
     printf("check_pollq: enter poll(_, %d, %d)\n", nfds, timeout);
 #endif  /* THREAD_DEBUG */
+#if WANT_THREADS
+  /* When we are going to wait, also wait for a foreign call to be done. */
+  bool wake = false;
+  if (timeout != 0 && ffi_num_waiting) {
+    if (ffi_sleep()) {
+      fds[nfds].fd = ffi_wake[0];
+      fds[nfds].events = POLLIN;
+      wake = true;
+    } else {
+      timeout = 0;              /* a call is done already */
+    }
+  }
+  int r = poll(fds, nfds + wake, timeout);
+  if (wake)
+    ffi_awake();
+#else  /* WANT_THREADS */
   int r = poll(fds, nfds, timeout);
+#endif  /* WANT_THREADS */
   if (r < 0)
     return;                     /* silently ignore errors */
   nfds = 0;
@@ -2052,6 +2424,14 @@ check_thrown(bool intr)
 #if WANT_IO_POLL
   me->mt_fd = IO_POLL_WAITING_FOR_NONE;
 #endif
+#if WANT_THREADS
+  if (me->mt_ffi) {
+    /* The exception came during a foreign call.  Drop the result, so a later
+     * call of the same function with the same arguments does not get it. */
+    FREE(me->mt_ffi);
+    me->mt_ffi = 0;
+  }
+#endif
 #if THREAD_DEBUG
   if (thread_trace)
     printf("check_thrown: exn for %d\n", (int)me->mt_id);
@@ -2106,6 +2486,10 @@ yield(void)
      * for the events will not block. */
     check_pollq(0);
   }
+#if WANT_THREADS
+  if (ffi_num_waiting)
+    check_ffi();                /* threads whose foreign calls are done can be scheduled */
+#endif
 
 // printf("yield %p %d\n", runq, (int)stack_ptr);
 #if defined(__EMSCRIPTEN__)
@@ -2168,6 +2552,9 @@ new_thread(NODEPTR root)
 #endif
 #if defined(CLOCK_INIT)
   mt->mt_at = 0;                /* delay has not expired */
+#endif
+#if WANT_THREADS
+  mt->mt_ffi = 0;
 #endif
 
   /* add to all_threads */
@@ -2450,6 +2837,9 @@ pause_exec(void)
 #if defined(CLOCK_INIT)
      && !timeq.mq_head
 #endif
+#if WANT_THREADS
+     && !ffi_num_waiting        /* a thread waits for a foreign call that another OS thread makes */
+#endif
     ) {
     if (wake_deadlocked())
       return;
@@ -2476,10 +2866,34 @@ pause_exec(void)
       break;
 #endif  /* defined(CLOCK_INIT) */
     check_pollq(timeout_ms);
+#if WANT_THREADS
+    if (ffi_num_waiting)
+      check_ffi();
+#endif
     check_sigint();		/* if there is a SIGINT, this will put a thread on the runq */
   }
 
 #else /* !WANT_IO_POLL */
+
+#if WANT_THREADS
+  /* Wait for foreign calls that other OS threads make, and for the timers meanwhile. */
+  while (!runq.mq_head && ffi_num_waiting) {
+    int64_t usecs = -1;         /* no timer: wait until a call is done */
+#if defined(CLOCK_INIT)
+    if (timeq.mq_head) {
+      usecs = (int64_t)(timeq.mq_head->mt_at - CLOCK_GET());
+      if (usecs < 0)
+        usecs = 0;
+    }
+#endif  /* defined(CLOCK_INIT) */
+    ffi_wait(usecs);
+    check_ffi();
+    check_timeq();
+    check_sigint();
+  }
+  if (runq.mq_head)
+    return;
+#endif  /* WANT_THREADS */
 
 #if defined(CLOCK_INIT)
   if (timeq.mq_head) {
@@ -2586,6 +3000,12 @@ thread_intr(struct mthread *mt)
 #endif
     add_runq_tail(mt);
     break;
+#if WANT_THREADS
+  case ts_wait_ffi:
+    /* A foreign call cannot be interrupted.  The exception stays pending,
+     * and is raised when the call has returned. */
+    break;
+#endif
   case ts_finished:
   case ts_died:
 #if THREAD_DEBUG
@@ -4285,6 +4705,10 @@ gc(void)
     if ((mt->mt_state == ts_died || mt->mt_state == ts_finished) && !mt->mt_mark) {
       COUNT(num_thread_reap);
       *mtp = mt->mt_next;
+#if WANT_THREADS
+      if (mt->mt_ffi)
+        FREE(mt->mt_ffi);       /* a foreign call whose result the thread never took */
+#endif
       FREE(mt);
     } else {
       mt->mt_mark = false;
@@ -4697,6 +5121,11 @@ lookupFFIname(const char *name)
       if (strcmp(xffi_table[i].ffi_name, name) == 0)
         return (value_t)(i + num_ffi);
   }
+  /* An import that is marked safe has the name @f, and a function of its own,
+   * which can make the call on another OS thread (see mhs_ffi_call()).
+   * Without such a function, the ordinary one for f will do. */
+  if (name[0] == '@')
+    return lookupFFIname(name + 1);
   return -1;
 }
 
@@ -9680,6 +10109,9 @@ main_finish(void)
     PRINT("%"PCOMMA"15"PRIcounter" bytestring free\n", num_bs_free);
     PRINT("%"PCOMMA"15"PRIcounter" thread create\n", num_thread_create-1);
     PRINT("%"PCOMMA"15"PRIcounter" thread reap\n", num_thread_reap);
+#if WANT_THREADS
+    PRINT("%"PCOMMA"15"PRIcounter" foreign calls on other OS threads (max %d threads)\n", num_ffi_thread, ffi_max_threads);
+#endif
     PRINT("%"PCOMMA"15"PRIcounter" stableptr alloc\n", num_stable_alloc);
     PRINT("%"PCOMMA"15"PRIcounter" stableptr free\n", num_stable_free);
     PRINT("%"PCOMMA"15"PRIcounter" weakptr alloc\n", num_new_weak);
@@ -9750,6 +10182,9 @@ void
 ffe_push(struct node *p)
 {
   NODEPTR n;
+#if WANT_THREADS
+  ffi_check_evaluator();
+#endif
   n.node_ptr = p;
   PUSH(n);
 }
@@ -9825,6 +10260,9 @@ ffe_exec(void)
 void *
 apply_sp(uvalue_t sp, void *arg)
 {
+#if WANT_THREADS
+  ffi_check_evaluator();
+#endif
   GCCHECK(3);
   NODEPTR f = deref_stableptr(sp);
   NODEPTR a = alloc_node(D_PTR);

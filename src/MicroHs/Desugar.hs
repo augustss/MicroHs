@@ -745,11 +745,16 @@ lazier def = def
 -- "wrapper"
 -- When the calling convention is ccall the 'expr' has to be a name,
 -- with capi it can be any C expression.
+-- A call of a C function that is marked safe or interruptible can take a long
+-- time, so it can be made on another OS thread (ImpThread) while the other
+-- Haskell threads run.  An import without a safety annotation is called as an
+-- unsafe one: handing a call over costs much more than a short call, and a
+-- C function that runs on another OS thread cannot call back into Haskell.
 parseImpEnt :: SLoc -> CallConv -> Safety -> String -> String -> ImpEnt
-parseImpEnt _ Cjavascript sf _ s = ImpJS sf s
-parseImpEnt loc _cc _ ui s =
+parseImpEnt _ Cjavascript sf _ s = ImpJS (if sf == NoSafety then Safe else sf) s
+parseImpEnt loc _cc sf ui s =
   case words s of
-    ["dynamic"] -> ImpDynamic
+    ["dynamic"] -> thread ImpDynamic
     ["wrapper"] -> ImpWrapper
     "static" : r -> rest [] r
     r            -> rest [] r
@@ -758,10 +763,12 @@ parseImpEnt loc _cc _ ui s =
        rest' c ("&"     : r) = rest'' (c IPtr) r
        rest' c ['&'     : r] = rest'' (c IPtr) [r]
        rest' c ("value" : r) = rest'' (c IValue) [unwords r]
-       rest' c r             = rest'' (c IFunc) r
+       rest' c r             = rest'' (thread . c IFunc) r
        rest'' c [] = c ui
        rest'' c [n] = c n
        rest'' _ _ = badForImp loc
+       thread ie | sf == Safe || sf == Interruptible = ImpThread ie
+                 | otherwise                         = ie
 
 badForImp :: SLoc -> a
 badForImp loc = errorMessage loc "bad foreign import"
@@ -780,8 +787,8 @@ mkForImp mn no cc sf ms i ty =
       fno = show no ++ "_" ++ map (\ c -> if isAlphaNum c then c else '_') (unIdent mn)
       cid =
         case impent of
-          ImpStatic _ _ n ->
-            if isValidC n then n else fno
+          ImpStatic _ _ n | isValidC n -> n
+          ImpThread (ImpStatic _ _ n) | isValidC n -> n
           _ -> fno
   in  LForImp mn impent cid cty
 

@@ -2,6 +2,11 @@
 
 #include "config.h"
 
+/* Call foreign imports that are marked safe on other OS threads, see mhs_ffi_call(). */
+#if !defined(WANT_THREADS)
+#define WANT_THREADS 0
+#endif
+
 #include <inttypes.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -133,3 +138,29 @@ stackptr_t ffe_exec(void);
 void       gc_check(size_t);
 
 void *     apply_sp(uvalue_t, void *);
+
+#if WANT_THREADS
+/*
+ * A foreign import that is marked safe (or interruptible) is called on another
+ * OS thread when other Haskell threads can run in the meantime.
+ * The values that go between the two OS threads are C values, in slots of this
+ * type; every member fills a slot, so two calls have the same arguments exactly
+ * when their slots have the same bytes.  A pointer is kept as a uintptr_t in u,
+ * a float in d, and any integer in i or u.
+ */
+union mhs_ffi_val {
+  int64_t  i;
+  uint64_t u;
+  flt64_t  d;
+};
+
+/*
+ * Make a foreign call: run(vals) calls the C function with the arguments
+ * vals[0] .. vals[nargs-1], and stores its result (if any) in vals[nargs].
+ * The call is made either on this OS thread, or on another one while the Haskell
+ * thread waits.  A waiting Haskell thread is rescheduled, so mhs_ffi_call() does
+ * not return then; when the call is done the thread executes the import again,
+ * and this second mhs_ffi_call() returns with the result.
+ */
+void       mhs_ffi_call(void (*run)(union mhs_ffi_val *), union mhs_ffi_val *vals, int nargs);
+#endif  /* WANT_THREADS */

@@ -123,6 +123,7 @@ threadStatus thr = do
       3 -> ThreadFinished                     -- ts_finished
       4 -> ThreadDied                         -- ts_died
       5 -> ThreadBlocked BlockedOnForeignCall -- ts_wait_io
+      6 -> ThreadBlocked BlockedOnForeignCall -- ts_wait_ffi
 
 -------------------------------------------------------
 -- Just for GHC compatibility.

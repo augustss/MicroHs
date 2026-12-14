@@ -425,3 +425,33 @@ get_file_atime(const char *path)
   return (time_t)st.st_atime;
 }
 #endif  /* WANT_FILE_TIME */
+
+#if WANT_THREADS
+/* Locks and condition variables are those of the C11 <threads.h>. */
+#include <threads.h>
+#include <process.h>
+
+static unsigned __stdcall
+thread_main(void *fun)
+{
+  ((void (*)(void))fun)();
+  return 0;
+}
+
+/*
+ * Start an OS thread that runs fun(), with a stack of stack_size bytes.
+ * The thread is detached: it ends when fun returns, and nobody waits for it.
+ * Returns 0 if the thread cannot be started.
+ * (This is not thrd_create() from <threads.h>, which cannot set the stack size.)
+ */
+int
+thread_create(void (*fun)(void), size_t stack_size)
+{
+  uintptr_t h = _beginthreadex(NULL, (unsigned)stack_size, thread_main, (void *)fun,
+                               STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+  if (h == 0)
+    return 0;
+  CloseHandle((HANDLE)h);       /* the thread goes on without its handle */
+  return 1;
+}
+#endif  /* WANT_THREADS */
