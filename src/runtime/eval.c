@@ -1777,6 +1777,24 @@ struct rnf_state {
 const bool thread_trace = false;
 #endif  /* THREAD_DEBUG */
 
+#if WANT_THREADS
+/* Drop any unconsumed finished foreign call on mt, preserving errno. */
+static INLINE void
+ffi_drop(struct mthread *mt)
+{
+  if (mt && mt->mt_ffi) {
+#if WANT_ERRNO
+    int saved_errno = errno;
+#endif
+    FREE(mt->mt_ffi);
+    mt->mt_ffi = 0;
+#if WANT_ERRNO
+    errno = saved_errno;
+#endif
+  }
+}
+#endif  /* WANT_THREADS */
+
 /* clean up temporary globals to prepare for rescheduling */
 void
 cleanup(struct mthread *mt, enum th_state ts)
@@ -1791,6 +1809,13 @@ cleanup(struct mthread *mt, enum th_state ts)
 #endif  /* THREAD_DEBUG */
   mt->mt_slice = STACK_INDEX(stack_ptr); /* we need this many reductions to just reach where we left off */
   mt->mt_state = ts;
+#if WANT_THREADS
+  /* If the thread is blocking on another primitive (not a preemptive slice-end
+   * yield), any unconsumed foreign-call result is stale and must not match a
+   * later call. */
+  if (ts != ts_runnable)
+    ffi_drop(mt);
+#endif
 #if WANT_ERRNO
   mt->mt_errno = errno;
 #endif
@@ -1954,7 +1979,11 @@ ffi_worker(void)
       ffi_sleeping = false;
 #if WANT_IO_POLL
       char c = 0;
-      if (write(ffi_wake[1], &c, 1) != 1)
+      ssize_t r;
+      do {
+        r = write(ffi_wake[1], &c, 1);
+      } while (r < 0 && errno == EINTR);
+      if (r != 1)
         ERR("ffi_worker: write");
 #else
       cnd_signal(&ffi_wake);
@@ -2059,7 +2088,11 @@ ffi_awake(void)
   mtx_unlock(&ffi_mtx);
   if (woken) {
     char c;
-    if (read(ffi_wake[0], &c, 1) != 1)
+    ssize_t r;
+    do {
+      r = read(ffi_wake[0], &c, 1);
+    } while (r < 0 && errno == EINTR);
+    if (r != 1)
       ERR("ffi_awake: read");
   }
 }
@@ -2070,11 +2103,13 @@ static void
 ffi_wait(int64_t usecs)
 {
   mtx_lock(&ffi_mtx);
-  if (!ffi_done.fq_head) {
+  if (!ffi_done.fq_head && usecs != 0) {
     ffi_sleeping = true;
     if (usecs < 0) {
       (void)cnd_wait(&ffi_wake, &ffi_mtx);
     } else {
+      if (usecs > 86400LL * 1000000)
+        usecs = 86400LL * 1000000; /* avoid time_t overflow; caller loops on wakeup */
       struct timespec ts;
       (void)timespec_get(&ts, TIME_UTC);
       ts.tv_sec += (time_t)(usecs / 1000000);
@@ -2141,15 +2176,14 @@ mhs_ffi_call(void (*run)(union mhs_ffi_val *), union mhs_ffi_val *vals, int narg
     if (same)
       vals[nargs] = job->fj_vals[nargs];
 #if WANT_ERRNO
-    int call_errno = job->fj_errno;
+    int call_errno = same ? job->fj_errno : errno;
 #endif
     FREE(job);
-    if (same) {
 #if WANT_ERRNO
-      errno = call_errno;       /* what the call left is the errno of the thread */
+    errno = call_errno;         /* what the call left, or our own errno before FREE() */
 #endif
+    if (same)
       return;
-    }
   }
 
   if (!mt || in_raise || ffi_alone(mt)) {
@@ -2455,12 +2489,9 @@ check_thrown(bool intr)
   me->mt_fd = IO_POLL_WAITING_FOR_NONE;
 #endif
 #if WANT_THREADS
-  if (me->mt_ffi) {
-    /* The exception came during a foreign call.  Drop the result, so a later
-     * call of the same function with the same arguments does not get it. */
-    FREE(me->mt_ffi);
-    me->mt_ffi = 0;
-  }
+  /* The exception came during a foreign call.  Drop the result, so a later
+   * call of the same function with the same arguments does not get it. */
+  ffi_drop(me);
 #endif
 #if THREAD_DEBUG
   if (thread_trace)
@@ -3076,6 +3107,9 @@ thread_intr(struct mthread *mt)
 NORETURN void
 raise_exn(NODEPTR exn)
 {
+#if WANT_THREADS
+  ffi_drop(runq.mq_head);
+#endif
   if (doing_rnf)
     longjmp(rnf_skip, 1);
   /* Free bitmaps of any rnf() calls we are unwinding past. */
@@ -3393,6 +3427,9 @@ run_threads(void)
       mt->mt_root = NIL_NODEPTR;
       mt->mt_mval = NIL_NODEPTR;
       mt->mt_mvdone = false;
+#if WANT_THREADS
+      ffi_drop(mt);
+#endif
       release_throwto(mt);      /* release anyone blocked in throwTo to it */
       /* Child threads from forkIO wrap actions in childHandler, so only
        * unguarded RTS-spawned threads (e.g. weak finalizers) reach here.
@@ -3459,6 +3496,9 @@ run_threads(void)
     mt->mt_root = NIL_NODEPTR;
     mt->mt_mval = NIL_NODEPTR;
     mt->mt_mvdone = false;
+#if WANT_THREADS
+    ffi_drop(mt);
+#endif
     release_throwto(mt);        /* release anyone blocked in throwTo to it */
 
     if (mt->mt_id == MAIN_THREAD) {
@@ -8300,6 +8340,9 @@ evalprimop(NODEPTR n, enum node_tag tag, NODEPTR *stk)
     }
   case T_IO_YIELD:
     CHECK(1);
+#if WANT_THREADS
+    ffi_drop(runq.mq_head);
+#endif
     FUN(TOP(0)) = combPUnit;    /* update before yield() in case it reschedules */
     yield();
     POPN(1);

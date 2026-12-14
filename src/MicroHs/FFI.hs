@@ -25,9 +25,12 @@ makeFFI _ forExps exclude dss =
                        cRep (ImpThread ie) t = cRep ie t
                        cRep _              t = repType t
       wrappers = [ t | (ImpWrapper, _, t, _) <- ffiImports]
-      -- The runtime has the functions for its own imports.  It has none that makes the
-      -- call on another OS thread, so there such an import uses the ordinary function.
-      imps     = filter ((`notElem` exclude) . impModule) $ filter ((`notElem` runtimeFFI) . impName) ffiImports
+      -- The runtime has the functions for its own imports.  For a safe import (ImpThread)
+      -- of a C function that also happens to be in the runtime, still generate a threaded
+      -- wrapper whenever a C prototype is available (the import names a header, or it is
+      -- a standard C function declared by mhsffi.h/config.h).  Runtime-internal functions
+      -- without a C prototype fall back to the runtime's unsafe entry via lookupFFIname.
+      imps     = filter ((`notElem` exclude) . impModule) $ filter (not . inRuntime) ffiImports
       includes = nub [ inc | (ie, _, _, _) <- imps, ImpStatic iincs _ _ <- [unThread ie], inc <- iincs ]
       isJS (ImpJS _ _, _, _, _) = True
       isJS _ = False
@@ -106,8 +109,10 @@ mkExportWrapper no (_, n, CType t, js) = unlines $
           "}"
         ]
 
-impName :: (ImpEnt, String, EType, IdentModule) -> String
-impName (_, s, _, _) = s
+inRuntime :: (ImpEnt, String, EType, IdentModule) -> Bool
+inRuntime (ImpThread (ImpStatic iincs IFunc _), n, _, _) =
+  n `elem` runtimeFFI && null iincs && n `notElem` runtimeStdC
+inRuntime (ie, n, _, _) = ffiName ie n `elem` runtimeFFI
 
 impModule :: (ImpEnt, String, EType, IdentModule) -> IdentModule
 impModule (_, _, _, m) = m
@@ -516,12 +521,20 @@ cString str = '"' : concatMap esc str ++ "\""
               | otherwise = [c]
         oct n = [toEnum (fromEnum '0' + n `div` 64), toEnum (fromEnum '0' + (n `div` 8) `mod` 8), toEnum (fromEnum '0' + n `mod` 8)]
 
--- These are already in the runtime
+-- Standard C functions in runtimeFFI whose prototypes are always included by
+-- mhsffi.h/config.h, so safe imports without an explicit header can still get
+-- a threaded wrapper.
+runtimeStdC :: [String]
+runtimeStdC =
+  [ "calloc", "fopen", "free", "getenv", "malloc", "memcpy", "memmove",
+    "putchar", "realloc", "remove", "strcpy", "strlen", "system" ]
+
+-- These are already in the runtime (matching ffi_table in eval.c)
 runtimeFFI :: [String]
 runtimeFFI = [
   "GETRAW", "GETTIMEMICRO", "GETBOOTTIMEMICRO", "acos", "add_FILE", "add_fd", "open", "add_utf8", "add_buf", "add_crlf",
-  "asin", "atan", "atan2", "calloc", "closeb",
-  "cos", "exp", "flushb", "fopen", "free", "getb", "getenv", "isattyb", "filesizeb", "islinux", "ismacos", "ismingw", "iswindows", "log", "malloc",
+  "asin", "atan", "atan2", "calloc", "closeb", "&closeb",
+  "cos", "exp", "flushb", "fopen", "free", "&free", "getb", "getenv", "isattyb", "filesizeb", "islinux", "ismacos", "ismingw", "iswindows", "log", "malloc",
   "md5Array", "md5BFILE", "md5String", "memcpy", "memmove", "realloc", "strlen", "strcpy",
   "putb", "putchar", "sin", "sqrt", "system", "tan", "tmpname", "ungetb", "remove",
   "acosf", "asinf", "atanf", "atan2f", "cosf", "expf", "logf", "sinf", "sqrtf", "tanf",
@@ -572,7 +585,7 @@ runtimeFFI = [
   "ERANGE", "EREMCHG", "EREMOTE", "EROFS", "ERPCMISMATCH", "ERREMOTE", "ESHUTDOWN",
   "ESOCKTNOSUPPORT", "ESPIPE", "ESRCH", "ESRMNT", "ESTALE", "ETIME", "ETIMEDOUT",
   "ETOOMANYREFS", "ETXTBSY", "EUSERS", "EWOULDBLOCK", "EXDEV",
-  "errno",
+  "&errno",
   "strerror_r",
   "environ",
   "get_executable_path",

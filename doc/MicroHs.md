@@ -366,7 +366,7 @@ Handing a call to another OS thread costs a few microseconds, so mark an import 
 * `errno` is that of the call, as usual.
 * The OS threads come from a pool. A new one is started when a call finds none idle, without any limit, and a thread that finds nothing to do ends when 4 others are idle already. Each has a 1 MB stack. Change this by compiling the runtime with `-DTHREAD_MAX_IDLE=N` or `-DTHREAD_STACK_SIZE=N`.
 
-This needs a runtime that is compiled with `WANT_THREADS`, which the Unix and Windows configurations turn on (turn it off with `-optc -DWANT_THREADS=0`). Without it, e.g., with emscripten, a safe import is called as an `unsafe` one. The same goes for the C functions that are built into the runtime, and so for a program that is run with `-r`.
+This needs a runtime that is compiled with `WANT_THREADS`, which the Unix and Windows configurations turn on (turn it off with `-optc -DWANT_THREADS=0`). Without it, e.g., with emscripten, a safe import is called as an `unsafe` one. The same goes for runtime-internal C functions without a header, and for a program that is run with `-r`.
 
 Some of the FFI is still missing compared to GHC. In particular, `foreign import ccall "wrapper"` is not implemented.
 

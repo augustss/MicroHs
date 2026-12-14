@@ -28,6 +28,7 @@ foreign import ccall        "ffithread.h ft_other"   ft_other_d :: IO Int
 foreign import ccall unsafe "ffithread.h ft_other"   ft_other_u :: IO Int
 -- ft_wait blocks until some thread calls ft_release.
 foreign import ccall safe   "ffithread.h ft_wait"    ft_wait    :: Int -> IO Int
+foreign import ccall safe   "ffithread.h ft_wait"    ft_wait_pure :: Int -> Int
 foreign import ccall unsafe "ffithread.h ft_release" ft_release :: Int -> IO ()
 -- The number of threads that are in ft_wait.
 foreign import ccall unsafe "ffithread.h ft_inside"  ft_inside  :: IO Int
@@ -47,8 +48,13 @@ foreign import ccall        "ffithread.h &ft_twice" p_twice :: FunPtr (CInt -> I
 foreign import ccall safe   "ffithread.h ft_apply" applyS :: FunPtr (CInt -> IO CInt) -> CInt -> IO CInt
 foreign import ccall safe   "ffithread.h ft_pick"  pickS  :: CInt -> IO (FunPtr (CInt -> IO CInt))
 foreign import ccall safe   "dynamic"              dynS   :: FunPtr (CInt -> IO CInt) -> CInt -> IO CInt
--- A function that the runtime has; it is called by the runtime's own function.
-foreign import ccall safe   "strlen"               strlenS :: CString -> IO CSize
+-- Standard C function that is also in the runtime: still gets a threaded wrapper
+-- and an address wrapper when compiled.
+foreign import ccall safe   "strlen"                 strlenS    :: CString -> IO CSize
+foreign import ccall        "string.h &strlen"       p_strlen   :: FunPtr (CString -> IO CSize)
+foreign import ccall safe   "dynamic"                dynStrlen  :: FunPtr (CString -> IO CSize) -> CString -> IO CSize
+-- Runtime-internal function without a header: falls back to the runtime's own function.
+foreign import ccall safe   "iswindows"              iswinS     :: IO Int
 
 -- The argument keeps the pure calls from being shared between two runs.
 values :: Int -> IO [String]
@@ -65,10 +71,12 @@ values k = do
   f0 <- pickS 0
   d  <- dynS f1 5
   n  <- withCString "hello" strlenS
+  n2 <- withCString "hello!" (dynStrlen p_strlen)
+  w  <- iswinS
   let tw = map twiceS [k, k + 1, k + 2]
   _ <- evaluate (sum tw)        -- make the calls now
   return [ show (s1, s2), show h, show (p `minusPtr` nullPtr), show st, show (r, e)
-         , show tw, show a, show (f1 == p_twice, f0 == nullFunPtr), show d, show n ]
+         , show tw, show a, show (f1 == p_twice, f0 == nullFunPtr), show d, show (n, n2, w >= 0) ]
 
 -- Each Haskell thread has its own errno.  A call starts with the errno of its
 -- thread, and what it leaves is that thread's, whichever OS thread makes the call.
@@ -167,6 +175,43 @@ again = do
   ft_release 2                  -- for the call of the handler
   takeMVar res
 
+-- A shared pure safe call whose redex is updated by another thread while we wait:
+-- our unconsumed result must be dropped on a synchronous exception (useExn = True)
+-- or yield (useExn = False) so a later call with the same arguments makes a fresh call.
+staleDrop :: Bool -> Int -> IO Int
+staleDrop useExn k = do
+  let shared = ft_wait_pure k
+  first <- newIORef True
+  winnerDone <- newEmptyMVar
+  d1 <- newEmptyMVar
+  d2 <- newEmptyMVar
+  let handler :: ErrorCall -> IO Int
+      handler _ = ft_wait k
+      run done = do
+        r <- (do v <- evaluate shared
+                 isFirst <- readIORef first
+                 if isFirst then do
+                   writeIORef first False
+                   putMVar winnerDone ()
+                   return v
+                 else if useExn then
+                   error "boom"
+                 else do
+                   yield
+                   ft_wait k) `catch` handler
+        putMVar done r
+  _ <- forkIO (run d1)
+  _ <- forkIO (run d2)
+  inside 2
+  ft_release 1                  -- winner gets k + 1, updates shared, sets first := False
+  takeMVar winnerDone
+  ft_release 2                  -- loser gets k + 2 (stale!), sees shared == k + 1, drops k + 2
+  inside 1                      -- loser must be blocked in a fresh ft_wait k
+  ft_release 3                  -- wakes loser's fresh call with k + 3
+  r1 <- takeMVar d1
+  r2 <- takeMVar d2
+  return (r1 + r2)
+
 main :: IO ()
 main = do
   _ <- ft_init
@@ -195,3 +240,5 @@ main = do
   blocking 27 (many 6)
   blocking (True, "finally") kill
   blocking 9 again
+  blocking 18 (staleDrop True 7)
+  blocking 20 (staleDrop False 8)
