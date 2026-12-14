@@ -1733,8 +1733,9 @@ addValueTypeClass _ = return ()
 
 -- Add a pattern synonym to the symbol table.
 addPatSyn :: EType -> Ident -> T ()
-addPatSyn at i = do
+addPatSyn uat i = do
   mn <- gets moduleName
+  at <- expandSyn uat
   let (_, _, _, _, t) = splitPatSynType at
       n = length $ fst $ getArrows t
       qi = qualIdent mn i
