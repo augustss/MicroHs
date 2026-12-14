@@ -11,9 +11,9 @@
 /* Extra asserts for debugging */
 #if EXTRASANITY
 #if WANT_STDIO
-#define XASSERT(p) do { if (!(p)) { fprintf(stderr, "XASSERT line %d: %s\n", __LINE__, #p); exit(1); } } while(0)
+#define XASSERT(p) do { if (!(p)) { fprintf(stderr, "XASSERT line %d: %s\n", __LINE__, #p); EXIT(1); } } while(0)
 #else
-#define XASSERT(p) do { if (!(p)) { ERR("XASSERT"); } } while(0)
+#define XASSERT(p) do { if (!(p)) { FATAL("XASSERT"); } } while(0)
 #endif
 #else
 #define XASSERT(p) ((void)0)
@@ -306,6 +306,44 @@ mcalloc(size_t n, size_t s)
   return p;
 }
 
+/*
+ * Errors are split into two kinds:
+ *  - FATAL: runtime internal inconsistency, or no engine yet (bad flags, no
+ *    code file), or an error on an OS thread that is not an engine's evaluator.
+ *    Always prints and exits the whole process.
+ *  - ERR: per-engine failure (heap/stack/memory exhausted, deadlock, bad input
+ *    or misuse of a primitive).  Only the engine that called it stops (while
+ *    there is still a single engine, this also exits the process).
+ * ERR must not be called with a lock held.
+ */
+#if !defined(FATAL)
+#if WANT_STDIO
+static NORETURN NOINLINE void
+mhs_fatal(const char *s)
+{
+  fprintf(stderr, "FATAL: %s\n", s);
+  EXIT(1);
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static NORETURN NOINLINE void
+mhs_fatal1(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  EXIT(1);
+}
+#define FATAL(s)    mhs_fatal(s)
+#define FATAL1(s,a) mhs_fatal1("FATAL: " s "\n", (a))
+#else  /* WANT_STDIO */
+#define FATAL(s)    EXIT(1)
+#define FATAL1(s,a) EXIT(1)
+#endif  /* WANT_STDIO */
+#endif  /* !defined(FATAL) */
+
 #if !defined(ERR)
 #if WANT_STDIO
 static NORETURN NOINLINE void
@@ -329,10 +367,53 @@ mhs_err1(const char *fmt, ...)
 #define ERR(s)    mhs_err(s)
 #define ERR1(s,a) mhs_err1("ERR: " s "\n", (a))
 #else  /* WANT_STDIO */
-#define ERR(s) EXIT(1)
+#define ERR(s)    EXIT(1)
 #define ERR1(s,a) EXIT(1)
 #endif  /* WANT_STDIO */
-#endif  /* !define(ERR) */
+#endif  /* !defined(ERR) */
+
+/* Thread-local pointer to the engine this OS thread belongs to (either as its
+ * evaluator while running, or as one of its FFI pool threads).  NULL on
+ * external OS threads, which fall back to glob_engine. */
+#if WANT_THREADS
+static once_flag this_engine_once = ONCE_FLAG_INIT;
+static tss_t     this_engine_key;
+
+static void
+init_this_engine_key(void)
+{
+  if (tss_create(&this_engine_key, 0) != thrd_success)
+    FATAL("tss_create");
+}
+
+static INLINE struct engine *
+get_this_engine(void)
+{
+  call_once(&this_engine_once, init_this_engine_key);
+  return (struct engine *)tss_get(this_engine_key);
+}
+
+static INLINE void
+set_this_engine(struct engine *eng)
+{
+  call_once(&this_engine_once, init_this_engine_key);
+  (void)tss_set(this_engine_key, eng);
+}
+#else  /* WANT_THREADS */
+static struct engine *this_engine;
+
+static INLINE struct engine *
+get_this_engine(void)
+{
+  return this_engine;
+}
+
+static INLINE void
+set_this_engine(struct engine *eng)
+{
+  this_engine = eng;
+}
+#endif  /* WANT_THREADS */
 
 #if !defined(TMPNAME)
 /* This is a really bad implementation, since it doesn't check for anything. */
@@ -933,7 +1014,7 @@ set_IND(NODEPTR n, NODEPTR t)
 #if EXTRASANITY
   struct node *p = get_node_ptr(n);
   if (!p)
-    ERR("set_IND");
+    FATAL("set_IND");
 #else
   struct node *p = n.node_ptr;
 #endif
@@ -2094,33 +2175,6 @@ struct ffi_free_sp {
   uvalue_t            fs_sp;
 };
 
-/* Thread-local pointer to the engine this OS thread belongs to (either as its
- * evaluator while running, or as one of its FFI pool threads).  NULL on
- * external OS threads, which fall back to glob_engine. */
-static once_flag this_engine_once = ONCE_FLAG_INIT;
-static tss_t     this_engine_key;
-
-static void
-init_this_engine_key(void)
-{
-  if (tss_create(&this_engine_key, 0) != thrd_success)
-    ERR("tss_create");
-}
-
-static INLINE struct engine *
-get_this_engine(void)
-{
-  call_once(&this_engine_once, init_this_engine_key);
-  return (struct engine *)tss_get(this_engine_key);
-}
-
-static INLINE void
-set_this_engine(struct engine *eng)
-{
-  call_once(&this_engine_once, init_this_engine_key);
-  (void)tss_set(this_engine_key, eng);
-}
-
 /* Can C code possibly call back into Haskell on eng? */
 static INLINE bool
 ffi_can_callback(struct engine *eng)
@@ -2164,7 +2218,7 @@ ffi_wake_evaluator(struct engine *eng)
       r = write(eng->ffi_wake[1], &c, 1);
     } while (r < 0 && errno == EINTR);
     if (r != 1)
-      ERR("ffi_wake_evaluator: write");
+      FATAL("ffi_wake_evaluator: write");
 #else
     cnd_signal(&eng->ffi_wake);
 #endif
@@ -2313,7 +2367,7 @@ static void
 ffi_submit_cb(struct engine *eng, struct ffi_cb *cb)
 {
   if (cnd_init(&cb->cb_cond) != thrd_success)
-    ERR("ffi_submit_cb: cnd_init");
+    FATAL("ffi_submit_cb: cnd_init");
   cb->cb_done = false;
   cb->cb_async = true;
   cb->cb_from_pool = (get_this_engine() == eng);
@@ -2322,7 +2376,7 @@ ffi_submit_cb(struct engine *eng, struct ffi_cb *cb)
     /* Nothing would take the callback, so this OS thread would wait for ever. */
     mtx_unlock(&eng->ffi_mtx);
     cnd_destroy(&cb->cb_cond);
-    ERR("Haskell was called from another OS thread while the OS thread of the runtime is not running Haskell");
+    FATAL("Haskell was called from another OS thread while the OS thread of the runtime is not running Haskell");
   }
   ffi_put_cb(&eng->ffi_cb_queue, cb);
   ffi_wake_evaluator(eng);
@@ -2351,7 +2405,7 @@ ffi_submit_free_sp(struct engine *eng, uvalue_t sp)
 {
   struct ffi_free_sp *f = malloc(sizeof *f);
   if (!f)
-    ERR("ffi_submit_free_sp: malloc");
+    FATAL("ffi_submit_free_sp: malloc");
   f->fs_sp = sp;
   mtx_lock(&eng->ffi_mtx);
   f->fs_next = eng->ffi_free_sp_head;
@@ -2458,7 +2512,7 @@ ffi_awake(struct engine *eng)
       r = read(eng->ffi_wake[0], &c, 1);
     } while (r < 0 && errno == EINTR);
     if (r != 1)
-      ERR("ffi_awake: read");
+      FATAL("ffi_awake: read");
   }
 }
 #else  /* WANT_IO_POLL */
@@ -2508,7 +2562,7 @@ static void
 ffi_check_evaluator(struct engine *eng)
 {
   if (ffi_on_other_thread(eng))
-    ERR("a foreign import that is not marked unsafe called an evaluator-only entry point from another OS thread");
+    FATAL("a foreign import that is not marked unsafe called an evaluator-only entry point from another OS thread");
 }
 
 /* Can no other Haskell thread run while mt, the running thread, makes a foreign call?
@@ -3079,7 +3133,7 @@ take_mvar(struct engine *eng, bool try, struct mvar *mv)
       }
 #endif  /* THREAD_DEBUG */
       if (is_NIL(mt->mt_mval))
-        ERR("take_mvar: mt_mval == NIL");
+        FATAL("take_mvar: mt_mval == NIL");
       mv->mv_data = mt->mt_mval;
       mt->mt_mval = NIL_NODEPTR;
       mt->mt_mvdone = true;
@@ -3169,7 +3223,7 @@ put_mvar(struct engine *eng, bool try, struct mvar *mv, NODEPTR v)
     check_thrown(eng, true);         /* blocking putMVar is interruptible */
     struct mthread *mt = remove_q_head(&eng->runq);
     if (!is_NIL(mt->mt_mval))
-      ERR("put_mvar: mt_mval != NIL");
+      FATAL("put_mvar: mt_mval != NIL");
     mt->mt_mval = v;            /* stash value for direct handoff in take_mvar */
     add_q_tail(&mv->mv_put, mt); /* put on mvar put queue */
 #if THREAD_DEBUG
@@ -3194,7 +3248,7 @@ put_mvar(struct engine *eng, bool try, struct mvar *mv, NODEPTR v)
         printf("put_mvar: wake-read %d\n", (int)mt->mt_id);
 #endif  /* THREAD_DEBUG */
       if (!is_NIL(mt->mt_mval))
-        ERR("put_mvar: read mt_mval != NIL");
+        FATAL("put_mvar: read mt_mval != NIL");
       mt->mt_mval = v;                 /* value for restarted read */
       add_runq_tail(eng, mt);               /* and schedule for execution later */
     }
@@ -3206,7 +3260,7 @@ put_mvar(struct engine *eng, bool try, struct mvar *mv, NODEPTR v)
         printf("put_mvar: wake-take %d\n", (int)mt->mt_id);
 #endif  /* THREAD_DEBUG */
       if (!is_NIL(mt->mt_mval))
-        ERR("put_mvar: take mt_mval != NIL");
+        FATAL("put_mvar: take mt_mval != NIL");
       mt->mt_mval = v;                 /* value for restarted take */
       add_runq_tail(eng, mt);               /* and schedule for execution later */
     } else {
@@ -3438,7 +3492,7 @@ thread_intr(struct engine *eng, struct mthread *mt)
       if (find_and_unlink(&mv->mv_read, mt))
           goto found;
     }
-    ERR("thread_intr: mvar");
+    FATAL("thread_intr: mvar");
   found:
     mt->mt_mval = NIL_NODEPTR;          /* no longer waiting on the mvar */
     mt->mt_mvdone = false;
@@ -3454,7 +3508,7 @@ thread_intr(struct engine *eng, struct mthread *mt)
       break;
     /* find thread in timeq */
     if (!find_and_unlink(&eng->timeq, mt))
-      ERR("thread_intr: timeq");
+      FATAL("thread_intr: timeq");
     /* XXX should adjust mq_tail */
     add_runq_tail(eng, mt);
     break;
@@ -3468,7 +3522,7 @@ thread_intr(struct engine *eng, struct mthread *mt)
       break;
     /* find thread in pollq */
     if (!find_and_unlink(&eng->pollq, mt))
-      ERR("thread_intr: pollq");
+      FATAL("thread_intr: pollq");
 #if WANT_IO_POLL
     mt->mt_fd = IO_POLL_WAITING_FOR_NONE;
 #endif
@@ -3489,7 +3543,7 @@ thread_intr(struct engine *eng, struct mthread *mt)
 #endif  /* THREAD_DEBUG */
     break;
   default:
-    ERR("thread_intr");
+    FATAL("thread_intr");
   }
 #if THREAD_DEBUG
   if (thread_trace) {
@@ -3549,7 +3603,7 @@ static INLINE int is_marked_used(struct engine *eng, NODEPTR n)
     return 1;
 #if SANITY
   if (i >= eng->free_map_nwords * BITS_PER_WORD)
-    ERR("is_marked_used");
+    FATAL("is_marked_used");
 #endif
   return (eng->free_map[i / BITS_PER_WORD] & (1ULL << (i % BITS_PER_WORD))) == 0;
 }
@@ -3620,7 +3674,7 @@ bump_refill_body(struct engine *eng)
     /* Not just under SANITY: an inconsistent num_free must not turn into a
      * read past the map. */
     if (UNLIKELY(i >= nwords))
-      ERR("bump_refill: free_map");
+      FATAL("bump_refill: free_map");
     word = fmap[i];
     if (word)
       break;
@@ -3705,7 +3759,7 @@ alloc_node_ptr(struct engine *eng)
       fprintf(stderr, "wordsize=%u, num_free=%u next_scan_index=%u i=%u free_map_nwords=%u\n", (uint)BITS_PER_WORD,
               (uint)eng->num_free, (uint)eng->next_scan_index, (uint)i, (uint)eng->free_map_nwords);
 #endif
-      ERR("alloc_node: free_map");
+      FATAL("alloc_node: free_map");
     }
 #endif
   }
@@ -3776,10 +3830,8 @@ static void
 run_threads(struct engine *eng)
 {
   struct mthread *mt;
-#if WANT_THREADS
   struct engine * const prev_eng = get_this_engine();
   set_this_engine(eng);
-#endif
 
   switch(setjmp(eng->sched)) {
   case mt_main:
@@ -3792,10 +3844,8 @@ run_threads(struct engine *eng)
      * If it's the main thread, this kills the program.
      * Otherwise, it just kills the thread.
      */
-    if (eng->in_raise) {
-      ERR("FATAL: exception while trying to die");
-      EXIT(1);
-    }
+    if (eng->in_raise)
+      ERR("exception while trying to die");
 #if defined(__EMSCRIPTEN__)
     if (eng->runq.mq_head->mt_callback && eng->runq.mq_head->mt_id != MAIN_THREAD)
       report_callback_exn(eng, eng->the_exn); /* the callback had been left blocked: no JavaScript caller */
@@ -3848,16 +3898,19 @@ run_threads(struct engine *eng)
     if (eng->main_finished && !eng->js_keep_alive) {
       /* the last callback that kept the program alive after main has been freed: it's all over */
       eng->main_thread = 0;
+      set_this_engine(prev_eng);
       return;
     }
-    if (!eng->runq.mq_head && js_suspend(eng)) /* all threads are blocked: return to the JavaScript event loop */
+    if (!eng->runq.mq_head && js_suspend(eng)) { /* all threads are blocked: return to the JavaScript event loop */
+      set_this_engine(prev_eng);
       return;
+    }
 #endif  /* __EMSCRIPTEN__ */
     if (!eng->runq.mq_head)
       pause_exec(eng);
     mt = eng->runq.mq_head;          /* front thread */
     if (!mt)                    /* this should never happen */
-      ERR("no threads");
+      FATAL("no threads");
 
     eng->glob_slice = mt->mt_slice + slice;
 #if THREAD_DEBUG
@@ -3901,9 +3954,7 @@ run_threads(struct engine *eng)
         continue;
 #endif  /* __EMSCRIPTEN__ */
       eng->main_thread = 0;
-#if WANT_THREADS
       set_this_engine(prev_eng);
-#endif
       return;                   /* when the main thread dies it's all over */
     }
   }
@@ -4796,7 +4847,7 @@ is_marked_used_fast(NODEPTR n, struct node *h_cells, struct node *h_end, heapoff
     return 1;
 #if SANITY
   if (p < h_cells || p >= h_end)
-    ERR("is_marked_used");
+    FATAL("is_marked_used");
 #else
   (void)h_end;
 #endif
@@ -4858,7 +4909,7 @@ mark(struct engine *eng, NODEPTR *np)
 
   /* n/p points to a real node */
   if (p < h_cells || p >= h_end)
-    ERR("bad n");
+    FATAL("bad n");
   heapoffs_t idx = (heapoffs_t)(p - h_cells);
   if (idx < h_start)
     goto fin;
@@ -5070,7 +5121,7 @@ gc(struct engine *eng)
       struct node *p = get_node_ptr(n);
       if (p) {
         if (p < eng->cells || p >= eng->cells + eng->params.heap_size)
-          ERR("bad n");
+          FATAL("bad n");
         heapoffs_t idx = (heapoffs_t)(p - eng->cells);
         if (idx >= eng->heap_start && is_AP(FUN(n))) {
           bits_t *fp = &eng->free_map[idx / BITS_PER_WORD];
@@ -6023,7 +6074,7 @@ parse(struct engine *eng, struct parse_ctx *pc, BFILE *f)
         /* Sanity check */
         NODEPTR q = get_IND(*nodep);
         if (!q || is_NIL(q))
-          ERR("shared != NIL");
+          FATAL("shared != NIL");
 #endif
         set_IND(*nodep, x);
       }
@@ -6353,7 +6404,7 @@ print_string(BFILE *f, struct bytestring bs)
     }
 #else
     if (c < 0 || c > 0xff)
-      ERR("print_string");
+      FATAL("print_string");
     if (c < 0x20) {
       putb('^', f); putb(c + 0x20, f);
     } else if (c == '"' || c == '^' || c == '|' || c == '\\') {
@@ -6843,7 +6894,7 @@ adjforptr(struct forptr *fp)
     /* We can only do this if fp is the only pointer to the allocated array.
        Sharing can only happen by adding to a forptr, and we don't do that
        to mutable BSTR pointers. */
-    ERR("adjforptr");
+    FATAL("adjforptr");
   }
   fin->arg = fp->payload.bs_array;
 }
@@ -7256,7 +7307,7 @@ evalint(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_INT) {
-    ERR1("evalint, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalint, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return GETVALUE(n);
@@ -7270,7 +7321,7 @@ evalint64(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_INT64) {
-    ERR1("evalint64, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalint64, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return GETINT64VALUE(n);
@@ -7285,7 +7336,7 @@ evaldbl(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_DBL) {
-    ERR1("evaldbl, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evaldbl, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return GETDBLVALUE(n);
@@ -7300,7 +7351,7 @@ evalflt(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_FLT32) {
-    ERR1("evalflt, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalflt, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return GETFLTVALUE(n);
@@ -7314,7 +7365,7 @@ evalptr(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_PTR) {
-    ERR1("evalptr, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalptr, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return PTR(n);
@@ -7327,7 +7378,7 @@ evalfunptr(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_FUNPTR) {
-    ERR1("evalfunptr, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalfunptr, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return FUNPTR(n);
@@ -7340,7 +7391,7 @@ evalforptr(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_FORPTR) {
-    ERR1("evalforptr, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalforptr, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return FORPTR(n);
@@ -7353,7 +7404,7 @@ evalbstr(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_FORPTR || FORPTR(n)->finalizer->fptype != FP_BSTR) {
-    ERR1("evalbstr, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalbstr, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return FORPTR(n);
@@ -7366,7 +7417,7 @@ evalthid(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_THID) {
-    ERR1("evalthid, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalthid, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return THR(n);
@@ -7379,7 +7430,7 @@ evalmvar(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_MVAR) {
-    ERR1("evalmvar, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalmvar, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return MVAR(n);
@@ -7392,7 +7443,7 @@ evalweak(struct engine *eng, NODEPTR n)
   n = evali(eng, n);
 #if SANITY
   if (get_XTAG(n) != D_WEAK) {
-    ERR1("evalweak, bad tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("evalweak, bad tag %s", TAGNAME(get_XTAG(n)));
   }
 #endif
   return WEAK(n);
@@ -7453,7 +7504,7 @@ evalstring(struct engine *eng, NODEPTR n)
       }
       n = ARG(n);
     } else {
-      ERR("evalstring not Nil/Cons");
+      FATAL("evalstring not Nil/Cons");
     }
   }
   buf[offs] = 0;                /* in case we use it as a C string */
@@ -7492,10 +7543,10 @@ bsconcat(NODEPTR list)
       if (eq_NODEPTR(n, combNil))
         break;
       if (!(get_XTAG(n) == X_AP && get_XTAG(x = indir(&FUN(n))) == X_AP && eq_NODEPTR(indir(&FUN(x)), combCons)))
-        ERR("bsconcat: list not evaluated");
+        FATAL("bsconcat: list not evaluated");
       e = bsconcat_follow(ARG(x));
       if (get_XTAG(e) != D_FORPTR)
-        ERR("bsconcat: element not evaluated");
+        FATAL("bsconcat: element not evaluated");
       struct bytestring bs = FORPTR(e)->payload;
       if (pass == 0) {
         size += bs.bs_size;
@@ -7690,7 +7741,7 @@ check_arity(enum node_tag tag, int k)
 #if WANT_STDIO
   fprintf(stderr, "arity of %s: CHECK(%d), but primops[] says %d\n", TAGNAME(tag), k, (int)tag_arity[tag]);
 #endif
-  ERR("check_arity");
+  FATAL("check_arity");
 }
 #endif  /* EXTRASANITY */
 
@@ -8535,13 +8586,13 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #if WANT_STDIO
         fprintf(stderr, "ccall arity %s %d!=%d\n", FFI_IX(a).ffi_name, arity, k);
 #endif
-        ERR("ccall arity");     /* temporary sanity check */
+        FATAL("ccall arity");   /* temporary sanity check */
       }
       GCCHECK(1);                 /* room for pair */
       x = POPTOP();               /* pop actual result */
       POP(arity);                 /* pop the pushed arguments */
       if (eng->stack_ptr >= eng->stack_bot)
-        ERR("CCALL POP");
+        FATAL("CCALL POP");
       n = POPTOP();               /* node to update */
       GOPAIR(x);                  /* and this is the result */
     }
@@ -8609,7 +8660,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       CHECK(2);
       NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
-        ERR("T_ARR_COPY tag");
+        FATAL("T_ARR_COPY tag");
       GCCHECK(2);               /* before arr_copy, a GC would free the unreferenced array */
       struct ioarray *arr = arr_copy(eng, ARR(a));
       NODEPTR res = alloc_node(eng, D_ARR);
@@ -8622,7 +8673,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       CHECK(2);
       NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
-        ERR("bad ARR tag");
+        FATAL("bad ARR tag");
       size_t sz = ARR(a)->size;
       GCCHECK(2);
       NODEPTR res = mkInt(eng, sz);
@@ -8635,7 +8686,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       size_t i = evalint(eng, STKARG(1));
       NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
-        ERR("bad ARR tag");
+        FATAL("bad ARR tag");
       if (i >= ARR(a)->size)
         ERR("ARR_READ");
       GCCHECK(1);
@@ -8649,7 +8700,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       size_t i = evalint(eng, STKARG(1));
       NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
-        ERR("bad ARR tag");
+        FATAL("bad ARR tag");
       if (i >= ARR(a)->size) {
         ERR("ARR_WRITE");
       }
@@ -8664,7 +8715,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       size_t i = evalint(eng, STKARG(1));
       NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
-        ERR("bad ARR tag");
+        FATAL("bad ARR tag");
       if (i > ARR(a)->size) {
         ERR("ARR_TRUNC");
       }
@@ -9033,7 +9084,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #endif
 
   default:
-    ERR1("eval tag %s", TAGNAME(get_XTAG(n)));
+    FATAL1("eval tag %s", TAGNAME(get_XTAG(n)));
   }
   RET;
 }
@@ -9069,7 +9120,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
 #if SANITY
       if (get_XTAG(n) != D_INT64) {
         //fprintf(stderr, "tag=%s\n", TAGNAME(get_XTAG(n))); fflush(stderr);
-        ERR("BININT64 0");
+        FATAL("BININT64 0");
       }
 #endif  /* SANITY */
       x64u = (uint64_t)GETINT64VALUE(n);
@@ -9083,7 +9134,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       else if (get_XTAG(y) == D_INT)
         yu = (uvalue_t)GETVALUE(y);
       else
-        ERR("BININT64 1");
+        FATAL("BININT64 1");
       p = FUN(TOP(1));
       POP(3);
       n = TOP(-1);
@@ -9144,7 +9195,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
 
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("BININT64");
+        FATAL("BININT64");
       }
       SETINT64(n, (int64_t)r64u);
       RET;
@@ -9153,7 +9204,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       /* The argument */
 #if SANITY
       if (get_XTAG(n) != D_INT64)
-        ERR("UNINT64 0");
+        FATAL("UNINT64 0");
 #endif
       x64u = (uint64_t)GETINT64VALUE(n);
       p = FUN(TOP(1));
@@ -9174,7 +9225,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       case T_CTZ64:      ru = CTZ64(x64u); SETINT(n, (value_t)ru); RET;
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("UNINT64");
+        FATAL("UNINT64");
       }
       SETINT64(n, (int64_t)r64u);
       RET;
@@ -9190,7 +9241,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       /* First argument */
 #if SANITY
       if (get_XTAG(n) != D_FLT32)
-        ERR("BINFLT 0");
+        FATAL("BINFLT 0");
 #endif  /* SANITY */
       xf = GETFLTVALUE(n);
       /* Second argument */
@@ -9199,7 +9250,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
         y = get_IND(y);
 #if SANITY
       if (get_XTAG(y) != D_FLT32)
-        ERR("BINFLT 1");
+        FATAL("BINFLT 1");
 #endif  /* SANITY */
       yf = GETFLTVALUE(y);
       p = FUN(TOP(1));
@@ -9222,7 +9273,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
 
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("BINFLT");
+        FATAL("BINFLT");
       }
       SETFLT(n, rf);
       RET;
@@ -9231,7 +9282,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       /* The argument */
 #if SANITY
       if (get_XTAG(n) != D_FLT32)
-        ERR("UNFLT 0");
+        FATAL("UNFLT 0");
 #endif
       xf = GETFLTVALUE(n);
       p = FUN(TOP(1));
@@ -9243,7 +9294,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       case T_FNEG:  rf = -xf; break;
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("UNFLT");
+        FATAL("UNFLT");
       }
       SETFLT(n, rf);
       RET;
@@ -9259,7 +9310,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       /* First argument */
 #if SANITY
       if (get_XTAG(n) != D_DBL)
-        ERR("BINDBL 0");
+        FATAL("BINDBL 0");
 #endif  /* SANITY */
       xd = GETDBLVALUE(n);
       /* Second argument */
@@ -9268,7 +9319,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
         y = get_IND(y);
 #if SANITY
       if (get_XTAG(y) != D_DBL)
-        ERR("BINDBL 1");
+        FATAL("BINDBL 1");
 #endif  /* SANITY */
       yd = GETDBLVALUE(y);
       p = FUN(TOP(1));
@@ -9291,7 +9342,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
 
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("BINDBL");
+        FATAL("BINDBL");
       }
       SETDBL(n, rd);
       RET;
@@ -9300,7 +9351,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       /* The argument */
 #if SANITY
       if (get_XTAG(n) != D_DBL)
-        ERR("UNDBL 0");
+        FATAL("UNDBL 0");
 #endif
       xd = GETDBLVALUE(n);
       p = FUN(TOP(1));
@@ -9312,7 +9363,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       case T_DNEG:  rd = -xd; break;
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("UNDBL");
+        FATAL("UNDBL");
       }
       SETDBL(n, rd);
       RET;
@@ -9327,7 +9378,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       /* First argument */
 #if SANITY
       if (get_XTAG(n) != D_FORPTR || FORPTR(n)->finalizer->fptype != FP_BSTR)
-        ERR("BINBS 0");
+        FATAL("BINBS 0");
 #endif  /* SANITY */
       xbs = BSTR(n);
       /* Second argument */
@@ -9336,7 +9387,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
         y = get_IND(y);
 #if SANITY
       if (get_XTAG(y) != D_FORPTR || FORPTR(y)->finalizer->fptype != FP_BSTR)
-        ERR("BINBS 1");
+        FATAL("BINBS 1");
 #endif  /* SANITY */
       ybs = BSTR(y);
       p = FUN(TOP(1));
@@ -9358,13 +9409,13 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
 
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("BINBS");
+        FATAL("BINBS");
       }
       SETBSTR(n, mkForPtrFree(eng, rbs));
       RET;
 
   default:
-    ERR1("evalprimret %s", TAGNAME(tag));
+    FATAL1("evalprimret %s", TAGNAME(tag));
   }
 }
 
@@ -9880,7 +9931,7 @@ evali(struct engine *eng, NODEPTR an)
       CHECK(nn+1);
       NODEPTR p = TOP(nn);
       if (!is_VIRT(p))
-        ERR("CONSTR: no LOOK");
+        FATAL("CONSTR: no LOOK");
       enum node_tag ltag = get_VIRT_TAG(p);
       NODEPTR fk;
       int fidx;                 /* stack index of the selected arm */
@@ -9917,7 +9968,7 @@ evali(struct engine *eng, NODEPTR an)
           }
         }
       } else {
-        ERR1("CONSTR: no LOOK, found %s", TAGNAME(ltag));
+        FATAL1("CONSTR: no LOOK, found %s", TAGNAME(ltag));
       }
       if (nn == 0) {
         fk = ARG(TOP(fidx));
@@ -10004,7 +10055,7 @@ evali(struct engine *eng, NODEPTR an)
       /* First argument */
 #if SANITY
       if (!is_DATA_NODE(n, D_INT))
-        ERR("BININT 0");
+        FATAL("BININT 0");
 #endif  /* SANITY */
     binint1:
       xu = (uvalue_t)GETVALUE(n);
@@ -10014,7 +10065,7 @@ evali(struct engine *eng, NODEPTR an)
         y = ARG(y);
 #if SANITY
       if (!is_DATA_NODE(y, D_INT))
-        ERR("BININT 1");
+        FATAL("BININT 1");
 #endif  /* SANITY */
       yu = (uvalue_t)GETVALUE(y);
       p = FUN(TOP(1));
@@ -10023,7 +10074,7 @@ evali(struct engine *eng, NODEPTR an)
       while (is_DATA_NODE(p, D_IND))
         p = ARG(p);
       if (!is_VIRT(p))
-        ERR("BININT");
+        FATAL("BININT");
       switch (get_VIRT_TAG(p)) {
       case T_ADD:   ADD_OVERFLOW(value_t, ru, xu, yu, EV_RAISE); break;
       case T_SUB:   SUB_OVERFLOW(value_t, ru, xu, yu, EV_RAISE); break;
@@ -10079,7 +10130,7 @@ evali(struct engine *eng, NODEPTR an)
 
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("BININT");
+        FATAL("BININT");
       }
       SETINT(n, (value_t)ru);
       goto ret;
@@ -10088,7 +10139,7 @@ evali(struct engine *eng, NODEPTR an)
       /* The argument */
 #if SANITY
       if (!is_DATA_NODE(n, D_INT))
-        ERR("UNINT 0");
+        FATAL("UNINT 0");
 #endif
       xu = (uvalue_t)GETVALUE(n);
       p = FUN(TOP(1));
@@ -10097,7 +10148,7 @@ evali(struct engine *eng, NODEPTR an)
       while (is_DATA_NODE(p, D_IND))
         p = ARG(p);
       if (!is_VIRT(p))
-        ERR("UNINT");
+        FATAL("UNINT");
       switch (get_VIRT_TAG(p)) {
       case T_NEG:
 #if WANT_OVERFLOW
@@ -10111,7 +10162,7 @@ evali(struct engine *eng, NODEPTR an)
       case T_CTZ:      ru = CTZ(xu); break;
       default:
         //fprintf(stderr, "tag=%d\n", get_XTAG(FUN(TOP(0))));
-        ERR("UNINT");
+        FATAL("UNINT");
       }
       SETINT(n, (value_t)ru);
       goto ret;
@@ -10155,7 +10206,7 @@ evali(struct engine *eng, NODEPTR an)
   //fprintf(stderr, "evali exit stack_ptr=%d\n", (int)stack_ptr);
 #if EXTRASANITY
   if (!is_whnf(eng, n))
-    ERR("evali: the result is not in WHNF");
+    FATAL("evali: the result is not in WHNF");
 #endif
   EV_SAVE();
   return n;
@@ -10279,7 +10330,7 @@ open_code(const char *fn, size_t *sizep)
     /* Open a regular file */
     FILE *f = fopen(fn, "rb");
     if (!f)
-      ERR1("file not found %s", fn);
+      FATAL1("file not found %s", fn);
     fseek(f, 0, SEEK_END);
     *sizep = ftell(f);          /* find its size */
     rewind(f);
@@ -10347,6 +10398,8 @@ new_engine(const struct engine_params *params, BFILE *bf)
   eng = calloc(1, sizeof *eng);
   if (!eng)
     memerr();
+  struct engine *prev_eng = get_this_engine();
+  set_this_engine(eng);
   if (first)
     glob_engine = eng;
   eng->params = *params;
@@ -10428,6 +10481,7 @@ new_engine(const struct engine_params *params, BFILE *bf)
     gc(eng);                      /* this finds some more GC reductions */
     eng->want_gc_red = oldred;
   }
+  set_this_engine(prev_eng);
   return eng;
 }
 
@@ -10440,6 +10494,8 @@ free_engine(struct engine *eng)
 #if WANT_THREADS
   ffi_shutdown(eng);
 #endif
+  if (get_this_engine() == eng)
+    set_this_engine(0);
   if (eng == glob_engine) {
     if (xffe_table) {
       for (struct ffe_entry *f = xffe_table; f->ffe_name; f++)
@@ -10516,9 +10572,11 @@ run_engine(struct engine *eng)
   NODEPTR prog = eng->prog;
 
   if (is_NIL(prog))
-    ERR("run_engine: no program");
+    FATAL("run_engine: no program");
   /* The main thread has what is left of the program, so do not keep all of it alive here. */
   eng->prog = NIL_NODEPTR;
+  struct engine *prev_eng = get_this_engine();
+  set_this_engine(eng);
 #if WANT_THREADS
   ffi_set_scheduling(eng, true);
 #endif
@@ -10532,6 +10590,7 @@ run_engine(struct engine *eng)
   flushb((BFILE*)FORPTR(eng->comb_stderr)->payload.bs_array);
 #endif  /* WANT_STDIO */
   gc(eng);                      /* Run finalizers */
+  set_this_engine(prev_eng);
 }
 
 /* What the +RTS flags set for mhs_main, besides the parameters of the engine. */
@@ -10581,7 +10640,7 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
           params->gcbell++;
 #endif  /* WANT_STDIO */
         else
-          ERR("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] -RTS] arg ...");
+          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] -RTS] arg ...");
       }
     } else {
       if (strcmp(p, "+RTS") == 0) {
@@ -10676,7 +10735,7 @@ mhs_init(void)
   size_t file_size;
 
   if (!new_engine(&default_engine_params, open_code(0, &file_size)))
-    ERR("mhs_init: no code");
+    FATAL("mhs_init: no code");
 }
 
 #if defined(__EMSCRIPTEN__)
@@ -10704,7 +10763,8 @@ mhs_main_body(int argc, char **argv, const uint8_t *comb, int comblen)
   }
   eng = new_engine(&params, bf);
   if (!eng)
-    ERR("no code");
+    FATAL("no code");
+  set_this_engine(eng);
 
   eng->main_file_size = file_size;
 #if defined(__EMSCRIPTEN__)
@@ -10719,7 +10779,7 @@ mhs_main_body(int argc, char **argv, const uint8_t *comb, int comblen)
     /* Save GCed file (smaller), and exit. */
     FILE *out = fopen(mf.outname, "wb");
     if (!out)
-      ERR1("cannot open output file %s", mf.outname);
+      FATAL1("cannot open output file %s", mf.outname);
     struct BFILE *obf = add_FILE(out);
     printb(eng, obf, eng->prog, true);
     closeb(obf);
@@ -10834,12 +10894,8 @@ main_finish(struct engine *eng)
 static INLINE struct engine *
 current_engine(void)
 {
-#if WANT_THREADS
   struct engine *eng = get_this_engine();
-  if (eng)
-    return eng;
-#endif
-  return glob_engine;
+  return eng ? eng : glob_engine;
 }
 
 /* The engine for the wrapper of a foreign export, see glob_engine. */
@@ -10976,7 +11032,7 @@ ffe_from_val(struct engine *eng, char t, union mhs_ffi_val v)
     SETFUNPTR(n, (HsFunPtr)(uintptr_t)v.u);
     return n;
   default:
-    ERR1("ffe_from_val: unknown type '%c'", t);
+    FATAL1("ffe_from_val: unknown type '%c'", t);
   }
 }
 
@@ -10993,14 +11049,14 @@ ffe_store_val(char t, NODEPTR res, union mhs_ffi_val *out)
   case 'I':
 #if SANITY
     if (get_XTAG(res) != D_INT)
-      ERR1("ffe_store_val(I), bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("ffe_store_val(I), bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     out->i = (int64_t)GETVALUE(res);
     return;
   case 'W':
 #if SANITY
     if (get_XTAG(res) != D_INT)
-      ERR1("ffe_store_val(W), bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("ffe_store_val(W), bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     out->u = (uint64_t)(uvalue_t)GETVALUE(res);
     return;
@@ -11008,14 +11064,14 @@ ffe_store_val(char t, NODEPTR res, union mhs_ffi_val *out)
   case 'L':
 #if SANITY
     if (get_XTAG(res) != D_INT64)
-      ERR1("ffe_store_val(L), bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("ffe_store_val(L), bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     out->i = GETINT64VALUE(res);
     return;
   case 'Q':
 #if SANITY
     if (get_XTAG(res) != D_INT64)
-      ERR1("ffe_store_val(Q), bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("ffe_store_val(Q), bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     out->u = (uint64_t)GETINT64VALUE(res);
     return;
@@ -11024,7 +11080,7 @@ ffe_store_val(char t, NODEPTR res, union mhs_ffi_val *out)
   case 'D':
 #if SANITY
     if (get_XTAG(res) != D_DBL)
-      ERR1("ffe_store_val(D), bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("ffe_store_val(D), bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     out->d = GETDBLVALUE(res);
     return;
@@ -11033,7 +11089,7 @@ ffe_store_val(char t, NODEPTR res, union mhs_ffi_val *out)
   case 'F':
 #if SANITY
     if (get_XTAG(res) != D_FLT32)
-      ERR1("ffe_store_val(F), bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("ffe_store_val(F), bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     out->d = (flt64_t)GETFLTVALUE(res);
     return;
@@ -11041,19 +11097,19 @@ ffe_store_val(char t, NODEPTR res, union mhs_ffi_val *out)
   case 'P':
 #if SANITY
     if (get_XTAG(res) != D_PTR)
-      ERR1("ffe_store_val(P), bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("ffe_store_val(P), bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     out->u = (uintptr_t)PTR(res);
     return;
   case 'X':
 #if SANITY
     if (get_XTAG(res) != D_FUNPTR)
-      ERR1("ffe_store_val(X), bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("ffe_store_val(X), bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     out->u = (uintptr_t)FUNPTR(res);
     return;
   default:
-    ERR1("ffe_store_val: unknown type '%c'", t);
+    FATAL1("ffe_store_val: unknown type '%c'", t);
   }
 }
 
@@ -11216,7 +11272,7 @@ mhs_ffe_call(int exp_no, int is_io, const char *arg_types, char ret_type, union 
 {
   struct engine *eng = glob_engine;
   if (!eng)
-    ERR("mhs_ffe_call: no engine");
+    FATAL("mhs_ffe_call: no engine");
   struct ffi_cb cb;
   cb.cb_kind = CB_EXPORT;
   cb.cb_export = exp_no;
@@ -11235,7 +11291,7 @@ apply_sp(uvalue_t sp, void *arg)
 {
   struct engine *eng = current_engine();
   if (!eng)
-    ERR("apply_sp: no engine");
+    FATAL("apply_sp: no engine");
   union mhs_ffi_val vals[2];
   struct ffi_cb cb;
   MHS_FFI_PUT_Ptr(vals[0], arg);
@@ -12200,7 +12256,7 @@ hs_init(int *argc, char **argv[])
   }
 #endif
   if (!new_engine(&params, open_code(0, &file_size)))
-    ERR("hs_init: no code");
+    FATAL("hs_init: no code");
 }
 
 void
@@ -12213,7 +12269,7 @@ hs_exit(void)
 void
 hs_set_argv(int argc, char *argv[])
 {
-  ERR("hs_set_argv not implemented");
+  FATAL("hs_set_argv not implemented");
 }
 
 void
@@ -12221,7 +12277,7 @@ hs_perform_gc(void)
 {
   struct engine *eng = current_engine();
   if (!eng)
-    ERR("hs_perform_gc: no engine");
+    FATAL("hs_perform_gc: no engine");
 #if WANT_THREADS
   if (ffi_on_other_thread(eng)) {
     struct ffi_cb cb;
@@ -12238,7 +12294,7 @@ hs_free_stable_ptr(void *sp)
 {
   struct engine *eng = current_engine();
   if (!eng)
-    ERR("hs_free_stable_ptr: no engine");
+    FATAL("hs_free_stable_ptr: no engine");
 #if WANT_THREADS
   if (ffi_on_other_thread(eng)) {
     ffi_submit_free_sp(eng, (uvalue_t)sp);
@@ -12251,5 +12307,5 @@ hs_free_stable_ptr(void *sp)
 void
 hs_free_fun_ptr(HsFunPtr fp)
 {
-  ERR("hs_free_fun_ptr not implemented");
+  FATAL("hs_free_fun_ptr not implemented");
 }

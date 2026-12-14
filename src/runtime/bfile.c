@@ -104,7 +104,7 @@ bfbuffer_free(struct bfbuffer *bf)
 /*********************************/
 
 /* Sanity checking */
-#define CHECKBFILE(p, f) do { if (p->getb != f) { ERR("CHECKBFILE"); } } while(0)
+#define CHECKBFILE(p, f) do { if (p->getb != f) { FATAL("CHECKBFILE"); } } while(0)
 
 /* BFILE will have different implementations, they all have these methods */
 typedef struct BFILE {
@@ -2381,12 +2381,12 @@ add_lzma_compressor(BFILE *file)
   LzmaEncProps_Init(&props);
   props.writeEndMark = 1;
   if (LzmaEnc_SetProps(enc, &props) != SZ_OK)
-    ERR("LzmaEnc_SetProps");
+    FATAL("LzmaEnc_SetProps");
 
   Byte props_buf[LZMA_PROPS_SIZE];
   SizeT props_size = LZMA_PROPS_SIZE;
   if (LzmaEnc_WriteProperties(enc, props_buf, &props_size) != SZ_OK)
-    ERR("LzmaEnc_WriteProperties");
+    FATAL("LzmaEnc_WriteProperties");
 
   putsb("LZ3", file);
   writeb(props_buf, props_size, file);

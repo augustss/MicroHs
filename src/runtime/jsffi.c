@@ -783,7 +783,7 @@ mhs_js_callback(uvalue_t sp, int ret, int nargs, int *args)
     NODEPTR res = TOP(0);
 #if SANITY
     if (get_XTAG(res) != D_FORPTR)
-      ERR1("mhs_js_callback, bad tag %s", TAGNAME(get_XTAG(res)));
+      FATAL1("mhs_js_callback, bad tag %s", TAGNAME(get_XTAG(res)));
 #endif
     r = (int)(intptr_t)FORPTR(res)->payload.bs_array;
   }
