@@ -5,9 +5,9 @@ TMHS=$(MHS) $(MHSTARGET) $(MHSOUTPUT)
 EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
-.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback
+.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback testengine
 
-alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
+alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testengine testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
 
 cache:
 	rm -f .mhscache
@@ -51,6 +51,10 @@ testffithread:
 # Callbacks into Haskell from C running on pool threads and external pthreads.
 testfficallback:
 	$(TMHS) -optc -I. FFICallback fficallback.c -oFFICallback.exe && ./FFICallback.exe > FFICallback.out && diff FFICallback.ref FFICallback.out
+
+# Concurrent MicroHs engines (Mhs.Engine, WANT_ENGINES).
+testengine:
+	MHSDIR=.. $(TMHS) Engine -oEngine.exe && ./Engine.exe > Engine.out 2> Engine.err && diff Engine.ref Engine.out && grep -q "child boom" Engine.err && grep -q "stack overflow" Engine.err && grep -q "heap exhausted" Engine.err && grep -q "Bad LZMA signature" Engine.err && rm -f Engine.err
 
 testforimpforall:
 	$(TMHS) ForImpForall -of.exe && ./f.exe > ForImpForall.out && diff ForImpForall.ref ForImpForall.out
