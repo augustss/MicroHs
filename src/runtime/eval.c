@@ -51,6 +51,21 @@
 #if WANT_ENGINES && !WANT_THREADS
 #error "WANT_ENGINES requires WANT_THREADS"
 #endif
+#if WANT_ENGINES
+#if !defined(WANT_C11_ATOMICS)
+#if !defined(__STDC_NO_ATOMICS__) && defined(__has_include)
+#if __has_include(<stdatomic.h>)
+#define WANT_C11_ATOMICS 1
+#endif
+#endif
+#if !defined(WANT_C11_ATOMICS)
+#define WANT_C11_ATOMICS 0
+#endif
+#endif
+#if WANT_C11_ATOMICS
+#include <stdatomic.h>
+#endif
+#endif
 
 #if WANT_STDIO
 #include <stdio.h>
@@ -797,7 +812,7 @@ enum node_tag { D_NONE,
                 T_NODEADDR, T_IO_RTSINFO, /* for reading the graph, see rts_info */
                 T_IO_STDIN, T_IO_STDOUT, T_IO_STDERR,
                 T_IO_WAITRDFD, T_IO_WAITWRFD,
-                T_IO_ENGINEID, T_IO_NEWENGINE,
+                T_IO_ENGINEID, T_IO_NEWENGINE, T_IO_SENDENGINE, T_IO_MAILBOX,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -1408,6 +1423,9 @@ struct engine_entry {
   struct engine       *ee_eng;          /* attached by new_engine(); never dereferenced by senders */
   struct engine_msg   *ee_mbox_head;    /* FIFO mailbox queue */
   struct engine_msg   *ee_mbox_tail;
+#if WANT_C11_ATOMICS
+  atomic_bool          ee_has_msg;      /* lock-free fast-path hint; updated only under runtime_mtx */
+#endif
   bool                 ee_sleeping;     /* true while the engine sleeps waiting for messages */
 #if WANT_IO_POLL
   bool                 ee_wake_open;    /* ee_wake pipe has been opened */
@@ -1462,6 +1480,8 @@ struct engine {
   /* This single element array hold a list of the program arguments. */
   struct ioarray *argarray;
 #endif  /* WANT_ARGS */
+  /* The per-engine mailbox MVar (created lazily on first IO.mailbox, permanently rooted). */
+  struct mvar    *mailbox;
 
   /* Things outside the heap */
   enum gc_red     want_gc_red;      /* do reductions during GC */
@@ -1830,6 +1850,23 @@ struct mvar {
   struct mqueue   mv_read;      /* queue of threads waiting for read (only when empty) */
   bool            mv_mark;      /* marked as accessible */
 };
+
+#if WANT_ENGINES
+static INLINE bool
+mbox_has_waiters(struct engine *eng)
+{
+  return eng->mailbox && (eng->mailbox->mv_take.mq_head || eng->mailbox->mv_read.mq_head);
+}
+
+static void check_mailbox(struct engine *eng);
+static value_t send_engine_msg(engine_id_t target_id, struct bytestring bs);
+#if WANT_IO_POLL
+static bool mbox_sleep(struct engine *eng);
+static void mbox_awake(struct engine *eng);
+#else
+static void mbox_wait(struct engine *eng, int64_t usecs);
+#endif
+#endif  /* WANT_ENGINES */
 static const counter_t slice = SLICE;     /* normal time slice;
                                            * on an M4 Mac this is about 0.3ms */
 
@@ -2787,7 +2824,7 @@ check_pollq(struct engine *eng, int timeout)
 {
 #if WANT_IO_POLL
 #define MAX_POLL_FDS 100
-  struct pollfd fds[MAX_POLL_FDS + 1]; /* the extra one is for ffi_wake */
+  struct pollfd fds[MAX_POLL_FDS + 2]; /* extra slots for ffi_wake and mailbox ee_wake */
   int nfds = 0;
   for(struct mthread *mt = eng->pollq.mq_head; mt; mt = mt->mt_queue) {
     if (nfds >= MAX_POLL_FDS)
@@ -2801,19 +2838,40 @@ check_pollq(struct engine *eng, int timeout)
     printf("check_pollq: enter poll(_, %d, %d)\n", nfds, timeout);
 #endif  /* THREAD_DEBUG */
 #if WANT_THREADS
-  /* When we are going to wait, also wait for a foreign call or callback. */
-  bool wake = false;
+  /* When we are going to wait, also wait for a foreign call, callback, or mailbox message. */
+  bool wake_ffi = false;
+#if WANT_ENGINES
+  bool wake_mbox = false;
+#endif
+  int poll_nfds = nfds;
   if (timeout != 0 && eng->ffi_active && (eng->ffi_num_waiting > eng->ffi_num_in_cb || ffi_can_callback(eng))) {
     if (ffi_sleep(eng)) {
-      fds[nfds].fd = eng->ffi_wake[0];
-      fds[nfds].events = POLLIN;
-      wake = true;
+      fds[poll_nfds].fd = eng->ffi_wake[0];
+      fds[poll_nfds].events = POLLIN;
+      poll_nfds++;
+      wake_ffi = true;
     } else {
       timeout = 0;              /* a call or callback is ready already */
     }
   }
-  int r = poll(fds, nfds + wake, timeout);
-  if (wake)
+#if WANT_ENGINES
+  if (timeout != 0 && mbox_has_waiters(eng)) {
+    if (mbox_sleep(eng)) {
+      fds[poll_nfds].fd = eng->entry->ee_wake[0];
+      fds[poll_nfds].events = POLLIN;
+      poll_nfds++;
+      wake_mbox = true;
+    } else {
+      timeout = 0;              /* a message is ready already */
+    }
+  }
+#endif
+  int r = poll(fds, poll_nfds, timeout);
+#if WANT_ENGINES
+  if (wake_mbox)
+    mbox_awake(eng);
+#endif
+  if (wake_ffi)
     ffi_awake(eng);
 #else  /* WANT_THREADS */
   int r = poll(fds, nfds, timeout);
@@ -3090,6 +3148,9 @@ yield(struct engine *eng)
 #if WANT_THREADS
   if (eng->ffi_active && (eng->ffi_num_waiting || ffi_can_callback(eng)))
     check_ffi(eng);             /* finished foreign calls and callbacks from other OS threads */
+#endif
+#if WANT_ENGINES
+  check_mailbox(eng);
 #endif
 #if WANT_ERRNO
   errno = saved_errno;
@@ -3452,6 +3513,11 @@ pause_exec(struct engine *eng)
       return;
   }
 #endif
+#if WANT_ENGINES
+  check_mailbox(eng);
+  if (eng->runq.mq_head)
+    return;
+#endif
 #if WANT_IO_POLL
   /* Check for deadlock situation */
   if (!eng->pollq.mq_head
@@ -3461,6 +3527,9 @@ pause_exec(struct engine *eng)
 #if WANT_THREADS
      && eng->ffi_num_waiting <= eng->ffi_num_in_cb /* no pool thread is running C code */
 #endif
+#if WANT_ENGINES
+     && !mbox_has_waiters(eng)
+#endif
     ) {
     if (wake_deadlocked(eng))
       return;
@@ -3469,7 +3538,7 @@ pause_exec(struct engine *eng)
 
   /* Loop until at least one thread is runnable.*/
   while (!eng->runq.mq_head) {
-    int timeout_ms = -1; /* block indefinitely if only io_waiters */
+    int timeout_ms = -1; /* block indefinitely if only io_waiters or mailbox waiters */
 #if defined(CLOCK_INIT)
     /* If there are threads blocked on delays, compute the timeout_ms to account for that. */
     if (eng->timeq.mq_head) {
@@ -3491,13 +3560,16 @@ pause_exec(struct engine *eng)
     if (eng->ffi_active && (eng->ffi_num_waiting || ffi_can_callback(eng)))
       check_ffi(eng);
 #endif
+#if WANT_ENGINES
+    check_mailbox(eng);
+#endif
     check_sigint(eng);		/* if there is a SIGINT, this will put a thread on the runq */
   }
 
 #else /* !WANT_IO_POLL */
 
 #if WANT_THREADS
-  /* Wait for foreign calls that other OS threads make, and for the timers meanwhile. */
+  /* Wait for foreign calls that other OS threads make, and for timers/messages meanwhile. */
   while (!eng->runq.mq_head && eng->ffi_num_waiting > eng->ffi_num_in_cb) {
     int64_t usecs = -1;         /* no timer: wait until a call or callback arrives */
 #if defined(CLOCK_INIT)
@@ -3507,14 +3579,46 @@ pause_exec(struct engine *eng)
         usecs = 0;
     }
 #endif  /* defined(CLOCK_INIT) */
+#if WANT_ENGINES
+    /* Also wake promptly if a thread is waiting on the mailbox. */
+    if (mbox_has_waiters(eng) && (usecs < 0 || usecs > 5000))
+      usecs = 5000;
+#endif
     ffi_wait(eng, usecs);
     check_ffi(eng);
+#if WANT_ENGINES
+    check_mailbox(eng);
+#endif
     check_timeq(eng);
     check_sigint(eng);
   }
   if (eng->runq.mq_head)
     return;
 #endif  /* WANT_THREADS */
+
+#if WANT_ENGINES
+  /* Wait for incoming mailbox messages, and for timers/callbacks meanwhile. */
+  while (!eng->runq.mq_head && mbox_has_waiters(eng)) {
+    int64_t usecs = -1;
+#if defined(CLOCK_INIT)
+    if (eng->timeq.mq_head) {
+      usecs = (int64_t)(eng->timeq.mq_head->mt_at - CLOCK_GET());
+      if (usecs < 0)
+        usecs = 0;
+    }
+#endif  /* defined(CLOCK_INIT) */
+    if (eng->ffi_active && ffi_can_callback(eng) && (usecs < 0 || usecs > 5000))
+      usecs = 5000;
+    mbox_wait(eng, usecs);
+    check_mailbox(eng);
+    if (eng->ffi_active && (eng->ffi_num_waiting || ffi_can_callback(eng)))
+      check_ffi(eng);
+    check_timeq(eng);
+    check_sigint(eng);
+  }
+  if (eng->runq.mq_head)
+    return;
+#endif  /* WANT_ENGINES */
 
 #if defined(CLOCK_INIT)
   if (eng->timeq.mq_head) {
@@ -4007,6 +4111,9 @@ run_threads(struct engine *eng)
       return;
     }
 #endif  /* __EMSCRIPTEN__ */
+#if WANT_ENGINES
+    check_mailbox(eng);
+#endif
     if (!eng->runq.mq_head)
       pause_exec(eng);
     mt = eng->runq.mq_head;          /* front thread */
@@ -4301,6 +4408,8 @@ struct {
   { "IO.waitwrfd", T_IO_WAITWRFD, 2 },
   { "IO.engineid", T_IO_ENGINEID, 1 },
   { "IO.newengine", T_IO_NEWENGINE, 5 },
+  { "IO.sendengine", T_IO_SENDENGINE, 3 },
+  { "IO.mailbox", T_IO_MAILBOX, 1 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -5273,6 +5382,10 @@ gc(struct engine *eng)
       mark(eng, (NODEPTR*)&f->ffe_value);
     }
   }
+
+  /* Mark the per-engine mailbox MVar if created */
+  if (eng->mailbox)
+    mark_mvar(eng, eng->mailbox);
 
   /* Mark used stable pointers */
   for (size_t i = 0; i < eng->sp_capacity; i++) {
@@ -8940,7 +9053,12 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
         check_thrown(eng, false); /* deliver async exception only if unmasked */
       } else {
         check_thrown(eng, false); /* blocking path checks check_thrown(true) */
-        res = take_mvar(eng, false, evalmvar(eng, STKARG(0))); /* never returns if it blocks */
+        struct mvar *mv = evalmvar(eng, STKARG(0));
+#if WANT_ENGINES
+        if (mv == eng->mailbox && is_NIL(mv->mv_data))
+          check_mailbox(eng);
+#endif
+        res = take_mvar(eng, false, mv); /* never returns if it blocks */
       }
       GCCHECKSAVE(res, 1);
       POPN(2);
@@ -8957,7 +9075,12 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
         check_thrown(eng, false); /* deliver async exception only if unmasked */
       } else {
         check_thrown(eng, false); /* blocking path checks check_thrown(true) */
-        res = read_mvar(eng, false, evalmvar(eng, STKARG(0))); /* never returns if it blocks */
+        struct mvar *mv = evalmvar(eng, STKARG(0));
+#if WANT_ENGINES
+        if (mv == eng->mailbox && is_NIL(mv->mv_data))
+          check_mailbox(eng);
+#endif
+        res = read_mvar(eng, false, mv); /* never returns if it blocks */
       }
       GCCHECKSAVE(res, 1);
       POPN(2);
@@ -9006,7 +9129,12 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_TRYTAKEMVAR:
     {
       CHECK(2);
-      NODEPTR res = take_mvar(eng, true, evalmvar(eng, STKARG(0)));
+      struct mvar *mv = evalmvar(eng, STKARG(0));
+#if WANT_ENGINES
+      if (mv == eng->mailbox && is_NIL(mv->mv_data))
+        check_mailbox(eng);
+#endif
+      NODEPTR res = take_mvar(eng, true, mv);
       GCCHECKSAVE(res, 2);
       if (!is_NIL(res))
         res = new_ap(eng, combJust, res);
@@ -9018,7 +9146,12 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_IO_TRYREADMVAR:
     {
       CHECK(2);
-      NODEPTR res = read_mvar(eng, true, evalmvar(eng, STKARG(0)));
+      struct mvar *mv = evalmvar(eng, STKARG(0));
+#if WANT_ENGINES
+      if (mv == eng->mailbox && is_NIL(mv->mv_data))
+        check_mailbox(eng);
+#endif
+      NODEPTR res = read_mvar(eng, true, mv);
       GCCHECKSAVE(res, 2);
       if (!is_NIL(res))
         res = new_ap(eng, combJust, res);
@@ -9160,6 +9293,35 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       POPN(5);
       GOPAIR(mkInt(eng, -1));   /* concurrent engines not supported */
 #endif  /* WANT_ENGINES */
+    }
+
+  case T_IO_SENDENGINE:
+    {
+      CHECK(3);                 /* arg0=engineId, arg1=msg :: ByteString, arg2=ST */
+#if WANT_ENGINES
+      value_t target_id = evalint(eng, STKARG(0));
+      (void)evalbstr(eng, STKARG(1));
+      GCCHECK(2);               /* room for mkInt + GOPAIR before queuing the message */
+      struct forptr *msg_fp = FORPTR(bsconcat_follow(STKARG(1)));
+      value_t rc = send_engine_msg((engine_id_t)target_id, msg_fp->payload);
+      POPN(3);
+      GOPAIR(mkInt(eng, rc));
+#else  /* WANT_ENGINES */
+      GCCHECK(2);
+      POPN(3);
+      GOPAIR(mkInt(eng, -1));   /* concurrent engines not supported */
+#endif  /* WANT_ENGINES */
+    }
+
+  case T_IO_MAILBOX:
+    {
+      GCCHECK(2);
+      CHKARG1;                  /* x = ST */
+      if (!eng->mailbox)
+        eng->mailbox = new_mvar(eng);
+      NODEPTR res = alloc_node(eng, D_MVAR);
+      MVAR(res) = eng->mailbox;
+      GOPAIR(res);
     }
 
   case T_IO_SETMASKINGSTATE:
@@ -9801,9 +9963,11 @@ evali(struct engine *eng, NODEPTR an)
  top:
   /*pp(stdout, an);*/
   if (--glob_slice <= 0) {
+    PUSH(n);                    /* root n across any GC in yield() (e.g. check_ffi/check_mailbox) */
     EV_SAVE();
     yield(eng);
     EV_LOAD();
+    n = POPTOP();
   }
   for(;;) {
     if (is_VIRT(n)) {
@@ -10588,6 +10752,9 @@ registry_alloc_try(void)
   struct engine_entry *ee = CALLOC(1, sizeof *ee);
   if (!ee)
     return 0;
+#if WANT_C11_ATOMICS
+  atomic_init(&ee->ee_has_msg, false);
+#endif
 #if !WANT_IO_POLL
   if (cnd_init(&ee->ee_wake) != thrd_success) {
     FREE(ee);
@@ -10671,6 +10838,202 @@ registry_remove(struct engine_entry *ee)
   cnd_destroy(&ee->ee_wake);
 #endif
   FREE(ee);
+}
+
+/* Fast-path check for queued messages in this engine's mailbox. */
+static INLINE bool
+mbox_has_msg(struct engine *eng)
+{
+  struct engine_entry *ee = eng->entry;
+  if (!ee)
+    return false;
+#if WANT_C11_ATOMICS
+  return atomic_load_explicit(&ee->ee_has_msg, memory_order_acquire);
+#else
+  return true;
+#endif
+}
+
+/* Move queued messages from the C mailbox queue into eng->mailbox while
+ * eng->mailbox is empty.  Each put_mvar either hands the message directly to
+ * a waiting taker (leaving mv_data == NIL so further waiters are fed too) or
+ * stores one message in mv_data (ending the loop).
+ * Must be called only where GC is allowed. */
+static void
+check_mailbox(struct engine *eng)
+{
+  struct engine_entry *ee = eng->entry;
+  if (!ee || !eng->mailbox || !is_NIL(eng->mailbox->mv_data))
+    return;
+  if (!mbox_has_msg(eng))
+    return;
+
+  while (is_NIL(eng->mailbox->mv_data)) {
+    /* Ensure room for mkStrNode() before popping from the C queue. */
+    GCCHECK(1);
+    mtx_lock(&runtime_mtx);
+    struct engine_msg *msg = ee->ee_mbox_head;
+    if (msg) {
+      ee->ee_mbox_head = msg->em_next;
+      if (!ee->ee_mbox_head) {
+        ee->ee_mbox_tail = 0;
+#if WANT_C11_ATOMICS
+        atomic_store_explicit(&ee->ee_has_msg, false, memory_order_release);
+#endif
+      }
+    }
+#if WANT_C11_ATOMICS
+    else {
+      atomic_store_explicit(&ee->ee_has_msg, false, memory_order_release);
+    }
+#endif
+    mtx_unlock(&runtime_mtx);
+    if (!msg)
+      break;
+    /* Transfer ownership of msg->em_data directly into the ByteString (zero extra copy). */
+    struct bytestring bs = mk_ro_bytestring(msg->em_size, msg->em_data);
+    FREE(msg);
+    NODEPTR node = mkStrNode(eng, bs);
+    (void)put_mvar(eng, true, eng->mailbox, node);
+  }
+}
+
+#if WANT_IO_POLL
+/* Prepare to sleep in poll() waiting for a mailbox message.  Returns false if
+ * a message is already queued; otherwise marks ee_sleeping = true under
+ * runtime_mtx so the next sender writes one byte to ee_wake[1]. */
+static bool
+mbox_sleep(struct engine *eng)
+{
+  struct engine_entry *ee = eng->entry;
+  if (!ee)
+    return false;
+  if (!ee->ee_wake_open) {
+    if (pipe(ee->ee_wake) < 0)
+      ERR("mbox_sleep: pipe");
+    for (int i = 0; i < 2; i++)
+      (void)fcntl(ee->ee_wake[i], F_SETFD, FD_CLOEXEC);
+    ee->ee_wake_open = true;
+  }
+  mtx_lock(&runtime_mtx);
+  bool r = (ee->ee_mbox_head == 0);
+  ee->ee_sleeping = r;
+  mtx_unlock(&runtime_mtx);
+  return r;
+}
+
+/* Called after poll() returns when mbox_sleep() returned true. */
+static void
+mbox_awake(struct engine *eng)
+{
+  struct engine_entry *ee = eng->entry;
+  bool woken;
+
+  mtx_lock(&runtime_mtx);
+  woken = !ee->ee_sleeping;     /* a sender cleared it and wrote 1 byte before unlocking */
+  ee->ee_sleeping = false;
+  mtx_unlock(&runtime_mtx);
+  if (woken) {
+    char c;
+    ssize_t r;
+    do {
+      r = read(ee->ee_wake[0], &c, 1);
+    } while (r < 0 && errno == EINTR);
+    if (r != 1)
+      FATAL("mbox_awake: read");
+  }
+}
+#else  /* WANT_IO_POLL */
+/* Wait for a mailbox message, or until usecs microseconds have passed if
+ * usecs >= 0 (usecs < 0 waits indefinitely).  May also wake up early. */
+static void
+mbox_wait(struct engine *eng, int64_t usecs)
+{
+  struct engine_entry *ee = eng->entry;
+  if (!ee)
+    return;
+  mtx_lock(&runtime_mtx);
+  if (!ee->ee_mbox_head && usecs != 0) {
+    ee->ee_sleeping = true;
+    if (usecs < 0) {
+      (void)cnd_wait(&ee->ee_wake, &runtime_mtx);
+    } else {
+      if (usecs > 86400LL * 1000000)
+        usecs = 86400LL * 1000000; /* avoid time_t overflow; caller loops on wakeup */
+      struct timespec ts;
+      (void)timespec_get(&ts, TIME_UTC);
+      ts.tv_sec += (time_t)(usecs / 1000000);
+      ts.tv_nsec += (long)(usecs % 1000000) * 1000;
+      if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+      }
+      (void)cnd_timedwait(&ee->ee_wake, &runtime_mtx, &ts);
+    }
+    ee->ee_sleeping = false;
+  }
+  mtx_unlock(&runtime_mtx);
+}
+#endif  /* WANT_IO_POLL */
+
+/* Copy bs into a malloc'd message and append it to target_id's mailbox.
+ * Returns:
+ *   0: message queued
+ *  -2: no live engine with target_id
+ *  -3: out of memory */
+static value_t
+send_engine_msg(engine_id_t target_id, struct bytestring bs)
+{
+  if (target_id <= NO_ENGINE_ID)
+    return -2;
+
+  /* Copy bytes outside runtime_mtx. */
+  struct engine_msg *msg = MALLOC(sizeof *msg);
+  if (!msg)
+    return -3;
+  uint8_t *data = MALLOC(bs.bs_size ? bs.bs_size : 1);
+  if (!data) {
+    FREE(msg);
+    return -3;
+  }
+  if (bs.bs_size)
+    memcpy(data, bs.bs_array, bs.bs_size);
+  msg->em_next = 0;
+  msg->em_data = data;
+  msg->em_size = bs.bs_size;
+
+  mtx_lock(&runtime_mtx);
+  struct engine_entry *ee = registry_lookup(target_id);
+  if (!ee) {
+    mtx_unlock(&runtime_mtx);
+    FREE(data);
+    FREE(msg);
+    return -2;
+  }
+  if (ee->ee_mbox_tail)
+    ee->ee_mbox_tail->em_next = msg;
+  else
+    ee->ee_mbox_head = msg;
+  ee->ee_mbox_tail = msg;
+#if WANT_C11_ATOMICS
+  atomic_store_explicit(&ee->ee_has_msg, true, memory_order_release);
+#endif
+  if (ee->ee_sleeping) {
+    ee->ee_sleeping = false;
+#if WANT_IO_POLL
+    char c = 0;
+    ssize_t r;
+    do {
+      r = write(ee->ee_wake[1], &c, 1);
+    } while (r < 0 && errno == EINTR);
+    if (r != 1)
+      FATAL("send_engine_msg: write");
+#else
+    cnd_signal(&ee->ee_wake);
+#endif
+  }
+  mtx_unlock(&runtime_mtx);
+  return 0;
 }
 #endif  /* WANT_ENGINES */
 
