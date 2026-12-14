@@ -71,7 +71,9 @@ bfbuffer_snoc(struct bfbuffer *bf, int byte)
 size_t
 bfbuffer_read(struct bfbuffer *bf, uint8_t *buf, size_t size)
 {
-  if (bf->pos + size > bf->size) {
+  if (bf->pos >= bf->size)
+    return 0;
+  if (size > bf->size - bf->pos) {
     size = bf->size - bf->pos;
   }
   memcpy(buf, bf->buf + bf->pos, size);
@@ -117,6 +119,7 @@ typedef struct BFILE {
   size_t (*writeb)(const uint8_t *, size_t, struct BFILE*); /* optional block write */
   int (*isattyb)(struct BFILE*);                            /* optional tty test */
   int64_t (*filesizeb)(struct BFILE*);                      /* optional file size */
+  int64_t (*seekb)(int64_t, int, struct BFILE*);            /* optional seek */
 } BFILE;
 
 static INLINE int
@@ -167,6 +170,36 @@ filesizeb(BFILE *p)
   else
     return -1;                  /* no method, so size unknown */
 }
+
+/* Seek to offset according to mode (0=SEEK_SET, 1=SEEK_CUR, 2=SEEK_END).
+ * Returns the new byte offset from the start, or -1 if unsupported or on error. */
+static INLINE int64_t
+seekb(int64_t off, int mode, BFILE *p)
+{
+  if (p->seekb)
+    return p->seekb(off, mode, p);
+  else
+    return -1;                  /* no method, so not seekable */
+}
+
+#if WANT_STDIO || WANT_FD
+#if !defined(SEEK_SET)
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+
+static INLINE int
+seek_whence(int mode)
+{
+  switch (mode) {
+  case 0: return SEEK_SET;
+  case 1: return SEEK_CUR;
+  case 2: return SEEK_END;
+  default: return -1;
+  }
+}
+#endif  /* WANT_STDIO || WANT_FD */
 
 void
 putsb(const char *str, struct BFILE *p)
@@ -279,7 +312,31 @@ getint32(BFILE *p)
 struct BFILE_mem {
   BFILE    mets;
   struct bfbuffer bf;
+  size_t   len;                 /* valid byte length (high-water mark for wr_mem) */
 };
+
+static void
+bfmem_fill_gap(struct BFILE_mem *p)
+{
+  if (p->bf.pos > p->len) {
+    if (p->bf.pos > p->bf.size) {
+      size_t newsize = p->bf.size;
+      while (newsize < p->bf.pos) {
+        if (newsize > SIZE_MAX / 2) {
+          newsize = p->bf.pos;
+          break;
+        }
+        newsize *= 2;
+      }
+      p->bf.size = newsize;
+      p->bf.buf = REALLOC(p->bf.buf, p->bf.size);
+      if (!p->bf.buf)
+        ERR("bfmem_fill_gap");
+    }
+    memset(p->bf.buf + p->len, 0, p->bf.pos - p->len);
+    p->len = p->bf.pos;
+  }
+}
 
 int
 getb_mem(BFILE *bp)
@@ -296,7 +353,10 @@ putb_mem(int c, BFILE *bp)
   struct BFILE_mem *p = (struct BFILE_mem *)bp;
   CHECKBFILE(bp, getb_mem);
 
+  bfmem_fill_gap(p);
   bfbuffer_snoc(&p->bf, c);
+  if (p->bf.pos > p->len)
+    p->len = p->bf.pos;
 }
 
 void
@@ -304,7 +364,7 @@ ungetb_mem(int c, BFILE *bp)
 {
   struct BFILE_mem *p = (struct BFILE_mem *)bp;
   CHECKBFILE(bp, getb_mem);
-  if (p->bf.pos == 0)
+  if (p->bf.pos == 0 || p->bf.pos > p->bf.size)
     ERR("ungetb");
   p->bf.pos--;
   if (p->bf.buf[p->bf.pos] != (uint8_t)c)
@@ -331,6 +391,35 @@ flushb_mem(BFILE *bp)
   CHECKBFILE(bp, getb_mem);
 }
 
+int64_t
+filesizeb_mem(BFILE *bp)
+{
+  struct BFILE_mem *p = (struct BFILE_mem *)bp;
+  CHECKBFILE(bp, getb_mem);
+  return (int64_t)p->len;
+}
+
+int64_t
+seekb_mem(int64_t off, int mode, BFILE *bp)
+{
+  struct BFILE_mem *p = (struct BFILE_mem *)bp;
+  CHECKBFILE(bp, getb_mem);
+  int64_t base;
+  switch (mode) {
+  case 0: base = 0; break;
+  case 1: base = (int64_t)p->bf.pos; break;
+  case 2: base = (int64_t)p->len; break;
+  default: return -1;
+  }
+  if ((off > 0 && base > INT64_MAX - off) || (off < 0 && off < -base))
+    return -1;
+  int64_t npos = base + off;
+  if (npos < 0 || (uint64_t)npos > (uint64_t)SIZE_MAX)
+    return -1;
+  p->bf.pos = (size_t)npos;
+  return npos;
+}
+
 size_t
 readb_mem(uint8_t *buf, size_t size, BFILE *bp)
 {
@@ -346,7 +435,13 @@ writeb_mem(const uint8_t *str, size_t size, BFILE *bp)
   struct BFILE_mem *p = (struct BFILE_mem *)bp;
   CHECKBFILE(bp, getb_mem);
 
-  return bfbuffer_write(&p->bf, str, size);
+  if (size == 0)
+    return 0;
+  bfmem_fill_gap(p);
+  size_t r = bfbuffer_write(&p->bf, str, size);
+  if (p->bf.pos > p->len)
+    p->len = p->bf.pos;
+  return r;
 }
 
 struct BFILE*
@@ -363,9 +458,12 @@ openb_rd_mem(const uint8_t *buf, size_t len)
   p->mets.readb = readb_mem;
   p->mets.writeb = 0;
   p->mets.isattyb = 0;
+  p->mets.filesizeb = filesizeb_mem;
+  p->mets.seekb = seekb_mem;
   p->bf.size = len;
   p->bf.pos = 0;
   p->bf.buf = (uint8_t *)buf;
+  p->len = len;
   return (struct BFILE*)p;
 }
 
@@ -383,7 +481,10 @@ openb_wr_mem(void)
   p->mets.readb = 0;
   p->mets.writeb = writeb_mem;
   p->mets.isattyb = 0;
+  p->mets.filesizeb = filesizeb_mem;
+  p->mets.seekb = seekb_mem;
   bfbuffer_init(&p->bf, 1000);
+  p->len = 0;
   return (struct BFILE*)p;
 }
 
@@ -400,7 +501,7 @@ get_mem(struct BFILE *bp, uint8_t **bufp, size_t *lenp)
   struct BFILE_mem *p = (struct BFILE_mem *)bp;
   CHECKBFILE(bp, getb_mem);
   *bufp = p->bf.buf;
-  *lenp = p->bf.pos;
+  *lenp = p->len;
 }
 
 #if WANT_STDIO
@@ -479,6 +580,34 @@ filesizeb_file(BFILE *bp)
 #endif
 }
 
+int64_t
+seekb_file(int64_t off, int mode, BFILE *bp)
+{
+  struct BFILE_file *p = (struct BFILE_file *)bp;
+  CHECKBFILE(bp, getb_file);
+  int whence = seek_whence(mode);
+  if (whence < 0)
+    return -1;
+#if defined(_WIN32)
+  if (_fseeki64(p->file, off, whence) != 0)
+    return -1;
+  return _ftelli64(p->file);
+#elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L) || \
+      (defined(_POSIX_VERSION) && _POSIX_VERSION >= 200112L && !defined(__STRICT_ANSI__))
+  if (off != (off_t)off)
+    return -1;
+  if (fseeko(p->file, (off_t)off, whence) != 0)
+    return -1;
+  return (int64_t)ftello(p->file);
+#else
+  if (off != (long)off)
+    return -1;
+  if (fseek(p->file, (long)off, whence) != 0)
+    return -1;
+  return (int64_t)ftell(p->file);
+#endif
+}
+
 void
 freeb_file(BFILE *bp)
 {
@@ -518,6 +647,7 @@ add_FILE(FILE *f)
   p->mets.writeb = writeb_file;
   p->mets.isattyb = isattyb_file;
   p->mets.filesizeb = filesizeb_file;
+  p->mets.seekb = seekb_file;
   p->file = f;
   return (BFILE*)p;
 }
@@ -601,6 +731,35 @@ filesizeb_fd(BFILE *bp)
 #endif
 }
 
+int64_t
+seekb_fd(int64_t off, int mode, BFILE *bp)
+{
+  struct BFILE_fd *p = (struct BFILE_fd *)bp;
+  CHECKBFILE(bp, getb_fd);
+  int whence = seek_whence(mode);
+  if (whence < 0)
+    return -1;
+  int64_t target = off;
+  if (whence == SEEK_CUR && p->unget >= 0) {
+    if (target == INT64_MIN)
+      return -1;
+    target--;
+  }
+#if defined(_WIN32)
+  int64_t r = _lseeki64(p->fd, target, whence);
+  if (r < 0)
+    return -1;
+#else
+  if (target != (off_t)target)
+    return -1;
+  off_t r = lseek(p->fd, (off_t)target, whence);
+  if (r == (off_t)-1)
+    return -1;
+#endif
+  p->unget = -1;
+  return (int64_t)r;
+}
+
 void
 freeb_fd(BFILE *bp)
 {
@@ -640,6 +799,7 @@ add_fd(int fd)
   p->mets.writeb = writeb_fd;
   p->mets.isattyb = isattyb_fd;
   p->mets.filesizeb = filesizeb_fd;
+  p->mets.seekb = seekb_fd;
   p->fd = fd;
   p->unget = -1;
   return (BFILE*)p;
@@ -765,6 +925,7 @@ add_lz77_decompressor(BFILE *file)
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_lz77;
   p->mets.filesizeb = 0;
+  p->mets.seekb = 0;
   p->read = 1;
   p->bfile = file;
   p->numflush = 0;
@@ -803,6 +964,7 @@ add_lz77_compressor(BFILE *file)
   p->mets.writeb = writeb_lz77;
   p->mets.isattyb = isattyb_lz77;
   p->mets.filesizeb = 0;
+  p->mets.seekb = 0;
   p->read = 0;
   p->bfile = file;
   p->numflush = 0;
@@ -979,6 +1141,8 @@ add_rle_decompressor(BFILE *file)
   p->mets.readb = 0;
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_rle;
+  p->mets.filesizeb = 0;
+  p->mets.seekb = 0;
   p->count = 0;
   p->unget = -1;
   p->bfile = file;
@@ -1002,6 +1166,8 @@ add_rle_compressor(BFILE *file)
   p->mets.readb = 0;
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_rle;
+  p->mets.filesizeb = 0;
+  p->mets.seekb = 0;
   p->count = 0;
   p->byte = -1;
   p->bfile = file;
@@ -1253,6 +1419,7 @@ add_bwt_decompressor(BFILE *file)
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_bwt;
   p->mets.filesizeb = 0;
+  p->mets.seekb = 0;
   p->read = 1;
   p->bfile = file;
   p->numflush = 0;
@@ -1293,6 +1460,7 @@ add_bwt_compressor(BFILE *file)
   p->mets.writeb = writeb_bwt;
   p->mets.isattyb = isattyb_bwt;
   p->mets.filesizeb = 0;
+  p->mets.seekb = 0;
   p->read = 0;
   p->bfile = file;
   p->numflush = 0;
@@ -1511,6 +1679,7 @@ add_utf8(BFILE *file)
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_utf8;
   p->mets.filesizeb = filesizeb_utf8;
+  p->mets.seekb = 0;
   p->bfile = file;
   p->unget = -1;
   p->npend = 0;
@@ -1574,6 +1743,7 @@ putb_buf(int c, BFILE *bp)
   CHECKBFILE(bp, getb_buf);
   if (p->size == 0) {
     putb(c, p->bfile);
+    return;
   }
   if (p->pos >= p->size) {
     int r = writeb(p->buf, p->size, p->bfile);
@@ -1594,7 +1764,7 @@ flushb_buf(BFILE *bp)
   struct BFILE_buf *p = (struct BFILE_buf*)bp;
   CHECKBFILE(bp, getb_buf);
 
-  if (!p->read) {
+  if (!p->read && p->pos > 0) {
     (void)writeb(p->buf, p->pos, p->bfile);
     p->pos = 0;
   }
@@ -1612,6 +1782,7 @@ closeb_buf(BFILE *bp)
     flushb(bp);
 
   closeb(p->bfile);
+  FREE(p->buf);
   FREE(p);
 }
 
@@ -1633,6 +1804,44 @@ filesizeb_buf(BFILE *bp)
   return filesizeb(p->bfile);
 }
 
+int64_t
+seekb_buf(int64_t off, int mode, BFILE *bp)
+{
+  struct BFILE_buf *p = (struct BFILE_buf*)bp;
+  CHECKBFILE(bp, getb_buf);
+  if (!p->bfile->seekb || mode < 0 || mode > 2)
+    return -1;
+  if (!p->read) {
+    if (p->pos > 0) {
+      if (seekb(0, 1, p->bfile) < 0)
+        return -1;
+      if (writeb(p->buf, p->pos, p->bfile) != p->pos)
+        return -1;
+      p->pos = 0;
+    }
+    return seekb(off, mode, p->bfile);
+  } else {
+    int64_t target = off;
+    if (mode == 1) {
+      size_t u = (p->cur >= p->pos ? p->cur - p->pos : 0) + (p->unget >= 0 ? 1 : 0);
+      if (u > (size_t)INT64_MAX)
+        return -1;
+      int64_t buffered = (int64_t)u;
+      if (target < INT64_MIN + buffered)
+        return -1;
+      target -= buffered;
+    }
+    int64_t r = seekb(target, mode, p->bfile);
+    if (r < 0)
+      return -1;
+    p->pos = 0;
+    p->cur = 0;
+    p->unget = -1;
+    p->read = 0;
+    return r;
+  }
+}
+
 /* bufsize==0 no buffering, bufsize<0 linebuffered, bufsize>0 regular */
 BFILE *
 add_buf(BFILE *file, int bufsize)
@@ -1650,6 +1859,7 @@ add_buf(BFILE *file, int bufsize)
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_buf;
   p->mets.filesizeb = filesizeb_buf;
+  p->mets.seekb = seekb_buf;
   p->bfile = file;
   p->unget = -1;
   p->pos = 0;
@@ -1769,6 +1979,7 @@ add_crlf(BFILE *file)
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_crlf;
   p->mets.filesizeb = filesizeb_crlf;
+  p->mets.seekb = 0;
   p->bfile = file;
   return (BFILE*)p;
 }
@@ -1996,6 +2207,7 @@ add_base64_encoder(BFILE *file) {
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_b64;
   p->mets.filesizeb = filesizeb_b64;
+  p->mets.seekb = 0;
 
   p->bfile  = file;
   p->read   = 0;
@@ -2025,6 +2237,7 @@ add_base64_decoder(BFILE *file) {
   p->mets.writeb = 0;
   p->mets.isattyb = isattyb_b64;
   p->mets.filesizeb = filesizeb_b64;
+  p->mets.seekb = 0;
   p->bfile = file;
   p->read = 1;
   p->unget = -1;
@@ -2223,10 +2436,16 @@ lzma_enc_feed(struct BFILE_lzma_enc *p, const uint8_t *str, size_t size)
   CMatchFinder *mf = &enc->matchFinderBase;
 
   while (size > 0) {
-    if (MatchFinder_NeedMove(mf))
-      MatchFinder_MoveBlock(mf);
     Byte *dest = mf->buffer + GET_AVAIL_BYTES(mf);
     size_t space = (size_t)(mf->bufferBase + mf->blockSize - dest);
+    /* MatchFinder_NeedMove() only checks if mf->buffer is within keepSizeAfter
+     * of the end of bufferBase; dest can reach the end earlier (space == 0)
+     * while GET_AVAIL_BYTES(mf) is still below the CodeOneBlock threshold. */
+    if (MatchFinder_NeedMove(mf) || space == 0) {
+      MatchFinder_MoveBlock(mf);
+      dest = mf->buffer + GET_AVAIL_BYTES(mf);
+      space = (size_t)(mf->bufferBase + mf->blockSize - dest);
+    }
     size_t chunk = size < space ? size : space;
     memcpy(dest, str, chunk);
     mf->streamPos += (UInt32)chunk;
@@ -2331,6 +2550,7 @@ add_lzma_decompressor(BFILE *file)
   p->mets.writeb  = 0;
   p->mets.isattyb = isattyb_lzma_dec;
   p->mets.filesizeb = 0;
+  p->mets.seekb   = 0;
   p->bfile        = file;
   p->unget        = -1;
 
@@ -2373,6 +2593,7 @@ add_lzma_compressor(BFILE *file)
   p->mets.writeb  = writeb_lzma_enc;
   p->mets.isattyb = isattyb_lzma_enc;
   p->mets.filesizeb = 0;
+  p->mets.seekb   = 0;
   p->bfile        = file;
   p->flushed      = 0;
 
