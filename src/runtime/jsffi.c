@@ -669,6 +669,9 @@ run_callback(struct engine *eng, char **msgp, int may_block)
   int saved_slice = eng->glob_slice;
   NODEPTR *saved_sp = eng->stack_ptr;
   struct rnf_state *saved_rnf = eng->cur_rnf;
+#if WANT_ERRNO
+  int saved_errno = errno;
+#endif
   jmp_buf saved_sched;
   NODEPTR exn = NIL_NODEPTR;
 
@@ -700,6 +703,9 @@ run_callback(struct engine *eng, char **msgp, int may_block)
 
   switch (setjmp(eng->sched)) {
   case mt_main:
+#if WANT_ERRNO
+    errno = ct->mt_errno;
+#endif
     TOP(0) = evali(eng, ct->mt_root); /* run it, and keep the result */
     (void)remove_q_head(&eng->runq);
     ct->mt_state = ts_finished;
@@ -745,6 +751,9 @@ run_callback(struct engine *eng, char **msgp, int may_block)
   eng->cur_handler = saved_handler;
   eng->cur_rnf = saved_rnf;
   eng->main_thread = saved_main;
+#if WANT_ERRNO
+  errno = saved_errno;
+#endif
   return exn;
 }
 
