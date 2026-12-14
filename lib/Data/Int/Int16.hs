@@ -54,14 +54,14 @@ una16 :: (Int -> Int) -> (Int16 -> Int16)
 una16 op (I16 x) = ui16 (op x)
 
 instance Num Int16 where
-  (+)  = bin16 primIntAdd
-  (-)  = bin16 primIntSub
-  (*)  = bin16 primIntMul
-  abs x = x
+  (+)  = ubin16 primIntAdd
+  (-)  = ubin16 primIntSub
+  (*)  = ubin16 primIntMul
+  abs x = if x < 0 then negate x else x
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
-  fromInteger i = i16 (_integerToInt i)
-  _fromInt = i16
-  _fromWord = i16 . primWordToInt
+  fromInteger i = ui16 (_integerToInt i)
+  _fromInt = ui16
+  _fromWord = ui16 . primWordToInt
 
 instance Integral Int16 where
   quot = bin16 primIntQuot

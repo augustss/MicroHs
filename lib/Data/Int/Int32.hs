@@ -54,14 +54,14 @@ una32 :: (Int -> Int) -> (Int32 -> Int32)
 una32 op (I32 x) = ui32 (op x)
 
 instance Num Int32 where
-  (+)  = bin32 primIntAdd
-  (-)  = bin32 primIntSub
-  (*)  = bin32 primIntMul
-  abs x = x
+  (+)  = ubin32 primIntAdd
+  (-)  = ubin32 primIntSub
+  (*)  = ubin32 primIntMul
+  abs x = if x < 0 then negate x else x
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
-  fromInteger i = i32 (_integerToInt i)
-  _fromInt = i32
-  _fromWord = i32 . primWordToInt
+  fromInteger i = ui32 (_integerToInt i)
+  _fromInt = ui32
+  _fromWord = ui32 . primWordToInt
 
 instance Integral Int32 where
   quot = bin32 primIntQuot

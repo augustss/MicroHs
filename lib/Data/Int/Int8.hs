@@ -54,14 +54,14 @@ una8 :: (Int -> Int) -> (Int8 -> Int8)
 una8 op (I8 x) = ui8 (op x)
 
 instance Num Int8 where
-  (+)  = bin8 primIntAdd
-  (-)  = bin8 primIntSub
-  (*)  = bin8 primIntMul
-  abs x = x
+  (+)  = ubin8 primIntAdd
+  (-)  = ubin8 primIntSub
+  (*)  = ubin8 primIntMul
+  abs x = if x < 0 then negate x else x
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
-  fromInteger i = i8 (_integerToInt i)
-  _fromInt = i8
-  _fromWord = i8 . primWordToInt
+  fromInteger i = ui8 (_integerToInt i)
+  _fromInt = ui8
+  _fromWord = ui8 . primWordToInt
 
 instance Integral Int8 where
   quot = bin8 primIntQuot
