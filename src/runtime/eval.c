@@ -1345,6 +1345,7 @@ struct ffi_cb_queue {
 
 struct engine {
   struct engine_params params;      /* what the engine was created with */
+  bool            is_glob_engine;   /* true only for the first (glob_engine) engine */
 
   /* The heap */
   node           *cells;            /* All cells */
@@ -1571,6 +1572,10 @@ const struct engine_params default_engine_params = {
  * apply_sp, hs_perform_gc, and hs_free_stable_ptr use the thread-local engine
  * (falling back to glob_engine on external OS threads). */
 struct engine *glob_engine;
+#if WANT_THREADS
+/* Protects process-wide engine state (glob_engine, and later the engine registry). */
+static mtx_t runtime_mtx;
+#endif
 
 /***************************************/
 
@@ -1871,11 +1876,12 @@ void pp(struct engine *eng, FILE*, NODEPTR);
 /*******************************/
 
 #if WANT_SIGINT
-volatile bool has_sigint = false;
+volatile sig_atomic_t has_sigint = 0;
 void
 handle_sigint(int s)
 {
-  has_sigint = true;
+  (void)s;
+  has_sigint = 1;
 }
 #endif
 
@@ -2179,7 +2185,7 @@ struct ffi_free_sp {
 static INLINE bool
 ffi_can_callback(struct engine *eng)
 {
-  return (eng == glob_engine && xffe_table && xffe_table[0].ffe_name) || eng->sp_count > 0;
+  return (eng->is_glob_engine && xffe_table && xffe_table[0].ffe_name) || eng->sp_count > 0;
 }
 
 static void
@@ -2575,7 +2581,7 @@ ffi_alone(struct engine *eng, struct mthread *mt)
   if (mt->mt_queue || eng->timeq.mq_head || eng->pollq.mq_head || eng->ffi_num_waiting || ffi_can_callback(eng))
     return false;
 #if WANT_SIGINT
-  if (eng == glob_engine && mt->mt_id != MAIN_THREAD)
+  if (eng->is_glob_engine && mt->mt_id != MAIN_THREAD)
     return false;
 #endif
   return true;
@@ -2935,9 +2941,9 @@ void
 check_sigint(struct engine *eng)
 {
 #if WANT_SIGINT
-  if (has_sigint) {
+  if (eng->is_glob_engine && has_sigint) {
     /* We have a signal, so send an async exception to the main thread */
-    has_sigint = false;
+    has_sigint = 0;
     for(struct mthread *mt = eng->all_threads; mt; mt = mt->mt_next) {
       if (mt->mt_id == MAIN_THREAD) {
 #if THREAD_DEBUG
@@ -4312,14 +4318,12 @@ lookup_primop(const char *name)
 }
 
 /* Populate the immutable global lookup tables derived from primops[].
- * Called once during first engine creation. */
+ * Called once via init_runtime_once(). */
 static void
 init_tables(void)
 {
   size_t j;
 
-  if (tag_arity[T_I])
-    return;
   /* Initialize node name array.
    * Go backwards, so that the first name of a tag wins, e.g., I and not its aliases ord and chr. */
   for (j = sizeof primops / sizeof primops[0]; j-- > 0; ) {
@@ -5167,7 +5171,7 @@ gc(struct engine *eng)
   }
 
   /* Mark all FFI exports, they belong to the first engine */
-  if (eng == glob_engine && xffe_table) {
+  if (eng->is_glob_engine && xffe_table) {
     for(struct ffe_entry *f = xffe_table; f->ffe_name; f++) {
       mark(eng, (NODEPTR*)&f->ffe_value);
     }
@@ -10222,7 +10226,7 @@ evali(struct engine *eng, NODEPTR an)
 static const char *
 rts_exn_msg(enum rts_exn eexn)
 {
-  static const char *msgs[] =
+  static const char * const msgs[] =
     { "stack overflow",
       "heap overflow",
       "thread killed",
@@ -10341,17 +10345,19 @@ open_code(const char *fn, size_t *sizep)
 }
 
 /* Process-wide one-time initialization (platform setup, clocks, signals,
- * immutable primop lookup tables, and the JS bridge). */
+ * immutable primop lookup tables, runtime mutex, and the JS bridge). */
 static void
-init_runtime_once(void)
+init_runtime_once_body(void)
 {
-  if (tag_arity[T_I])
-    return;
-
 #if 0
   /* MINGW doesn't do buffering right */
   setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
   setvbuf(stderr, NULL, _IONBF, BUFSIZ);
+#endif
+
+#if WANT_THREADS
+  if (mtx_init(&runtime_mtx, mtx_plain) != thrd_success)
+    FATAL("init_runtime_once: mtx_init");
 #endif
 
 #ifdef INITIALIZATION
@@ -10379,6 +10385,21 @@ init_runtime_once(void)
 #endif
 }
 
+static void
+init_runtime_once(void)
+{
+#if WANT_THREADS
+  static once_flag runtime_init_once = ONCE_FLAG_INIT;
+  call_once(&runtime_init_once, init_runtime_once_body);
+#else
+  static bool runtime_inited = false;
+  if (!runtime_inited) {
+    runtime_inited = true;
+    init_runtime_once_body();
+  }
+#endif
+}
+
 /*
  * Create an engine, and read the code of its program from bf.  This closes bf.
  * Returns 0 if there is no bf.
@@ -10388,7 +10409,7 @@ struct engine *
 new_engine(const struct engine_params *params, BFILE *bf)
 {
   struct engine *eng;
-  bool first = glob_engine == 0;
+  bool first;
 
   if (!bf)
     return 0;
@@ -10400,8 +10421,16 @@ new_engine(const struct engine_params *params, BFILE *bf)
     memerr();
   struct engine *prev_eng = get_this_engine();
   set_this_engine(eng);
+#if WANT_THREADS
+  mtx_lock(&runtime_mtx);
+#endif
+  first = (glob_engine == 0);
   if (first)
     glob_engine = eng;
+#if WANT_THREADS
+  mtx_unlock(&runtime_mtx);
+#endif
+  eng->is_glob_engine = first;
   eng->params = *params;
   if (eng->params.argc < 1 || !eng->params.argv) {
     eng->params.argc = default_engine_params.argc;
@@ -10496,12 +10525,20 @@ free_engine(struct engine *eng)
 #endif
   if (get_this_engine() == eng)
     set_this_engine(0);
-  if (eng == glob_engine) {
-    if (xffe_table) {
-      for (struct ffe_entry *f = xffe_table; f->ffe_name; f++)
-        f->ffe_value = 0;
+  if (eng->is_glob_engine) {
+#if WANT_THREADS
+    mtx_lock(&runtime_mtx);
+#endif
+    if (eng == glob_engine) {
+      if (xffe_table) {
+        for (struct ffe_entry *f = xffe_table; f->ffe_name; f++)
+          f->ffe_value = 0;
+      }
+      glob_engine = 0;
     }
-    glob_engine = 0;
+#if WANT_THREADS
+    mtx_unlock(&runtime_mtx);
+#endif
   }
   /* Run finalizers and free all foreign pointers */
   for (struct final *fin = eng->final_root; fin; ) {
@@ -10666,7 +10703,8 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   if (eng->params.verbose > 1) {
     PRINT("node size=%"PRIheap", heap size bytes=%"PRIheap"\n", (heapoffs_t)NODE_SIZE, eng->params.heap_size * NODE_SIZE);
   }
-  setlocale(LC_NUMERIC, "en_US");  /* Make %' work on platforms that support it */
+  if (eng->is_glob_engine)
+    setlocale(LC_NUMERIC, "en_US");  /* Make %' work on platforms that support it */
   PRINT("%"PCOMMA"15"PRIheap" combinator file size\n", (heapoffs_t)file_size);
   PRINT("%"PCOMMA"15"PRIheap" cells at start\n", start_size);
   PRINT("%"PCOMMA"15"PRIheap" cells heap size (%"PCOMMA""PRIheap" bytes)\n", eng->params.heap_size, eng->params.heap_size * NODE_SIZE);
@@ -10792,7 +10830,7 @@ mhs_main_body(int argc, char **argv, const uint8_t *comb, int comblen)
   eng->run_time -= GETTIMEMILLI();
 
 #if WANT_KPERF
-  if (!start_kperf()) {
+  if (eng->is_glob_engine && !start_kperf()) {
     // ERR("kperf init failed");
 #if WANT_STDIO
     fprintf(stderr, "start_kperf() failed, ignored\n");
@@ -10855,7 +10893,8 @@ main_finish(struct engine *eng)
 #endif  /* WANT_STDIO */
   gc(eng);                      /* Run finalizers */
 #if WANT_KPERF
-  instrs = end_kperf();
+  if (eng->is_glob_engine)
+    instrs = end_kperf();
 #endif  /* WANT_KPERF */
   eng->run_time += GETTIMEMILLI();
 
@@ -10889,20 +10928,35 @@ main_finish(struct engine *eng)
 /***************************/
 /* Foreign export helpers  */
 
+/* Read glob_engine safely across OS threads. */
+static struct engine *
+get_glob_engine(void)
+{
+#if WANT_THREADS
+  init_runtime_once();
+  mtx_lock(&runtime_mtx);
+  struct engine *eng = glob_engine;
+  mtx_unlock(&runtime_mtx);
+  return eng;
+#else
+  return glob_engine;
+#endif
+}
+
 /* The engine that an external call without an engine argument operates on:
  * the engine this OS thread belongs to (if any), otherwise glob_engine. */
 static INLINE struct engine *
 current_engine(void)
 {
   struct engine *eng = get_this_engine();
-  return eng ? eng : glob_engine;
+  return eng ? eng : get_glob_engine();
 }
 
 /* The engine for the wrapper of a foreign export, see glob_engine. */
 struct engine *
 ffe_engine(void)
 {
-  return glob_engine;
+  return get_glob_engine();
 }
 
 /* The ffe_value in the C code is a struct node*, but it is really a NODEPTR,
@@ -11270,7 +11324,7 @@ ffe_invoke_cb(struct engine *eng, struct ffi_cb *cb)
 void
 mhs_ffe_call(int exp_no, int is_io, const char *arg_types, char ret_type, union mhs_ffi_val *vals)
 {
-  struct engine *eng = glob_engine;
+  struct engine *eng = get_glob_engine();
   if (!eng)
     FATAL("mhs_ffe_call: no engine");
   struct ffi_cb cb;
@@ -12247,7 +12301,7 @@ hs_init(int *argc, char **argv[])
   struct engine_params params = default_engine_params;
   size_t file_size;
 
-  if (glob_engine)
+  if (get_glob_engine())
     return;                     /* hs_init() may be called more than once */
 #if WANT_ARGS
   if (argc && argv) {

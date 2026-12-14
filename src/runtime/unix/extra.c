@@ -330,6 +330,9 @@ get_executable_path(void)
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#if WANT_THREADS
+#include <pthread.h>
+#endif
 
 /* Encoding shared with the Haskell side */
 #define PERM_SEARCH 8
@@ -389,8 +392,15 @@ set_permissions(const char *path, int perms)
     uperms |= S_IXUSR;
   }
   uperms |= (uperms >> 3) | (uperms >> 6); /* copy user permissions to all field */
+#if WANT_THREADS
+  static pthread_mutex_t umask_mtx = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&umask_mtx);
+#endif
   mask = umask(0);                         /* grab current umask */
   umask(mask);
+#if WANT_THREADS
+  pthread_mutex_unlock(&umask_mtx);
+#endif
   uperms &= ~mask;                         /* mask new permission according to umask */
 
   uperms |= st.st_mode & ~0777;            /* copy other mode bits */
