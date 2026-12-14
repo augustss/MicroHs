@@ -43,7 +43,7 @@ compilerName = "mhs"
 compilerVersion :: Version
 compilerVersion = fullCompilerVersion { versionBranch = take 2 (versionBranch fullCompilerVersion) }
 
-foreign import ccall "ismingw" c_ismingw :: IO Int
+foreign import ccall unsafe "ismingw" c_ismingw :: IO Int
 isMinGW :: Bool
 isMinGW = unsafePerformIO c_ismingw == 1
 

@@ -21,9 +21,9 @@ import System.IO.Internal
 import qualified Text.ParserCombinators.ReadP as P
 import Text.Read
 
-foreign import ccall "md5BFILE"  c_md5BFILE  :: Ptr BFILE        -> Ptr MD5CheckSum -> IO ()
-foreign import ccall "md5String" c_md5String :: CString          -> Ptr MD5CheckSum -> IO ()
-foreign import ccall "md5Array"  c_md5Array  :: Ptr MD5CheckSum  -> Ptr MD5CheckSum -> Int -> IO ()
+foreign import ccall unsafe "md5BFILE"  c_md5BFILE  :: Ptr BFILE        -> Ptr MD5CheckSum -> IO ()
+foreign import ccall unsafe "md5String" c_md5String :: CString          -> Ptr MD5CheckSum -> IO ()
+foreign import ccall unsafe "md5Array"  c_md5Array  :: Ptr MD5CheckSum  -> Ptr MD5CheckSum -> Int -> IO ()
 
 newtype MD5CheckSum = MD5 BS.ByteString  -- 16 bytes
   deriving (Eq, Ord)

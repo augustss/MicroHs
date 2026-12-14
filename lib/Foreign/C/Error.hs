@@ -338,7 +338,7 @@ throwErrnoPathIfMinus1_ :: (Eq a, Num a) => String -> FilePath -> IO a -> IO ()
 throwErrnoPathIfMinus1_  = throwErrnoPathIf_ (== (-1))
 
 
-foreign import ccall "string.h strerror_r"
+foreign import ccall unsafe "string.h strerror_r"
     c_strerror_r :: Errno -> CString -> CSize -> IO CInt
 
 errnoToString :: Errno -> IO String

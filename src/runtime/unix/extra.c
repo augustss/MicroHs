@@ -478,3 +478,84 @@ get_file_atime(const char *path)
   return st.st_atime;
 }
 #endif  /* WANT_FILE_TIME */
+
+#if WANT_THREADS
+/*
+ * Locks and condition variables are those of the C11 <threads.h>.
+ * A C library without it (macOS, and glibc before 2.28) gets c11threads.h instead,
+ * which implements <threads.h> with pthreads.  The test is for the header and not
+ * for the platform, so the system's own <threads.h> is used wherever there is one.
+ */
+#if defined(__STDC_NO_THREADS__)
+#define USE_C11THREADS 1
+#elif defined(__has_include)
+#if !__has_include(<threads.h>)
+#define USE_C11THREADS 1
+#endif
+#endif
+#if defined(USE_C11THREADS)
+#include "c11threads.h"
+#else
+#include <threads.h>
+#endif
+#include <pthread.h>
+#include <signal.h>
+
+struct thread_start {
+  void (*fun)(void *);
+  void *arg;
+};
+
+static void *
+thread_main(void *p)
+{
+  struct thread_start ts = *(struct thread_start *)p;
+  free(p);
+  ts.fun(ts.arg);
+  return 0;
+}
+
+/*
+ * Start an OS thread that runs fun(arg), with a stack of stack_size bytes.
+ * The thread is detached: it ends when fun returns, and nobody waits for it.
+ * Returns 0 if the thread cannot be started.
+ * (This is not thrd_create() from <threads.h>, which cannot set the stack size.)
+ */
+int
+thread_create(void (*fun)(void *), void *arg, size_t stack_size)
+{
+  struct thread_start *ts;
+  pthread_attr_t attr;
+  pthread_t thr;
+  sigset_t sigs, old;
+  int r;
+
+  ts = malloc(sizeof *ts);
+  if (!ts)
+    return 0;
+  ts->fun = fun;
+  ts->arg = arg;
+  if (pthread_attr_init(&attr) != 0) {
+    free(ts);
+    return 0;
+  }
+  (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  (void)pthread_attr_setstacksize(&attr, stack_size); /* on failure the thread gets the default size */
+  /* The thread starts with the signal mask of its creator.  Block the signals
+   * meant for the process, so they are delivered to the thread that runs
+   * Haskell (SIGINT interrupts its poll()).  A fault stays with its thread. */
+  sigfillset(&sigs);
+  sigdelset(&sigs, SIGSEGV);
+  sigdelset(&sigs, SIGBUS);
+  sigdelset(&sigs, SIGFPE);
+  sigdelset(&sigs, SIGILL);
+  sigdelset(&sigs, SIGTRAP);
+  (void)pthread_sigmask(SIG_BLOCK, &sigs, &old);
+  r = pthread_create(&thr, &attr, thread_main, ts);
+  (void)pthread_sigmask(SIG_SETMASK, &old, 0);
+  (void)pthread_attr_destroy(&attr);
+  if (r != 0)
+    free(ts);
+  return r == 0;
+}
+#endif  /* WANT_THREADS */

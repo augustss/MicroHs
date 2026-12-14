@@ -29,9 +29,9 @@ primStderr        = _primitive "IO.stderr"
 data FILE
 
 -- FILE stuff
-foreign import ccall "fopen"        c_fopen        :: CString -> CString -> IO (Ptr FILE)
-foreign import ccall "add_FILE"     c_add_FILE     :: Ptr FILE           -> IO (Ptr BFILE)
-foreign import ccall "add_utf8"     c_add_utf8     :: Ptr BFILE          -> IO (Ptr BFILE)
+foreign import ccall unsafe "fopen"        c_fopen        :: CString -> CString -> IO (Ptr FILE)
+foreign import ccall unsafe "add_FILE"     c_add_FILE     :: Ptr FILE           -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_utf8"     c_add_utf8     :: Ptr BFILE          -> IO (Ptr BFILE)
 
 stdin  :: Handle
 stdin  = unsafeHandle primStdin  HRead  "stdin"

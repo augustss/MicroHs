@@ -25,7 +25,7 @@ getEnv = lookupEnv
 getEnvDefault :: String -> String -> IO String
 getEnvDefault name fallback = fromMaybe fallback <$> getEnv name
 
-foreign import ccall "setenv" c_setenv :: CString -> CString -> Int -> IO Int
+foreign import ccall unsafe "setenv" c_setenv :: CString -> CString -> Int -> IO Int
 
 setEnv :: String -> String -> Bool -> IO ()
 setEnv key value overwrite = do

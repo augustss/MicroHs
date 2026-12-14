@@ -3,7 +3,7 @@ import qualified Prelude(); import MiniPrelude
 import Foreign.C.String
 import System.Exit
 
-foreign import ccall "system" c_system :: CString -> IO Int
+foreign import ccall unsafe "system" c_system :: CString -> IO Int
 
 system :: String -> IO ExitCode
 system s = do
