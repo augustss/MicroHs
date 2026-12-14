@@ -1977,6 +1977,7 @@ static int ffi_num_todo = 0;    /* length of ffi_todo */
 static int ffi_num_idle = 0;    /* pool threads that wait for work */
 static int ffi_num_threads = 0; /* all pool threads */
 static int ffi_max_threads = 0; /* the most pool threads there have been */
+static bool ffi_scheduling = false; /* the evaluator runs the scheduler, so check_ffi() takes callbacks */
 static bool ffi_sleeping = false; /* the evaluator sleeps until a call/callback arrives; wake it */
 #if WANT_IO_POLL
 static bool ffi_wake_open = false; /* ffi_wake pipe has been opened */
@@ -2152,6 +2153,11 @@ ffi_submit_cb(struct ffi_cb *cb)
   cb->cb_done = false;
   cb->cb_async = true;
   mtx_lock(&ffi_mtx);
+  if (!ffi_scheduling) {
+    /* Nothing would take the callback, so this OS thread would wait for ever. */
+    mtx_unlock(&ffi_mtx);
+    ERR("Haskell was called from another OS thread while the OS thread of the runtime is not running Haskell");
+  }
   cb->cb_from_pool = ffi_is_pool_thread_locked(thrd_current());
   ffi_put_cb(&ffi_cb_queue, cb);
   ffi_wake_evaluator();
@@ -2159,6 +2165,17 @@ ffi_submit_cb(struct ffi_cb *cb)
     (void)cnd_wait(&cb->cb_cond, &ffi_mtx);
   mtx_unlock(&ffi_mtx);
   cnd_destroy(&cb->cb_cond);
+}
+
+/* Tell the other OS threads whether the evaluator runs the scheduler, see ffi_submit_cb(). */
+static void
+ffi_set_scheduling(bool on)
+{
+  if (!ffi_active)
+    return;
+  mtx_lock(&ffi_mtx);
+  ffi_scheduling = on;
+  mtx_unlock(&ffi_mtx);
 }
 
 /* Queue hs_free_stable_ptr() from a non-evaluator OS thread. */
@@ -10341,6 +10358,11 @@ mhs_main_body(int argc, char **argv)
 #endif
   }
 #endif  /* WANT_KPERF */
+#if WANT_THREADS
+  /* It stays on when main is done: the program is over then, and an OS thread
+   * that calls Haskell after that just waits. */
+  ffi_set_scheduling(true);
+#endif
   start_exec(prog);
 #if defined(__EMSCRIPTEN__)
   js_main_done();               /* does not return */
@@ -10832,7 +10854,13 @@ ffe_invoke_cb(struct ffi_cb *cb)
   mt->mt_errno = saved_errno;
 #endif
   main_thread = mt;
+#if WANT_THREADS
+  ffi_set_scheduling(true);     /* other OS threads can call Haskell until this call is done */
+#endif
   run_threads();
+#if WANT_THREADS
+  ffi_set_scheduling(false);
+#endif
 #if WANT_ERRNO
   errno = cb->cb_errno;
 #endif
