@@ -2201,10 +2201,16 @@ lzma_enc_feed(struct BFILE_lzma_enc *p, const uint8_t *str, size_t size)
   CMatchFinder *mf = &enc->matchFinderBase;
 
   while (size > 0) {
-    if (MatchFinder_NeedMove(mf))
-      MatchFinder_MoveBlock(mf);
     Byte *dest = mf->buffer + GET_AVAIL_BYTES(mf);
     size_t space = (size_t)(mf->bufferBase + mf->blockSize - dest);
+    /* MatchFinder_NeedMove() only checks if mf->buffer is within keepSizeAfter
+     * of the end of bufferBase; dest can reach the end earlier (space == 0)
+     * while GET_AVAIL_BYTES(mf) is still below the CodeOneBlock threshold. */
+    if (MatchFinder_NeedMove(mf) || space == 0) {
+      MatchFinder_MoveBlock(mf);
+      dest = mf->buffer + GET_AVAIL_BYTES(mf);
+      space = (size_t)(mf->bufferBase + mf->blockSize - dest);
+    }
     size_t chunk = size < space ? size : space;
     memcpy(dest, str, chunk);
     mf->streamPos += (UInt32)chunk;
