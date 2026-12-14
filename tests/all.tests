@@ -45,6 +45,9 @@ Class
 Eq
 Floating
 Default
+DfltSet
+ClsSet
+ClsSetExp
 Multi
 Exists
 TypeEq

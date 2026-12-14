@@ -1,0 +1,5 @@
+./BundErr.hs:4:39: error: superflous instance binding
+  |
+4 | instance (C1 Int, C2 Int) where { m1, z :: Int -> String }
+  |                                       ^
+

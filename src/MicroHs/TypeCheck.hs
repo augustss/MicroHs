@@ -152,7 +152,7 @@ typeCheck flags globs impt aimps (EModule mn exps defs) =
            iexps = instTable tcs
            ctbl  = classTable tcs
            dflts = M.fromList $ filter ((`elem` ds) . fst) $ M.toList $ defaults tcs
-                 where ds = [ tyQIdent $ expLookup ti (typeTable tcs) | ExpDefault ti <- exps ]
+                 where ds = concat [ expDefaults sexps (typeTable tcs) ctbl ti | ExpDefault ti <- exps ]
          in  ( tModule mn (nubFixDefs (concat fexps)) (concat texps) (concat vexps) dflts tds
              , GlobTables { gSynTable = sexps, gDataTable = dexps, gClassTable = ctbl, gInstInfo = iexps }
              , (typeTable tcs, valueTable tcs)
@@ -277,6 +277,18 @@ tyQIdent :: Entry -> Ident
 tyQIdent (Entry (EVar qi) _) = qi
 tyQIdent _ = error "tyQIdent"
 
+-- The classes whose defaults a 'default CLS' export item exports.
+-- Class sets expand to all their member classes (like setDefault does).
+expDefaults :: SynTable -> SymTab -> ClassTable -> Ident -> [Ident]
+expDefaults syns tys ctbl ti = map clsHead cs
+  where qi = tyQIdent $ expLookup ti tys
+        -- Apply the name to a dummy argument so expansion yields class applications.
+        cs = expandTup' syns $ EApp (EVar qi) (EVar dummyIdent)
+        clsHead c =
+          case getAppM c of
+            Just (q, _) | isJust (M.lookup q ctbl) -> q
+            _ -> errorMessage (getSLoc ti) $ "not a class " ++ showEType c
+
 eVarI :: SLoc -> String -> Expr
 eVarI loc = EVar . mkIdentSLoc loc
 
@@ -315,7 +327,7 @@ mkTModule tds tcs =
       [ TypeExport i (tentry i) (assoc i) | Data    (i, _) _ _ <- tds ] ++
       [ TypeExport i (tentry i) (assoc i) | Newtype (i, _) _ _ <- tds ] ++
       [ TypeExport i (tentry i) (assoc i) | Class _ (i, _) _ _ <- tds ] ++
-      [ TypeExport i (tentry i) []        | Type    (i, _) _   <- tds ]
+      [ TypeExport i (tentry i) (assoc i) | Type    (i, _) _   <- tds ]
 
     -- All fixity declaration.
     fes = [ (qualIdent mn i, fx) | Infix fx is <- tds, i <- is ]
@@ -695,60 +707,6 @@ munify loc (Check a) b = unify loc b a
 expandSynLoc :: EType -> T EType
 expandSynLoc at = setSLocExpr (getSLoc at) <$> expandSyn at
 
--- Synonyms are expanded after kind checking.
--- There should be no synonyms in any of the symbol tables (except synTable).
-expandSyn :: HasCallStack =>
-             EType -> T EType
---expandSyn at | trace ("expandSyn: " ++ show at) False = undefined
-expandSyn at = do
-  syns <- gets synTable
-  let
-    rt = expandSyn' syns at
-    -- Check that there are no unexpanded synonyms left
-    chk (EApp f a) = do chk f; chk a
-    chk (EVar i) =
-      case M.lookup i syns of
-        Nothing -> return ()
-        _ -> tcError (getSLoc i) $ "bad synonym use: " ++ showIdent i ++ " in " ++ showEType at
-    chk (EUVar _) = return ()
-    chk (EForall _ _ t) = chk t
-    chk (ELit _ _) = return ()
-    chk _ = impossible
-  chk rt
-  return rt
-
--- Expand with the given synonym table.
-expandSyn' :: HasCallStack =>
-              SynTable -> EType -> EType
-expandSyn' syns = esyn
-  where
-    esyn = syn []
-    -- Expand synonyms that have enough arguments
-    syn ts t =
-      case t of
-        EApp f a -> syn (esyn a : ts) f
-        EVar i ->
-          case M.lookup i syns of
-            Nothing -> eApps t ts
-            Just (EForall _ vks tt) ->
-              let is = map idKindIdent vks
-                  s = zip is ts
-                  lis = length is
-                  lts = length ts
-              in  if lis > lts then
-                    eApps t ts
-                  else
-                    -- Too few arguments, just leave it alone
-                    syn (drop lis ts) (subst s tt)
-            Just _ -> impossible
-        EUVar _ -> eApps t ts
-        ESign a _ -> syn ts a   -- Throw away signatures, they don't affect unification
-        EForall b iks tt | null ts -> EForall b iks (esyn tt)
-        ELit _ (LStr _) -> t
-        ELit _ (LInteger _) -> t
-        _ -> impossiblePP t
-
-
 mapEType :: (EType -> EType) -> EType -> EType
 mapEType fn = rec
   where
@@ -1109,8 +1067,11 @@ bootExportable _ = True
 setDefault :: [EDef] -> T ()
 setDefault defs = do
   tys <- gets typeTable
-  ds <- sequence [ do { ts' <- mapM expandSyn ts; return (tyQIdent $ expLookup c tys, ts') }
-                 | Default (Just c) ts <- defs ]
+  ds <- concat <$> sequence [ do
+    ts' <- mapM expandSyn ts
+    cs <- expandTup (EApp (EVar $ tyQIdent $ expLookup c tys) (EVar dummyIdent))
+    return [ (qi, ts') | qi <- classSetNames cs ]
+    | Default (Just c) ts <- defs ]
   dflts <- gets defaults
   let dflts' = foldr (uncurry M.insert) dflts ds
 --  traceM $ "Active defaults " ++ show (M.toList dflts')
@@ -1223,6 +1184,7 @@ addTypeKind kdefs adef = do
 addAssocs :: HasCallStack => EDef -> T ()
 addAssocs adef = do
   mn <- gets moduleName
+  ct <- gets classTable
   let
     addAssoc ti is = do
       vt <- gets valueTable
@@ -1231,17 +1193,24 @@ addAssocs adef = do
               Right e -> [ValueExport i e]
               _       -> []  -- fields with existential type have no selector
       addAssocTable (qualIdent mn ti) (concatMap val is)
-
+    
     assocData _ (Constr _ _ c _ (Left _)) = [(c, c)]
     -- Keep the visible field name, but look up its owner-specific getter.
     assocData ti (Constr _ _ c _ (Right its)) =
       (c, c) : [ (f, mkGetName ti f) | (f, _) <- its ]
+    
+    assocSyn c
+      | Just (qiCls, _) <- getAppM c, Just (ClassInfo _ _ _ mits _) <- M.lookup qiCls ct =
+        [ (x, x) | (mi, _) <- mits, x <- [mi, mkDefaultMethodId mi] ]
+      | otherwise = []
+
 
   case adef of
     Data    (i, _) cs _ | not (isMatchDataTypeName i)
                         -> addAssoc i (nub $ concatMap (assocData i) cs)
     Newtype (i, _) c  _ -> addAssoc i (assocData i c)
     Class _ (i, _) _ ms -> addAssoc i [ (x, x) | Sign ns _ <- ms, m <- ns, x <- [m, mkDefaultMethodId m] ]
+    Type    (i, _) t    -> addAssoc i . concatMap assocSyn =<< expandTup t
     _                   -> return ()
 
 -- Add type synonyms to the synonym table, and data/newtype to the data table.
@@ -1293,17 +1262,23 @@ tcStand st ct = do
      -- It's needed for the number of arguments to "eta reduce",
      -- and also for kind checking the via type.
      -- So find the kind of the last argument to the class
-     (vks, kty) <- do
-       let (cvks, _ctx, cty) = splitContext ct'
-           cls = fst $ getApp cty
-       ctbl <- gets classTable
-       case M.lookup cls ctbl of
-         Just (ClassInfo vks@(_:_) _ _ _ _) -> case last vks of IdKind _ k -> return (cvks, k)
-         _ -> tcError (getSLoc ct) $ "not a class " ++ showIdent cls
+     (cvks, _ctx, scty) <- splitContext <$> expandSyn ct'
+     ctys <- expandTup scty
+     ctbl <- gets classTable
+     ktys <-
+       forM ctys $ \cty -> do
+         let cls = fst $ getApp cty
+         case M.lookup cls ctbl of
+           Just (ClassInfo vks@(_:_) _ _ _ _) -> case last vks of IdKind _ k -> return k
+           _ -> tcError (getSLoc ct) $ "not a class " ++ showIdent cls
+     kty <-
+       case ktys of
+         k : _ -> return k
+         [] -> tcError (getSLoc ct) "empty class set"
      let narg = length $ fst $ getArrows kty
      st' <-
        case st of
-         DerVia t -> DerVia <$> withExtVals (map (\ (IdKind i k) -> (i, k)) vks)
+         DerVia t -> DerVia <$> withExtVals (map (\ (IdKind i k) -> (i, k)) cvks)
                        (tCheckTypeT kty t)   -- make sure the via type has the same kind
          _ -> return st
      pure $ StandDeriving st' narg ct'
@@ -1531,14 +1506,6 @@ splitContext act =
         (iks, ctxs, ct') -> (iks, ctx : ctxs, ct')
     _ -> ([], [], act)
 
--- Convert a Set of Classes to a list while expanding synonyms
-expandTup :: EType -> T [EType]
-expandTup t = do
-  u <- expandSyn t
-  case getExprTuple u of
-    Just xs -> concat <$> mapM expandTup xs
-    Nothing -> pure [u]
-
 -- expandInst runs when all kind checking has been done, but no value checking.
 -- So any generated type expressions must be kind correct and fully qualified,
 -- whereas value expressions do not.
@@ -1546,6 +1513,11 @@ expandInst :: EDef -> T [EDef]
 expandInst dinst@(Instance act bs extra) = do
   (vks, ctx, uccs) <- splitContext <$> expandSyn act
   ccs <- expandTup uccs
+  -- Split multi-name signatures so every binding has at most one name;
+  -- method attribution is then per-name even for bundled signatures.
+  let bs' = concatMap splitSign bs
+      splitSign (Sign is t) = [ Sign [i] t | i <- is ]
+      splitSign b           = [b]
   (instBinds, defs) <- unzip <$> forM ccs (\ cc -> do
     let loc = getSLoc act
         qiCls = getAppCon cc
@@ -1561,7 +1533,7 @@ expandInst dinst@(Instance act bs extra) = do
         Nothing -> tcError loc $ "not a class " ++ showIdent qiCls
         Just x -> return x
 
-    let lbs = filter ((0 /=) . instBind) bs
+    let lbs = filter ((0 /=) . instBind) bs'
         signs = [ (i, t) | Sign is t <- lbs, i <- is ]
         addSign i e = maybe e (ESign e) $ lookup i signs
         clsMdl = qualOf qiCls                   -- get class's module name
@@ -1592,7 +1564,7 @@ expandInst dinst@(Instance act bs extra) = do
     )
 
   let instBindSum = foldr (\ f b x -> f x + b x) (const 0) instBinds
-  case filter ((1 /=) . instBindSum) bs of
+  case filter ((1 /=) . instBindSum) bs' of
     [] -> return ()
     b:_ -> tcError (getSLoc b) (if instBindSum b < 1
       then "superflous instance binding"
@@ -1761,8 +1733,9 @@ addValueTypeClass _ = return ()
 
 -- Add a pattern synonym to the symbol table.
 addPatSyn :: EType -> Ident -> T ()
-addPatSyn at i = do
+addPatSyn uat i = do
   mn <- gets moduleName
+  at <- expandSyn uat
   let (_, _, _, _, t) = splitPatSynType at
       n = length $ fst $ getArrows t
       qi = qualIdent mn i
@@ -4343,8 +4316,21 @@ standaloneDeriving str narg act = do
 --  traceM ("standaloneDeriving 1 " ++ show (_vks, _ctx, cc))
   (cls, ts, tname) <-
     case getAppM cc of
-      Just (c, ts@(_:_)) | Just (n, _) <- getAppM (last ts) -> return (c, init ts, n)
+      Just (c, ts@(_:_)) | Just (n, _) <- getAppM (newtypeArg cc) -> return (c, init ts, n)
       _ -> tcError (getSLoc act) "malformed standalone deriving"
+  -- All members of a class set must derive for the same type;
+  -- the derived type is the last argument of the last member class.
+  ccs <- expandTup cc
+  tn0 <-
+    case ccs of
+      [] -> tcError (getSLoc cc) "empty class set"
+      _ -> case getAppM (newtypeArg (last ccs)) of
+             Just (n, _) -> return n
+             _ -> tcError (getSLoc cc) "malformed standalone deriving"
+  forM_ ccs $ \ c ->
+    case getAppM (newtypeArg c) of
+      Just (n, _) | n == tn0 -> return ()
+      _ -> tcError (getSLoc c) $ "mismatched derived types: " ++ showEType cc
 --  traceM ("standaloneDeriving 2 " ++ show (act, cls, tname))
   dtable <- gets dataTable
   (lhs, newt, cs) <-

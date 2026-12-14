@@ -1,0 +1,5 @@
+./MisDer.hs:4:28: error: mismatched derived types: (Show W, Eq X)
+  |
+4 | deriving newtype instance (Show W, Eq X)
+  |                            ^
+

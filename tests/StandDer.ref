@@ -3,3 +3,10 @@ X
 X
 M (Just 97)
 Z X
+"c2b True 3"
+4
+"c2b True 5"
+6
+"c2i 15"
+9
+False
