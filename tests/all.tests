@@ -137,6 +137,7 @@ CreateDir
 Directory
 FilePath
 IOEFileName
+Seek
 RnfNoErr
 DerivingBuiltin  - - -
 -                itest.ref   -   itest.in   --stdin -q
