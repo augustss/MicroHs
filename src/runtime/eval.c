@@ -1870,7 +1870,9 @@ struct ffi_job {
   struct mthread   *fj_thread;  /* the Haskell thread that waits for the call */
   void            (*fj_run)(union mhs_ffi_val *); /* makes the call */
   int               fj_nargs;   /* number of arguments */
+#if WANT_ERRNO
   int               fj_errno;   /* errno: what the Haskell thread had, then what the call left */
+#endif
   union mhs_ffi_val fj_vals[];  /* the arguments, then the result */
 };
 
@@ -1934,9 +1936,13 @@ ffi_worker(void)
     ffi_num_todo--;
     mtx_unlock(&ffi_mtx);
 
-    errno = job->fj_errno;
+#if WANT_ERRNO
+    errno = job->fj_errno;      /* errno belongs to the Haskell thread, not to this OS thread */
+#endif
     job->fj_run(job->fj_vals);
+#if WANT_ERRNO
     job->fj_errno = errno;
+#endif
 
     mtx_lock(&ffi_mtx);
     ffi_put(&ffi_done, job);
@@ -2130,13 +2136,18 @@ mhs_ffi_call(void (*run)(union mhs_ffi_val *), union mhs_ffi_val *vals, int narg
     job = mt->mt_ffi;
     mt->mt_ffi = 0;
     bool same = job->fj_run == run && job->fj_nargs == nargs && memcmp(job->fj_vals, vals, size) == 0;
-    if (same) {
-      vals[nargs] = job->fj_vals[nargs];
-      errno = job->fj_errno;
-    }
-    FREE(job);
     if (same)
+      vals[nargs] = job->fj_vals[nargs];
+#if WANT_ERRNO
+    int call_errno = job->fj_errno;
+#endif
+    FREE(job);
+    if (same) {
+#if WANT_ERRNO
+      errno = call_errno;       /* what the call left is the errno of the thread */
+#endif
       return;
+    }
   }
 
   if (!mt || in_raise || ffi_alone(mt)) {
@@ -2144,17 +2155,25 @@ mhs_ffi_call(void (*run)(union mhs_ffi_val *), union mhs_ffi_val *vals, int narg
     return;
   }
 
+#if WANT_ERRNO
+  int saved_errno = errno;      /* the thread's errno, which the work below must not change */
+#endif
   if (!ffi_active)
     ffi_init();
   job = mmalloc(sizeof *job + size + sizeof *vals);
   job->fj_thread = mt;
   job->fj_run = run;
   job->fj_nargs = nargs;
-  job->fj_errno = errno;
+#if WANT_ERRNO
+  job->fj_errno = saved_errno;
+#endif
   memcpy(job->fj_vals, vals, size);
   job->fj_vals[nargs].u = 0;    /* the result, if run does not store one */
   if (!ffi_submit(job)) {
     FREE(job);
+#if WANT_ERRNO
+    errno = saved_errno;
+#endif
     run(vals);
     return;
   }
@@ -2165,6 +2184,9 @@ mhs_ffi_call(void (*run)(union mhs_ffi_val *), union mhs_ffi_val *vals, int narg
 #endif  /* THREAD_DEBUG */
   (void)remove_q_head(&runq);
   ffi_num_waiting++;
+#if WANT_ERRNO
+  errno = saved_errno;          /* resched() saves it for the thread */
+#endif
   resched(mt, ts_wait_ffi);     /* the thread executes the call again when it is done */
 }
 #endif  /* WANT_THREADS */

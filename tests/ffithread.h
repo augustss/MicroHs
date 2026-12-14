@@ -11,6 +11,7 @@ float ft_half(float);
 void *ft_next(void *);
 void ft_store(int *, int);
 int ft_fail(int);
+int ft_errno(int);
 int ft_twice(int);
 /* A function pointer is passed as a FunPtr, which in C is a void (*)(void). */
 typedef void (*ft_fun)(void);

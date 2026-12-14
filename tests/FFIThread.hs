@@ -38,6 +38,7 @@ foreign import ccall safe   "ffithread.h ft_half"  halfS  :: Float -> IO Float
 foreign import ccall interruptible "ffithread.h ft_next" nextS :: Ptr a -> IO (Ptr a)
 foreign import ccall safe   "ffithread.h ft_store" storeS :: Ptr CInt -> CInt -> IO ()
 foreign import ccall safe   "ffithread.h ft_fail"  failS  :: CInt -> IO CInt
+foreign import ccall safe   "ffithread.h ft_errno" errnoS :: CInt -> IO CInt
 foreign import ccall safe   "ffithread.h ft_twice" twiceS :: Int -> Int
 foreign import ccall        "ffithread.h &ft_twice" p_twice :: FunPtr (CInt -> IO CInt)
 foreign import ccall safe   "ffithread.h ft_apply" applyS :: FunPtr (CInt -> IO CInt) -> CInt -> IO CInt
@@ -65,6 +66,23 @@ values k = do
   _ <- evaluate (sum tw)        -- make the calls now
   return [ show (s1, s2), show h, show (p `minusPtr` nullPtr), show st, show (r, e)
          , show tw, show a, show (f1 == p_twice, f0 == nullFunPtr), show d, show n ]
+
+-- Each Haskell thread has its own errno.  A call starts with the errno of its
+-- thread, and what it leaves is that thread's, whichever OS thread makes the call.
+errnos :: IO ([CInt], [CInt])
+errnos = do
+  res <- newEmptyMVar
+  let calls e = do
+        setErrno (Errno e)
+        a <- errnoS (e + 1)
+        yield
+        b <- errnoS (e + 2)
+        Errno c <- getErrno
+        return [a, b, c]
+  _ <- forkIO $ calls 11 >>= putMVar res
+  xs <- calls 5
+  ys <- takeMVar res
+  return (xs, ys)
 
 -- Run the action while another thread is runnable.
 withSpinner :: IO a -> IO a
@@ -160,6 +178,7 @@ main = do
   alone <- (/= 0) <$> ft_other
   threads <- (/= 0) <$> withSpinner ft_other
   print (not alone, threads == wanted)
+  errnos >>= print
   -- A C function that blocks until Haskell lets it go on.
   let blocking :: Show a => a -> IO a -> IO ()
       blocking expected io = (if threads then io else return expected) >>= print

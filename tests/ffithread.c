@@ -111,6 +111,15 @@ ft_fail(int e)
   return -1;
 }
 
+/* Returns the errno of the caller, and sets it. */
+int
+ft_errno(int e)
+{
+  int old = errno;
+  errno = e;
+  return old;
+}
+
 int
 ft_twice(int x)
 {
