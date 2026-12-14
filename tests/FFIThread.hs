@@ -1,4 +1,4 @@
--- Foreign imports marked safe (or interruptible).  The runtime can make such a
+-- Foreign imports that are not marked unsafe.  The runtime can make such a
 -- call on another OS thread (WANT_THREADS), and then the other Haskell threads
 -- run while the C function does.
 -- The output is the same without WANT_THREADS: the parts where Haskell has to
@@ -23,6 +23,9 @@ foreign import ccall unsafe "ffithread.h ft_threads" ft_threads :: IO Int
 foreign import ccall unsafe "ffithread.h ft_init"    ft_init    :: IO Int
 -- Is the call made on another OS thread than the one that called ft_init?
 foreign import ccall safe   "ffithread.h ft_other"   ft_other   :: IO Int
+-- An import without a safety annotation is safe.
+foreign import ccall        "ffithread.h ft_other"   ft_other_d :: IO Int
+foreign import ccall unsafe "ffithread.h ft_other"   ft_other_u :: IO Int
 -- ft_wait blocks until some thread calls ft_release.
 foreign import ccall safe   "ffithread.h ft_wait"    ft_wait    :: Int -> IO Int
 foreign import ccall unsafe "ffithread.h ft_release" ft_release :: Int -> IO ()
@@ -178,6 +181,10 @@ main = do
   alone <- (/= 0) <$> ft_other
   threads <- (/= 0) <$> withSpinner ft_other
   print (not alone, threads == wanted)
+  -- So is an import without a safety annotation, and never one marked unsafe.
+  dflt <- (/= 0) <$> withSpinner ft_other_d
+  unsafe <- (/= 0) <$> withSpinner ft_other_u
+  print (dflt == wanted, not unsafe)
   errnos >>= print
   -- A C function that blocks until Haskell lets it go on.
   let blocking :: Show a => a -> IO a -> IO ()

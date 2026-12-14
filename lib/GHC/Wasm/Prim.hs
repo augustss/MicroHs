@@ -69,7 +69,7 @@ freeJSVal v = withForeignPtr (primUnsafeCoerce v) c_js_free_jsval
   -- collected.  That is harmless as long as handles are not reused, i.e., until the
   -- handle counter wraps around (2^31 allocations).
 
-foreign import ccall "js_free_jsval" c_js_free_jsval :: Ptr () -> IO ()
+foreign import ccall unsafe "js_free_jsval" c_js_free_jsval :: Ptr () -> IO ()
 
 foreign import javascript unsafe "null" jsNull :: JSVal
 foreign import javascript unsafe "undefined" jsUndefined :: JSVal

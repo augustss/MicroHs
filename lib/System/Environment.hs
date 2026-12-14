@@ -47,7 +47,7 @@ withArgs as ioa = do
   primArrWrite aa 0 old
   return a
 
-foreign import ccall "getenv" c_getenv :: CString -> IO CString
+foreign import ccall unsafe "getenv" c_getenv :: CString -> IO CString
 
 lookupEnv :: String -> IO (Maybe String)
 lookupEnv var = do
@@ -82,7 +82,7 @@ chkKey :: String -> String -> IO ()
 chkKey msg key | null key || '=' `elem` key = throwIO (mkIOError InvalidArgument msg Nothing Nothing)
                | otherwise = return ()
 
-foreign import ccall "setenv" c_setenv :: CString -> CString -> Int -> IO Int
+foreign import ccall unsafe "setenv" c_setenv :: CString -> CString -> Int -> IO Int
 
 setEnv' :: String -> String -> IO ()
 setEnv' key value =
@@ -90,7 +90,7 @@ setEnv' key value =
     withCAString value $ \ cvalue ->
       throwErrnoIfMinus1_ "setenv" $ c_setenv ckey cvalue 1
 
-foreign import ccall "unsetenv" c_unsetenv :: CString -> IO Int
+foreign import ccall unsafe "unsetenv" c_unsetenv :: CString -> IO Int
 
 unsetEnv :: String -> IO ()
 unsetEnv key = do
@@ -98,7 +98,7 @@ unsetEnv key = do
   withCAString key $ \ ckey ->
     throwErrnoIfMinus1_ "unsetEnv" $ c_unsetenv ckey
 
-foreign import ccall get_executable_path :: IO CString
+foreign import ccall unsafe get_executable_path :: IO CString
 
 getExecutablePath :: IO FilePath
 getExecutablePath = do

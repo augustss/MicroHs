@@ -67,15 +67,15 @@ import System.IO.Open
 import System.IO.Unsafe
 
 -- BFILE stuff
-foreign import ccall "closeb"       c_closeb       ::                 Ptr BFILE -> IO ()
-foreign import ccall "flushb"       c_flushb       ::                 Ptr BFILE -> IO ()
-foreign import ccall "getb"         c_getb         ::                 Ptr BFILE -> IO Int
-foreign import ccall "ungetb"       c_ungetb       :: Int ->          Ptr BFILE -> IO ()
-foreign import ccall "putb"         c_putb         :: Int ->          Ptr BFILE -> IO ()
-foreign import ccall "writeb"       c_writeb       :: Ptr a -> Int -> Ptr BFILE -> IO Int
-foreign import ccall "readb"        c_readb        :: Ptr a -> Int -> Ptr BFILE -> IO Int
-foreign import ccall "isattyb"      c_isattyb      ::                 Ptr BFILE -> IO Int
-foreign import ccall "filesizeb"    c_filesizeb    ::                 Ptr BFILE -> IO Int64
+foreign import ccall unsafe "closeb"       c_closeb       ::                 Ptr BFILE -> IO ()
+foreign import ccall unsafe "flushb"       c_flushb       ::                 Ptr BFILE -> IO ()
+foreign import ccall unsafe "getb"         c_getb         ::                 Ptr BFILE -> IO Int
+foreign import ccall unsafe "ungetb"       c_ungetb       :: Int ->          Ptr BFILE -> IO ()
+foreign import ccall unsafe "putb"         c_putb         :: Int ->          Ptr BFILE -> IO ()
+foreign import ccall unsafe "writeb"       c_writeb       :: Ptr a -> Int -> Ptr BFILE -> IO Int
+foreign import ccall unsafe "readb"        c_readb        :: Ptr a -> Int -> Ptr BFILE -> IO Int
+foreign import ccall unsafe "isattyb"      c_isattyb      ::                 Ptr BFILE -> IO Int
+foreign import ccall unsafe "filesizeb"    c_filesizeb    ::                 Ptr BFILE -> IO Int64
 
 ----------------------------------------------------------
 
@@ -284,7 +284,7 @@ splitTmp tmpl =
 
 -- Create a temporary file, take a prefix and a suffix
 -- and returns a malloc()ed string.
-foreign import ccall "tmpname" c_tmpname :: CString -> CString -> IO CString
+foreign import ccall unsafe "tmpname" c_tmpname :: CString -> CString -> IO CString
 
 chkNull :: String -> CString -> CString
 chkNull s p | p == nullPtr = error s

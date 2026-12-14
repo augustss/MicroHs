@@ -2,7 +2,7 @@
 
 #include "config.h"
 
-/* Call foreign imports that are marked safe on other OS threads, see mhs_ffi_call(). */
+/* Call foreign imports that are not marked unsafe on other OS threads, see mhs_ffi_call(). */
 #if !defined(WANT_THREADS)
 #define WANT_THREADS 0
 #endif
@@ -150,8 +150,8 @@ void *     apply_sp(uvalue_t, void *);
  * and Ti the type of argument i.  A type is written as in the names mhs_to_T and
  * mhs_from_T: Int, Int64, Word, Word64, Double, Float, Ptr or FunPtr.
  * The fourth argument is the call, where FFI...ARG(Ti, i) is the value of argument i.
- * An import that is marked safe (or interruptible) can be called on another OS
- * thread, see WANT_THREADS below; FFISAFEPUT(Ti, i) is for getting argument i there.
+ * An import that is not marked unsafe can be called on another OS thread, see
+ * WANT_THREADS below; FFISAFEPUT(Ti, i) is for getting argument i there.
  * In the macros s is the argument of the function that is defined.
  */
 
@@ -172,8 +172,8 @@ void *     apply_sp(uvalue_t, void *);
 
 #if WANT_THREADS
 /*
- * A foreign import that is marked safe (or interruptible) is called on another
- * OS thread when other Haskell threads can run in the meantime.
+ * A foreign import that is not marked unsafe is called on another OS thread
+ * when other Haskell threads can run in the meantime.
  * The values that go between the two OS threads are C values, in slots of this
  * type; every member fills a slot, so two calls have the same arguments exactly
  * when their slots have the same bytes.  A pointer is kept as a uintptr_t in u,

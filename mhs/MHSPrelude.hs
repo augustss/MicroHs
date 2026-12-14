@@ -111,8 +111,8 @@ appendDot x y =
   --x `append` pack "." `append` y
 
 -- Exported by the runtime system to indicate if GMP is desired.
-foreign import capi "want_gmp" want_gmp :: Int
-foreign import capi "want_imath" want_imath :: Int
+foreign import capi unsafe "want_gmp" want_gmp :: Int
+foreign import capi unsafe "want_imath" want_imath :: Int
 
 wantGMP :: Bool
 wantGMP = want_gmp /= 0

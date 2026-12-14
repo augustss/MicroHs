@@ -1832,9 +1832,10 @@ dump_q(const char *s, struct mqueue q)
 /***************** FOREIGN CALLS ON OTHER OS THREADS *****************/
 /*
  * All Haskell threads run on one OS thread, the evaluator, so while a C function
- * runs nothing else does.  A foreign import that is marked safe (or interruptible)
- * is therefore called on another OS thread, a pool thread, when another Haskell
- * thread could run in the meantime.  The function for such an import, which the
+ * runs nothing else does.  A foreign import that is not marked unsafe (so one that
+ * is safe or interruptible, or has no safety annotation) is therefore called on
+ * another OS thread, a pool thread, when another Haskell thread could run in the
+ * meantime.  The function for such an import, which the
  * FFISAFECALL macro in mhsffi.h defines, puts the arguments in an array of C values
  * and calls mhs_ffi_call().
  *
@@ -2095,7 +2096,7 @@ static void
 ffi_check_evaluator(void)
 {
   if (ffi_active && !thrd_equal(thrd_current(), ffi_evaluator))
-    ERR("a foreign import marked safe called back into Haskell from another OS thread");
+    ERR("a foreign import that is not marked unsafe called back into Haskell from another OS thread");
 }
 
 /* Can no other Haskell thread run while mt, the running thread, makes a foreign call?
@@ -5178,7 +5179,7 @@ lookupFFIname(const char *name)
       if (strcmp(xffi_table[i].ffi_name, name) == 0)
         return (value_t)(i + num_ffi);
   }
-  /* An import that is marked safe has the name @f, and a function of its own,
+  /* An import that is not marked unsafe has the name @f, and a function of its own,
    * which can make the call on another OS thread (see mhs_ffi_call()).
    * Without such a function, the ordinary one for f will do. */
   if (name[0] == '@')

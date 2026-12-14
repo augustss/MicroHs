@@ -12,7 +12,7 @@ import System.Directory
 import System.Exit
 import System.IO.Base
 
-foreign import ccall "system" systemc :: CString -> IO Int
+foreign import ccall unsafe "system" systemc :: CString -> IO Int
 
 callCommand :: String -> IO ()
 callCommand cmd = do

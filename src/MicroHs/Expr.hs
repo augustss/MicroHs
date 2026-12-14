@@ -141,10 +141,7 @@ data CallConv = Cccall | Ccapi | Cjavascript
 
 instance NFData CallConv where rnf x = x `seq` ()
 
--- NoSafety is an import without a safety annotation, which the Haskell report says
--- is safe.  It is kept apart from Safe, because a C import is only called on
--- another OS thread when it says safe (or interruptible), see ImpThread.
-data Safety = Unsafe | Safe | Interruptible | NoSafety
+data Safety = Unsafe | Safe | Interruptible
   deriving (Eq, Show)
 
 instance NFData Safety where rnf x = x `seq` ()
@@ -986,7 +983,7 @@ instance Pretty EDef where
       case mis of
         Nothing -> empty
         Just (h, is) -> text (if h then " hiding" else "") <> parens (ppCommaSep (map (pPrint0 l) is))
-    ForImp cc sf ie i t -> text "foreign import" <+> text (drop 1 $ show cc) <+> (if sf == NoSafety then empty else text (map toLower $ show sf)) <+> maybe empty (text . show) ie <+> pPrint0 l i <+> text "::" <+> pPrint0 l t
+    ForImp cc sf ie i t -> text "foreign import" <+> text (drop 1 $ show cc) <+> text (map toLower $ show sf) <+> maybe empty (text . show) ie <+> pPrint0 l i <+> text "::" <+> pPrint0 l t
     ForExp cc ie e t -> text "foreign export" <+> text (drop 1 $ show cc) <+> maybe empty (text . show) ie <+> pPrint0 l e   <+> text "::" <+> pPrint0 l t
     Infix (a, p) is -> text ("infix" ++ f a) <+> text (show p) <+> ppCommaSep (map (pPrint0 l) is)
       where f AssocLeft = "l"; f AssocRight = "r"; f AssocNone = ""

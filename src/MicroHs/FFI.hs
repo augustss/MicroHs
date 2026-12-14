@@ -137,7 +137,7 @@ type CCall = ([EType], EType, [String] -> String)
 --   FFIUNSAFECALL(mhs_f, n, R, cfun(FFIUNSAFEARG(T0, 0), ...))
 --   FFISAFECALL(mhsthr_f, n, R, cfun(FFISAFEARG(T0, 0), ...), FFISAFEPUT(T0, 0) ...)
 -- n is the number of arguments, R the type of the result, and Ti the type of argument i.
--- The runtime decides what a safe (or interruptible) import does differently: it can
+-- The runtime decides what an import that is not marked unsafe does differently: it can
 -- make the call on another OS thread, while the Haskell thread waits.  See mhsffi.h.
 mkCall :: Bool -> String -> CCall -> String
 mkCall safe f (as, r, call) =

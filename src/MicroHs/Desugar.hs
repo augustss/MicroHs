@@ -745,13 +745,13 @@ lazier def = def
 -- "wrapper"
 -- When the calling convention is ccall the 'expr' has to be a name,
 -- with capi it can be any C expression.
--- A call of a C function that is marked safe or interruptible can take a long
--- time, so it can be made on another OS thread (ImpThread) while the other
--- Haskell threads run.  An import without a safety annotation is called as an
--- unsafe one: handing a call over costs much more than a short call, and a
--- C function that runs on another OS thread cannot call back into Haskell.
+-- A call of a C function can take a long time, so it can be made on another OS
+-- thread (ImpThread) while the other Haskell threads run, unless the import is
+-- marked unsafe.  As in the Haskell report, an import without a safety annotation
+-- is safe (the parser says so).  Handing a call over costs much more than a short
+-- call, so the imports of the libraries are marked unsafe.
 parseImpEnt :: SLoc -> CallConv -> Safety -> String -> String -> ImpEnt
-parseImpEnt _ Cjavascript sf _ s = ImpJS (if sf == NoSafety then Safe else sf) s
+parseImpEnt _ Cjavascript sf _ s = ImpJS sf s
 parseImpEnt loc _cc sf ui s =
   case words s of
     ["dynamic"] -> thread ImpDynamic
@@ -767,8 +767,8 @@ parseImpEnt loc _cc sf ui s =
        rest'' c [] = c ui
        rest'' c [n] = c n
        rest'' _ _ = badForImp loc
-       thread ie | sf == Safe || sf == Interruptible = ImpThread ie
-                 | otherwise                         = ie
+       thread ie | sf == Unsafe = ie
+                 | otherwise    = ImpThread ie
 
 badForImp :: SLoc -> a
 badForImp loc = errorMessage loc "bad foreign import"
