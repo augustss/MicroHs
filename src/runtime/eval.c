@@ -1834,8 +1834,9 @@ dump_q(const char *s, struct mqueue q)
  * All Haskell threads run on one OS thread, the evaluator, so while a C function
  * runs nothing else does.  A foreign import that is marked safe (or interruptible)
  * is therefore called on another OS thread, a pool thread, when another Haskell
- * thread could run in the meantime.  The compiler makes the wrapper of such an
- * import put the arguments in an array of C values and call mhs_ffi_call().
+ * thread could run in the meantime.  The function for such an import, which the
+ * FFISAFECALL macro in mhsffi.h defines, puts the arguments in an array of C values
+ * and calls mhs_ffi_call().
  *
  * The Haskell thread waits as it does for a file descriptor: it leaves the run
  * queue and is rescheduled, which discards its stack.  When the call is done the

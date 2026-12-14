@@ -126,76 +126,26 @@ unThread (ImpThread ie) = ie
 unThread ie = ie
 
 mkMhsFun :: String -> String -> String
-mkMhsFun fn = mkFun ("mhs_" ++ fn)
-
-mkFun :: String -> String -> String
-mkFun name body = "from_t " ++ name ++ "(int s) { " ++ body ++ "; }"
+mkMhsFun fn body = "from_t mhs_" ++ fn ++ "(int s) { " ++ body ++ "; }"
 
 -- A call of a C function: the types of the arguments and of the result (they name
 -- the mhs_to_ and mhs_from_ functions), and the C code of the call, given the
 -- C code of the arguments.
 type CCall = ([EType], EType, [String] -> String)
 
--- The function for a call that is made right away:
---   from_t mhs_f(int s) { return mhs_from_R(s, n, f(mhs_to_T0(s, 0), ...)); }
-mkCall :: String -> CCall -> String
-mkCall name (as, r, call) =
-  let len = length as
-      c = call (zipWith mkArg as [0..])
-  in  mkFun name $
-        if isUnit r then
-          c ++ "; return mhs_from_Unit(s, " ++ show len ++ ")"
-        else
-          "return " ++ mkRet r len c
-
--- The function for a call that can be made on another OS thread, while the Haskell
--- thread waits (an import marked safe or interruptible), see mhs_ffi_call() in the
--- runtime.  The arguments and the result go via an array of C values, since only the
--- OS thread that runs Haskell can use mhs_to_ and mhs_from_:
---   static void mhsrun_f(union mhs_ffi_val *a) { a[n].i = f((intptr_t)a[0].i, ...); }
---   from_t mhsthr_f(int s) { union mhs_ffi_val a[n+1]; a[0].i = mhs_to_Int(s, 0); ...;
---                            mhs_ffi_call(mhsrun_f, a, n); return mhs_from_Int(s, n, (intptr_t)a[n].i); }
--- A runtime without WANT_THREADS gets the function of mkCall.
-mkThreadCall :: String -> CCall -> String
-mkThreadCall f cc@(as, r, call) =
-  let n = length as
-      slot, get :: EType -> Int -> String
-      slot t i = "a[" ++ show i ++ "]." ++ m where (m, _, _) = slotOf t
-      get t i = from ++ slot t i where (_, _, from) = slotOf t
-      put :: EType -> Int -> String -> String
-      put t i e = slot t i ++ " = " ++ (if null to then e else to ++ "(" ++ e ++ ")") where (_, to, _) = slotOf t
-      c = call (zipWith get as [0..])
-      run | isUnit r  = c
-          | otherwise = put r n c
-      res | isUnit r  = "mhs_from_Unit(s, " ++ show n ++ ")"
-          | otherwise = mkRet r n (get r n)
-      runName = "mhsrun_" ++ f
-      name = "mhsthr_" ++ f
-  in  "#if WANT_THREADS\n" ++
-      "static void " ++ runName ++ "(union mhs_ffi_val *a) { " ++ run ++ "; }\n" ++
-      mkFun name ("union mhs_ffi_val a[" ++ show (n + 1) ++ "]; " ++
-                  concat (zipWith3 (\ t i e -> put t i e ++ "; ") as [0..] (zipWith mkArg as [0..])) ++
-                  "mhs_ffi_call(" ++ runName ++ ", a, " ++ show n ++ "); " ++
-                  "return " ++ res) ++ "\n" ++
-      "#else\n" ++
-      mkCall name cc ++ "\n" ++
-      "#endif"
-
--- How a C value of the type is kept in a union mhs_ffi_val:
--- the member, the cast that stores it, and the cast that gets it back.
--- A member is 64 bits, so that all the bytes of a slot are those of its value.
-slotOf :: EType -> (String, String, String)
-slotOf t =
-  case cTypeHsName t of
-    "Float"  -> ("d", "", "(flt32_t)")
-    "Double" -> ("d", "", "")
-    "Int"    -> ("i", "", "(intptr_t)")
-    "Int64"  -> ("i", "", "")
-    "Word"   -> ("u", "", "(uintptr_t)")
-    "Word64" -> ("u", "", "")
-    "Ptr"    -> ("u", "(uintptr_t)", "(void *)(uintptr_t)")
-    "FunPtr" -> ("u", "(uintptr_t)", "(HsFunPtr)(uintptr_t)")
-    _        -> errorMessage (getSLoc t) $ "Not a valid C type: " ++ showEType t
+-- The function for an import of a C function is defined by a macro of the runtime:
+--   FFIUNSAFECALL(mhs_f, n, R, cfun(FFIUNSAFEARG(T0, 0), ...))
+--   FFISAFECALL(mhsthr_f, n, R, cfun(FFISAFEARG(T0, 0), ...), FFISAFEPUT(T0, 0) ...)
+-- n is the number of arguments, R the type of the result, and Ti the type of argument i.
+-- The runtime decides what a safe (or interruptible) import does differently: it can
+-- make the call on another OS thread, while the Haskell thread waits.  See mhsffi.h.
+mkCall :: Bool -> String -> CCall -> String
+mkCall safe f (as, r, call) =
+  let kind = if safe then "SAFE" else "UNSAFE"
+      each m = zipWith (\ t i -> "FFI" ++ kind ++ m ++ "(" ++ cTypeHsName t ++ ", " ++ show i ++ ")") as [0::Int ..]
+      name = (if safe then "mhsthr_" else "mhs_") ++ f
+  in  "FFI" ++ kind ++ "CALL(" ++
+      intercalate ", " ([name, show (length as), cTypeHsName r, call (each "ARG")] ++ [unwords (each "PUT") | safe]) ++ ")"
 
 checkIO :: EType -> EType
 checkIO iot =
@@ -232,10 +182,10 @@ mkHdr (ImpStatic _ IPtr fn, f, iot, _) =
               Nothing -> errorMessage (getSLoc r) "foreign & must be Ptr/FunPtr"
       body = "return " ++ mkRet r 0 (s ++ "&" ++ fn)
   in  mkMhsFun ("addr_" ++ f) body
-mkHdr (ImpStatic _ IFunc fn, f, t, _) = mkCall ("mhs_" ++ f) (staticCall fn t)
-mkHdr (ImpThread (ImpStatic _ IFunc fn), f, t, _) = mkThreadCall f (staticCall fn t)
-mkHdr (ImpDynamic, f, t, _) = mkCall ("mhs_" ++ f) (dynamicCall t)
-mkHdr (ImpThread ImpDynamic, f, t, _) = mkThreadCall f (dynamicCall t)
+mkHdr (ImpStatic _ IFunc fn, f, t, _) = mkCall False f (staticCall fn t)
+mkHdr (ImpThread (ImpStatic _ IFunc fn), f, t, _) = mkCall True f (staticCall fn t)
+mkHdr (ImpDynamic, f, t, _) = mkCall False f (dynamicCall t)
+mkHdr (ImpThread ImpDynamic, f, t, _) = mkCall True f (dynamicCall t)
 mkHdr (ImpStatic _ IValue val, f, t, _) =
   let (as, ior) = getArrows t
       r = checkIO ior
