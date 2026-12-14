@@ -5,9 +5,9 @@ TMHS=$(MHS) $(MHSTARGET) $(MHSOUTPUT)
 EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
-.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread
+.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback
 
-alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
+alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
 
 cache:
 	rm -f .mhscache
@@ -47,6 +47,10 @@ testfordynamic:
 # Imports marked safe, whose calls the runtime can make on other OS threads (WANT_THREADS).
 testffithread:
 	$(TMHS) -optc -I. FFIThread ffithread.c -oFFIThread.exe && ./FFIThread.exe > FFIThread.out && diff FFIThread.ref FFIThread.out
+
+# Callbacks into Haskell from C running on pool threads and external pthreads.
+testfficallback:
+	$(TMHS) -optc -I. FFICallback fficallback.c -oFFICallback.exe && ./FFICallback.exe > FFICallback.out && diff FFICallback.ref FFICallback.out
 
 testforimpforall:
 	$(TMHS) ForImpForall -of.exe && ./f.exe > ForImpForall.out && diff ForImpForall.ref ForImpForall.out

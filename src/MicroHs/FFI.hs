@@ -40,6 +40,10 @@ makeFFI _ forExps exclude dss =
       mkSig (_, i, CType t, js) = let (as, ior) = getArrows t in mkExportSig js i as ior ++ ";"
       header = unlines
         ["#include <stdint.h>",
+         "#if !defined(MHS_HSFUNPTR_TYPEDEF)",
+         "#define MHS_HSFUNPTR_TYPEDEF",
+         "typedef void (*HsFunPtr)(void);",
+         "#endif",
          "#if defined(__cplusplus)",
          "extern \"C\" {",
          "#endif",
@@ -90,24 +94,32 @@ mkExportWrapper :: Int -> (Ident, Ident, CType, IsJavascript) -> String
 mkExportWrapper no (_, n, CType t, js) = unlines $
   let (as, ior) = getArrows t
       r = checkIO ior
-      outT = expTypeName js r
-      arg k a = "  mhs_from_" ++ expTypeHsName js a ++ "(ffe_alloc(), 0, _x" ++ show k ++ "); ffe_apply();"
-      eval = if eqEType r ior then "ffe_eval()" else "ffe_exec()"
+      isIO = if eqEType r ior then "0" else "1"
+      argNames = map (expTypeHsName js) as
+      argCodes = map expTypeCode argNames
+      retName = expTypeHsName js r
+      retCode = expTypeCode retName
+      put i nm = "  MHS_FFI_PUT_" ++ nm ++ "(_a[" ++ show i ++ "], _x" ++ show (i + 1) ++ ");"
+      call = "  mhs_ffe_call(" ++ show no ++ ", " ++ isIO ++ ", \"" ++ argCodes ++ "\", '" ++ [retCode] ++ "', _a);"
   in  [(if js then "EMSCRIPTEN_KEEPALIVE " else "") ++ mkExportSig js n as ior ++ " {",
-       "  gc_check(" ++ show (2 * length as + 4) ++ ");",
-       "  ffe_push(xffe_table[" ++ show no ++ "].ffe_value);" ]
-      ++ zipWith arg [1::Int ..] as ++
-      if isUnit r then
-        [ "  (void)" ++ eval ++ ";",
-          "  ffe_pop();",
-          "}"
-        ]
-       else
-        [ "  " ++ outT ++ " _res = mhs_to_" ++ expTypeHsName js r ++ "(" ++ eval ++ ", -1);",
-          "  ffe_pop();",
-          "  return _res;",
-          "}"
-        ]
+       "  union mhs_ffi_val _a[" ++ show (length as + 1) ++ "];"]
+      ++ zipWith put [0::Int ..] argNames ++
+      [call] ++
+      (if isUnit r then [] else ["  return MHS_FFI_GET_" ++ retName ++ "(_a[" ++ show (length as) ++ "]);"]) ++
+      ["}"]
+
+expTypeCode :: String -> Char
+expTypeCode "Unit"   = 'U'
+expTypeCode "Bool"   = 'B'
+expTypeCode "Int"    = 'I'
+expTypeCode "Int64"  = 'L'
+expTypeCode "Word"   = 'W'
+expTypeCode "Word64" = 'Q'
+expTypeCode "Double" = 'D'
+expTypeCode "Float"  = 'F'
+expTypeCode "Ptr"    = 'P'
+expTypeCode "FunPtr" = 'X'
+expTypeCode s        = mhsError $ "expTypeCode: " ++ s
 
 inRuntime :: (ImpEnt, String, EType, IdentModule) -> Bool
 inRuntime (ImpThread (ImpStatic iincs IFunc _), n, _, _) =
@@ -483,6 +495,7 @@ expTypeHsName _ t = cTypeHsName t
 -- Use to construct 'foreign export ccall' signature.
 cTypeName :: EType -> String
 cTypeName (EApp (EVar ptr) _t) | ptr == identPtr = "void*"
+                               | ptr == identFunPtr = "HsFunPtr"
 cTypeName (EVar i) | Just c <- lookup (unIdent i) cTypes = c
 cTypeName t = errorMessage (getSLoc t) $ "Not a valid C type: " ++ showEType t
 

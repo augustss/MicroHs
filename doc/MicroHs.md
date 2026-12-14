@@ -361,9 +361,9 @@ foreign import ccall unsafe "unistd.h getpid" getpid :: IO CInt
 ```
 Handing a call to another OS thread costs a few microseconds, so mark an import `unsafe` when the C function is quick and cannot block; the imports of the libraries are. An `unsafe` import is always called on the OS thread that runs Haskell, and so is the C code of a `"value EXPR"` import. Some things to know about calls that are made on another OS thread:
 * The C function runs at the same time as the Haskell program and as other such calls, and on a different OS thread each time, so it must be thread-safe and must not depend on thread-local state.
-* It must not call back into Haskell (a `foreign export` function, or a `StablePtr` to a function); that is a fatal error. So, unlike in GHC, an import of a C function that calls back into Haskell has to be marked `unsafe`.
+* It may call back into Haskell (`foreign export ccall` functions, `apply_sp`, `hs_perform_gc`, and `hs_free_stable_ptr`). A callback from another OS thread runs as its own Haskell thread on the evaluator, so it can freely block on `MVar`s or `threadDelay`, fork threads, and make nested `safe` foreign calls. A callback from an `unsafe` import runs directly on the evaluator's OS thread and must not block.
 * An exception thrown to the calling thread (e.g., by `killThread` or `timeout`) is not delivered until the C function has returned.
-* `errno` is that of the call, as usual.
+* `errno` is preserved across both foreign calls and callbacks.
 * The OS threads come from a pool. A new one is started when a call finds none idle, without any limit, and a thread that finds nothing to do ends when 4 others are idle already. Each has a 1 MB stack. Change this by compiling the runtime with `-DTHREAD_MAX_IDLE=N` or `-DTHREAD_STACK_SIZE=N`.
 
 This needs a runtime that is compiled with `WANT_THREADS`, which the Unix and Windows configurations turn on (turn it off with `-optc -DWANT_THREADS=0`). Without it, e.g., with emscripten, a safe import is called as an `unsafe` one. The same goes for runtime-internal C functions without a header, and for a program that is run with `-r`.

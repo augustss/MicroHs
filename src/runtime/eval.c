@@ -1432,6 +1432,8 @@ struct handler {
 
 /***************** THREAD ******************/
 
+struct ffi_cb;
+
 struct mthread {
   enum th_state   mt_state;      /* thread state */
   enum mask_state mt_mask;       /* making state. */
@@ -1465,6 +1467,7 @@ struct mthread {
   struct ffi_job *mt_ffi;        /* A finished foreign call that another OS thread made for us,
                                   * until we take its result.  See mhs_ffi_call(). */
 #endif
+  struct ffi_cb  *mt_cb;         /* Foreign export / apply_sp callback waiting for this thread. */
 #if WANT_ERRNO
   int             mt_errno;      /* saved C errno for this thread */
 #endif
@@ -1499,6 +1502,7 @@ NODEPTR          the_exn;       /* Used to propagate the exception for longjmp(s
 /****** StablePtr ******/
 
 size_t sp_capacity = 4;         /* initial size of stable pointer table */
+size_t sp_count = 0;            /* number of live stable pointers */
 NODEPTR *sp_table;              /* stable pointer table */
 
 static void
@@ -1529,6 +1533,7 @@ new_stableptr(NODEPTR n)
       sp_table[j] = NIL_NODEPTR;
   }
   sp_table[i] = n;
+  sp_count++;
   return (uvalue_t)i;
 }
 
@@ -1547,6 +1552,7 @@ free_stableptr(uvalue_t sp)
     ERR("free_stableptr");
   COUNT(num_stable_free);
   sp_table[sp] = NIL_NODEPTR;
+  sp_count--;
 }
 
 /* The order of these must be kept in sync with Control.Exception.Internal.rtsExn */
@@ -1853,6 +1859,40 @@ dump_q(const char *s, struct mqueue q)
 }
 #endif  /* THREAD_DEBUG */
 
+/* Foreign export / apply_sp callback request.
+ * When called from another OS thread (cb_async = true), this lives on the
+ * caller's C stack while it waits on cb_cond, and contains only C values (no
+ * NODEPTRs, so GC never needs to scan ffi_cb_queue). */
+enum ffi_cb_kind { CB_EXPORT, CB_APPLY_SP, CB_GC };
+
+struct ffi_cb {
+#if WANT_THREADS
+  struct ffi_cb    *cb_next;      /* next in ffi_cb_queue */
+  cnd_t             cb_cond;      /* caller waits here until cb_done */
+  bool              cb_done;      /* evaluator has finished the callback */
+  bool              cb_async;     /* true: another OS thread waits on cb_cond */
+  bool              cb_from_pool; /* true: caller is an FFI pool thread */
+#endif
+  enum ffi_cb_kind  cb_kind;
+  int               cb_export;    /* index into xffe_table (CB_EXPORT) */
+  uvalue_t          cb_sp;        /* StablePtr (CB_APPLY_SP) */
+  bool              cb_io;        /* IO action vs pure value */
+  const char       *cb_args;      /* argument type codes */
+  char              cb_ret;       /* result type code */
+  int               cb_nargs;     /* number of arguments */
+  union mhs_ffi_val *cb_vals;     /* cb_nargs arguments, then result slot */
+#if WANT_ERRNO
+  int               cb_errno;     /* caller's errno in, callback's errno out */
+#endif
+};
+
+/* Nesting depth of synchronous callbacks from unsafe foreign calls on the
+ * evaluator OS thread (must not yield/block across the C stack frame). */
+static int in_direct_callback = 0;
+
+static NODEPTR ffe_build_cb(struct ffi_cb *cb);
+static void ffe_complete_cb(struct mthread *mt, NODEPTR res);
+
 #if WANT_THREADS
 /***************** FOREIGN CALLS ON OTHER OS THREADS *****************/
 /*
@@ -1860,9 +1900,10 @@ dump_q(const char *s, struct mqueue q)
  * runs nothing else does.  A foreign import that is not marked unsafe (so one that
  * is safe or interruptible, or has no safety annotation) is therefore called on
  * another OS thread, a pool thread, when another Haskell thread could run in the
- * meantime.  The function for such an import, which the
- * FFISAFECALL macro in mhsffi.h defines, puts the arguments in an array of C values
- * and calls mhs_ffi_call().
+ * meantime (or when the program has foreign exports / StablePtrs and C could call
+ * back into Haskell).  The function for such an import, which the FFISAFECALL
+ * macro in mhsffi.h defines, puts the arguments in an array of C values and calls
+ * mhs_ffi_call().
  *
  * The Haskell thread waits as it does for a file descriptor: it leaves the run
  * queue and is rescheduled, which discards its stack.  When the call is done the
@@ -1876,8 +1917,13 @@ dump_q(const char *s, struct mqueue q)
  *
  * A thread that waits for a call is not interrupted: an exception thrown to it is
  * raised when the call has returned.
- * The C function cannot call back into Haskell (a foreign export, or apply_sp),
- * because that would run the evaluator on the pool thread; it is a fatal error.
+ *
+ * If C code on another OS thread calls back into Haskell (a foreign export or
+ * apply_sp), it packs its C arguments into a stack-local struct ffi_cb, posts it
+ * to ffi_cb_queue, wakes the evaluator, and waits on cb_cond.  The evaluator
+ * spawns a fresh green thread for the callback in check_ffi() (so callbacks can
+ * freely block on MVars, forkIO, and make nested safe FFI calls), and signals
+ * cb_cond with the result and errno when that green thread finishes.
  */
 
 /* The most pool threads that wait for a call.  A call for which no thread waits
@@ -1893,8 +1939,9 @@ dump_q(const char *s, struct mqueue q)
 
 /* A foreign call for a pool thread. */
 struct ffi_job {
-  struct ffi_job   *fj_next;    /* next in ffi_todo or ffi_done */
+  struct ffi_job   *fj_next;    /* next in ffi_todo, ffi_running, or ffi_done */
   struct mthread   *fj_thread;  /* the Haskell thread that waits for the call */
+  thrd_t            fj_worker;  /* the pool thread running fj_run (while in ffi_running) */
   void            (*fj_run)(union mhs_ffi_val *); /* makes the call */
   int               fj_nargs;   /* number of arguments */
 #if WANT_ERRNO
@@ -1908,16 +1955,31 @@ struct ffi_queue {
   struct ffi_job *fq_tail;
 };
 
+struct ffi_cb_queue {
+  struct ffi_cb *cq_head;
+  struct ffi_cb *cq_tail;
+};
+
+/* Deferred hs_free_stable_ptr() calls from non-evaluator OS threads. */
+struct ffi_free_sp {
+  struct ffi_free_sp *fs_next;
+  uvalue_t            fs_sp;
+};
+
 static mtx_t ffi_mtx;           /* protects the variables from here to ffi_sleeping */
 static cnd_t ffi_work;          /* a pool thread without work waits here */
 static struct ffi_queue ffi_todo = { 0, 0 }; /* the calls to make */
+static struct ffi_job  *ffi_running = 0;     /* calls currently running in ffi_worker */
 static struct ffi_queue ffi_done = { 0, 0 }; /* the calls made, until check_ffi() takes them */
+static struct ffi_cb_queue ffi_cb_queue = { 0, 0 }; /* callbacks from other OS threads */
+static struct ffi_free_sp *ffi_free_sp_head = 0;    /* deferred hs_free_stable_ptr() */
 static int ffi_num_todo = 0;    /* length of ffi_todo */
 static int ffi_num_idle = 0;    /* pool threads that wait for work */
 static int ffi_num_threads = 0; /* all pool threads */
 static int ffi_max_threads = 0; /* the most pool threads there have been */
-static bool ffi_sleeping = false; /* the evaluator sleeps until a call is done; wake it */
+static bool ffi_sleeping = false; /* the evaluator sleeps until a call/callback arrives; wake it */
 #if WANT_IO_POLL
+static bool ffi_wake_open = false; /* ffi_wake pipe has been opened */
 static int ffi_wake[2];         /* a pipe: the evaluator sleeps in poll(), a byte wakes it */
 #else
 static cnd_t ffi_wake;          /* the evaluator sleeps here */
@@ -1927,9 +1989,17 @@ static cnd_t ffi_wake;          /* the evaluator sleeps here */
 static bool ffi_active = false; /* ffi_init() has been called */
 static thrd_t ffi_evaluator;    /* the OS thread that called it */
 static int ffi_num_waiting = 0; /* Haskell threads in ts_wait_ffi */
+static int ffi_num_in_cb = 0;   /* pool threads currently waiting for a Haskell callback */
 counter_t num_ffi_thread = 0;   /* foreign calls made by pool threads */
 
 extern bool in_raise;
+
+/* Can C code possibly call back into Haskell? */
+static INLINE bool
+ffi_can_callback(void)
+{
+  return (xffe_table && xffe_table[0].ffe_name) || sp_count > 0;
+}
 
 static void
 ffi_put(struct ffi_queue *q, struct ffi_job *job)
@@ -1942,10 +2012,54 @@ ffi_put(struct ffi_queue *q, struct ffi_job *job)
   q->fq_tail = job;
 }
 
+static void
+ffi_put_cb(struct ffi_cb_queue *q, struct ffi_cb *cb)
+{
+  cb->cb_next = 0;
+  if (q->cq_tail)
+    q->cq_tail->cb_next = cb;
+  else
+    q->cq_head = cb;
+  q->cq_tail = cb;
+}
+
+/* Wake the evaluator if it is sleeping.  Called with ffi_mtx held. */
+static void
+ffi_wake_evaluator(void)
+{
+  if (ffi_sleeping) {
+    /* Clearing the flag makes this the only wake-up until the evaluator sleeps again. */
+    ffi_sleeping = false;
+#if WANT_IO_POLL
+    char c = 0;
+    ssize_t r;
+    do {
+      r = write(ffi_wake[1], &c, 1);
+    } while (r < 0 && errno == EINTR);
+    if (r != 1)
+      ERR("ffi_wake_evaluator: write");
+#else
+    cnd_signal(&ffi_wake);
+#endif
+  }
+}
+
+/* Is OS thread me currently executing a foreign call in the pool?  Called with ffi_mtx held. */
+static bool
+ffi_is_pool_thread_locked(thrd_t me)
+{
+  for (struct ffi_job *j = ffi_running; j; j = j->fj_next) {
+    if (thrd_equal(j->fj_worker, me))
+      return true;
+  }
+  return false;
+}
+
 /* A pool thread: make calls from ffi_todo. */
 static void
 ffi_worker(void)
 {
+  thrd_t self = thrd_current();
   mtx_lock(&ffi_mtx);
   for (;;) {
     struct ffi_job *job = ffi_todo.fq_head;
@@ -1961,6 +2075,9 @@ ffi_worker(void)
     if (!ffi_todo.fq_head)
       ffi_todo.fq_tail = 0;
     ffi_num_todo--;
+    job->fj_worker = self;
+    job->fj_next = ffi_running;
+    ffi_running = job;
     mtx_unlock(&ffi_mtx);
 
 #if WANT_ERRNO
@@ -1972,23 +2089,14 @@ ffi_worker(void)
 #endif
 
     mtx_lock(&ffi_mtx);
-    ffi_put(&ffi_done, job);
-    if (ffi_sleeping) {
-      /* The evaluator has nothing to run: wake it.  Clearing the flag makes this
-       * the only wake-up until the evaluator sleeps again. */
-      ffi_sleeping = false;
-#if WANT_IO_POLL
-      char c = 0;
-      ssize_t r;
-      do {
-        r = write(ffi_wake[1], &c, 1);
-      } while (r < 0 && errno == EINTR);
-      if (r != 1)
-        ERR("ffi_worker: write");
-#else
-      cnd_signal(&ffi_wake);
-#endif
+    for (struct ffi_job **p = &ffi_running; *p; p = &(*p)->fj_next) {
+      if (*p == job) {
+        *p = job->fj_next;
+        break;
+      }
     }
+    ffi_put(&ffi_done, job);
+    ffi_wake_evaluator();
   }
   ffi_num_threads--;
   mtx_unlock(&ffi_mtx);
@@ -1997,14 +2105,11 @@ ffi_worker(void)
 static void
 ffi_init(void)
 {
+  if (ffi_active)
+    return;
   if (mtx_init(&ffi_mtx, mtx_plain) != thrd_success || cnd_init(&ffi_work) != thrd_success)
     ERR("ffi_init");
-#if WANT_IO_POLL
-  if (pipe(ffi_wake) < 0)
-    ERR("ffi_init: pipe");
-  for (int i = 0; i < 2; i++)
-    (void)fcntl(ffi_wake[i], F_SETFD, FD_CLOEXEC); /* not for the processes we start */
-#else
+#if !WANT_IO_POLL
   if (cnd_init(&ffi_wake) != thrd_success)
     ERR("ffi_init");
 #endif
@@ -2038,19 +2143,64 @@ ffi_submit(struct ffi_job *job)
   return ok;
 }
 
-/* Make the Haskell threads runnable whose foreign calls are done. */
+/* Submit a callback from a non-evaluator OS thread and wait for its result. */
+static void
+ffi_submit_cb(struct ffi_cb *cb)
+{
+  if (cnd_init(&cb->cb_cond) != thrd_success)
+    ERR("ffi_submit_cb: cnd_init");
+  cb->cb_done = false;
+  cb->cb_async = true;
+  mtx_lock(&ffi_mtx);
+  cb->cb_from_pool = ffi_is_pool_thread_locked(thrd_current());
+  ffi_put_cb(&ffi_cb_queue, cb);
+  ffi_wake_evaluator();
+  while (!cb->cb_done)
+    (void)cnd_wait(&cb->cb_cond, &ffi_mtx);
+  mtx_unlock(&ffi_mtx);
+  cnd_destroy(&cb->cb_cond);
+}
+
+/* Queue hs_free_stable_ptr() from a non-evaluator OS thread. */
+static void
+ffi_submit_free_sp(uvalue_t sp)
+{
+  struct ffi_free_sp *f = malloc(sizeof *f);
+  if (!f)
+    ERR("ffi_submit_free_sp: malloc");
+  f->fs_sp = sp;
+  mtx_lock(&ffi_mtx);
+  f->fs_next = ffi_free_sp_head;
+  ffi_free_sp_head = f;
+  mtx_unlock(&ffi_mtx);
+}
+
+/* Process finished foreign calls, pending callbacks, and deferred StablePtr frees. */
 static void
 check_ffi(void)
 {
-  struct ffi_job *job, *next;
+  struct ffi_job *job, *jnext;
+  struct ffi_cb *cb, *cnext;
+  struct ffi_free_sp *fsp, *fnext;
 
   mtx_lock(&ffi_mtx);
   job = ffi_done.fq_head;
   ffi_done.fq_head = ffi_done.fq_tail = 0;
+  cb = ffi_cb_queue.cq_head;
+  ffi_cb_queue.cq_head = ffi_cb_queue.cq_tail = 0;
+  fsp = ffi_free_sp_head;
+  ffi_free_sp_head = 0;
   mtx_unlock(&ffi_mtx);
-  for (; job; job = next) {
+
+  for (; fsp; fsp = fnext) {
+    fnext = fsp->fs_next;
+    free_stableptr(fsp->fs_sp);
+    free(fsp);
+  }
+
+  for (; job; job = jnext) {
     struct mthread *mt = job->fj_thread;
-    next = job->fj_next;
+    jnext = job->fj_next;
     mt->mt_ffi = job;           /* mhs_ffi_call() takes the result from it */
     ffi_num_waiting--;
     add_runq_tail(mt);
@@ -2059,18 +2209,49 @@ check_ffi(void)
       printf("check_ffi: %d done\n", (int)mt->mt_id);
 #endif  /* THREAD_DEBUG */
   }
+
+  for (; cb; cb = cnext) {
+    cnext = cb->cb_next;
+    if (cb->cb_kind == CB_GC) {
+      gc();
+      mtx_lock(&ffi_mtx);
+      cb->cb_done = true;
+      (void)cnd_signal(&cb->cb_cond);
+      mtx_unlock(&ffi_mtx);
+      continue;
+    }
+    NODEPTR root = ffe_build_cb(cb);
+    struct mthread *ct = new_thread(root);
+    ct->mt_cb = cb;
+#if WANT_ERRNO
+    ct->mt_errno = cb->cb_errno;
+#endif
+    if (cb->cb_from_pool)
+      ffi_num_in_cb++;
+#if THREAD_DEBUG
+    if (thread_trace)
+      printf("check_ffi: spawned callback thread %d\n", (int)ct->mt_id);
+#endif  /* THREAD_DEBUG */
+  }
 }
 
 #if WANT_IO_POLL
-/* The evaluator is going to sleep in poll().  Returns false if a call is done
- * already.  Otherwise the next call that is done writes a byte to ffi_wake. */
+/* The evaluator is going to sleep in poll().  Returns false if a call or callback
+ * is ready already.  Otherwise the next one writes a byte to ffi_wake. */
 static bool
 ffi_sleep(void)
 {
   bool r;
 
+  if (!ffi_wake_open) {
+    if (pipe(ffi_wake) < 0)
+      ERR("ffi_sleep: pipe");
+    for (int i = 0; i < 2; i++)
+      (void)fcntl(ffi_wake[i], F_SETFD, FD_CLOEXEC); /* not for the processes we start */
+    ffi_wake_open = true;
+  }
   mtx_lock(&ffi_mtx);
-  r = !ffi_done.fq_head;
+  r = !ffi_done.fq_head && !ffi_cb_queue.cq_head;
   ffi_sleeping = r;
   mtx_unlock(&ffi_mtx);
   return r;
@@ -2083,7 +2264,7 @@ ffi_awake(void)
   bool woken;
 
   mtx_lock(&ffi_mtx);
-  woken = !ffi_sleeping;        /* a pool thread cleared it, and wrote the byte before it unlocked */
+  woken = !ffi_sleeping;        /* a worker/caller cleared it, and wrote the byte before unlocking */
   ffi_sleeping = false;
   mtx_unlock(&ffi_mtx);
   if (woken) {
@@ -2097,13 +2278,13 @@ ffi_awake(void)
   }
 }
 #else  /* WANT_IO_POLL */
-/* The evaluator sleeps until a foreign call is done, or until usecs microseconds
- * have passed if usecs is not negative.  It can also wake up for no reason. */
+/* The evaluator sleeps until a foreign call or callback arrives, or until usecs
+ * microseconds have passed if usecs is not negative.  It can also wake up early. */
 static void
 ffi_wait(int64_t usecs)
 {
   mtx_lock(&ffi_mtx);
-  if (!ffi_done.fq_head && usecs != 0) {
+  if (!ffi_done.fq_head && !ffi_cb_queue.cq_head && usecs != 0) {
     ffi_sleeping = true;
     if (usecs < 0) {
       (void)cnd_wait(&ffi_wake, &ffi_mtx);
@@ -2126,23 +2307,22 @@ ffi_wait(int64_t usecs)
 }
 #endif  /* WANT_IO_POLL */
 
-/* Code that needs the evaluator checks that it is not on a pool thread. */
+/* Code that needs the evaluator checks that it is not on another OS thread. */
 static void
 ffi_check_evaluator(void)
 {
   if (ffi_active && !thrd_equal(thrd_current(), ffi_evaluator))
-    ERR("a foreign import that is not marked unsafe called back into Haskell from another OS thread");
+    ERR("a foreign import that is not marked unsafe called an evaluator-only entry point from another OS thread");
 }
 
 /* Can no other Haskell thread run while mt, the running thread, makes a foreign call?
- * Then the call can be made on this OS thread.
- * No thread is runnable, and none waits for a timer, a file descriptor or a
- * foreign call.  A thread that waits for an MVar waits for another thread to act,
- * except for the main thread, which a SIGINT interrupts whatever it waits for. */
+ * Then the call can be made on this OS thread, provided C cannot call back into
+ * Haskell (if exports or StablePtrs exist, run on a pool thread so callbacks can
+ * freely block, forkIO, and re-enter C without a C frame on the evaluator stack). */
 static bool
 ffi_alone(struct mthread *mt)
 {
-  if (mt->mt_queue || timeq.mq_head || pollq.mq_head || ffi_num_waiting)
+  if (mt->mt_queue || timeq.mq_head || pollq.mq_head || ffi_num_waiting || ffi_can_callback())
     return false;
 #if WANT_SIGINT
   if (mt->mt_id != MAIN_THREAD)
@@ -2186,7 +2366,7 @@ mhs_ffi_call(void (*run)(union mhs_ffi_val *), union mhs_ffi_val *vals, int narg
       return;
   }
 
-  if (!mt || in_raise || ffi_alone(mt)) {
+  if (!mt || in_raise || in_direct_callback || ffi_alone(mt)) {
     run(vals);
     return;
   }
@@ -2270,15 +2450,15 @@ check_pollq(int timeout)
     printf("check_pollq: enter poll(_, %d, %d)\n", nfds, timeout);
 #endif  /* THREAD_DEBUG */
 #if WANT_THREADS
-  /* When we are going to wait, also wait for a foreign call to be done. */
+  /* When we are going to wait, also wait for a foreign call or callback. */
   bool wake = false;
-  if (timeout != 0 && ffi_num_waiting) {
+  if (timeout != 0 && ffi_active && (ffi_num_waiting > ffi_num_in_cb || ffi_can_callback())) {
     if (ffi_sleep()) {
       fds[nfds].fd = ffi_wake[0];
       fds[nfds].events = POLLIN;
       wake = true;
     } else {
-      timeout = 0;              /* a call is done already */
+      timeout = 0;              /* a call or callback is ready already */
     }
   }
   int r = poll(fds, nfds + wake, timeout);
@@ -2531,6 +2711,11 @@ yield(void)
 {
   if (in_raise)                 /* don't context switch when we are dying */
     return;
+  if (in_direct_callback) {     /* cannot yield across an unsafe C stack frame */
+    glob_slice = slice;
+    num_reductions += glob_slice - 1;
+    return;
+  }
 #if WANT_ERRNO
   int saved_errno = errno;
 #endif
@@ -2554,8 +2739,8 @@ yield(void)
     check_pollq(0);
   }
 #if WANT_THREADS
-  if (ffi_num_waiting)
-    check_ffi();                /* threads whose foreign calls are done can be scheduled */
+  if (ffi_active && (ffi_num_waiting || ffi_can_callback()))
+    check_ffi();                /* finished foreign calls and callbacks from other OS threads */
 #endif
 #if WANT_ERRNO
   errno = saved_errno;
@@ -2626,6 +2811,7 @@ new_thread(NODEPTR root)
 #if WANT_THREADS
   mt->mt_ffi = 0;
 #endif
+  mt->mt_cb = 0;
 #if WANT_ERRNO
   mt->mt_errno = 0;
 #endif
@@ -2910,6 +3096,13 @@ pause_exec(void)
  * that case we check for them as well. If there is no thread waiting for a delay or an
  * IO event, we are deadlocked.
  */
+#if WANT_THREADS
+  if (ffi_active) {
+    check_ffi();
+    if (runq.mq_head)
+      return;
+  }
+#endif
 #if WANT_IO_POLL
   /* Check for deadlock situation */
   if (!pollq.mq_head
@@ -2917,7 +3110,7 @@ pause_exec(void)
      && !timeq.mq_head
 #endif
 #if WANT_THREADS
-     && !ffi_num_waiting        /* a thread waits for a foreign call that another OS thread makes */
+     && ffi_num_waiting <= ffi_num_in_cb /* no pool thread is running C code */
 #endif
     ) {
     if (wake_deadlocked())
@@ -2946,7 +3139,7 @@ pause_exec(void)
 #endif  /* defined(CLOCK_INIT) */
     check_pollq(timeout_ms);
 #if WANT_THREADS
-    if (ffi_num_waiting)
+    if (ffi_active && (ffi_num_waiting || ffi_can_callback()))
       check_ffi();
 #endif
     check_sigint();		/* if there is a SIGINT, this will put a thread on the runq */
@@ -2956,8 +3149,8 @@ pause_exec(void)
 
 #if WANT_THREADS
   /* Wait for foreign calls that other OS threads make, and for the timers meanwhile. */
-  while (!runq.mq_head && ffi_num_waiting) {
-    int64_t usecs = -1;         /* no timer: wait until a call is done */
+  while (!runq.mq_head && ffi_num_waiting > ffi_num_in_cb) {
+    int64_t usecs = -1;         /* no timer: wait until a call or callback arrives */
 #if defined(CLOCK_INIT)
     if (timeq.mq_head) {
       usecs = (int64_t)(timeq.mq_head->mt_at - CLOCK_GET());
@@ -2981,10 +3174,18 @@ pause_exec(void)
       /* We are waiting for a delay to expire, so sleep a while */
       CLOCK_T dly = mt->mt_at - CLOCK_GET();
       if (dly > 0) {
-        /* usleep() can be unreliable, so sleep shorter than the delay */
-        dly /= 4;
-        if (dly < 50) dly = 50;
-        CLOCK_SLEEP((useconds_t)dly);
+#if WANT_THREADS
+        if (ffi_active && ffi_can_callback()) {
+          ffi_wait((int64_t)dly);
+          check_ffi();
+        } else
+#endif
+        {
+          /* usleep() can be unreliable, so sleep shorter than the delay */
+          dly /= 4;
+          if (dly < 50) dly = 50;
+          CLOCK_SLEEP((useconds_t)dly);
+        }
       }
       check_timeq();
       check_sigint();
@@ -3415,7 +3616,7 @@ run_threads(void)
       report_callback_exn(the_exn); /* the callback had been left blocked: no JavaScript caller */
 #endif
     mt = remove_q_head(&runq);
-    if (mt->mt_id == MAIN_THREAD) {
+    if (mt->mt_id == MAIN_THREAD || mt->mt_cb) {
       die_exn(the_exn);
     } else {
 #if THREAD_DEBUG
@@ -3482,10 +3683,12 @@ run_threads(void)
 #if WANT_ERRNO
     errno = mt->mt_errno;
 #endif
-    (void)evali(mt->mt_root);         /* run it */
+    NODEPTR res = evali(mt->mt_root); /* run it */
     num_reductions -= glob_slice;
     /* when evali() returns the thread is done */
     (void)remove_q_head(&runq);                      /* remove front thread */
+    if (mt->mt_cb)
+      ffe_complete_cb(mt, res);
 
 #if THREAD_DEBUG
     if (thread_trace) {
@@ -9973,6 +10176,9 @@ MHS_INIT_ARGS(
   stack_limit = stack_area + 1;
   CLEARSTK();
   init_stableptr();
+#if WANT_THREADS
+  ffi_init();
+#endif
 #if defined(__EMSCRIPTEN__)
   js_init();
 #endif
@@ -10357,21 +10563,314 @@ ffe_exec(void)
   return ffe_eval();
 }
 
+/* Marshal a C value slot into a Haskell node (caller has done GCCHECK). */
+static NODEPTR
+ffe_from_val(char t, union mhs_ffi_val v)
+{
+  NODEPTR n;
+  switch (t) {
+  case 'B':
+    return v.i ? combTrue : combFalse;
+  case 'I':
+    n = alloc_node(D_INT);
+    SETINT(n, (value_t)v.i);
+    return n;
+  case 'W':
+    n = alloc_node(D_INT);
+    SETINT(n, (uvalue_t)v.u);
+    return n;
+#if WANT_INT64
+  case 'L':
+    n = alloc_node(D_INT64);
+    SETINT64(n, v.i);
+    return n;
+  case 'Q':
+    n = alloc_node(D_INT64);
+    SETINT64(n, (int64_t)v.u);
+    return n;
+#endif
+#if WANT_FLOAT64
+  case 'D':
+    n = alloc_node(D_DBL);
+    SETDBL(n, v.d);
+    return n;
+#endif
+#if WANT_FLOAT32
+  case 'F':
+    n = alloc_node(D_FLT32);
+    SETFLT(n, (flt32_t)v.d);
+    return n;
+#endif
+  case 'P':
+    n = alloc_node(D_PTR);
+    SETPTR(n, (void *)(uintptr_t)v.u);
+    return n;
+  case 'X':
+    n = alloc_node(D_FUNPTR);
+    SETFUNPTR(n, (HsFunPtr)(uintptr_t)v.u);
+    return n;
+  default:
+    ERR1("ffe_from_val: unknown type '%c'", t);
+  }
+}
+
+/* Unmarshal an already-evaluated WHNF Haskell node into a C value slot. */
+static void
+ffe_store_val(char t, NODEPTR res, union mhs_ffi_val *out)
+{
+  switch (t) {
+  case 'U':
+    return;
+  case 'B':
+    out->i = eq_NODEPTR(res, combTrue) ? 1 : 0;
+    return;
+  case 'I':
+#if SANITY
+    if (get_XTAG(res) != D_INT)
+      ERR1("ffe_store_val(I), bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    out->i = (int64_t)GETVALUE(res);
+    return;
+  case 'W':
+#if SANITY
+    if (get_XTAG(res) != D_INT)
+      ERR1("ffe_store_val(W), bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    out->u = (uint64_t)(uvalue_t)GETVALUE(res);
+    return;
+#if WANT_INT64
+  case 'L':
+#if SANITY
+    if (get_XTAG(res) != D_INT64)
+      ERR1("ffe_store_val(L), bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    out->i = GETINT64VALUE(res);
+    return;
+  case 'Q':
+#if SANITY
+    if (get_XTAG(res) != D_INT64)
+      ERR1("ffe_store_val(Q), bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    out->u = (uint64_t)GETINT64VALUE(res);
+    return;
+#endif
+#if WANT_FLOAT64
+  case 'D':
+#if SANITY
+    if (get_XTAG(res) != D_DBL)
+      ERR1("ffe_store_val(D), bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    out->d = GETDBLVALUE(res);
+    return;
+#endif
+#if WANT_FLOAT32
+  case 'F':
+#if SANITY
+    if (get_XTAG(res) != D_FLT32)
+      ERR1("ffe_store_val(F), bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    out->d = (flt64_t)GETFLTVALUE(res);
+    return;
+#endif
+  case 'P':
+#if SANITY
+    if (get_XTAG(res) != D_PTR)
+      ERR1("ffe_store_val(P), bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    out->u = (uintptr_t)PTR(res);
+    return;
+  case 'X':
+#if SANITY
+    if (get_XTAG(res) != D_FUNPTR)
+      ERR1("ffe_store_val(X), bad tag %s", TAGNAME(get_XTAG(res)));
+#endif
+    out->u = (uintptr_t)FUNPTR(res);
+    return;
+  default:
+    ERR1("ffe_store_val: unknown type '%c'", t);
+  }
+}
+
+/* Build the Haskell application (f arg0 ... argN-1) for a callback. */
+static NODEPTR
+ffe_build_app(struct ffi_cb *cb)
+{
+  GCCHECK(2 * (size_t)cb->cb_nargs + 4);
+  NODEPTR app;
+  if (cb->cb_kind == CB_APPLY_SP)
+    app = deref_stableptr(cb->cb_sp);
+  else
+    app.node_ptr = xffe_table[cb->cb_export].ffe_value;
+  for (int i = 0; i < cb->cb_nargs; i++) {
+    NODEPTR a = ffe_from_val(cb->cb_args[i], cb->cb_vals[i]);
+    app = new_ap(app, a);
+  }
+  return app;
+}
+
+/* Build the thread root for a callback: IO actions become ((app World) K) so
+ * evaluating the root runs the action and forces the result to WHNF. */
+static NODEPTR
+ffe_build_cb(struct ffi_cb *cb)
+{
+  NODEPTR app = ffe_build_app(cb);
+  if (cb->cb_io)
+    app = new_ap(new_ap(app, combWorld), combK);
+  return app;
+}
+
+/* Complete a callback thread that has finished evaluating its root to res. */
+static void
+ffe_complete_cb(struct mthread *mt, NODEPTR res)
+{
+  struct ffi_cb *cb = mt->mt_cb;
+  mt->mt_cb = 0;
+#if WANT_ERRNO
+  int cb_errno = errno;
+#endif
+  ffe_store_val(cb->cb_ret, res, &cb->cb_vals[cb->cb_nargs]);
+#if WANT_ERRNO
+  cb->cb_errno = cb_errno;
+#endif
+#if WANT_THREADS
+  if (cb->cb_async) {
+    if (cb->cb_from_pool)
+      ffi_num_in_cb--;
+    mtx_lock(&ffi_mtx);
+    cb->cb_done = true;
+    (void)cnd_signal(&cb->cb_cond);
+    mtx_unlock(&ffi_mtx);
+  }
+#endif
+}
+
+/* Run a callback synchronously on the evaluator OS thread while main_thread is
+ * active (called from an unsafe foreign import, or when WANT_THREADS=0).
+ * Blocking is fatal because a C stack frame sits between evali() and sched. */
+static void
+run_direct_callback(struct ffi_cb *cb)
+{
+  struct handler *saved_handler = cur_handler;
+  struct rnf_state *saved_rnf = cur_rnf;
+  bool saved_doing_rnf = doing_rnf;
+  int saved_slice = glob_slice;
+  NODEPTR *saved_sp = stack_ptr;
+  jmp_buf saved_sched;
+
+  memcpy(&saved_sched, &sched, sizeof(jmp_buf));
+  NODEPTR root = ffe_build_cb(cb);
+  PUSH(root);
+  cur_handler = 0;
+  cur_rnf = 0;
+  doing_rnf = false;
+  glob_slice = slice;
+  num_reductions += glob_slice - 1;
+  in_direct_callback++;
+  switch (setjmp(sched)) {
+  case mt_main: {
+    NODEPTR res = evali(TOP(0));
+    ffe_store_val(cb->cb_ret, res, &cb->cb_vals[cb->cb_nargs]);
+    break;
+  }
+  case mt_resched:
+    ERR("a callback into Haskell from an unsafe foreign call blocked");
+  case mt_raise:
+    die_exn(the_exn);
+  }
+  in_direct_callback--;
+  num_reductions -= glob_slice;
+  stack_ptr = saved_sp;
+  memcpy(&sched, &saved_sched, sizeof(jmp_buf));
+  glob_slice = saved_slice;
+  doing_rnf = saved_doing_rnf;
+  cur_rnf = saved_rnf;
+  cur_handler = saved_handler;
+}
+
+/* Dispatch a foreign export or apply_sp callback from any OS thread. */
+static void
+ffe_invoke_cb(struct ffi_cb *cb)
+{
+#if WANT_THREADS
+  if (ffi_active && !thrd_equal(thrd_current(), ffi_evaluator)) {
+#if WANT_ERRNO
+    cb->cb_errno = errno;
+#endif
+    ffi_submit_cb(cb);
+#if WANT_ERRNO
+    errno = cb->cb_errno;
+#endif
+    return;
+  }
+  cb->cb_async = false;
+  cb->cb_from_pool = false;
+#endif  /* WANT_THREADS */
+
+  if (main_thread) {
+    run_direct_callback(cb);
+    return;
+  }
+
+#if defined(__EMSCRIPTEN__)
+  NODEPTR app = ffe_build_app(cb);
+  if (cb->cb_io)
+    app = new_ap(combPERFORMIO, app);
+  PUSH(app);
+  js_ffe_eval();
+  ffe_store_val(cb->cb_ret, TOP(0), &cb->cb_vals[cb->cb_nargs]);
+  POP(1);
+#else  /* !__EMSCRIPTEN__ */
+  /* Stand-alone foreign export called from C main() after mhs_init(). */
+#if WANT_ERRNO
+  int saved_errno = errno;
+#endif
+  NODEPTR root = ffe_build_cb(cb);
+  struct mthread *mt = new_thread(root);
+  mt->mt_id = MAIN_THREAD;
+  mt->mt_cb = cb;
+#if WANT_ERRNO
+  mt->mt_errno = saved_errno;
+#endif
+  main_thread = mt;
+  run_threads();
+#if WANT_ERRNO
+  errno = cb->cb_errno;
+#endif
+#endif  /* !__EMSCRIPTEN__ */
+}
+
+void
+mhs_ffe_call(int exp_no, int is_io, const char *arg_types, char ret_type, union mhs_ffi_val *vals)
+{
+  struct ffi_cb cb;
+  cb.cb_kind = CB_EXPORT;
+  cb.cb_export = exp_no;
+  cb.cb_sp = 0;
+  cb.cb_io = is_io != 0;
+  cb.cb_args = arg_types;
+  cb.cb_ret = ret_type;
+  cb.cb_nargs = (int)strlen(arg_types);
+  cb.cb_vals = vals;
+  ffe_invoke_cb(&cb);
+}
+
 /* apply_sp :: StablePtr (Ptr a -> IO (Ptr b)) -> Ptr a -> IO (Ptr b) */
 void *
 apply_sp(uvalue_t sp, void *arg)
 {
-#if WANT_THREADS
-  ffi_check_evaluator();
-#endif
-  GCCHECK(3);
-  NODEPTR f = deref_stableptr(sp);
-  NODEPTR a = alloc_node(D_PTR);
-  PTR(a) = arg;
-  PUSH(new_ap(combPERFORMIO, new_ap(f, a)));
-  void *r = evalptr(TOP(0));
-  POP(1);
-  return r;
+  union mhs_ffi_val vals[2];
+  struct ffi_cb cb;
+  MHS_FFI_PUT_Ptr(vals[0], arg);
+  cb.cb_kind = CB_APPLY_SP;
+  cb.cb_export = 0;
+  cb.cb_sp = sp;
+  cb.cb_io = true;
+  cb.cb_args = "P";
+  cb.cb_ret = 'P';
+  cb.cb_nargs = 1;
+  cb.cb_vals = vals;
+  ffe_invoke_cb(&cb);
+  return MHS_FFI_GET_Ptr(vals[1]);
 }
 
 /*********************/
@@ -11329,12 +11828,26 @@ hs_set_argv(int argc, char *argv[])
 void
 hs_perform_gc(void)
 {
+#if WANT_THREADS
+  if (ffi_active && !thrd_equal(thrd_current(), ffi_evaluator)) {
+    struct ffi_cb cb;
+    cb.cb_kind = CB_GC;
+    ffi_submit_cb(&cb);
+    return;
+  }
+#endif
   gc();
 }
 
 void
 hs_free_stable_ptr(void *sp)
 {
+#if WANT_THREADS
+  if (ffi_active && !thrd_equal(thrd_current(), ffi_evaluator)) {
+    ffi_submit_free_sp((uvalue_t)sp);
+    return;
+  }
+#endif
   free_stableptr((uvalue_t)sp);
 }
 
