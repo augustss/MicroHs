@@ -820,7 +820,7 @@ js_ffe_eval(struct engine *eng)
   else
     TOP(0) = new_ap(eng, combIORETURN, x);    /* a value */
   if (!is_NIL(run_callback(eng, &msg, 0)))
-    die_msg(eng, msg);        /* as for an uncaught exception in the main thread */
+    die_msg(eng, msg, true);  /* as for an uncaught exception in the main thread */
   if (eng->runq.mq_head)
     mhs_js_set_timer(0);      /* run the threads it made runnable */
 #if WANT_STDIO

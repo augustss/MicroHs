@@ -319,8 +319,8 @@ mcalloc(size_t n, size_t s)
  *    code file), or an error on an OS thread that is not an engine's evaluator.
  *    Always prints and exits the whole process.
  *  - ERR: per-engine failure (heap/stack/memory exhausted, deadlock, bad input
- *    or misuse of a primitive).  Only the engine that called it stops (while
- *    there is still a single engine, this also exits the process).
+ *    or misuse of a primitive).  Only the engine that called it stops (in the
+ *    first engine this exits the process).
  * ERR must not be called with a lock held.
  */
 #if !defined(FATAL)
@@ -351,11 +351,29 @@ mhs_fatal1(const char *fmt, ...)
 #endif  /* WANT_STDIO */
 #endif  /* !defined(FATAL) */
 
+#if WANT_ENGINES
+/* If this OS thread is running a non-glob engine, print the error with its
+ * engine ID, tear down only that engine (without running finalizers), and exit
+ * this OS thread.  Otherwise returns so the caller exits the whole process. */
+#if WANT_STDIO
+static void engine_err_child_v(const char *fmt, va_list ap);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static void engine_err_child(const char *fmt, ...);
+#else
+static void engine_err_child_quiet(void);
+#endif
+#endif  /* WANT_ENGINES */
+
 #if !defined(ERR)
 #if WANT_STDIO
 static NORETURN NOINLINE void
 mhs_err(const char *s)
 {
+#if WANT_ENGINES
+  engine_err_child("%s", s);
+#endif
   fprintf(stderr, "ERR: %s\n", s);
   EXIT(1);
 }
@@ -367,15 +385,31 @@ mhs_err1(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
+#if WANT_ENGINES
+  engine_err_child_v(fmt, ap);
+#endif
+  fputs("ERR: ", stderr);
   vfprintf(stderr, fmt, ap);
+  fputc('\n', stderr);
   va_end(ap);
   EXIT(1);
 }
 #define ERR(s)    mhs_err(s)
-#define ERR1(s,a) mhs_err1("ERR: " s "\n", (a))
+#define ERR1(s,a) mhs_err1(s, (a))
 #else  /* WANT_STDIO */
+#if WANT_ENGINES
+static NORETURN NOINLINE void
+mhs_err_quiet(void)
+{
+  engine_err_child_quiet();
+  EXIT(1);
+}
+#define ERR(s)    mhs_err_quiet()
+#define ERR1(s,a) mhs_err_quiet()
+#else
 #define ERR(s)    EXIT(1)
 #define ERR1(s,a) EXIT(1)
+#endif
 #endif  /* WANT_STDIO */
 #endif  /* !defined(ERR) */
 
@@ -763,7 +797,7 @@ enum node_tag { D_NONE,
                 T_NODEADDR, T_IO_RTSINFO, /* for reading the graph, see rts_info */
                 T_IO_STDIN, T_IO_STDOUT, T_IO_STDERR,
                 T_IO_WAITRDFD, T_IO_WAITWRFD,
-                T_IO_ENGINEID,
+                T_IO_ENGINEID, T_IO_NEWENGINE,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -1391,6 +1425,10 @@ struct engine {
   bool            is_glob_engine;   /* true only for the first (glob_engine) engine */
 #if WANT_ENGINES
   struct engine_entry *entry;       /* registry entry for this engine */
+  struct BFILE   *init_bf;          /* input BFILE during startup (for cleanup on ERR) */
+  uint8_t        *owned_code;       /* malloc'd code buffer owned by child engine (freed after parse) */
+  char          **owned_argv;       /* malloc'd argv strings owned by child engine */
+  int             owned_argc;
 #endif
 
   /* The heap */
@@ -2350,6 +2388,12 @@ ffi_shutdown(struct engine *eng)
   if (!eng->ffi_active)
     return;
   mtx_lock(&eng->ffi_mtx);
+  if (eng->ffi_num_in_cb > 0 || eng->ffi_cb_queue.cq_head) {
+    /* A pool thread is blocked in ffi_submit_cb() waiting for a Haskell result
+     * that can never arrive because this engine is terminating. */
+    mtx_unlock(&eng->ffi_mtx);
+    FATAL("engine terminated while an FFI pool thread was inside a Haskell callback");
+  }
   eng->ffi_scheduling = false;
   eng->ffi_stopping = true;
   (void)cnd_broadcast(&eng->ffi_work);
@@ -4256,6 +4300,7 @@ struct {
   { "IO.waitrdfd", T_IO_WAITRDFD, 2 },
   { "IO.waitwrfd", T_IO_WAITWRFD, 2 },
   { "IO.engineid", T_IO_ENGINEID, 1 },
+  { "IO.newengine", T_IO_NEWENGINE, 5 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -4449,9 +4494,9 @@ init_nodes(struct engine *eng)
 #endif
 
 #if WANT_STDIO
-  eng->comb_stdin  = alloc_node(eng, D_FORPTR); mk_std(eng->comb_stdin,  stdin);
-  eng->comb_stdout = alloc_node(eng, D_FORPTR); mk_std(eng->comb_stdout, stdout);
-  eng->comb_stderr = alloc_node(eng, D_FORPTR); mk_std(eng->comb_stderr, stderr);
+  x = alloc_node(eng, D_FORPTR); FORPTR(x) = 0; mk_std(x, stdin);  eng->comb_stdin  = x;
+  x = alloc_node(eng, D_FORPTR); FORPTR(x) = 0; mk_std(x, stdout); eng->comb_stdout = x;
+  x = alloc_node(eng, D_FORPTR); FORPTR(x) = 0; mk_std(x, stderr); eng->comb_stderr = x;
 #endif
 
   /* The displaySomeException compiles to (D_2 (U (K2 A))) */
@@ -5874,8 +5919,10 @@ parse_string(BFILE *f)
 
   for(i = 0;;) {
     c = getb(f);
-    if (c < 0)
+    if (c < 0) {
+      FREE(buffer);
       ERR("parse string EOF");
+    }
     if (c == '"')
       break;
     if (i >= sz - 1) {
@@ -5924,7 +5971,10 @@ parse_string(BFILE *f)
   return mk_ro_bytestring(i, buffer);
 }
 
+#if WANT_GMP || WANT_IMATH
+void free_mpz(void *p);
 struct forptr *new_mpz(struct engine *eng);
+#endif
 
 struct parse_ctx {
   struct shared_entry *shared_table;
@@ -6144,8 +6194,10 @@ parse(struct engine *eng, struct parse_ctx *pc, BFILE *f)
     case '$':
       {
         struct bytestring bs = mk_ro_bytestring(parse_int(f), NULL);
-        if (!gobble(f, ' '))
+        if (!gobble(f, ' ')) {
+          FREE(bs.bs_array);
           DESER_ERR("bytestring parse error");
+        }
         for(size_t i = 0; i < bs.bs_size; i++) {
           ((uint8_t*)bs.bs_array)[i] = getb(f);
         }
@@ -7876,6 +7928,11 @@ struct prim_res { NODEPTR n; enum prim_next next; };
 #define GOPAIR(a) do { FUN(n) = new_ap(eng, combP, (a)); GOTOP(n); } while(0)
 #define GOPAIRUNIT do { FUN(n) = eng->combPUnit; GOTOP(n); } while(0)
 
+#if WANT_ENGINES
+static engine_id_t start_new_engine(struct engine *creator, value_t heap_sz, value_t stack_sz,
+                                    NODEPTR args_list, int argc, struct bytestring code_bs);
+#endif
+
 /* Reduce the primitive tag, which is at the head of the spine (n).
  * stk is the stack base of the calling evali. */
 static NOINLINE struct prim_res
@@ -9065,6 +9122,45 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GCCHECK(2);
     CHKARG1;                    /* x = ST */
     GOPAIR(mkInt(eng, eng->id));
+
+  case T_IO_NEWENGINE:
+    {
+      CHECK(5);                 /* arg0=heap, arg1=stack, arg2=args :: [ByteString], arg3=code :: ByteString, arg4=ST */
+#if WANT_ENGINES
+      value_t heap_sz = evalint(eng, STKARG(0));
+      value_t stack_sz = evalint(eng, STKARG(1));
+      /* Force args spine and ByteString elements before any C allocation (yield/GC safe). */
+      int argc = 0;
+      {
+        NODEPTR cur = STKARG(2);
+        for (;;) {
+          PUSH(cur);
+          cur = evali(eng, cur);
+          POP(1);
+          if (eq_NODEPTR(cur, combNil))
+            break;
+          if (!(get_XTAG(cur) == X_AP && get_XTAG(x = indir(&FUN(cur))) == X_AP &&
+                eq_NODEPTR(indir(&FUN(x)), combCons)))
+            FATAL("IO.newengine: args not Nil/Cons");
+          PUSH(cur);
+          (void)evalbstr(eng, ARG(x));
+          cur = POPTOP();
+          argc++;
+          cur = ARG(cur);
+        }
+      }
+      (void)evalbstr(eng, STKARG(3));
+      GCCHECK(2);               /* room for mkInt + GOPAIR before starting the thread */
+      struct forptr *code_fp = FORPTR(bsconcat_follow(STKARG(3)));
+      engine_id_t eid = start_new_engine(eng, heap_sz, stack_sz, STKARG(2), argc, code_fp->payload);
+      POPN(5);
+      GOPAIR(mkInt(eng, eid));
+#else  /* WANT_ENGINES */
+      GCCHECK(2);
+      POPN(5);
+      GOPAIR(mkInt(eng, -1));   /* concurrent engines not supported */
+#endif  /* WANT_ENGINES */
+    }
 
   case T_IO_SETMASKINGSTATE:
     CHECK(2);                   /* arg0 = level, arg1 = ST */
@@ -10318,7 +10414,9 @@ exn_msg(struct engine *eng, NODEPTR exn)
   return msg;
 }
 
-NORETURN static void die_msg(struct engine *eng, const char *msg);
+static void free_engine_ex(struct engine *eng, bool clean);
+
+NORETURN static void die_msg(struct engine *eng, const char *msg, bool free_msg);
 
 NORETURN void
 die_exn(struct engine *eng, NODEPTR exn)
@@ -10328,26 +10426,49 @@ die_exn(struct engine *eng, NODEPTR exn)
    * The display function compiles to combShowExn, so we need to build
    * (combShowExn exn) and evaluate it.
    */
+  bool is_rts = get_XTAG(exn) == D_INT;
   eng->in_raise = true;
-  die_msg(eng, exn_msg(eng, exn));
+  die_msg(eng, exn_msg(eng, exn), !is_rts);
 }
 
-/* End the program because of an uncaught exception, with message msg. */
+/* End the program (or just this engine, if not glob_engine) because of an
+ * uncaught exception, with message msg. */
 NORETURN
 static void
-die_msg(struct engine *eng, const char *msg)
+die_msg(struct engine *eng, const char *msg, bool free_msg)
 {
 #if WANT_STDIO
+  int code;
+  bool quiet = false;
   /* A horrible hack until we get proper exceptions */
   if (strcmp(msg, "ExitSuccess") == 0) {
-    EXIT(0);
+    code = 0;
+    quiet = true;
   } else if (strncmp(msg, "ExitFailure ", 12) == 0) {
-    EXIT(atoi(msg + 12));
+    code = atoi(msg + 12);
+    quiet = true;
   } else {
-    fprintf(stderr, "\n%s: uncaught exception: %s\n", eng->params.argv[0], msg);
-    EXIT(1);
+    code = 1;
   }
+#if WANT_ENGINES
+  if (!eng->is_glob_engine) {
+    if (!quiet)
+      fprintf(stderr, "\n%s [engine %"PRIvalue"]: uncaught exception: %s\n",
+              eng->params.argv[0], eng->id, msg);
+    if (free_msg)
+      FREE((void *)msg);
+    free_engine_ex(eng, true);
+    thrd_exit(code);
+  }
+#endif
+  if (!quiet)
+    fprintf(stderr, "\n%s: uncaught exception: %s\n", eng->params.argv[0], msg);
+  if (free_msg)
+    FREE((void *)msg);
+  EXIT(code);
 #else  /* WANT_STDIO */
+  (void)eng;
+  (void)free_msg;
   ERR1("mhs error: %s", msg);
 #endif  /* WANT_STDIO */
 }
@@ -10459,15 +10580,18 @@ init_runtime_once(void)
 
 #if WANT_ENGINES
 /* Allocate a new monotonic engine ID and insert its entry into the registry.
+ * Returns NULL on allocation/init failure (never calls ERR).
  * Must be called after init_runtime_once(), with runtime_mtx NOT held. */
 static struct engine_entry *
-registry_alloc(void)
+registry_alloc_try(void)
 {
-  struct engine_entry *ee = mcalloc(1, sizeof *ee);
+  struct engine_entry *ee = CALLOC(1, sizeof *ee);
+  if (!ee)
+    return 0;
 #if !WANT_IO_POLL
   if (cnd_init(&ee->ee_wake) != thrd_success) {
     FREE(ee);
-    ERR("registry_alloc: cnd_init");
+    return 0;
   }
 #endif
   mtx_lock(&runtime_mtx);
@@ -10485,6 +10609,15 @@ registry_alloc(void)
   ee->ee_next = engine_registry[b];
   engine_registry[b] = ee;
   mtx_unlock(&runtime_mtx);
+  return ee;
+}
+
+static struct engine_entry *
+registry_alloc(void)
+{
+  struct engine_entry *ee = registry_alloc_try();
+  if (!ee)
+    ERR("registry_alloc");
   return ee;
 }
 
@@ -10541,53 +10674,14 @@ registry_remove(struct engine_entry *ee)
 }
 #endif  /* WANT_ENGINES */
 
-/*
- * Create an engine, attaching an existing registry entry ee if given (otherwise
- * allocating one), and read the code of its program from bf.  This closes bf.
- * Returns 0 if there is no bf.
- * The first engine that is created becomes glob_engine.
- */
-static struct engine *
-new_engine_with_entry(const struct engine_params *params, BFILE *bf,
-                      struct engine_entry *ee)
+/* Initialize an already-allocated engine (with id/entry/is_glob_engine and
+ * this_engine already set) and deserialize its program from bf (closing bf). */
+static void
+init_engine(struct engine *eng, const struct engine_params *params, BFILE *bf, bool first)
 {
-  struct engine *eng;
-  bool first;
-#if !WANT_ENGINES
-  (void)ee;
-#endif
-
-  if (!bf)
-    return 0;
-
-  init_runtime_once();
-
-  eng = calloc(1, sizeof *eng);
-  if (!eng)
-    memerr();
 #if WANT_ENGINES
-  if (!ee)
-    ee = registry_alloc();
-  eng->entry = ee;
-  eng->id = ee->ee_id;
+  eng->init_bf = bf;
 #endif
-  struct engine *prev_eng = get_this_engine();
-  set_this_engine(eng);
-#if WANT_THREADS
-  mtx_lock(&runtime_mtx);
-#endif
-#if WANT_ENGINES
-  ee->ee_eng = eng;
-#else
-  eng->id = next_engine_id++;
-#endif
-  first = (glob_engine == 0);
-  if (first)
-    glob_engine = eng;
-#if WANT_THREADS
-  mtx_unlock(&runtime_mtx);
-#endif
-  eng->is_glob_engine = first;
   eng->params = *params;
   if (eng->params.argc < 1 || !eng->params.argv) {
     eng->params.argc = default_engine_params.argc;
@@ -10631,12 +10725,17 @@ new_engine_with_entry(const struct engine_params *params, BFILE *bf,
   {
     /* Read the combinator code. */
     int c = getb(bf);
+    if (c < 0)
+      ERR("deser failed");
 #if WANT_BASE64
     /* Compressed combinators start with a 'z', otherwise 'v' (for version) */
     if (c != 'z' && c != 'v') {
       /* Neither z nor v, assume base64 encoded */
       ungetb(c, bf);
       bf = add_base64_decoder(bf);
+#if WANT_ENGINES
+      eng->init_bf = bf;
+#endif
       c = getb(bf);
     }
 #endif
@@ -10644,6 +10743,9 @@ new_engine_with_entry(const struct engine_params *params, BFILE *bf,
 #if WANT_LZMA
       /* add LZMA decompressor transducer */
       bf = add_lzma_decompressor(bf);
+#if WANT_ENGINES
+      eng->init_bf = bf;
+#endif
 #else
       ERR("LZMA compression not supported");
 #endif
@@ -10656,6 +10758,13 @@ new_engine_with_entry(const struct engine_params *params, BFILE *bf,
     if (is_NIL(eng->prog))
       ERR("deser failed");
     closeb(bf);
+#if WANT_ENGINES
+    eng->init_bf = 0;
+    if (eng->owned_code) {
+      FREE(eng->owned_code);
+      eng->owned_code = 0;
+    }
+#endif
   }
 
   /* GC unused stuff, nice for -o */
@@ -10667,14 +10776,52 @@ new_engine_with_entry(const struct engine_params *params, BFILE *bf,
     gc(eng);                      /* this finds some more GC reductions */
     eng->want_gc_red = oldred;
   }
-  set_this_engine(prev_eng);
-  return eng;
 }
 
+/*
+ * Create an engine and read the code of its program from bf.  This closes bf.
+ * Returns 0 if there is no bf.
+ * The first engine that is created becomes glob_engine.
+ */
 struct engine *
 new_engine(const struct engine_params *params, BFILE *bf)
 {
-  return new_engine_with_entry(params, bf, 0);
+  struct engine *eng;
+  bool first;
+
+  if (!bf)
+    return 0;
+
+  init_runtime_once();
+
+  eng = calloc(1, sizeof *eng);
+  if (!eng)
+    memerr();
+#if WANT_ENGINES
+  struct engine_entry *ee = registry_alloc();
+  eng->entry = ee;
+  eng->id = ee->ee_id;
+#endif
+  struct engine *prev_eng = get_this_engine();
+  set_this_engine(eng);
+#if WANT_THREADS
+  mtx_lock(&runtime_mtx);
+#endif
+#if WANT_ENGINES
+  ee->ee_eng = eng;
+#else
+  eng->id = next_engine_id++;
+#endif
+  first = (glob_engine == 0);
+  if (first)
+    glob_engine = eng;
+#if WANT_THREADS
+  mtx_unlock(&runtime_mtx);
+#endif
+  eng->is_glob_engine = first;
+  init_engine(eng, params, bf, first);
+  set_this_engine(prev_eng);
+  return eng;
 }
 
 /* Return the ID of an engine. */
@@ -10711,12 +10858,29 @@ engine_exists(engine_id_t id)
 #endif
 }
 
-/* Release all resources of an engine. */
-void
-free_engine(struct engine *eng)
+#if WANT_ENGINES
+static void
+free_owned_argv(char **argv, int argc)
+{
+  if (!argv)
+    return;
+  for (int i = 0; i < argc; i++)
+    FREE(argv[i]);
+  FREE(argv);
+}
+#endif
+
+/* Release all resources of an engine.
+ * When clean is true, standard handles are flushed and foreign-pointer finalizers
+ * are run.  When clean is false (called from ERR, where heap/lists may be mid-GC
+ * or half-initialized), nothing is flushed or run, only allocated memory is freed. */
+static void
+free_engine_ex(struct engine *eng, bool clean)
 {
   if (!eng)
     return;
+  if (get_this_engine() == eng)
+    set_this_engine(0);
 #if WANT_THREADS
   ffi_shutdown(eng);
 #endif
@@ -10724,8 +10888,6 @@ free_engine(struct engine *eng)
   registry_remove(eng->entry);
   eng->entry = 0;
 #endif
-  if (get_this_engine() == eng)
-    set_this_engine(0);
   if (eng->is_glob_engine) {
 #if WANT_THREADS
     mtx_lock(&runtime_mtx);
@@ -10741,12 +10903,55 @@ free_engine(struct engine *eng)
     mtx_unlock(&runtime_mtx);
 #endif
   }
-  /* Run finalizers and free all foreign pointers */
+#if WANT_STDIO
+  if (clean) {
+    if (!is_NIL(eng->comb_stdout) && FORPTR(eng->comb_stdout))
+      flushb((BFILE*)FORPTR(eng->comb_stdout)->payload.bs_array);
+    if (!is_NIL(eng->comb_stderr) && FORPTR(eng->comb_stderr))
+      flushb((BFILE*)FORPTR(eng->comb_stderr)->payload.bs_array);
+  }
+#endif
+#if WANT_ENGINES
+  if (eng->init_bf) {
+    closeb(eng->init_bf);
+    eng->init_bf = 0;
+  }
+  if (eng->owned_code) {
+    FREE(eng->owned_code);
+    eng->owned_code = 0;
+  }
+#endif
+  if (eng->cur_parse_ctx) {
+    FREE(eng->cur_parse_ctx->shared_table);
+    eng->cur_parse_ctx->shared_table = 0;
+    eng->cur_parse_ctx = 0;
+  }
+  for (struct rnf_state *rs = eng->cur_rnf; rs; rs = rs->rs_old) {
+    FREE(rs->rs_done);
+    rs->rs_done = 0;
+  }
+  eng->cur_rnf = 0;
+  for (struct handler *h = eng->cur_handler; h; ) {
+    struct handler *old = h->hdl_old;
+    FREE(h);
+    h = old;
+  }
+  eng->cur_handler = 0;
+  /* Run finalizers (if clean) and free all foreign pointers.
+   * For runtime-owned buffers (FP_BSTR/FP_MPZ), always release the underlying
+   * memory even on ERR teardown so ByteStrings/Integers do not leak. */
   for (struct final *fin = eng->final_root; fin; ) {
     struct final *next = fin->next;
-    void (*f)(void *) = (void (*)(void *))fin->final;
-    if (f)
-      (*f)(fin->arg);
+    if (clean ||
+        (fin->fptype == FP_BSTR && fin->final == (HsFunPtr)FREE)
+#if WANT_GMP || WANT_IMATH
+        || (fin->fptype == FP_MPZ && fin->final == (HsFunPtr)free_mpz)
+#endif
+       ) {
+      void (*f)(void *) = (void (*)(void *))fin->final;
+      if (f)
+        (*f)(fin->arg);
+    }
     for (struct forptr *p = fin->back; p; ) {
       struct forptr *q = p->next;
       FREE(p);
@@ -10800,8 +11005,57 @@ free_engine(struct engine *eng)
     FREE(eng->stack_bot - eng->params.stack_size);
   FREE(eng->free_map);
   FREE(eng->cells);
+#if WANT_ENGINES
+  free_owned_argv(eng->owned_argv, eng->owned_argc);
+#endif
   FREE(eng);
 }
+
+void
+free_engine(struct engine *eng)
+{
+  free_engine_ex(eng, true);
+}
+
+#if WANT_ENGINES
+#if WANT_STDIO
+static void
+engine_err_child_v(const char *fmt, va_list ap)
+{
+  struct engine *eng = get_this_engine();
+  if (!eng || eng->is_glob_engine)
+    return;
+  if (ffi_on_other_thread(eng))
+    FATAL("ERR called from non-evaluator OS thread");
+  fprintf(stderr, "ERR [engine %"PRIvalue"]: ", eng->id);
+  vfprintf(stderr, fmt, ap);
+  fputc('\n', stderr);
+  free_engine_ex(eng, false);
+  thrd_exit(1);
+}
+
+static void
+engine_err_child(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  engine_err_child_v(fmt, ap);
+  va_end(ap);
+}
+#else  /* WANT_STDIO */
+static void
+engine_err_child_quiet(void)
+{
+  struct engine *eng = get_this_engine();
+  if (!eng || eng->is_glob_engine)
+    return;
+  if (ffi_on_other_thread(eng))
+    FATAL("ERR called from non-evaluator OS thread");
+  free_engine_ex(eng, false);
+  thrd_exit(1);
+}
+#endif  /* WANT_STDIO */
+#endif  /* WANT_ENGINES */
 
 /* Run the program of an engine.  This can only be done once. */
 void
@@ -10830,6 +11084,150 @@ run_engine(struct engine *eng)
   gc(eng);                      /* Run finalizers */
   set_this_engine(prev_eng);
 }
+
+#if WANT_ENGINES
+struct engine_start {
+  struct engine_params params;
+  struct engine_entry *entry;
+  uint8_t             *code;
+  size_t               code_len;
+  char               **owned_argv;
+  int                  owned_argc;
+};
+
+/* Entry point for the OS thread of a child engine created by IO.newengine. */
+static void
+engine_main(void *p)
+{
+  struct engine_start *st = (struct engine_start *)p;
+  struct engine_params params = st->params;
+  struct engine_entry *ee = st->entry;
+  uint8_t *code = st->code;
+  size_t code_len = st->code_len;
+  char **owned_argv = st->owned_argv;
+  int owned_argc = st->owned_argc;
+  FREE(st);
+
+  struct engine *eng = CALLOC(1, sizeof *eng);
+  if (!eng) {
+#if WANT_STDIO
+    engine_id_t eid = ee->ee_id;
+#endif
+    registry_remove(ee);
+    FREE(code);
+    free_owned_argv(owned_argv, owned_argc);
+#if WANT_STDIO
+    fprintf(stderr, "ERR [engine %"PRIvalue"]: Out of memory\n", eid);
+#endif
+    thrd_exit(1);
+  }
+  eng->entry = ee;
+  eng->id = ee->ee_id;
+  eng->is_glob_engine = false;
+  eng->owned_code = code;
+  eng->owned_argv = owned_argv;
+  eng->owned_argc = owned_argc;
+  set_this_engine(eng);
+
+  mtx_lock(&runtime_mtx);
+  ee->ee_eng = eng;
+  mtx_unlock(&runtime_mtx);
+
+  /* From here on, any ERR() sees this_engine == eng (non-glob), tears down
+   * only this engine (freeing entry, init_bf, owned_code, owned_argv, heap,
+   * etc.), and ends this OS thread via thrd_exit(1). */
+  BFILE *bf = openb_rd_mem(code, code_len);
+  init_engine(eng, &params, bf, false);
+  run_engine(eng);
+  free_engine_ex(eng, true);
+}
+
+/*
+ * Start a new concurrent engine from IO.newengine.
+ * args_list and all of its ByteString elements are already in WHNF.
+ * Returns the new engine ID (> 0), or a negative error code:
+ *  -2: invalid arguments (negative heap/stack size)
+ *  -3: allocation, registry, or OS thread creation failed
+ */
+static engine_id_t
+start_new_engine(struct engine *creator, value_t heap_sz, value_t stack_sz,
+                 NODEPTR args_list, int argc, struct bytestring code_bs)
+{
+  if (heap_sz < 0 || stack_sz < 0)
+    return -2;
+
+  struct engine_start *st = CALLOC(1, sizeof *st);
+  if (!st)
+    return -3;
+
+  st->params = creator->params;
+  if (heap_sz > 0)
+    st->params.heap_size = (heapoffs_t)heap_sz;
+  if (stack_sz > 0)
+    st->params.stack_size = (stackptr_t)stack_sz;
+  st->params.argc = 0;
+  st->params.argv = 0;
+
+  st->code_len = code_bs.bs_size;
+  st->code = MALLOC(code_bs.bs_size ? code_bs.bs_size : 1);
+  if (!st->code) {
+    FREE(st);
+    return -3;
+  }
+  if (code_bs.bs_size)
+    memcpy(st->code, code_bs.bs_array, code_bs.bs_size);
+
+  if (argc > 0) {
+    st->owned_argv = CALLOC((size_t)argc + 1, sizeof(char *));
+    if (!st->owned_argv) {
+      FREE(st->code);
+      FREE(st);
+      return -3;
+    }
+    st->owned_argc = argc;
+    NODEPTR cur = args_list;
+    for (int i = 0; i < argc; i++) {
+      cur = bsconcat_follow(cur);
+      NODEPTR x = bsconcat_follow(FUN(cur));
+      NODEPTR e = bsconcat_follow(ARG(x));
+      struct bytestring bs = FORPTR(e)->payload;
+      char *s = MALLOC(bs.bs_size + 1);
+      if (!s) {
+        free_owned_argv(st->owned_argv, i);
+        FREE(st->code);
+        FREE(st);
+        return -3;
+      }
+      if (bs.bs_size)
+        memcpy(s, bs.bs_array, bs.bs_size);
+      s[bs.bs_size] = '\0';
+      st->owned_argv[i] = s;
+      cur = ARG(cur);
+    }
+    st->owned_argv[argc] = 0;
+    st->params.argc = argc;
+    st->params.argv = st->owned_argv;
+  }
+
+  st->entry = registry_alloc_try();
+  if (!st->entry) {
+    free_owned_argv(st->owned_argv, st->owned_argc);
+    FREE(st->code);
+    FREE(st);
+    return -3;
+  }
+  engine_id_t eid = st->entry->ee_id;
+
+  if (!thread_create(engine_main, st, THREAD_STACK_SIZE)) {
+    registry_remove(st->entry);
+    free_owned_argv(st->owned_argv, st->owned_argc);
+    FREE(st->code);
+    FREE(st);
+    return -3;
+  }
+  return eid;
+}
+#endif  /* WANT_ENGINES */
 
 /* What the +RTS flags set for mhs_main, besides the parameters of the engine. */
 struct main_flags {

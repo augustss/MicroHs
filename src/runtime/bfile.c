@@ -2335,16 +2335,22 @@ add_lzma_decompressor(BFILE *file)
   p->unget        = -1;
 
   /* Check the 3-byte magic tag. */
-  if (getb(file) != 'L' || getb(file) != 'Z' || getb(file) != '3')
+  if (getb(file) != 'L' || getb(file) != 'Z' || getb(file) != '3') {
+    FREE(p);
     ERR("Bad LZMA signature");
+  }
 
   Byte props[LZMA_PROPS_SIZE];
-  if (readb(props, LZMA_PROPS_SIZE, file) != LZMA_PROPS_SIZE)
+  if (readb(props, LZMA_PROPS_SIZE, file) != LZMA_PROPS_SIZE) {
+    FREE(p);
     ERR("LZMA header too short");
+  }
 
   LzmaDec_Construct(&p->dec);
-  if (LzmaDec_Allocate(&p->dec, props, LZMA_PROPS_SIZE, &LZMA_ALLOC) != SZ_OK)
+  if (LzmaDec_Allocate(&p->dec, props, LZMA_PROPS_SIZE, &LZMA_ALLOC) != SZ_OK) {
+    FREE(p);
     ERR("LzmaDec_Allocate");
+  }
   LzmaDec_Init(&p->dec);
 
   return (BFILE *)p;
