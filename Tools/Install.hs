@@ -272,10 +272,10 @@ get cconf key = getD cconf (error $ "Cannot find " ++ key) key
 
 cc :: Flags -> [String] -> IO ()
 cc flags args = do
-  let c = get (cconf flags) "cc"
-  msg flags $ unwords (c : args)
+  let cmd = unwords (get (cconf flags) "cc" : args)
+  msg flags cmd
   unless (dryRun flags) $
-    callProcess c args
+    callCommand cmd
 
 msg :: Flags -> String -> IO ()
 msg flags s | not (quiet flags) = putStrLn s
@@ -460,6 +460,6 @@ pgoFlags flags = do
     return $ Just ("-fprofile-generate -flto=auto", "-fprofile-use -flto=auto", return ())
    else if "clang" `isInfixOf` out then
     return $ Just ("-fprofile-generate -flto=full", "-fprofile-use=mhs.profdata -flto=full",
-                   callProcess "llvm-profdata" ["merge", "-output=mhs.profdata", "*.profraw"])
+                   callCommand "llvm-profdata merge -output=mhs.profdata *.profraw")
    else
     return Nothing

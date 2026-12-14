@@ -1,0 +1,25 @@
+=== system & exit codes ===
+ExitSuccess
+ExitFailure 1
+ExitFailure 42
+ExitFailure 7
+=== rawSystem ===
+ExitSuccess
+ExitFailure 1
+ExitFailure 13
+ExitSuccess
+=== callProcess ===
+callProcess ok
+callProcess fail=True
+=== readProcess ===
+"hello\nworld\n"
+"<a b><it's><$HOME *><>"
+"line1\nline2"
+=== readProcessWithExitCode ===
+(ExitSuccess,"in-data\n","err-msg\n")
+(ExitFailure 3,"out1\n","err1\n")
+(ExitFailure 5,"out:a'b \"c\" $X","err:* ; & | > <")
+=== quoted command path ===
+ExitSuccess
+""
+(ExitFailure 2,"cmd:x y:a'b","e:x y")

@@ -4,7 +4,7 @@ module System.IO.Internal(
   Handle, HandleState(..),
   IOMode(..), ioModeToHMode,
   mkHandle, unsafeHandle,
-  withHandleRd, withHandleWr, withHandleAny,
+  withHandleRd, withHandleWr, withHandleAny, withHandleLocked,
   getHandleState, modifyHandleState,
   killHandle,
   addTransducer) where
@@ -99,6 +99,11 @@ withHandleWr = withHandleM [HWrite, HReadWrite]
 
 withHandleAny :: Handle -> (Ptr BFILE -> IO a) -> IO a
 withHandleAny = withHandle
+
+withHandleLocked :: Handle -> (HandleState -> Ptr BFILE -> IO a) -> IO a
+withHandleLocked h@(Handle _ st _) io =
+  withMVarH st $ \ m ->
+    withHandle h (io m)
 
 getHandleState :: Handle -> IO HandleState
 getHandleState (Handle _ st _) = primReadMVar st
