@@ -45,6 +45,13 @@
 #define WANT_SOCKET 0
 #endif /* defined(WANT_SOCKET) */
 
+#if !defined(WANT_ENGINES)
+#define WANT_ENGINES WANT_THREADS
+#endif /* defined(WANT_ENGINES) */
+#if WANT_ENGINES && !WANT_THREADS
+#error "WANT_ENGINES requires WANT_THREADS"
+#endif
+
 #if WANT_STDIO
 #include <stdio.h>
 #include <stdarg.h>
@@ -756,6 +763,7 @@ enum node_tag { D_NONE,
                 T_NODEADDR, T_IO_RTSINFO, /* for reading the graph, see rts_info */
                 T_IO_STDIN, T_IO_STDOUT, T_IO_STDERR,
                 T_IO_WAITRDFD, T_IO_WAITWRFD,
+                T_IO_ENGINEID,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -1343,9 +1351,47 @@ struct ffi_cb_queue {
 };
 #endif
 
+typedef value_t engine_id_t;
+#define NO_ENGINE_ID   ((engine_id_t)0)
+#define MAIN_ENGINE_ID ((engine_id_t)1)
+
+struct engine_entry;
+
+#if WANT_ENGINES
+/* A message queued in an engine's mailbox (bytes owned by the queue until the
+ * receiving engine moves them into a ByteString). */
+struct engine_msg {
+  struct engine_msg *em_next;
+  uint8_t           *em_data;
+  size_t             em_size;
+};
+
+/* One live engine's entry in the engine registry.  Allocated before the engine
+ * starts so messages can be queued as soon as its ID exists, and removed when
+ * the engine ends.  Protected by runtime_mtx. */
+struct engine_entry {
+  engine_id_t          ee_id;
+  struct engine       *ee_eng;          /* attached by new_engine(); never dereferenced by senders */
+  struct engine_msg   *ee_mbox_head;    /* FIFO mailbox queue */
+  struct engine_msg   *ee_mbox_tail;
+  bool                 ee_sleeping;     /* true while the engine sleeps waiting for messages */
+#if WANT_IO_POLL
+  bool                 ee_wake_open;    /* ee_wake pipe has been opened */
+  int                  ee_wake[2];      /* pipe: engine polls [0], sender writes [1] */
+#else
+  cnd_t                ee_wake;         /* engine waits here when !WANT_IO_POLL */
+#endif
+  struct engine_entry *ee_next;         /* hash bucket chain in engine_registry[] */
+};
+#endif  /* WANT_ENGINES */
+
 struct engine {
   struct engine_params params;      /* what the engine was created with */
+  engine_id_t     id;               /* monotonic engine ID (MAIN_ENGINE_ID for the first) */
   bool            is_glob_engine;   /* true only for the first (glob_engine) engine */
+#if WANT_ENGINES
+  struct engine_entry *entry;       /* registry entry for this engine */
+#endif
 
   /* The heap */
   node           *cells;            /* All cells */
@@ -1572,9 +1618,14 @@ const struct engine_params default_engine_params = {
  * apply_sp, hs_perform_gc, and hs_free_stable_ptr use the thread-local engine
  * (falling back to glob_engine on external OS threads). */
 struct engine *glob_engine;
+static engine_id_t next_engine_id = MAIN_ENGINE_ID;
 #if WANT_THREADS
-/* Protects process-wide engine state (glob_engine, and later the engine registry). */
+/* Protects process-wide engine state (glob_engine, next_engine_id, and the engine registry). */
 static mtx_t runtime_mtx;
+#endif
+#if WANT_ENGINES
+#define ENGINE_HASH_BUCKETS 64
+static struct engine_entry *engine_registry[ENGINE_HASH_BUCKETS];
 #endif
 
 /***************************************/
@@ -4204,6 +4255,7 @@ struct {
   { "undbl1", T_UNDBL1, 0 },
   { "IO.waitrdfd", T_IO_WAITRDFD, 2 },
   { "IO.waitwrfd", T_IO_WAITWRFD, 2 },
+  { "IO.engineid", T_IO_ENGINEID, 1 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -9009,6 +9061,11 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     CHKARG1;                    /* x = ST */
     GOPAIR(mkInt(eng, eng->runq.mq_head->mt_mask));
 
+  case T_IO_ENGINEID:
+    GCCHECK(2);
+    CHKARG1;                    /* x = ST */
+    GOPAIR(mkInt(eng, eng->id));
+
   case T_IO_SETMASKINGSTATE:
     CHECK(2);                   /* arg0 = level, arg1 = ST */
     eng->runq.mq_head->mt_mask = evalint(eng, STKARG(0));
@@ -10400,16 +10457,105 @@ init_runtime_once(void)
 #endif
 }
 
+#if WANT_ENGINES
+/* Allocate a new monotonic engine ID and insert its entry into the registry.
+ * Must be called after init_runtime_once(), with runtime_mtx NOT held. */
+static struct engine_entry *
+registry_alloc(void)
+{
+  struct engine_entry *ee = mcalloc(1, sizeof *ee);
+#if !WANT_IO_POLL
+  if (cnd_init(&ee->ee_wake) != thrd_success) {
+    FREE(ee);
+    ERR("registry_alloc: cnd_init");
+  }
+#endif
+  mtx_lock(&runtime_mtx);
+  engine_id_t id = next_engine_id++;
+  if (id <= NO_ENGINE_ID) {
+    mtx_unlock(&runtime_mtx);
+#if !WANT_IO_POLL
+    cnd_destroy(&ee->ee_wake);
+#endif
+    FREE(ee);
+    FATAL("engine ID overflow");
+  }
+  ee->ee_id = id;
+  size_t b = (size_t)id & (ENGINE_HASH_BUCKETS - 1);
+  ee->ee_next = engine_registry[b];
+  engine_registry[b] = ee;
+  mtx_unlock(&runtime_mtx);
+  return ee;
+}
+
+/* Look up an engine entry by ID.  Caller must hold runtime_mtx. */
+static struct engine_entry *
+registry_lookup(engine_id_t id)
+{
+  if (id <= NO_ENGINE_ID)
+    return 0;
+  size_t b = (size_t)id & (ENGINE_HASH_BUCKETS - 1);
+  for (struct engine_entry *ee = engine_registry[b]; ee; ee = ee->ee_next) {
+    if (ee->ee_id == id)
+      return ee;
+  }
+  return 0;
+}
+
+/* Remove an engine entry from the registry and free its unread messages and
+ * wakeup resources.  Caller must NOT hold runtime_mtx. */
+static void
+registry_remove(struct engine_entry *ee)
+{
+  if (!ee)
+    return;
+  mtx_lock(&runtime_mtx);
+  size_t b = (size_t)ee->ee_id & (ENGINE_HASH_BUCKETS - 1);
+  struct engine_entry **pp = &engine_registry[b];
+  while (*pp && *pp != ee)
+    pp = &(*pp)->ee_next;
+  if (*pp == ee)
+    *pp = ee->ee_next;
+  ee->ee_next = 0;
+  ee->ee_eng = 0;
+  struct engine_msg *msgs = ee->ee_mbox_head;
+  ee->ee_mbox_head = ee->ee_mbox_tail = 0;
+  mtx_unlock(&runtime_mtx);
+
+  while (msgs) {
+    struct engine_msg *next = msgs->em_next;
+    FREE(msgs->em_data);
+    FREE(msgs);
+    msgs = next;
+  }
+#if WANT_IO_POLL
+  if (ee->ee_wake_open) {
+    close(ee->ee_wake[0]);
+    close(ee->ee_wake[1]);
+    ee->ee_wake_open = false;
+  }
+#else
+  cnd_destroy(&ee->ee_wake);
+#endif
+  FREE(ee);
+}
+#endif  /* WANT_ENGINES */
+
 /*
- * Create an engine, and read the code of its program from bf.  This closes bf.
+ * Create an engine, attaching an existing registry entry ee if given (otherwise
+ * allocating one), and read the code of its program from bf.  This closes bf.
  * Returns 0 if there is no bf.
  * The first engine that is created becomes glob_engine.
  */
-struct engine *
-new_engine(const struct engine_params *params, BFILE *bf)
+static struct engine *
+new_engine_with_entry(const struct engine_params *params, BFILE *bf,
+                      struct engine_entry *ee)
 {
   struct engine *eng;
   bool first;
+#if !WANT_ENGINES
+  (void)ee;
+#endif
 
   if (!bf)
     return 0;
@@ -10419,10 +10565,21 @@ new_engine(const struct engine_params *params, BFILE *bf)
   eng = calloc(1, sizeof *eng);
   if (!eng)
     memerr();
+#if WANT_ENGINES
+  if (!ee)
+    ee = registry_alloc();
+  eng->entry = ee;
+  eng->id = ee->ee_id;
+#endif
   struct engine *prev_eng = get_this_engine();
   set_this_engine(eng);
 #if WANT_THREADS
   mtx_lock(&runtime_mtx);
+#endif
+#if WANT_ENGINES
+  ee->ee_eng = eng;
+#else
+  eng->id = next_engine_id++;
 #endif
   first = (glob_engine == 0);
   if (first)
@@ -10514,6 +10671,46 @@ new_engine(const struct engine_params *params, BFILE *bf)
   return eng;
 }
 
+struct engine *
+new_engine(const struct engine_params *params, BFILE *bf)
+{
+  return new_engine_with_entry(params, bf, 0);
+}
+
+/* Return the ID of an engine. */
+engine_id_t
+engine_id(struct engine *eng)
+{
+  return eng ? eng->id : NO_ENGINE_ID;
+}
+
+/* Check whether an engine with the given ID is currently registered. */
+bool
+engine_exists(engine_id_t id)
+{
+  if (id <= NO_ENGINE_ID)
+    return false;
+#if WANT_ENGINES
+  init_runtime_once();
+  mtx_lock(&runtime_mtx);
+  bool found = registry_lookup(id) != 0;
+  mtx_unlock(&runtime_mtx);
+  return found;
+#else
+  struct engine *eng = glob_engine;
+#if WANT_THREADS
+  init_runtime_once();
+  mtx_lock(&runtime_mtx);
+  eng = glob_engine;
+  bool found = eng && eng->id == id;
+  mtx_unlock(&runtime_mtx);
+  return found;
+#else
+  return eng && eng->id == id;
+#endif
+#endif
+}
+
 /* Release all resources of an engine. */
 void
 free_engine(struct engine *eng)
@@ -10522,6 +10719,10 @@ free_engine(struct engine *eng)
     return;
 #if WANT_THREADS
   ffi_shutdown(eng);
+#endif
+#if WANT_ENGINES
+  registry_remove(eng->entry);
+  eng->entry = 0;
 #endif
   if (get_this_engine() == eng)
     set_this_engine(0);

@@ -410,6 +410,9 @@ primWaitWriteFD = _primitive "IO.waitwrfd"
 primWaitReadFD :: Int -> IO Int
 primWaitReadFD = _primitive "IO.waitrdfd"
 
+primEngineId :: IO Int
+primEngineId = _primitive "IO.engineid"
+
 primThreadDelay :: Int -> IO ()
 primThreadDelay = _primitive "IO.threaddelay"
 
