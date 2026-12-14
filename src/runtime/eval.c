@@ -1458,6 +1458,9 @@ struct mthread {
 #if defined(CLOCK_INIT)
   CLOCK_T         mt_at;         /* time to wake up when in threadDelay */
 #endif
+#if WANT_ERRNO
+  int             mt_errno;      /* saved C errno for this thread */
+#endif
 };
 struct mthread  *all_threads = 0;   /* all threads */
 
@@ -1774,6 +1777,9 @@ cleanup(struct mthread *mt, enum th_state ts)
 #endif  /* THREAD_DEBUG */
   mt->mt_slice = STACK_INDEX(stack_ptr); /* we need this many reductions to just reach where we left off */
   mt->mt_state = ts;
+#if WANT_ERRNO
+  mt->mt_errno = errno;
+#endif
   CLEARSTK();                 /* reset stack */
   doing_rnf = false;
   for (struct rnf_state *rs = cur_rnf; rs; rs = rs->rs_old)
@@ -2090,6 +2096,9 @@ yield(void)
 {
   if (in_raise)                 /* don't context switch when we are dying */
     return;
+#if WANT_ERRNO
+  int saved_errno = errno;
+#endif
   COUNT(num_yield);
   runq.mq_head->mt_num_slices++;
   // XXX should check mt_thrown here
@@ -2098,6 +2107,9 @@ yield(void)
 
   if (timeq.mq_head)
     check_timeq();
+#if WANT_ERRNO
+  errno = saved_errno;          /* preserve errno if check_thrown() unwinds to a handler */
+#endif
   check_thrown(false);
   check_sigint();
 
@@ -2106,6 +2118,9 @@ yield(void)
      * for the events will not block. */
     check_pollq(0);
   }
+#if WANT_ERRNO
+  errno = saved_errno;
+#endif
 
 // printf("yield %p %d\n", runq, (int)stack_ptr);
 #if defined(__EMSCRIPTEN__)
@@ -2168,6 +2183,9 @@ new_thread(NODEPTR root)
 #endif
 #if defined(CLOCK_INIT)
   mt->mt_at = 0;                /* delay has not expired */
+#endif
+#if WANT_ERRNO
+  mt->mt_errno = 0;
 #endif
 
   /* add to all_threads */
@@ -2393,6 +2411,9 @@ thread_delay(uvalue_t usecs)
 #if !defined(CLOCK_INIT)
   ERR("thread_delay: no clock");
 #else
+#if WANT_ERRNO
+  int saved_errno = errno;
+#endif
   /* XXX should check if there is already a throw exn */
   struct mthread *mt = remove_q_head(&runq);
   mt->mt_at = CLOCK_GET() + usecs; /* wakeup time */
@@ -2410,6 +2431,9 @@ thread_delay(uvalue_t usecs)
   *tq = mt;                     /* and put mt in place */
   if (!mt->mt_queue)            /* no forward link */
     timeq.mq_tail = mt;
+#if WANT_ERRNO
+  errno = saved_errno;
+#endif
   resched(mt, ts_wait_time);
 #endif
 }
@@ -2974,6 +2998,9 @@ run_threads(void)
       printf("start_exec: start %d, slice=%d\n", (int)mt->mt_id, (int)glob_slice);
 #endif  /* THREAD_DEBUG */
     num_reductions += glob_slice-1;
+#if WANT_ERRNO
+    errno = mt->mt_errno;
+#endif
     (void)evali(mt->mt_root);         /* run it */
     num_reductions -= glob_slice;
     /* when evali() returns the thread is done */
@@ -4113,6 +4140,9 @@ gc(void)
 {
   stackptr_t i;
   NODEPTR *sp;
+#if WANT_ERRNO
+  int saved_errno = errno;
+#endif
   //printf("****** GC ********\n");
 
   // gc_tot += stack_ptr+1;
@@ -4318,6 +4348,10 @@ gc(void)
     fflush(stderr);
   }
 #endif  /* !WANT_STDIO */
+
+#if WANT_ERRNO
+  errno = saved_errno;
+#endif
 
 #if 0
   /* For debugging only: mark all free cells */
