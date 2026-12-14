@@ -812,7 +812,7 @@ enum node_tag { D_NONE,
                 T_NODEADDR, T_IO_RTSINFO, /* for reading the graph, see rts_info */
                 T_IO_STDIN, T_IO_STDOUT, T_IO_STDERR,
                 T_IO_WAITRDFD, T_IO_WAITWRFD,
-                T_IO_ENGINEID, T_IO_NEWENGINE, T_IO_SENDENGINE, T_IO_MAILBOX,
+                T_IO_ENGINEID, T_IO_NEWENGINE, T_IO_SENDENGINE, T_IO_MAILBOX, T_IO_STDMVAR,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -1482,6 +1482,8 @@ struct engine {
 #endif  /* WANT_ARGS */
   /* The per-engine mailbox MVar (created lazily on first IO.mailbox, permanently rooted). */
   struct mvar    *mailbox;
+  /* Per-engine state MVars for stdin/stdout/stderr (created lazily on first IO.stdmvar). */
+  struct mvar    *std_mvar[3];
 
   /* Things outside the heap */
   enum gc_red     want_gc_red;      /* do reductions during GC */
@@ -4410,6 +4412,7 @@ struct {
   { "IO.newengine", T_IO_NEWENGINE, 5 },
   { "IO.sendengine", T_IO_SENDENGINE, 3 },
   { "IO.mailbox", T_IO_MAILBOX, 1 },
+  { "IO.stdmvar", T_IO_STDMVAR, 3 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -5383,9 +5386,13 @@ gc(struct engine *eng)
     }
   }
 
-  /* Mark the per-engine mailbox MVar if created */
+  /* Mark the per-engine mailbox and std handle MVars if created */
   if (eng->mailbox)
     mark_mvar(eng, eng->mailbox);
+  for (int i = 0; i < 3; i++) {
+    if (eng->std_mvar[i])
+      mark_mvar(eng, eng->std_mvar[i]);
+  }
 
   /* Mark used stable pointers */
   for (size_t i = 0; i < eng->sp_capacity; i++) {
@@ -9321,6 +9328,24 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
         eng->mailbox = new_mvar(eng);
       NODEPTR res = alloc_node(eng, D_MVAR);
       MVAR(res) = eng->mailbox;
+      GOPAIR(res);
+    }
+
+  case T_IO_STDMVAR:
+    {
+      CHECK(3);                 /* arg0=idx (0..2), arg1=initVal, arg2=ST */
+      value_t idx = evalint(eng, STKARG(0));
+      if (idx < 0 || idx >= 3)
+        ERR("IO.stdmvar: bad index");
+      GCCHECK(2);
+      if (!eng->std_mvar[idx]) {
+        struct mvar *mv = new_mvar(eng);
+        mv->mv_data = STKARG(1);
+        eng->std_mvar[idx] = mv;
+      }
+      NODEPTR res = alloc_node(eng, D_MVAR);
+      MVAR(res) = eng->std_mvar[idx];
+      POPN(3);
       GOPAIR(res);
     }
 
