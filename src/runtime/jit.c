@@ -147,7 +147,7 @@ enum jc_iop {
   JI_BR, JI_BLR, JI_RET,        /* jump to, call, the address in a; return */
   JI_MOV,                       /* a := b */
   JI_MOVW,                      /* a := the low 32 bits of b */
-  JI_ADD, JI_SUB, JI_MUL, JI_SDIV, JI_UDIV, JI_AND, JI_OR, JI_XOR,
+  JI_ADD, JI_SUB, JI_MUL, JI_SDIV, JI_UDIV, JI_SREM, JI_UREM, JI_AND, JI_OR, JI_XOR,
   JI_SHL, JI_SHR, JI_SAR,       /* a := b op c */
   JI_MSUB,                      /* a := d - b * c */
   JI_NEG, JI_NOT,               /* a := op b */
@@ -163,6 +163,7 @@ enum jc_iop {
   JI_PUSH, JI_POP,              /* push a on, pop a off, the stack */
   JI_POP2,                      /* pop a, and then b */
   JI_CPUSH, JI_CPOP, JI_CPOP2,  /* push a on, pop a (or a, b) off, the C stack */
+  JI_CSUB,                      /* rsp -= imm (reserve C-stack space) */
   JI_UBFXW,                     /* a := the imm2 bits of b from bit imm */
   JI_ANDIW_BITS,                /* a := the low imm bits of b (1..31) */
   JI_SHRIW,                     /* a := the low 32 bits of b, shifted right imm */
@@ -189,6 +190,8 @@ struct jc_insn {
 
 #if defined(__aarch64__)
 #include "jit_arm64.c"
+#elif defined(__x86_64__) && !defined(_WIN32)
+#include "jit_x86_64.c"
 #else
 #error "no JIT backend for this machine"
 #endif
@@ -2357,6 +2360,7 @@ jc_i(int op, int a, int b, int c, int imm)
   i->imm = imm;
 }
 
+#if !defined(__x86_64__)
 static void
 jc_i4(int op, int a, int b, int c, int d)
 {
@@ -2366,6 +2370,7 @@ jc_i4(int op, int a, int b, int c, int d)
   i->c = (uint8_t)c;
   i->d = (uint8_t)d;
 }
+#endif
 
 static void
 jc_i2imm(int op, int a, int b, int imm, int imm2)
@@ -2423,11 +2428,16 @@ jc_x_call(int h)
 }
 
 /* Call L_jit_evala (which pushes a 48-byte struct jit_frame and branches into
- * L_evala_top), record the resched() checkpoint site, and emit the 2-insn
- * epilogue that pops the remaining 32 bytes and unlinks jit_frame_top. */
+ * L_evala_top), record the resched() checkpoint site, and emit the epilogue
+ * that pops the remaining 32 bytes and unlinks jit_frame_top. */
 static void
 jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
 {
+#if defined(__x86_64__)
+  /* Reserve +16..+47 on C stack before call (which pushes jf_ret_pc at +8;
+   * L_jit_evala then pushes jf_saved_rstk at +0, keeping rsp 16-byte aligned). */
+  jc_i(JI_CSUB, 0, 0, 0, 32);
+#endif
   jc_x_call(JH_JIT_EVALA);
   jc_add_site(resume_insn, jc_ninsns, depth, cpush, flags);
   jc_i(JI_CPOP2, JR_T1, JR_T2, 0, 32);
@@ -2637,9 +2647,13 @@ jc_expand(struct jc_block *b)
     I_PUSH(JR_R1);
     break;
   case JB_ALLOC1_SLOW:
+#if !defined(__x86_64__)
     I_CPUSH(JR_LR);
     jc_x_call(JH_ALLOC1_SLOW);
     I_CPOP(JR_LR);
+#else
+    jc_x_call(JH_ALLOC1_SLOW);
+#endif
     break;
 
   case JB_ALLOC_BLOCK:
@@ -2787,17 +2801,26 @@ jc_expand(struct jc_block *b)
         I_OP3(JI_SDIV, JR_R0, lhs, rhs);
         break;
       case JD_SREM:
+#if defined(__x86_64__)
+        /* On x86-64 idiv traps (SIGFPE) on INT64_MIN % -1; JI_SREM handles rhs == -1 -> 0. */
+        I_OP3(JI_SREM, JR_R0, lhs, rhs);
+#else
         /* The rem by -1 needs no test: the division gives -lhs (minBound for
          * minBound), so the result is 0, as in the runtime. */
         I_OP3(JI_SDIV, JR_T1, lhs, rhs);
         jc_i4(JI_MSUB, JR_R0, JR_T1, rhs, lhs);
+#endif
         break;
       case JD_UQUOT:
         I_OP3(JI_UDIV, JR_R0, lhs, rhs);
         break;
       default:
+#if defined(__x86_64__)
+        I_OP3(JI_UREM, JR_R0, lhs, rhs);
+#else
         I_OP3(JI_UDIV, JR_T1, lhs, rhs);
         jc_i4(JI_MSUB, JR_R0, JR_T1, rhs, lhs);
+#endif
         break;
       }
     }
@@ -3129,12 +3152,12 @@ jc_pp_block(FILE *f, struct jc_block *b)
 
 /* Make a D_JIT node. */
 static NODEPTR
-jc_mkjit(const uint32_t *code, int nwords, int arity, int nrefs, const NODEPTR *refs, NODEPTR orig)
+jc_mkjit(const uint8_t *code, int nbytes, int arity, int nrefs, const NODEPTR *refs, NODEPTR orig)
 {
   if (++jc_nodes > JC_MAX_NODES)
     jc_fail("too many functions");
   const char *err = "out of memory";
-  struct jit_desc *jd = new_jit_raw_try(jc_eng, code, (size_t)nwords * sizeof(uint32_t), (uint32_t)arity,
+  struct jit_desc *jd = new_jit_raw_try(jc_eng, code, (size_t)nbytes, (uint32_t)arity,
                                         (size_t)nrefs, refs, orig, &err);
   if (!jd)
     jc_fail(err);
@@ -3145,7 +3168,7 @@ jc_mkjit(const uint32_t *code, int nwords, int arity, int nrefs, const NODEPTR *
 
 /* Expand and assemble the blocks. */
 static int
-jc_assemble(struct jc_block *blocks, uint32_t **code)
+jc_assemble(struct jc_block *blocks, uint8_t **code)
 {
   jc_insns = 0;
   jc_ninsns = jc_maxinsns = 0;
@@ -3244,15 +3267,15 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   jc_emit_to(&all, JB_STACK_OVERFLOW);
   jc_emit_to(&all, JB_TAIL_JUMP)->a = JH_STACKERR;
 
-  uint32_t *code;
-  int nwords = jc_assemble(all.head, &code);
+  uint8_t *code;
+  int nbytes = jc_assemble(all.head, &code);
   if (jit_debug) {
-    fprintf(stderr, "=== JIT%s%s arity=%d ninsns=%d nrefs=%d ===\n", name != JC_NOVAR ? " " : "",
-            name != JC_NOVAR ? jc_varname(name) : "", arity, nwords, jc_cg.nrefs);
+    fprintf(stderr, "=== JIT%s%s arity=%d nbytes=%d nrefs=%d ===\n", name != JC_NOVAR ? " " : "",
+            name != JC_NOVAR ? jc_varname(name) : "", arity, nbytes, jc_cg.nrefs);
     jc_pp_tail(stderr, expr, 0);
     jc_list(stderr, all.head);
   }
-  NODEPTR fn = jc_mkjit(code, nwords, arity, jc_cg.nrefs, jc_cg.refs, orig);
+  NODEPTR fn = jc_mkjit(code, nbytes, arity, jc_cg.nrefs, jc_cg.refs, orig);
   struct jit_desc *jd = JIT(fn);
   jd->jd_aux2 = (uint16_t)jc_cg.max_push;
   if (jc_cg.nsites > 0) {
@@ -3260,8 +3283,8 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
     if (!sites)
       jc_fail("out of memory");
     for (int i = 0; i < jc_cg.nsites; i++) {
-      sites[i].js_ret_off    = (uint32_t)(ja_offs[jc_cg.sites[i].ret_insn] * 4);
-      sites[i].js_resume_off = (uint32_t)(ja_offs[jc_cg.sites[i].resume_insn] * 4);
+      sites[i].js_ret_off    = (uint32_t)ja_offs[jc_cg.sites[i].ret_insn];
+      sites[i].js_resume_off = (uint32_t)ja_offs[jc_cg.sites[i].resume_insn];
       sites[i].js_depth      = jc_cg.sites[i].depth;
       sites[i].js_cpush      = jc_cg.sites[i].cpush;
       sites[i].js_flags      = jc_cg.sites[i].flags;
@@ -3875,10 +3898,10 @@ jc_mkstub(bool direct)
   jc_emit_a(JB_FORWARD, direct ? 1 : 0);
   if (!direct)
     jc_emit_a(JB_TAIL_JUMP, JH_TOP);
-  uint32_t *code;
-  int nwords = jc_assemble(jc_cg.code.head, &code);
+  uint8_t *code;
+  int nbytes = jc_assemble(jc_cg.code.head, &code);
   NODEPTR init = combI;
-  return jc_mkjit(code, nwords, 0, 1, &init, NIL_NODEPTR);
+  return jc_mkjit(code, nbytes, 0, 1, &init, NIL_NODEPTR);
 }
 
 /* Print the extracted code: the definitions and the expression. */

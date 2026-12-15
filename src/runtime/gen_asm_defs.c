@@ -17,6 +17,10 @@
 #define ASM_ARCH_NAME  "arm64"
 #define ASM_ARCH_DESC  "arm64 (aarch64)"
 #define ASM_ARCH_GUARD "EVAL_ASM_DEFS_ARM64_H"
+#elif defined(__x86_64__) && !defined(_WIN32)
+#define ASM_ARCH_NAME  "x86_64"
+#define ASM_ARCH_DESC  "x86-64 (System V)"
+#define ASM_ARCH_GUARD "EVAL_ASM_DEFS_X86_64_H"
 #else
 #error "gen_asm_defs.c: unsupported architecture"
 #endif

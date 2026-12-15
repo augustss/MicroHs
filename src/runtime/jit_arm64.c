@@ -91,8 +91,8 @@ ja_in_pool(uint64_t w)
 }
 
 /* The state of the assembly of a function, which the listing uses. */
-static int      *ja_offs;       /* the offset of each instruction, in words */
-static int      *ja_labels;     /* the offset of each label */
+static int      *ja_offs;       /* the offset of each instruction, in bytes */
+static int      *ja_labels;     /* the offset of each label, in words */
 static uint64_t *ja_pool;       /* the constants in the literal pool, */
 static const char **ja_poolcmt; /*   and their comments */
 static int       ja_npool;
@@ -387,9 +387,9 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
 }
 
 /* Assemble the n instructions, which use the labels 0..nlabels-1.
- * Returns the number of words, and the words in *code. */
+ * Returns the number of bytes, and the code in *code. */
 static int
-ja_assemble(const struct jc_insn *is, int n, int nlabels, uint32_t **code)
+ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
 {
   ja_offs = jc_alloc((n + 1) * sizeof(int));
   ja_labels = jc_alloc((nlabels + 1) * sizeof(int));
@@ -400,7 +400,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint32_t **code)
     ja_labels[l] = -1;
   int pc = 0;
   for (int i = 0; i < n; i++) {
-    ja_offs[i] = pc;
+    ja_offs[i] = pc * 4;
     if (is[i].op == JI_LABEL) {
       ja_labels[is[i].imm] = pc;
     } else if (is[i].op == JI_LI && ja_in_pool(is[i].imm64)) {
@@ -415,7 +415,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint32_t **code)
     }
     pc += ja_size(&is[i]);
   }
-  ja_offs[n] = pc;
+  ja_offs[n] = pc * 4;
   ja_total = pc;
   ja_poolstart = pc + pc % 2;
   for (int i = 0; i < n; i++)
@@ -426,15 +426,15 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint32_t **code)
   int nwords = ja_poolstart + 2 * ja_npool;
   uint32_t *ws = jc_alloc((nwords + JA_MAXLI) * sizeof(uint32_t));
   for (int i = 0; i < n; i++)
-    (void)ja_encode(&is[i], ja_offs[i], &ws[ja_offs[i]], 0);
+    (void)ja_encode(&is[i], ja_offs[i] / 4, &ws[ja_offs[i] / 4], 0);
   if (ja_total % 2)
     ws[ja_total] = 0;           /* pool alignment */
   for (int k = 0; k < ja_npool; k++) {
     ws[ja_poolstart + 2 * k] = (uint32_t)ja_pool[k];
     ws[ja_poolstart + 2 * k + 1] = (uint32_t)(ja_pool[k] >> 32);
   }
-  *code = ws;
-  return nwords;
+  *code = (uint8_t *)ws;
+  return nwords * (int)sizeof(uint32_t);
 }
 
 /* The listing has the format of Mhs.Compile's, so they can be compared. */
@@ -454,9 +454,10 @@ ja_list_insn(FILE *f, const struct jc_insn *is, int i)
     fprintf(f, "L%d:\n", is[i].imm);
     return;
   }
-  int n = ja_encode(&is[i], ja_offs[i], ws, txt);
+  int pc = ja_offs[i] / 4;
+  int n = ja_encode(&is[i], pc, ws, txt);
   for (int k = 0; k < n; k++)
-    ja_list_line(f, ja_offs[i] + k, ws[k], txt[k]);
+    ja_list_line(f, pc + k, ws[k], txt[k]);
 }
 
 /* List the literal pool. */

@@ -17,7 +17,7 @@
  * Must be included after config.h in both eval.c and eval_asm.S so they agree.
  * HAS_ASM is 1 only when WANT_ASM=1 and the standard build config holds:
  *   BUMP_ALLOC=1, STACKOVL=1, WANT_OVERFLOW=0, EXTRASANITY=0,
- *   no sanitizers, and a supported architecture (currently __aarch64__).
+ *   no sanitizers, and a supported architecture (__aarch64__ or System V __x86_64__).
  */
 #if !defined(WANT_ASM)
 #define WANT_ASM 0
@@ -47,7 +47,7 @@
 
 #if WANT_ASM && BUMP_ALLOC && STACKOVL && !WANT_OVERFLOW && !EXTRASANITY && \
     !ASM_HAVE_SANITIZER && !defined(__EMSCRIPTEN__) && !defined(__TCC__) && \
-    !defined(_MSC_VER) && defined(__aarch64__)
+    !defined(_MSC_VER) && (defined(__aarch64__) || (defined(__x86_64__) && !defined(_WIN32)))
 #define HAS_ASM 1
 #else
 #define HAS_ASM 0
@@ -57,6 +57,8 @@
 
 #if defined(__aarch64__)
 #include "eval_asm_defs_arm64.h"
+#elif defined(__x86_64__) && !defined(_WIN32)
+#include "eval_asm_defs_x86_64.h"
 #else
 #error "HAS_ASM=1 on unsupported architecture: missing eval_asm_defs_<arch>.h"
 #endif

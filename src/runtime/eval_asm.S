@@ -12,5 +12,11 @@
 #if HAS_ASM
 #if defined(__aarch64__)
 #include "eval_arm64.S"
+#elif defined(__x86_64__) && !defined(_WIN32)
+#include "eval_x86_64.S"
 #endif
+#endif
+
+#if defined(__ELF__)
+.section .note.GNU-stack,"",@progbits
 #endif
