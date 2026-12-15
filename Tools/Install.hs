@@ -113,8 +113,9 @@ compileEval :: Flags -> IO ()
 compileEval flags = do
   let ccf = cconf flags
       rts = "src" </> "runtime"
-  cc flags [get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
-            "-c", rts </> "eval.c", getD ccf "-o" "cobj" ++ evalObj]
+  cc flags ([get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf")] ++
+            asmFlags flags ++
+            ["-c", rts </> "eval.c", getD ccf "-o" "cobj" ++ evalObj])
 
 -- Install eval.o next to the installed eval.c.  mhs links with eval.o
 -- instead of compiling eval.c when eval.o is not older than eval.c, the
@@ -218,6 +219,20 @@ checkPath flags = do
   unless (norm bin `elem` paths) $
     putStrLn $ "Please add " ++ bin ++ " to your PATH"
 
+foreign import capi "has_asm" has_asm :: Int
+
+hasASM :: Bool
+hasASM = has_asm /= 0
+
+-- Use the assembly evaluator, eval_asm.S, for what is built here?
+useAsm :: Flags -> Bool
+useAsm flags = hasASM && get (cconf flags) "conf" /= "windows"
+
+-- The C flag that turns off the assembly evaluator, when it is not used.
+-- eval.c and the programs linked with it must agree on this.
+asmFlags :: Flags -> [String]
+asmFlags flags = ["-DWANT_ASM=0" | not (useAsm flags)]
+
 -- Build a program from its generated C file.  It is linked with the eval.o
 -- made by compileEval.  With extra flags, i.e., for PGO, eval.c has to be
 -- compiled with them, so then it is compiled here.
@@ -230,9 +245,11 @@ buildBin flags dir pgm = do
       eval | null (xflags flags) = evalObj
            | otherwise           = rts </> "eval.c"
   time ("buildBin " ++ pgm) $
-   cc flags [xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
-             rts </> "main.c", eval,
-             src, get ccf "cclibs", getD ccf "-o" "cout" ++ dst]
+   cc flags ([xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf")] ++
+             asmFlags flags ++
+             [rts </> "main.c", eval] ++
+             [rts </> "eval_asm.S" | useAsm flags] ++
+             [src, get ccf "cclibs", getD ccf "-o" "cout" ++ dst])
 
 mhsOut :: Flags -> [String] -> IO String
 mhsOut flags args = do
@@ -255,10 +272,10 @@ get cconf key = getD cconf (error $ "Cannot find " ++ key) key
 
 cc :: Flags -> [String] -> IO ()
 cc flags args = do
-  let c = get (cconf flags) "cc"
-  msg flags $ unwords (c : args)
+  let cmd = unwords (get (cconf flags) "cc" : args)
+  msg flags cmd
   unless (dryRun flags) $
-    callProcess c args
+    callCommand cmd
 
 msg :: Flags -> String -> IO ()
 msg flags s | not (quiet flags) = putStrLn s
@@ -443,6 +460,6 @@ pgoFlags flags = do
     return $ Just ("-fprofile-generate -flto=auto", "-fprofile-use -flto=auto", return ())
    else if "clang" `isInfixOf` out then
     return $ Just ("-fprofile-generate -flto=full", "-fprofile-use=mhs.profdata -flto=full",
-                   callProcess "llvm-profdata" ["merge", "-output=mhs.profdata", "*.profraw"])
+                   callCommand "llvm-profdata merge -output=mhs.profdata *.profraw")
    else
     return Nothing

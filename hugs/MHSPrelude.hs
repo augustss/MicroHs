@@ -197,6 +197,9 @@ wantGMP = False
 wantImath :: Bool
 wantImath = False
 
+hasASM :: Bool
+hasASM = False
+
 compiledWithMhs :: Bool
 compiledWithMhs = False
 

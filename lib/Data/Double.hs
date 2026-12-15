@@ -124,18 +124,18 @@ instance Floating Double where
   atan x = catan x
   (**) x y = cpow x y
 
-foreign import ccall "log"  clog  :: Double -> Double
-foreign import ccall "exp"  cexp  :: Double -> Double
-foreign import ccall "sqrt" csqrt :: Double -> Double
-foreign import ccall "sin"  csin  :: Double -> Double
-foreign import ccall "cos"  ccos  :: Double -> Double
-foreign import ccall "tan"  ctan  :: Double -> Double
-foreign import ccall "asin" casin :: Double -> Double
-foreign import ccall "acos" cacos :: Double -> Double
-foreign import ccall "atan" catan :: Double -> Double
-foreign import ccall "atan2" catan2 :: Double -> Double -> Double
-foreign import ccall "scalbn" cscalbn :: Double -> Int -> Double
-foreign import ccall "pow"  cpow  :: Double -> Double -> Double
+foreign import ccall unsafe "log"  clog  :: Double -> Double
+foreign import ccall unsafe "exp"  cexp  :: Double -> Double
+foreign import ccall unsafe "sqrt" csqrt :: Double -> Double
+foreign import ccall unsafe "sin"  csin  :: Double -> Double
+foreign import ccall unsafe "cos"  ccos  :: Double -> Double
+foreign import ccall unsafe "tan"  ctan  :: Double -> Double
+foreign import ccall unsafe "asin" casin :: Double -> Double
+foreign import ccall unsafe "acos" cacos :: Double -> Double
+foreign import ccall unsafe "atan" catan :: Double -> Double
+foreign import ccall unsafe "atan2" catan2 :: Double -> Double -> Double
+foreign import ccall unsafe "scalbn" cscalbn :: Double -> Int -> Double
+foreign import ccall unsafe "pow"  cpow  :: Double -> Double -> Double
 
 -- Assumes 32/64 bit floats
 instance RealFloat Double where

@@ -1,0 +1,197 @@
+=== binary file ===
+True
+0
+10
+3
+'3'
+4
+'4'
+4
+'4'
+5
+3
+'3'
+7
+'7'
+8
+'8'
+10
+4
+"01XY456789"
+13
+14
+"\NUL\NUL\NULZ"
+bin neg abs: illegal=True
+bin neg rel: illegal=True
+bin neg end: illegal=True
+bin huge pos: err=True
+bin huge neg: err=True
+closed seekable: illegal=True
+closed tell: illegal=True
+closed seek: illegal=True
+semiclosed seekable: illegal=True
+semiclosed tell: illegal=True
+semiclosed seek: illegal=True
+14
+=== text file & std ===
+stdin seekable=False
+stdin tell: illegal=True
+stdin seek: illegal=True
+stdout seekable=False
+stdout tell: illegal=True
+stdout seek: illegal=True
+stderr seekable=False
+stderr tell: illegal=True
+stderr seek: illegal=True
+openFile seekable=False
+openFile tell: illegal=True
+openFile seek: illegal=True
+=== mem rd ===
+True
+0
+10
+'e'
+5
+'f'
+5
+'f'
+6
+'d'
+'j'
+15
+True
+mem rd neg: illegal=True
+=== mem wr ===
+True
+0
+6
+4
+9
+10
+1
+"abXYef\NUL\NUL\NULZ"
+7
+"hi"
+=== buf ===
+True
+10
+5
+10
+True
+0
+'a'
+1
+'b'
+1
+'b'
+2
+4
+'2'
+2
+'c'
+8
+'i'
+buf neg abs: illegal=True
+'j'
+"01"
+"01X345"
+buf+utf8 seekable=False
+buf+utf8 tell: illegal=True
+buf+utf8 seek: illegal=True
+=== transducers ===
+utf8-wr seekable=False
+utf8-wr tell: illegal=True
+utf8-wr seek: illegal=True
+utf8-rd seekable=False
+utf8-rd tell: illegal=True
+utf8-rd seek: illegal=True
+utf8 roundtrip=True
+crlf-wr seekable=False
+crlf-wr tell: illegal=True
+crlf-wr seek: illegal=True
+crlf-rd seekable=False
+crlf-rd tell: illegal=True
+crlf-rd seek: illegal=True
+crlf roundtrip=True
+base64-wr seekable=False
+base64-wr tell: illegal=True
+base64-wr seek: illegal=True
+base64-rd seekable=False
+base64-rd tell: illegal=True
+base64-rd seek: illegal=True
+base64 roundtrip=True
+rle-wr seekable=False
+rle-wr tell: illegal=True
+rle-wr seek: illegal=True
+rle-rd seekable=False
+rle-rd tell: illegal=True
+rle-rd seek: illegal=True
+rle roundtrip=True
+lz77-wr seekable=False
+lz77-wr tell: illegal=True
+lz77-wr seek: illegal=True
+lz77-rd seekable=False
+lz77-rd tell: illegal=True
+lz77-rd seek: illegal=True
+lz77 roundtrip=True
+bwt-wr seekable=False
+bwt-wr tell: illegal=True
+bwt-wr seek: illegal=True
+bwt-rd seekable=False
+bwt-rd tell: illegal=True
+bwt-rd seek: illegal=True
+bwt roundtrip=True
+lzma-wr seekable=False
+lzma-wr tell: illegal=True
+lzma-wr seek: illegal=True
+lzma-rd seekable=False
+lzma-rd tell: illegal=True
+lzma-rd seek: illegal=True
+lzma roundtrip=True
+=== ReadWriteMode & hFileSize flush ===
+10
+'a'
+10
+True
+0
+'d'
+12
+"abcdXYghij!!"
+0
+5
+0
+6
+'w'
+'o'
+6
+'o'
+=== hSetFileSize ===
+4
+"worl"
+7
+"worl\NUL\NUL\NUL"
+0
+3
+"abc"
+"ab"
+True
+5
+"hello"
+3
+"he!"
+10
+5
+"abcde"
+3
+5
+"abc\NUL\NUL"
+setsize readmode: illegal=True
+filesize closed: illegal=True
+setsize closed: illegal=True
+filesize semiclosed: illegal=True
+setsize semiclosed: illegal=True
+5
+setsize mem rd: illegal=True
+setsize neg: err=True
+setsize huge: err=True
+setsize lz77: illegal=True

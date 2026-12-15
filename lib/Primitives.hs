@@ -320,17 +320,17 @@ _wordSize = loop (primWordInv (0::Word)) (0::Int)
     loop w n = if w `primWordEQ` (0::Word) then n else loop (primWordShr w (1::Int)) (n `primIntAdd` (1::Int))
 
 -- Is this Windows?
-foreign import ccall "iswindows" c_iswindows :: IO Int
+foreign import ccall unsafe "iswindows" c_iswindows :: IO Int
 _isWindows :: Bool
 _isWindows = primPerformIO c_iswindows `primIntEQ` 1
 
 -- Is this MacOS?
-foreign import ccall "ismacos" c_ismacos :: IO Int
+foreign import ccall unsafe "ismacos" c_ismacos :: IO Int
 _isMacOS :: Bool
 _isMacOS = primPerformIO c_ismacos `primIntEQ` 1
 
 -- Is this Linux?
-foreign import ccall "islinux" c_islinux :: IO Int
+foreign import ccall unsafe "islinux" c_islinux :: IO Int
 _isLinux :: Bool
 _isLinux = primPerformIO c_islinux `primIntEQ` 1
 
@@ -409,6 +409,9 @@ primWaitWriteFD = _primitive "IO.waitwrfd"
 
 primWaitReadFD :: Int -> IO Int
 primWaitReadFD = _primitive "IO.waitrdfd"
+
+primEngineId :: IO Int
+primEngineId = _primitive "IO.engineid"
 
 primThreadDelay :: Int -> IO ()
 primThreadDelay = _primitive "IO.threaddelay"

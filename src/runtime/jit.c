@@ -1,0 +1,4076 @@
+/* Copyright 2026 Lennart Augustsson
+ * See LICENSE file for full license.
+ */
+/*
+ * The JIT compiler: it compiles a function value to machine code.
+ * This file is included by eval.c; see doc/JIT.md for an overview of the
+ * pipeline, runtime integration, and backend interface.
+ *
+ * The steps:
+ *  1. extract.c copies the code of the function out of the graph.
+ *  2. The copy is turned into combinator expressions (jc_prog): the nodes that
+ *     are used more than once are definitions, and the nodes where the copy
+ *     stopped are references to the graph.
+ *  3. The combinators are decompiled to lambda expressions by reducing them
+ *     symbolically (jc_dec), as Mhs.Reflect does.
+ *  4. Each function is lambda lifted (jc_lift_tail): the code generator only
+ *     has a case, a let, or a lambda in tail position, so the others become
+ *     functions of their own.
+ *  5. The code generator (jc_tail etc) makes a list of blocks for a function:
+ *     small operations with operands, such as ALLOC_BLOCK 3 or
+ *     OVERWRITE_REDEX 2.
+ *  6. Each block is expanded to instructions for an abstract machine with
+ *     the registers of the assembly evaluator (jc_expand).
+ *  7. The backend (jit_arm64.c) assembles the instructions to machine code.
+ * The result is a D_JIT node, see struct jit_desc; the evaluator jumps to its
+ * code when it is at the head of a spine.
+ *
+ * A block is not known to the backend, so a new backend only needs the
+ * instructions.  A block can later be made an instruction of its own, to
+ * give a backend the chance to do it better.
+ *
+ * +RTS -dj prints what is compiled: the lambda expression, the blocks, and
+ * for each block its machine code.
+ *
+ * There must be no garbage collection during a compilation, since the
+ * extracted code refers to nodes of the graph.  So a compilation does not
+ * evaluate anything, and it allocates at most JC_MAX_NODES nodes, which the
+ * caller checks that there is room for.
+ * A compilation that fails leaves no trace, and compile returns its argument.
+ */
+#define JC_LIMIT      4000      /* the most application nodes of a function, see extract.c */
+#define JC_INLINE     10        /* a shared node with at most this many application nodes is not a definition */
+#define JC_MAX_NODES  16384     /* the most nodes a compilation allocates: its functions, and the graphs of the lifted ones */
+#define JC_CHUNK      ((size_t)1 << 16)
+
+int jit_debug = 0;              /* +RTS -dj */
+
+/*****************************************************************************/
+/* Memory, which is all freed after a compilation, and failure. */
+
+struct jc_chunk { struct jc_chunk *next; size_t used, size; };
+static struct jc_chunk *jc_chunks;
+static struct engine *jc_eng;   /* engine being compiled for (protected by jit_mtx) */
+static jmp_buf jc_failed;
+static const char *jc_why;      /* why the compilation failed */
+static int jc_nodes;            /* the number of nodes the compilation has allocated */
+static bool jc_no_ticks;        /* do not compile a function with ticks */
+
+static NORETURN void
+jc_fail(const char *why)
+{
+  jc_why = why;
+  longjmp(jc_failed, 1);
+}
+
+/* Allocate zeroed memory. */
+static void *
+jc_alloc(size_t n)
+{
+  n = (n + 7) & ~(size_t)7;
+  struct jc_chunk *c = jc_chunks;
+  if (!c || c->used + n > c->size) {
+    size_t size = n > JC_CHUNK ? n : JC_CHUNK;
+    c = MALLOC(sizeof(struct jc_chunk) + size);
+    if (!c)
+      jc_fail("out of memory");
+    c->next = jc_chunks;
+    c->used = 0;
+    c->size = size;
+    jc_chunks = c;
+  }
+  void *p = (char *)(c + 1) + c->used;
+  c->used += n;
+  memset(p, 0, n);
+  return p;
+}
+
+static void
+jc_free_all(void)
+{
+  while (jc_chunks) {
+    struct jc_chunk *c = jc_chunks;
+    jc_chunks = c->next;
+    FREE(c);
+  }
+}
+
+/*****************************************************************************/
+/* The instructions, for a machine with the registers of the assembly
+ * evaluator, a stack for nodes (the stack of the evaluator), the C stack,
+ * and condition flags.  The backend turns them into machine code. */
+
+enum jc_reg {
+  JR_R0,                        /* a node to evaluate, the value of an evaluation, or an unboxed value */
+  JR_R1,                        /* a new cell; on entry the struct jit_desc */
+  JR_R2,                        /* the address of a runtime helper */
+  JR_T0, JR_T1, JR_T2, JR_T3,   /* temporaries */
+  JR_BASE,                      /* the stack pointer when the evaluator was entered; the spine is above it */
+  JR_STK,                       /* the stack pointer; the stack grows down */
+  JR_LIMIT,                     /* the stack limit */
+  JR_SLICE,                     /* the count down of the time slice, 32 bits */
+  JR_BUMP, JR_BEND,             /* the run of free cells */
+  JR_DINT, JR_DIND,             /* the tag words of an Int and of an indirection */
+  JR_LR,                        /* the return address */
+  JR_NUM
+};
+enum { JF_0, JF_1 };            /* the floating point registers */
+
+/* The types of unboxed values.  An unboxed value is kept in a register: an
+ * Int or an Int64 as it is, a Double as its bits, and a Float as its bits in
+ * the low half.  The upper half of a Float is undefined, as it is in a Float
+ * value node made by the runtime, which only sets the low half.
+ * A Word or a Char is like an Int, and uses the same primitives, except for
+ * the unsigned ones; a Word64 is like an Int64.
+ * An Int64 is computed like an Int, but its value node has its own tag. */
+enum jc_ty { JT_INT, JT_INT64, JT_DBL, JT_FLT };
+static const char *const jc_tyname[] = { "INT", "INT64", "DBL", "FLT" };
+static const enum node_tag jc_tytag[] = { D_INT, D_INT64, D_DBL, D_FLT32 };
+
+/* The conditions of a branch, after a compare of integers, signed and
+ * unsigned, and of floating point numbers.  The latter are false when an
+ * operand is a NaN, except JC_FNE, as for the C comparisons in the runtime. */
+enum jc_cond {
+  JC_EQ, JC_NE, JC_LT, JC_LE, JC_GT, JC_GE, JC_LO, JC_LS, JC_HI, JC_HS,
+  JC_FEQ, JC_FNE, JC_FLT, JC_FLE, JC_FGT, JC_FGE,
+  JC_NUMCOND
+};
+
+/* a, b, c, and d are registers, imm an immediate, an offset, or a label. */
+enum jc_iop {
+  JI_LABEL,                     /* the label imm is here */
+  JI_LI,                        /* a := imm64 */
+  JI_B,                         /* jump to the label imm */
+  JI_BCOND,                     /* jump to the label imm if the condition a holds */
+  JI_TBZW, JI_TBNZW,            /* jump to the label imm if bit imm2 of low 32 bits of a is 0/1 */
+  JI_BR, JI_BLR, JI_RET,        /* jump to, call, the address in a; return */
+  JI_JMP_ABS, JI_CALL_ABS,      /* direct jump/call to absolute address imm64 (rel32 if in range) */
+  JI_MOV,                       /* a := b */
+  JI_MOVW,                      /* a := the low 32 bits of b */
+  JI_ADD, JI_SUB, JI_MUL, JI_SDIV, JI_UDIV, JI_SREM, JI_UREM, JI_AND, JI_OR, JI_XOR,
+  JI_SHL, JI_SHR, JI_SAR,       /* a := b op c */
+  JI_MSUB,                      /* a := d - b * c */
+  JI_NEG, JI_NOT,               /* a := op b */
+  JI_ADDI, JI_SUBI,             /* a := b op imm */
+  JI_SHLI, JI_SHRI, JI_SARI,    /* a := b shift imm (1..63) */
+  JI_CMP,                       /* compare a and b */
+  JI_CMPI,                      /* compare a and imm */
+  JI_CMNI,                      /* compare a and -imm */
+  JI_CMPIW,                     /* compare the low 32 bits of a and imm */
+  JI_SUBSIW,                    /* the low 32 bits: a := b - imm, and compare the result with 0 */
+  JI_LOAD, JI_LOADU,            /* a := [b + imm]; LOADU for a small negative offset */
+  JI_STORE,                     /* [b + imm] := a */
+  JI_PUSH, JI_POP,              /* push a on, pop a off, the stack */
+  JI_POP2,                      /* pop a, and then b */
+  JI_CPUSH, JI_CPOP, JI_CPOP2,  /* push a on, pop a (or a, b) off, the C stack */
+  JI_CSUB,                      /* rsp -= imm (reserve C-stack space) */
+  JI_UNLINK_JF,                 /* unlink struct jit_frame from [reng + JIT_FRAME_TOP] & pop 32B */
+  JI_UBFXW,                     /* a := the imm2 bits of b from bit imm */
+  JI_ANDIW_BITS,                /* a := the low imm bits of b (1..31) */
+  JI_SHRIW,                     /* a := the low 32 bits of b, shifted right imm */
+  JI_ADDSTKW,                   /* pop as many entries as the low 32 bits of a */
+  /* Floating point, of type ty.  F is a floating point register. */
+  JI_FMOVTO,                    /* F a := the bits b */
+  JI_FMOVFROM,                  /* a := the bits of F b */
+  JI_FADD, JI_FSUB, JI_FMUL, JI_FDIV, /* F a := F b op F c */
+  JI_FNEG,                      /* F a := - F b */
+  JI_SCVTF, JI_UCVTF,           /* F a := the signed, unsigned, integer b */
+  JI_FCVTZS,                    /* a := F b as an integer, rounded towards 0 */
+  JI_FCVT,                      /* F a := F b, which is of the other floating point type */
+  JI_FCMP                       /* compare F a and F b */
+};
+
+struct jc_insn {
+  uint8_t     op;               /* enum jc_iop */
+  uint8_t     a, b, c, d;
+  uint8_t     ty;               /* enum jc_ty */
+  int         imm, imm2;
+  uint64_t    imm64;            /* JI_LI */
+  const char *cmt;              /* JI_LI: a comment for the listing */
+};
+
+#if defined(__aarch64__)
+#include "jit_arm64.c"
+#elif defined(__x86_64__) && !defined(_WIN32)
+#include "jit_x86_64.c"
+#else
+#error "no JIT backend for this machine"
+#endif
+
+/*****************************************************************************/
+/* Lambda expressions. */
+
+/* A variable is a kind and a number; its name is only for the listing. */
+enum { JV_X, JV_SELF, JV_DEF, JV_REDEX, JV_WHNF, JV_CYCLE, JV_DEPTH, JV_LIFT, JV_FFI };
+#define JC_MKVAR(k, i) (((k) << 24) | (i))
+#define JC_NOVAR (-1)
+
+static const char *
+jc_varname(int v)
+{
+  static const char *const fmt[] = {
+    [JV_X] = "x%d", [JV_SELF] = "self", [JV_DEF] = "_%d",
+    /* where the copy of the graph stopped, see extract.c */
+    [JV_REDEX] = "redex_%d", [JV_WHNF] = "whnf_%d", [JV_CYCLE] = "cycle_%d", [JV_DEPTH] = "depth_%d",
+    /* made by the lambda lifting */
+    [JV_LIFT] = "__jit_lift_%d", [JV_FFI] = "__jit_ffi_%d",
+  };
+  static char buf[8][32];
+  static int k;
+  char *s = buf[k++ & 7];
+  snprintf(s, sizeof buf[0], fmt[v >> 24], v & 0xFFFFFF);
+  return s;
+}
+
+enum jc_ekind {
+  JE_VAR,                       /* var */
+  JE_LAM,                       /* \ var -> a */
+  JE_APP,                       /* a b */
+  JE_LIT,                       /* an Int, Int64, Double, or Float: its type ty and bits, and its node */
+  JE_PRIM,                      /* a combinator or a primitive: its node */
+  JE_CON,                       /* a constructor: its node */
+  JE_FFI,                       /* a foreign function: its node */
+  JE_TICK,                      /* a tick: its node */
+  JE_CASE,                      /* case a of arms; _ -> b; there is no default if b is null; node is its combinator */
+  JE_LET1,                      /* let var = a in b, not recursive */
+  JE_LETREC                     /* let var = a in var, recursive */
+};
+
+struct jc_exp {
+  uint8_t        kind;          /* enum jc_ekind */
+  uint8_t        ty;            /* enum jc_ty */
+  int            var;
+  int            narms;
+  struct jc_exp *a, *b;
+  struct jc_arm *arms;
+  NODEPTR        node;
+  uint64_t       bits;
+};
+
+/* An arm of a case: C_k_n vars -> rhs */
+struct jc_arm {
+  int            k, n;          /* the constructor number, and its number of fields */
+  int           *vars;
+  struct jc_exp *rhs;
+};
+
+static struct jc_exp *
+jc_exp(int kind)
+{
+  struct jc_exp *e = jc_alloc(sizeof(struct jc_exp));
+  e->kind = (uint8_t)kind;
+  return e;
+}
+
+static struct jc_exp *
+jc_var(int v)
+{
+  struct jc_exp *e = jc_exp(JE_VAR);
+  e->var = v;
+  return e;
+}
+
+static struct jc_exp *
+jc_app(struct jc_exp *f, struct jc_exp *a)
+{
+  struct jc_exp *e = jc_exp(JE_APP);
+  e->a = f;
+  e->b = a;
+  return e;
+}
+
+static struct jc_exp *
+jc_apps(struct jc_exp *f, struct jc_exp **as, int n)
+{
+  for (int i = 0; i < n; i++)
+    f = jc_app(f, as[i]);
+  return f;
+}
+
+/* f v0 ... v{n-1} */
+static struct jc_exp *
+jc_app_vars(struct jc_exp *f, const int *vs, int n)
+{
+  for (int i = 0; i < n; i++)
+    f = jc_app(f, jc_var(vs[i]));
+  return f;
+}
+
+/* \ v0 ... v{n-1} -> b */
+static struct jc_exp *
+jc_lams(const int *vs, int n, struct jc_exp *b)
+{
+  for (int i = n; i-- > 0; ) {
+    struct jc_exp *e = jc_exp(JE_LAM);
+    e->var = vs[i];
+    e->a = b;
+    b = e;
+  }
+  return b;
+}
+
+static struct jc_exp *
+jc_let(int kind, int v, struct jc_exp *rhs, struct jc_exp *body)
+{
+  struct jc_exp *e = jc_exp(kind);
+  e->var = v;
+  e->a = rhs;
+  e->b = body;
+  return e;
+}
+
+/* The number of parameters of a function, and its body. */
+static int
+jc_peel_lams(struct jc_exp *e, struct jc_exp **body)
+{
+  int n = 0;
+  for (; e->kind == JE_LAM; e = e->a)
+    n++;
+  *body = e;
+  return n;
+}
+
+/* The n parameters of a function. */
+static int *
+jc_params(struct jc_exp *e, int n)
+{
+  int *vs = jc_alloc((size_t)(n + 1) * sizeof(int));
+  for (int i = 0; i < n; i++, e = e->a)
+    vs[i] = e->var;
+  return vs;
+}
+
+/* The head of an application, and the number of arguments. */
+static struct jc_exp *
+jc_head(struct jc_exp *e, int *n)
+{
+  for (*n = 0; e->kind == JE_APP; e = e->a)
+    (*n)++;
+  return e;
+}
+
+/* The arguments of an application with n arguments, with room for extra more. */
+static struct jc_exp **
+jc_args(struct jc_exp *e, int n, int extra)
+{
+  struct jc_exp **as = jc_alloc((size_t)(n + extra + 4) * sizeof(struct jc_exp *));
+  for (int i = n; i-- > 0; e = e->a)
+    as[i] = e->b;
+  return as;
+}
+
+/* The tag of a combinator or primitive. */
+static INLINE enum node_tag
+jc_tag(struct jc_exp *e)
+{
+  return get_VIRT_TAG(e->node);
+}
+
+/* Is the expression op a b, for a primitive op? */
+static bool
+jc_prim2(struct jc_exp *e, enum node_tag *op, struct jc_exp **a, struct jc_exp **b)
+{
+  if (e->kind != JE_APP || e->a->kind != JE_APP || e->a->a->kind != JE_PRIM)
+    return false;
+  *op = jc_tag(e->a->a);
+  *a = e->a->b;
+  *b = e->b;
+  return true;
+}
+
+/* Is the expression op a, for a primitive op? */
+static bool
+jc_prim1(struct jc_exp *e, enum node_tag *op, struct jc_exp **a)
+{
+  if (e->kind != JE_APP || e->a->kind != JE_PRIM)
+    return false;
+  *op = jc_tag(e->a);
+  *a = e->b;
+  return true;
+}
+
+/*****************************************************************************/
+/* The extracted code as combinator expressions, as Mhs.Extract.extractionProg:
+ * the root is self when the code refers to it.  A copied node that is used
+ * more than once is a definition, _i, where i is its entry, unless it is
+ * small (which Mhs.Extract does not do).  A reference is a free variable,
+ * e.g., redex_i, which is bound to its node in the environment, except for a
+ * literal value.
+ *
+ * A definition is a function of its own, which the code calls through the
+ * evaluator, and the decompiler does not see what it is where it is used.
+ * A copied node is a partial application, i.e., a value, so having it in
+ * every place that uses it repeats code, but no evaluation.  That is done
+ * for a node of at most JC_INLINE application nodes, counting the small
+ * shared nodes inside it, so the expression is at most 2 * JC_INLINE + 1
+ * times the size of the extracted code. */
+
+/* What a variable is to the code generator. */
+enum { JN_PARAM, JN_SLOT, JN_DIRECT, JN_REF };
+struct jc_env {
+  struct jc_env *next;
+  int            var;
+  uint8_t        kind;
+  bool           ev;            /* known to be evaluated */
+  int            ix;
+  NODEPTR        ref;
+};
+
+struct jc_def { int var; struct jc_exp *exp; NODEPTR orig; };  /* orig is its node in the graph */
+
+static int *jc_uses;            /* the number of uses of each entry by the copies */
+static int *jc_sizes;           /* jc_entry_size of each entry, 0 if it is not known yet */
+
+static struct jc_env *
+jc_bind_ref(struct jc_env *env, int v, NODEPTR ref)
+{
+  struct jc_env *e = jc_alloc(sizeof(struct jc_env));
+  e->next = env;
+  e->var = v;
+  e->kind = JN_REF;
+  e->ref = ref;
+  return e;
+}
+
+/* The number of application nodes of the entry with everything that it
+ * uses in it, up to JC_INLINE + 1.  The references are not counted: they
+ * are variables.  (The copies other than the root have no cycles, see
+ * extract.c.)
+ * A node that uses the root, i.e., the function itself, counts as large.
+ * Where such a node is lazy, e.g., the field of a constructor, it would be
+ * a lifted function with the function as a parameter, one for each place.
+ * With the benchmark ExprEval, where \ a b -> self a b (a == 0) is used in
+ * 6 such places, that took 8% more instructions. */
+static int
+jc_entry_size(int i)
+{
+  if (i == 0)
+    return JC_INLINE + 1;
+  if (i < 0 || jx[i].kind != JX_COPY)
+    return 0;
+  if (!jc_sizes[i]) {
+    int n = 1 + jc_entry_size(jx[i].fun.index);
+    if (n <= JC_INLINE)
+      n += jc_entry_size(jx[i].arg.index);
+    jc_sizes[i] = n > JC_INLINE ? JC_INLINE + 1 : n;
+  }
+  return jc_sizes[i];
+}
+
+/* Is the entry a definition? */
+static bool
+jc_shared(int i)
+{
+  return i != 0 && jx[i].kind == JX_COPY && jc_uses[i] > 1 && jc_entry_size(i) > JC_INLINE;
+}
+
+static int
+jc_entry_var(int i)
+{
+  static const int kinds[] = {
+    [JX_COPY] = JV_DEF, [JX_DATA] = JV_WHNF, [JX_REDEX] = JV_REDEX, [JX_CYCLE] = JV_CYCLE, [JX_CUT] = JV_DEPTH,
+  };
+  return i == 0 ? JC_MKVAR(JV_SELF, 0) : JC_MKVAR(kinds[jx[i].kind], i);
+}
+
+/* Is the node an Int, Int64, Double, or Float?  Then return its unboxed value. */
+static bool
+jc_literal(NODEPTR n, int *ty, uint64_t *bits)
+{
+  if (is_VIRT(n) || is_AP(FUN(n)))
+    return false;
+  switch (get_DATA_TAG(FUN(n))) {
+  case D_INT:
+    *ty = JT_INT;
+    *bits = (uint64_t)GETVALUE(n);
+    return true;
+  case D_INT64:
+    *ty = JT_INT64;
+    *bits = (uint64_t)GETINT64VALUE(n);
+    return true;
+  case D_DBL: {
+    flt64_t d = GETDBLVALUE(n);
+    *ty = JT_DBL;
+    memcpy(bits, &d, sizeof d);
+    return true;
+  }
+  case D_FLT32: {
+    flt32_t f = GETFLTVALUE(n);
+    uint32_t w;
+    *ty = JT_FLT;
+    memcpy(&w, &f, sizeof f);
+    *bits = w;
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+/* A leaf of the copy: a combinator, primitive, constructor, foreign function, or tick. */
+static struct jc_exp *
+jc_leaf(NODEPTR p)
+{
+  struct jc_exp *e;
+  if (is_VIRT(p)) {
+    e = jc_exp(get_VIRT_TAG(p) == V_CONSTR ? JE_CON : JE_PRIM);
+  } else if (get_DATA_TAG(FUN(p)) == D_TICK) {
+    /* The code does not count the tick, which is fine for compile, but not
+     * for a program that is run to get the counts. */
+    if (jc_no_ticks)
+      jc_fail("it has a tick");
+    e = jc_exp(JE_TICK);
+  } else {
+    e = jc_exp(JE_FFI);
+  }
+  e->node = p;
+  return e;
+}
+
+static struct jc_exp *jc_entry_exp(int i);
+
+static struct jc_exp *
+jc_opnd(struct jx_opnd o)
+{
+  if (o.index < 0)
+    return jc_leaf(o.leaf);
+  if (o.index == 0 || jc_shared(o.index))
+    return jc_var(jc_entry_var(o.index));
+  return jc_entry_exp(o.index);
+}
+
+static struct jc_exp *
+jc_entry_exp(int i)
+{
+  if (jx[i].kind == JX_COPY) {
+    struct jc_exp *f = jc_opnd(jx[i].fun);
+    return jc_app(f, jc_opnd(jx[i].arg));
+  }
+  int ty;
+  uint64_t bits;
+  if (jx[i].kind == JX_DATA && jc_literal(jx[i].orig, &ty, &bits)) {
+    struct jc_exp *e = jc_exp(JE_LIT);
+    e->ty = (uint8_t)ty;
+    e->bits = bits;
+    e->node = jx[i].orig;
+    return e;
+  }
+  return jc_var(jc_entry_var(i));
+}
+
+/* The definitions (first self, if the code refers to it), the body, and the
+ * environment with the references. */
+static struct jc_def *
+jc_prog(int *ndefs, struct jc_exp **body, struct jc_env **env)
+{
+  jc_uses = jc_alloc((size_t)jx_n * sizeof(int));
+  jc_sizes = jc_alloc((size_t)jx_n * sizeof(int));
+  int n = 0;
+  for (int i = 0; i < jx_n; i++) {
+    if (jx[i].kind != JX_COPY)
+      continue;
+    if (jx[i].fun.index >= 0) jc_uses[jx[i].fun.index]++;
+    if (jx[i].arg.index >= 0) jc_uses[jx[i].arg.index]++;
+  }
+  bool recursive = jc_uses[0] > 0;
+  for (int i = 1; i < jx_n; i++)
+    n += jc_shared(i);
+  struct jc_def *defs = jc_alloc((size_t)(n + 2) * sizeof(struct jc_def));
+  n = 0;
+  if (recursive)
+    defs[n++] = (struct jc_def){ jc_entry_var(0), jc_entry_exp(0), jx[0].orig };
+  for (int i = 1; i < jx_n; i++)
+    if (jc_shared(i))
+      defs[n++] = (struct jc_def){ jc_entry_var(i), jc_entry_exp(i), jx[i].orig };
+  *ndefs = n;
+  *body = recursive ? jc_var(jc_entry_var(0)) : jc_entry_exp(0);
+  int ty;
+  uint64_t bits;
+  *env = 0;
+  for (int i = jx_n; i-- > 1; )
+    if (jx[i].kind != JX_COPY && !(jx[i].kind == JX_DATA && jc_literal(jx[i].orig, &ty, &bits)))
+      *env = jc_bind_ref(*env, jc_entry_var(i), jx[i].orig);
+  return defs;
+}
+
+/*****************************************************************************/
+/* Decompiling combinators to lambda expressions, as Mhs.Reflect.decompile:
+ * a combinator is reduced symbolically, after giving it the arguments it
+ * lacks, which become the parameters of a lambda.  Constructors and the case
+ * combinators become constructors and case expressions; the number of fields
+ * of each arm comes from the arities in the case combinator. */
+
+static int jc_nfresh;           /* the number of the next fresh variable */
+
+static int
+jc_fresh(int k)
+{
+  int v = JC_MKVAR(JV_X, jc_nfresh);
+  jc_nfresh += k;
+  return v;                     /* and the k-1 after it */
+}
+
+/* The number of arguments of a combinator that has a reduction rule, or 0. */
+static int
+jc_comb_arity(enum node_tag t)
+{
+  switch (t) {
+  case T_I:                                         return 1;
+  case T_K: case T_A: case T_U:                     return 2;
+  case T_S: case T_B: case T_C: case T_Z: case T_K2:
+  case T_P: case T_R:                               return 3;
+  case T_SS: case T_BB: case T_CC: case T_CCB:
+  case T_K3: case T_O:                              return 4;
+  case T_K4:                                        return 5;
+  default:                                          return 0;
+  }
+}
+
+/* The reduction rule of the combinator, applied to its arguments. */
+static struct jc_exp *
+jc_rule(enum node_tag t, struct jc_exp **as)
+{
+#define AP jc_app
+  struct jc_exp *x = as[0], *y = as[1], *z = as[2], *w = as[3];
+  switch (t) {
+  case T_S:   return AP(AP(x, z), AP(y, z));
+  case T_K:   return x;
+  case T_I:   return x;
+  case T_B:   return AP(x, AP(y, z));
+  case T_C:   return AP(AP(x, z), y);
+  case T_SS:  return AP(AP(x, AP(y, w)), AP(z, w));
+  case T_BB:  return AP(AP(x, y), AP(z, w));
+  case T_CC:  return AP(AP(x, AP(y, w)), z);
+  case T_CCB: return AP(AP(x, z), AP(y, w));
+  case T_A:   return y;
+  case T_U:   return AP(y, x);
+  case T_Z:   return AP(x, y);
+  case T_K2:  return x;
+  case T_K3:  return x;
+  case T_K4:  return x;
+  case T_P:   return AP(AP(z, x), y);
+  case T_R:   return AP(AP(y, z), x);
+  case T_O:   return AP(AP(w, x), y);
+  default:    jc_fail("no rule");
+  }
+#undef AP
+}
+
+static bool
+jc_is_atom(struct jc_exp *e)
+{
+  switch (e->kind) {
+  case JE_VAR: case JE_LIT: case JE_PRIM: case JE_CON: case JE_FFI: case JE_TICK:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static struct jc_exp *jc_dec(struct jc_exp *e);
+
+/* An arm of a case, for constructor k with n fields: f applied to the fields. */
+static void
+jc_dec_arm(struct jc_arm *arm, int k, int n, struct jc_exp *f)
+{
+  int v = jc_fresh(n);
+  arm->k = k;
+  arm->n = n;
+  arm->vars = jc_alloc((size_t)(n + 1) * sizeof(int));
+  for (int i = 0; i < n; i++)
+    arm->vars[i] = v + i;
+  arm->rhs = jc_dec(jc_app_vars(f, arm->vars, n));
+}
+
+static struct jc_exp *
+jc_dec(struct jc_exp *e)
+{
+  for (;;) {
+    int n;
+    struct jc_exp *h = jc_head(e, &n);
+    enum node_tag t = h->kind == JE_PRIM ? jc_tag(h) : D_NONE; /* D_NONE: not a combinator */
+    int ar = jc_comb_arity(t);
+    struct jc_exp **as = jc_args(e, n, ar);
+
+    if (ar > 0 && n >= ar) {
+      /* Reduce the combinator. */
+      struct jc_exp *arg = as[ar - 1];
+      if ((t == T_S || t == T_SS) && !jc_is_atom(arg)) {
+        /* The rule uses its last argument twice, so bind it to a variable. */
+        struct jc_exp *rhs = jc_dec(arg);
+        int v = jc_fresh(1);
+        as[ar - 1] = jc_var(v);
+        return jc_let(JE_LET1, v, rhs, jc_dec(jc_apps(jc_rule(t, as), as + ar, n - ar)));
+      }
+      e = jc_apps(jc_rule(t, as), as + ar, n - ar);
+      continue;
+    }
+    if (ar > 0) {
+      /* Too few arguments, so eta expand. */
+      int k = ar - n;
+      int v = jc_fresh(k);
+      int *vs = jc_alloc((size_t)k * sizeof(int));
+      for (int i = 0; i < k; i++) {
+        vs[i] = v + i;
+        as[n + i] = jc_var(v + i);
+      }
+      return jc_lams(vs, k, jc_dec(jc_rule(t, as)));
+    }
+    if (t == T_Y && n >= 1) {
+      /* Y f = let r = f r in r */
+      int v = jc_fresh(1);
+      struct jc_exp *r = jc_let(JE_LETREC, v, jc_dec(jc_app(as[0], jc_var(v))), 0);
+      for (int i = 1; i < n; i++)
+        r = jc_app(r, jc_dec(as[i]));
+      return r;
+    }
+    if (h->kind == JE_TICK && n >= 1) {
+      e = jc_apps(as[0], as + 1, n - 1);
+      continue;
+    }
+    if (t == V_CASED || t == V_CASES) {
+      /* D_a0_..._a{m-1} f0 ... f{m-1} e, and E_k1_n1_..._km_nm d f1 ... fm e */
+      struct case_arity *ca = get_case_arity(jc_eng, h->node);
+      int m = ca->m;
+      int first = t == V_CASES; /* the first arm */
+      int need = first + m + 1;
+      if (n < need) {
+        /* The scrutinee (and maybe arms) are missing, so eta expand. */
+        int k = need - n;
+        int v = jc_fresh(k);
+        int *vs = jc_alloc((size_t)k * sizeof(int));
+        for (int i = 0; i < k; i++)
+          vs[i] = v + i;
+        return jc_lams(vs, k, jc_dec(jc_app_vars(e, vs, k)));
+      }
+      struct jc_exp *c = jc_exp(JE_CASE);
+      c->node = h->node;
+      c->narms = m;
+      c->arms = jc_alloc((size_t)(m + 1) * sizeof(struct jc_arm));
+      for (int j = 0; j < m; j++)
+        jc_dec_arm(&c->arms[j], first ? ca->tags[j] : j, ca->arities[j], as[first + j]);
+      if (first)
+        c->b = jc_dec(as[0]);
+      c->a = jc_dec(as[first + m]);
+      for (int i = need; i < n; i++)
+        c = jc_app(c, jc_dec(as[i]));
+      return c;
+    }
+    /* Anything else applied to arguments. */
+    if (n == 0)
+      return h;
+    for (int i = 0; i < n; i++)
+      h = jc_app(h, jc_dec(as[i]));
+    return h;
+  }
+}
+
+/*****************************************************************************/
+/* Printing an expression, for the listing.  A case, let, or lambda in tail
+ * position, which is where the code generator has them, starts a new line. */
+
+static void jc_pp(FILE *f, struct jc_exp *e, int prec);
+
+static void
+jc_pp_leaf(FILE *f, struct jc_exp *e)
+{
+  switch (e->kind) {
+  case JE_VAR:
+    fprintf(f, "%s", jc_varname(e->var));
+    break;
+  case JE_LIT:
+    switch (e->ty) {
+    case JT_INT:   fprintf(f, "%"PRId64, (int64_t)e->bits); break;
+    case JT_INT64: fprintf(f, "%"PRId64"#64", (int64_t)e->bits); break;
+    case JT_DBL: {
+      double d;
+      memcpy(&d, &e->bits, sizeof d);
+      fprintf(f, "%.17g#d", d);
+      break;
+    }
+    default: {
+      uint32_t w = (uint32_t)e->bits;
+      float d;
+      memcpy(&d, &w, sizeof d);
+      fprintf(f, "%.9g#f", (double)d);
+      break;
+    }
+    }
+    break;
+  case JE_PRIM:
+    fprintf(f, "%s", TAGNAME(jc_tag(e)) ? TAGNAME(jc_tag(e)) : "?");
+    break;
+  case JE_CON: {
+    int k, n;
+    get_CON_info(e->node, &k, &n);
+    fprintf(f, "C_%d_%d", k, n);
+    break;
+  }
+  case JE_FFI:
+    fprintf(f, "^%s", FFI_IX(GETVALUE(e->node)).ffi_name);
+    break;
+  default:
+    fprintf(f, "tick");
+    break;
+  }
+}
+
+/* On one line; prec is 1 for an argument. */
+static void
+jc_pp(FILE *f, struct jc_exp *e, int prec)
+{
+  bool paren = prec > 0 && !jc_is_atom(e);
+  if (paren)
+    fprintf(f, "(");
+  switch (e->kind) {
+  case JE_APP:
+    jc_pp(f, e->a, e->a->kind == JE_APP ? 0 : 1);
+    fprintf(f, " ");
+    jc_pp(f, e->b, 1);
+    break;
+  case JE_LAM:
+    fprintf(f, "\\");
+    for (; e->kind == JE_LAM; e = e->a)
+      fprintf(f, " %s", jc_varname(e->var));
+    fprintf(f, " -> ");
+    jc_pp(f, e, 0);
+    break;
+  case JE_CASE:
+    fprintf(f, "case ");
+    jc_pp(f, e->a, e->a->kind == JE_CASE || e->a->kind == JE_LET1);
+    fprintf(f, " of {");
+    for (int j = 0; j < e->narms; j++) {
+      fprintf(f, "%s C_%d_%d", j ? ";" : "", e->arms[j].k, e->arms[j].n);
+      for (int i = 0; i < e->arms[j].n; i++)
+        fprintf(f, " %s", jc_varname(e->arms[j].vars[i]));
+      fprintf(f, " -> ");
+      jc_pp(f, e->arms[j].rhs, 0);
+    }
+    if (e->b) {
+      fprintf(f, "%s _ -> ", e->narms ? ";" : "");
+      jc_pp(f, e->b, 0);
+    }
+    fprintf(f, " }");
+    break;
+  case JE_LET1:
+    fprintf(f, "let %s = ", jc_varname(e->var));
+    jc_pp(f, e->a, 0);
+    fprintf(f, " in ");
+    jc_pp(f, e->b, 0);
+    break;
+  case JE_LETREC:
+    fprintf(f, "let rec %s = ", jc_varname(e->var));
+    jc_pp(f, e->a, 0);
+    fprintf(f, " in %s", jc_varname(e->var));
+    break;
+  default:
+    jc_pp_leaf(f, e);
+    break;
+  }
+  if (paren)
+    fprintf(f, ")");
+}
+
+/* In tail position, at the start of a line that is indented ind. */
+static void
+jc_pp_tail(FILE *f, struct jc_exp *e, int ind)
+{
+  fprintf(f, "%*s", ind, "");
+  switch (e->kind) {
+  case JE_LAM:
+    fprintf(f, "\\");
+    for (; e->kind == JE_LAM; e = e->a)
+      fprintf(f, " %s", jc_varname(e->var));
+    fprintf(f, " ->\n");
+    jc_pp_tail(f, e, ind + 2);
+    break;
+  case JE_CASE:
+    fprintf(f, "case ");
+    jc_pp(f, e->a, e->a->kind == JE_CASE || e->a->kind == JE_LET1);
+    fprintf(f, " of\n");
+    for (int j = 0; j < e->narms; j++) {
+      fprintf(f, "%*sC_%d_%d", ind + 2, "", e->arms[j].k, e->arms[j].n);
+      for (int i = 0; i < e->arms[j].n; i++)
+        fprintf(f, " %s", jc_varname(e->arms[j].vars[i]));
+      fprintf(f, " ->\n");
+      jc_pp_tail(f, e->arms[j].rhs, ind + 4);
+    }
+    if (e->b) {
+      fprintf(f, "%*s_ ->\n", ind + 2, "");
+      jc_pp_tail(f, e->b, ind + 4);
+    }
+    break;
+  case JE_LET1:
+    fprintf(f, "let %s = ", jc_varname(e->var));
+    jc_pp(f, e->a, 0);
+    fprintf(f, " in\n");
+    jc_pp_tail(f, e->b, ind);
+    break;
+  case JE_LETREC:
+    fprintf(f, "let rec %s =\n", jc_varname(e->var));
+    jc_pp_tail(f, e->a, ind + 2);
+    fprintf(f, "%*sin %s\n", ind, "", jc_varname(e->var));
+    break;
+  default:
+    jc_pp(f, e, 0);
+    fprintf(f, "\n");
+    break;
+  }
+}
+
+/*****************************************************************************/
+/* The primitives that the code generator computes itself, on unboxed values. */
+
+enum {
+  JP_NONE,
+  JP_ARITH2,                    /* R0 := T0 op R0, which cannot fail; code is the instruction */
+  JP_DIV,                       /* R0 := T0 op R0, or an exception; code is which */
+  JP_ARITH1,                    /* R0 := op R0, also the conversions; code is which */
+  JP_CMP                        /* a comparison; code is the condition after comparing the operands */
+};
+/* Division: quot and rem raise an exception when dividing by 0, and the
+ * signed quot also when the result overflows (minBound by -1).
+ * So they are only computed when the value is needed (see jc_strict_safe). */
+enum { JD_SQUOT, JD_SREM, JD_UQUOT, JD_UREM };
+/* The unary ones.  The conversions do what the C casts in the runtime do;
+ * e.g., to an integer rounds towards 0, which is what (value_t) on a double
+ * compiles to. */
+enum {
+  JU_INT,                       /* code2 is the instruction */
+  JU_FNEG,
+  JU_FROM_SIGNED, JU_FROM_UNSIGNED, /* to floating point */
+  JU_TO_INT,                    /* from floating point, of type ty2 */
+  JU_FP_TO_FP,                  /* from type ty2 */
+  JU_CAST,                      /* the same bits, as another type */
+  JU_FROM_FLT                   /* the bits of a Float; the upper half of a Float is undefined */
+};
+
+struct jc_prim {
+  uint8_t cls;
+  uint8_t ty;                   /* the type of the result; for JP_CMP of the operands */
+  uint8_t code;
+  uint8_t code2;
+  uint8_t ty2;
+};
+
+static struct jc_prim
+jc_prim(enum node_tag t)
+{
+#define P(...) return (struct jc_prim){ __VA_ARGS__ }
+  switch (t) {
+  case T_ADD:    case T_UADD:    P(JP_ARITH2, JT_INT, JI_ADD);
+  case T_SUB:    case T_USUB:    P(JP_ARITH2, JT_INT, JI_SUB);
+  case T_MUL:    case T_UMUL:    P(JP_ARITH2, JT_INT, JI_MUL);
+  case T_AND:                    P(JP_ARITH2, JT_INT, JI_AND);
+  case T_OR:                     P(JP_ARITH2, JT_INT, JI_OR);
+  case T_XOR:                    P(JP_ARITH2, JT_INT, JI_XOR);
+  case T_SHL:                    P(JP_ARITH2, JT_INT, JI_SHL);
+  case T_SHR:                    P(JP_ARITH2, JT_INT, JI_SHR);
+  case T_ASHR:                   P(JP_ARITH2, JT_INT, JI_SAR);
+  case T_ADD64:  case T_UADD64:  P(JP_ARITH2, JT_INT64, JI_ADD);
+  case T_SUB64:  case T_USUB64:  P(JP_ARITH2, JT_INT64, JI_SUB);
+  case T_MUL64:  case T_UMUL64:  P(JP_ARITH2, JT_INT64, JI_MUL);
+  case T_AND64:                  P(JP_ARITH2, JT_INT64, JI_AND);
+  case T_OR64:                   P(JP_ARITH2, JT_INT64, JI_OR);
+  case T_XOR64:                  P(JP_ARITH2, JT_INT64, JI_XOR);
+  case T_SHL64:                  P(JP_ARITH2, JT_INT64, JI_SHL); /* the shift count is an Int */
+  case T_SHR64:                  P(JP_ARITH2, JT_INT64, JI_SHR);
+  case T_ASHR64:                 P(JP_ARITH2, JT_INT64, JI_SAR);
+  case T_DADD:                   P(JP_ARITH2, JT_DBL, JI_FADD);
+  case T_DSUB:                   P(JP_ARITH2, JT_DBL, JI_FSUB);
+  case T_DMUL:                   P(JP_ARITH2, JT_DBL, JI_FMUL);
+  case T_DDIV:                   P(JP_ARITH2, JT_DBL, JI_FDIV);
+  case T_FADD:                   P(JP_ARITH2, JT_FLT, JI_FADD);
+  case T_FSUB:                   P(JP_ARITH2, JT_FLT, JI_FSUB);
+  case T_FMUL:                   P(JP_ARITH2, JT_FLT, JI_FMUL);
+  case T_FDIV:                   P(JP_ARITH2, JT_FLT, JI_FDIV);
+
+  case T_QUOT:                   P(JP_DIV, JT_INT, JD_SQUOT);
+  case T_REM:                    P(JP_DIV, JT_INT, JD_SREM);
+  case T_UQUOT:                  P(JP_DIV, JT_INT, JD_UQUOT);
+  case T_UREM:                   P(JP_DIV, JT_INT, JD_UREM);
+  case T_QUOT64:                 P(JP_DIV, JT_INT64, JD_SQUOT);
+  case T_REM64:                  P(JP_DIV, JT_INT64, JD_SREM);
+  case T_UQUOT64:                P(JP_DIV, JT_INT64, JD_UQUOT);
+  case T_UREM64:                 P(JP_DIV, JT_INT64, JD_UREM);
+
+  case T_NEG:    case T_UNEG:    P(JP_ARITH1, JT_INT, JU_INT, JI_NEG);
+  case T_INV:                    P(JP_ARITH1, JT_INT, JU_INT, JI_NOT);
+  case T_NEG64:  case T_UNEG64:  P(JP_ARITH1, JT_INT64, JU_INT, JI_NEG);
+  case T_INV64:                  P(JP_ARITH1, JT_INT64, JU_INT, JI_NOT);
+  case T_DNEG:                   P(JP_ARITH1, JT_DBL, JU_FNEG);
+  case T_FNEG:                   P(JP_ARITH1, JT_FLT, JU_FNEG);
+  case T_ITOD:   case T_I64TOD:  P(JP_ARITH1, JT_DBL, JU_FROM_SIGNED);
+  case T_UTOD:                   P(JP_ARITH1, JT_DBL, JU_FROM_UNSIGNED);
+  case T_ITOF:   case T_I64TOF:  P(JP_ARITH1, JT_FLT, JU_FROM_SIGNED);
+  case T_UTOF:                   P(JP_ARITH1, JT_FLT, JU_FROM_UNSIGNED);
+  case T_DTOI:                   P(JP_ARITH1, JT_INT, JU_TO_INT, 0, JT_DBL);
+  case T_FTOI:                   P(JP_ARITH1, JT_INT, JU_TO_INT, 0, JT_FLT);
+  case T_DTOF:                   P(JP_ARITH1, JT_FLT, JU_FP_TO_FP, 0, JT_DBL);
+  case T_FTOD:                   P(JP_ARITH1, JT_DBL, JU_FP_TO_FP, 0, JT_FLT);
+  case T_ITOI64: case T_UTOU64:  P(JP_ARITH1, JT_INT64, JU_CAST);
+  case T_I64TOI: case T_U64TOU:  P(JP_ARITH1, JT_INT, JU_CAST);
+  case T_TODBL:                  P(JP_ARITH1, JT_DBL, JU_CAST);   /* the raw bit casts */
+  case T_FROMDBL:                P(JP_ARITH1, JT_INT64, JU_CAST);
+  case T_TOFLT:                  P(JP_ARITH1, JT_FLT, JU_CAST);
+  case T_FROMFLT:                P(JP_ARITH1, JT_INT, JU_FROM_FLT);
+
+  case T_LT:                     P(JP_CMP, JT_INT, JC_LT);
+  case T_LE:                     P(JP_CMP, JT_INT, JC_LE);
+  case T_GT:                     P(JP_CMP, JT_INT, JC_GT);
+  case T_GE:                     P(JP_CMP, JT_INT, JC_GE);
+  case T_EQ:                     P(JP_CMP, JT_INT, JC_EQ);
+  case T_NE:                     P(JP_CMP, JT_INT, JC_NE);
+  case T_ULT:                    P(JP_CMP, JT_INT, JC_LO);
+  case T_ULE:                    P(JP_CMP, JT_INT, JC_LS);
+  case T_UGT:                    P(JP_CMP, JT_INT, JC_HI);
+  case T_UGE:                    P(JP_CMP, JT_INT, JC_HS);
+  case T_LT64:                   P(JP_CMP, JT_INT64, JC_LT);
+  case T_LE64:                   P(JP_CMP, JT_INT64, JC_LE);
+  case T_GT64:                   P(JP_CMP, JT_INT64, JC_GT);
+  case T_GE64:                   P(JP_CMP, JT_INT64, JC_GE);
+  case T_EQ64:                   P(JP_CMP, JT_INT64, JC_EQ);
+  case T_NE64:                   P(JP_CMP, JT_INT64, JC_NE);
+  case T_ULT64:                  P(JP_CMP, JT_INT64, JC_LO);
+  case T_ULE64:                  P(JP_CMP, JT_INT64, JC_LS);
+  case T_UGT64:                  P(JP_CMP, JT_INT64, JC_HI);
+  case T_UGE64:                  P(JP_CMP, JT_INT64, JC_HS);
+  case T_DLT:                    P(JP_CMP, JT_DBL, JC_FLT);
+  case T_DLE:                    P(JP_CMP, JT_DBL, JC_FLE);
+  case T_DGT:                    P(JP_CMP, JT_DBL, JC_FGT);
+  case T_DGE:                    P(JP_CMP, JT_DBL, JC_FGE);
+  case T_DEQ:                    P(JP_CMP, JT_DBL, JC_FEQ);
+  case T_DNE:                    P(JP_CMP, JT_DBL, JC_FNE);
+  case T_FLT:                    P(JP_CMP, JT_FLT, JC_FLT);
+  case T_FLE:                    P(JP_CMP, JT_FLT, JC_FLE);
+  case T_FGT:                    P(JP_CMP, JT_FLT, JC_FGT);
+  case T_FGE:                    P(JP_CMP, JT_FLT, JC_FGE);
+  case T_FEQ:                    P(JP_CMP, JT_FLT, JC_FEQ);
+  case T_FNE:                    P(JP_CMP, JT_FLT, JC_FNE);
+  default:                       P(JP_NONE);
+  }
+#undef P
+}
+
+/* All the binary arithmetic primitives. */
+static INLINE bool
+jc_is_arith2(struct jc_prim p)
+{
+  return p.cls == JP_ARITH2 || p.cls == JP_DIV;
+}
+
+/*****************************************************************************/
+/* The blocks: what the code generator makes.  A block is an operation with
+ * operands, which jc_expand turns into instructions. */
+
+/* The runtime helpers, by their index in evala_jit_helpers. */
+enum { JH_EVALA = 0, JH_TOP = 1, JH_RET = 2, JH_YIELD = 4, JH_ALLOC1_SLOW = 6, JH_JIT_YIELD = 7,
+       JH_STACKERR = 8, JH_DIV0 = 9, JH_OVF = 10, JH_JIT_EVALA = 11, JH_JIT_YIELD_LOOP = 12 };
+static const char *const jc_hname[] = {
+  [JH_EVALA] = "L_evala", [JH_TOP] = "L_evala_top", [JH_RET] = "L_evala_ret",
+  [JH_YIELD] = "L_evala_yield", [JH_ALLOC1_SLOW] = "L_alloc1_slow", [JH_JIT_YIELD] = "L_jit_yield",
+  [JH_STACKERR] = "L_evala_stackerr", [JH_DIV0] = "L_evala_raise_div0", [JH_OVF] = "L_evala_raise_ovf",
+  [JH_JIT_EVALA] = "L_jit_evala", [JH_JIT_YIELD_LOOP] = "L_jit_yield_loop",
+};
+
+/* A stack slot is given by its distance from the stack pointer, in entries.
+ * A node on the stack that is an argument or a field is an application
+ * whose argument it is. */
+#define JC_BLOCKS \
+  /* Control. */ \
+  B(LABEL)                      /* the label l1 is here */ \
+  B(JUMP)                       /* jump to l1 */ \
+  B(BRANCH)                     /* jump to l1 if cond holds */ \
+  B(TAIL_JUMP)                  /* jump to the runtime helper a */ \
+  B(EVAL)                       /* R0 := R0 evaluated; for a constructor with fields or a partial */ \
+                                /*   application it is the head, and the spine is pushed */ \
+  B(EVAL_CONSTR)                /* inline WHNF V_CONSTR peek, falling back to l1 (EVAL_CONSTR_SLOW) */ \
+  B(EVAL_CONSTR_SLOW)           /* restore R0/STK and call L_evala */ \
+  /* The function. */ \
+  B(CHECK_STACK)                /* jump to l1 unless there is room for a entries on the stack */ \
+  B(CHECK_ARITY)                /* jump to l1 unless there are a arguments */ \
+  B(PUSH_SELF_ENTRY)            /* push the function, R0 */ \
+  B(SELF_LOOP_PROLOGUE)         /* replace the spine of a arguments by the redex, the function, and the arguments */ \
+  B(SLICE_CHECK)                /* count down the time slice; jump to l1 if it ran out */ \
+  B(JIT_YIELD)                  /* the time slice ran out */ \
+  B(UNDERFLOW_RET)              /* there are too few arguments */ \
+  B(STACK_OVERFLOW) \
+  B(FORWARD)                    /* R0 := reference 0 of the function R1; the code of a stub */ \
+  /* Leaves, to a register. */ \
+  B(LOAD_DIRECT)                /* reg := slot a */ \
+  B(LOAD_SLOT)                  /* reg := the argument of slot a, a field */ \
+  B(LOAD_ARG)                   /* reg := the argument of slot a, parameter b */ \
+  B(LOAD_REF)                   /* reg := reference b of the function, which is in slot a */ \
+  B(LOAD_CON)                   /* reg := the constructor imm */ \
+  B(LOAD_PRIM)                  /* reg := the primitive imm */ \
+  /* Building the graph of an expression on the stack, a cell at a time. */ \
+  B(PUSH)                       /* push reg */ \
+  B(POP)                        /* pop reg */ \
+  B(PUSH_CON)                   /* push the constructor imm */ \
+  B(PUSH_PRIM)                  /* push the primitive imm */ \
+  B(MKAP)                       /* pop an argument and a function, push their application; l1 l2 as BOX */ \
+  B(BOX)                        /* push a new value node of type ty for the unboxed value R0; */ \
+                                /*   the slow path of the allocation is at l1, and comes back to l2 */ \
+  B(ALLOC1_SLOW)                /* R1 := a new cell, when the run of free cells is used up */ \
+  /* Building the graph of an expression in a block of cells. */ \
+  B(ALLOC_BLOCK)                /* jump to l1 unless the run of free cells has a cells */ \
+  B(SLOW_BLOCK)                 /* build the a cells one at a time instead */ \
+  B(CELL_ADDR)                  /* reg := cell a of the block */ \
+  B(STORE_AP)                   /* cell a of the block := the application of T0 to T1 */ \
+  B(STORE_VALUE)                /* cell a of the block := a value node of type ty for the unboxed value R0 */ \
+  B(TAKE_BLOCK)                 /* R0 := the block, of a cells, which is now used */ \
+  B(BUMP)                       /* the block, of a cells, is now used */ \
+  /* Unboxed values, in R0 (or reg for IMM / UNBOX_EVALED_*). */ \
+  B(IMM)                        /* reg := imm, of type ty */ \
+  B(UNBOX_EVALED_ARG)           /* reg := the unboxed value of parameter b, in slot a, which is evaluated */ \
+  B(EVAL_UNBOX_ARG)             /* ditto, after evaluating it, and updating the argument */ \
+  B(UNBOX_EVALED_SLOT)          /* the same for a field */ \
+  B(EVAL_UNBOX_SLOT) \
+  B(UNBOX_EVALED_DIRECT)        /* reg := the unboxed value of slot a, which is evaluated */ \
+  B(EVAL_UNBOX_DIRECT)          /* ditto, after evaluating it, and updating the slot */ \
+  B(EVAL_UNBOX)                 /* R0 := the unboxed value of R0, after evaluating it */ \
+  B(SAVE)                       /* save R0, the first operand (on C stack if reg == R0, else reg) */ \
+  B(ARITH2_IMM)                 /* R0 := R0 op imm, for the primitive a */ \
+  B(ARITH2)                     /* R0 := lhs op rhs, for the primitive a; division uses l1 l2 l3 */ \
+  B(ARITH1)                     /* R0 := op R0, for the primitive a */ \
+  B(DIVIDE_BY_ZERO) \
+  B(OVERFLOW) \
+  B(CMP_OP)                     /* compare with the primitive a: */ \
+  B(CMP_IMM)                    /*   compare R0 and imm */ \
+  B(CMP)                        /*   compare the saved operand and R0, of type ty */ \
+  /* Evaluating for seq. */ \
+  B(SEQ_DIRECT)                 /* evaluate slot a, and update it; uses l1 */ \
+  B(SEQ_ARG)                    /* evaluate an expression: */ \
+  B(SEQ_EVAL)                   /*   evaluate R0, and drop the spine */ \
+  /* Case. */ \
+  B(CASE_SCRUT)                 /* the scrutinee: */ \
+  B(CASE_TAG)                   /*   T2 := the constructor number of R0 */ \
+  B(CASE_NFIELDS)               /*   T3 := the number of fields of R0 */ \
+  B(CASE_MATCH)                 /* jump to l1 if T2 is a */ \
+  B(CASE_DEFAULT)               /* the default: pop the fields */ \
+  B(ARM)                        /* the arm for constructor a with b fields, vars */ \
+  B(ARM_BOOL)                   /* the arm for False (a is 0) or True (1) of a comparison */ \
+  /* Let. */ \
+  B(LET1)                       /* bind var, to what is pushed next */ \
+  B(LET1_STRICT)                /* ditto, to a value of type ty */ \
+  /* Returning. */ \
+  B(POP_PAIR)                   /* pop T1 and T0, an argument and a function */ \
+  B(OVERWRITE_REDEX)            /* pop a entries; the redex, which is then on top, := the application of T0 to T1; */ \
+                                /*   R0 := T0, to evaluate next */ \
+  B(SETIND_REDEX)               /* the redex := an indirection to R0; pop a entries, also the redex */ \
+  B(RETURN_VALUE)               /* the redex := a value node of type ty for the unboxed value R0; */ \
+                                /*   R0 := the redex; pop a entries, also the redex */ \
+  B(RETURN_CON)                 /* push a-1 contiguous spine cells from R0, and R0 := constructor imm */ \
+  B(TAIL_JIT)                   /* push a-1 spine cells, R0 := D_JIT imm, slice check -> l1, jump to code */ \
+  B(PUSH_SPINE)                 /* push a-1 contiguous spine cells from R0, R0 := prim imm (if b) else T3 */ \
+  B(SELF_TAIL_CALL)             /* a tail call of the function itself: */ \
+  B(MOVE_ARGS)                  /*   move the a new arguments, which are on top of b entries, to the parameters */
+
+enum jc_bop {
+#define B(name) JB_##name,
+  JC_BLOCKS
+#undef B
+  JB_NUM
+};
+static const char *const jc_bname[] = {
+#define B(name) #name,
+  JC_BLOCKS
+#undef B
+};
+
+struct jc_block {
+  struct jc_block *next;
+  uint8_t          op;          /* enum jc_bop */
+  uint8_t          reg;         /* enum jc_reg */
+  uint8_t          ty;          /* enum jc_ty */
+  uint8_t          cond;        /* enum jc_cond */
+  int              a, b;
+  int              l1, l2, l3;  /* labels */
+  uint64_t         imm;
+  int              var;         /* a variable, for the listing */
+  const int       *vars;
+  int              first;       /* its first instruction */
+};
+
+struct jc_blist { struct jc_block *head, *tail; };
+
+/* Pending call-site metadata recorded during jc_expand before ja_assemble assigns offsets. */
+struct jc_site_rec {
+  int      resume_insn;
+  int      ret_insn;
+  uint16_t depth;
+  uint8_t  cpush;
+  uint8_t  flags;
+};
+
+/* The state of the code generator, for a function. */
+static struct {
+  int             next_lbl;     /* the number of the next label */
+  NODEPTR        *refs;         /* the references to the graph, see LOAD_REF */
+  int             nrefs, maxrefs;
+  struct jc_blist code;         /* the blocks */
+  struct jc_blist stubs;        /* the blocks of the slow paths, which follow the code */
+  int             self_slot;    /* the slot with the function, counted from the first slot */
+  int             max_push;     /* the most entries pushed below the stack pointer at entry */
+  int             depth_base;   /* entries below the entry stack pointer = depth + depth_base */
+  int             yield_lbl;    /* shared L_evala_yield stub for TAIL_JIT, or -1 */
+  int             cpush;        /* current number of JB_SAVE unboxed words on C stack */
+  bool            self_loop;    /* true if compiling a self-loop */
+  struct jc_site_rec *sites;    /* call sites for on-demand resched() checkpointing */
+  int             nsites, maxsites;
+} jc_cg;
+
+static void
+jc_add_site(int resume_insn, int ret_insn, int depth, int cpush, int flags)
+{
+  if (jc_cg.nsites >= jc_cg.maxsites) {
+    int max = jc_cg.maxsites ? 2 * jc_cg.maxsites : 8;
+    struct jc_site_rec *ss = jc_alloc((size_t)max * sizeof(struct jc_site_rec));
+    if (jc_cg.nsites)
+      memcpy(ss, jc_cg.sites, (size_t)jc_cg.nsites * sizeof(struct jc_site_rec));
+    jc_cg.sites = ss;
+    jc_cg.maxsites = max;
+  }
+  jc_cg.sites[jc_cg.nsites++] = (struct jc_site_rec){
+    .resume_insn = resume_insn,
+    .ret_insn    = ret_insn,
+    .depth       = (uint16_t)depth,
+    .cpush       = (uint8_t)cpush,
+    .flags       = (uint8_t)(flags | (jc_cg.self_loop ? JSF_SELF_LOOP : 0)),
+  };
+}
+
+static int
+jc_fresh_lbl(void)
+{
+  return jc_cg.next_lbl++;
+}
+
+static struct jc_block *
+jc_emit_to(struct jc_blist *l, int op)
+{
+  struct jc_block *b = jc_alloc(sizeof(struct jc_block));
+  b->op = (uint8_t)op;
+  b->var = JC_NOVAR;
+  if (l->tail)
+    l->tail->next = b;
+  else
+    l->head = b;
+  l->tail = b;
+  return b;
+}
+
+static struct jc_block *
+jc_emit(int op)
+{
+  return jc_emit_to(&jc_cg.code, op);
+}
+
+static struct jc_block *
+jc_emit_a(int op, int a)
+{
+  struct jc_block *b = jc_emit(op);
+  b->a = a;
+  return b;
+}
+
+static struct jc_block *
+jc_emit_r(int op, int reg)
+{
+  struct jc_block *b = jc_emit(op);
+  b->reg = (uint8_t)reg;
+  return b;
+}
+
+static void
+jc_emit_l(int op, int l)
+{
+  jc_emit(op)->l1 = l;
+}
+
+static void
+jc_stub_l(int op, int l)
+{
+  jc_emit_to(&jc_cg.stubs, op)->l1 = l;
+}
+
+static int
+jc_yield_lbl(void)
+{
+  if (jc_cg.yield_lbl < 0) {
+    jc_cg.yield_lbl = jc_fresh_lbl();
+    jc_stub_l(JB_LABEL, jc_cg.yield_lbl);
+    jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_YIELD;
+  }
+  return jc_cg.yield_lbl;
+}
+
+static void
+jc_append(struct jc_blist *l, struct jc_blist m)
+{
+  if (!m.head)
+    return;
+  if (l->tail)
+    l->tail->next = m.head;
+  else
+    l->head = m.head;
+  l->tail = m.tail;
+}
+
+/* Record that the stack holds depth slots (in the depth numbering of the code generator).
+ * The function prologue checks that there is room for the deepest one. */
+static void
+jc_note_depth(int depth)
+{
+  if (depth + jc_cg.depth_base > jc_cg.max_push)
+    jc_cg.max_push = depth + jc_cg.depth_base;
+}
+
+static int
+jc_add_ref(NODEPTR v)
+{
+  if (jc_cg.nrefs >= jc_cg.maxrefs) {
+    int max = jc_cg.maxrefs ? 2 * jc_cg.maxrefs : 16;
+    NODEPTR *refs = jc_alloc((size_t)max * sizeof(NODEPTR));
+    if (jc_cg.nrefs)
+      memcpy(refs, jc_cg.refs, (size_t)jc_cg.nrefs * sizeof(NODEPTR));
+    jc_cg.refs = refs;
+    jc_cg.maxrefs = max;
+  }
+  jc_cg.refs[jc_cg.nrefs] = v;
+  return jc_cg.nrefs++;
+}
+
+/*****************************************************************************/
+/* The environment.
+ * The code generator counts the stack slots of a function from 0, and depth
+ * is their number at a point in the code, so slot s is depth - 1 - s entries
+ * from the stack pointer.
+ *   JN_PARAM   parameter ix: the argument of the application that is ix
+ *              entries above slot 0, i.e., of the spine
+ *   JN_SLOT    a field of a constructor: the argument of the application in slot ix
+ *   JN_DIRECT  the node in slot ix: the function itself, a let, or a parameter of a self loop
+ *   JN_REF     a node of the graph, or another compiled function
+ */
+
+static struct jc_env *
+jc_bind(struct jc_env *env, int v, int kind, int ix, bool ev)
+{
+  struct jc_env *e = jc_alloc(sizeof(struct jc_env));
+  e->next = env;
+  e->var = v;
+  e->kind = (uint8_t)kind;
+  e->ix = ix;
+  e->ev = ev;
+  return e;
+}
+
+static struct jc_env *
+jc_lookup(struct jc_env *env, int v)
+{
+  for (; env; env = env->next)
+    if (env->var == v)
+      return env;
+  return 0;
+}
+
+/* The variable is now known to be evaluated. */
+static struct jc_env *
+jc_mark_evaluated(int v, struct jc_env *env)
+{
+  struct jc_env *last = 0;
+  for (struct jc_env *e = env; e; e = e->next)
+    if (e->var == v && e->kind != JN_REF)
+      last = e;
+  if (!last)
+    return env;
+  /* Copy the environment up to the last entry for the variable. */
+  struct jc_env *res = 0, **tailp = &res;
+  for (struct jc_env *e = env; ; e = e->next) {
+    struct jc_env *c = jc_alloc(sizeof(struct jc_env));
+    *c = *e;
+    if (c->var == v && c->kind != JN_REF)
+      c->ev = true;
+    *tailp = c;
+    tailp = &c->next;
+    if (e == last)
+      break;
+  }
+  return res;
+}
+
+static bool
+jc_is_evaluated(struct jc_env *env, int v)
+{
+  struct jc_env *e = jc_lookup(env, v);
+  return e && e->kind != JN_REF && e->ev;
+}
+
+/*****************************************************************************/
+/* What the code generator needs to know about an expression. */
+
+/* The type of an expression that jc_unboxed computes itself,
+ * i.e., a literal or arithmetic. */
+static bool
+jc_unboxed_ty(struct jc_exp *e, int *ty)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  struct jc_prim p;
+  if (e->kind == JE_LIT) {
+    *ty = e->ty;
+    return true;
+  }
+  if (jc_prim2(e, &op, &a, &b) && jc_is_arith2(p = jc_prim(op))) {
+    *ty = p.ty;
+    return true;
+  }
+  if (jc_prim1(e, &op, &a) && (p = jc_prim(op)).cls == JP_ARITH1) {
+    *ty = p.ty;
+    return true;
+  }
+  return false;
+}
+
+/* True if the unboxed value of the expression can be computed without
+ * evaluating anything: it is a literal, an evaluated variable, or arithmetic
+ * on such.  Not division, which can fail, and so must not be computed before
+ * it is needed. */
+static bool
+jc_strict_safe(struct jc_env *env, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  if (e->kind == JE_LIT)
+    return true;
+  if (e->kind == JE_VAR)
+    return jc_is_evaluated(env, e->var);
+  if (jc_prim2(e, &op, &a, &b) && jc_prim(op).cls == JP_ARITH2)
+    return jc_strict_safe(env, a) && jc_strict_safe(env, b);
+  if (jc_prim1(e, &op, &a) && jc_prim(op).cls == JP_ARITH1)
+    return jc_strict_safe(env, a);
+  return false;
+}
+
+/* Arithmetic that can be computed now, and stored as a value node instead of
+ * building its application. */
+static bool
+jc_boxed_safe_arith(struct jc_env *env, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  if (jc_prim2(e, &op, &a, &b))
+    return jc_prim(op).cls == JP_ARITH2 && jc_strict_safe(env, a) && jc_strict_safe(env, b);
+  if (jc_prim1(e, &op, &a))
+    return jc_prim(op).cls == JP_ARITH1 && jc_strict_safe(env, a);
+  return false;
+}
+
+/* Conservative bottom-up strictness check: true if evaluating the expression
+ * to WHNF is guaranteed to evaluate x to WHNF on every execution path. */
+static bool
+jc_strict_in(int x, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  struct jc_prim p;
+  switch (e->kind) {
+  case JE_VAR:
+    return e->var == x;
+  case JE_APP:
+    if (jc_prim2(e, &op, &a, &b) &&
+        (op == T_SEQ || jc_is_arith2(p = jc_prim(op)) || p.cls == JP_CMP))
+      return jc_strict_in(x, a) || jc_strict_in(x, b);
+    if (jc_prim1(e, &op, &a) && jc_prim(op).cls == JP_ARITH1)
+      return jc_strict_in(x, a);
+    return jc_strict_in(x, e->a);
+  case JE_CASE:
+    if (jc_strict_in(x, e->a))
+      return true;
+    if (e->narms == 0 && !e->b)
+      return false;
+    for (int j = 0; j < e->narms; j++) {
+      for (int i = 0; i < e->arms[j].n; i++)
+        if (e->arms[j].vars[i] == x)
+          return false;
+      if (!jc_strict_in(x, e->arms[j].rhs))
+        return false;
+    }
+    return !e->b || jc_strict_in(x, e->b);
+  case JE_LET1:
+    return (x != e->var && jc_strict_in(x, e->b)) ||
+           (jc_strict_in(x, e->a) && jc_strict_in(e->var, e->b));
+  default:
+    return false;
+  }
+}
+
+/* The number of cells of the graph of an expression. */
+static int
+jc_count_apps(struct jc_env *env, struct jc_exp *e)
+{
+  if (jc_boxed_safe_arith(env, e))
+    return 1;
+  if (e->kind == JE_APP)
+    return 1 + jc_count_apps(env, e->a) + jc_count_apps(env, e->b);
+  return 0;
+}
+
+/* Does the function, with arity parameters, call itself in tail position? */
+static bool
+jc_has_tail_self_call(int self, int arity, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  switch (e->kind) {
+  case JE_CASE:
+    for (int j = 0; j < e->narms; j++)
+      if (jc_has_tail_self_call(self, arity, e->arms[j].rhs))
+        return true;
+    return e->b && jc_has_tail_self_call(self, arity, e->b);
+  case JE_LET1:
+    return e->var != self && jc_has_tail_self_call(self, arity, e->b);
+  case JE_APP: {
+    if (jc_prim2(e, &op, &a, &b) && op == T_SEQ)
+      return jc_has_tail_self_call(self, arity, b);
+    int n;
+    struct jc_exp *h = jc_head(e, &n);
+    return h->kind == JE_VAR && h->var == self && n == arity;
+  }
+  default:
+    return false;
+  }
+}
+
+/*****************************************************************************/
+/* Code generation.  arity is the number of arguments on the spine, which is
+ * above the slots; it is 0 in a self loop, which has the arguments in slots. */
+
+static void jc_to_r0(int arity, int depth, struct jc_env *env, struct jc_exp *e);
+static void jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e);
+
+static NORETURN void
+jc_unsupported(void)
+{
+  jc_fail("unsupported expression in non-tail position");
+}
+
+static void
+jc_load_ref_to(int reg, int depth, int idx, struct jc_exp *e)
+{
+  struct jc_block *b = jc_emit_r(JB_LOAD_REF, reg);
+  b->a = depth - 1 - jc_cg.self_slot;
+  b->b = idx;
+  if (e->kind == JE_VAR) {
+    b->var = e->var;
+  } else {
+    b->ty = e->ty;
+    b->imm = e->bits;
+  }
+}
+
+static void
+jc_load_var_to(int reg, int depth, struct jc_env *env, struct jc_exp *e)
+{
+  struct jc_env *x = jc_lookup(env, e->var);
+  struct jc_block *b;
+  if (!x) {
+    static char msg[64];
+    snprintf(msg, sizeof msg, "unbound variable %s", jc_varname(e->var));
+    jc_fail(msg);
+  }
+  switch (x->kind) {
+  case JN_DIRECT:
+    b = jc_emit_r(JB_LOAD_DIRECT, reg);
+    b->a = depth - 1 - x->ix;
+    b->var = e->var;
+    break;
+  case JN_SLOT:
+    b = jc_emit_r(JB_LOAD_SLOT, reg);
+    b->a = depth - 1 - x->ix;
+    b->var = e->var;
+    break;
+  case JN_PARAM:
+    b = jc_emit_r(JB_LOAD_ARG, reg);
+    b->a = depth + x->ix;
+    b->b = x->ix;
+    b->var = e->var;
+    break;
+  default:
+    jc_load_ref_to(reg, depth, jc_add_ref(x->ref), e);
+    break;
+  }
+}
+
+/* Load an expression that needs no cell. */
+static void
+jc_load_leaf_to(int reg, int depth, struct jc_env *env, struct jc_exp *e)
+{
+  switch (e->kind) {
+  case JE_VAR:
+    jc_load_var_to(reg, depth, env, e);
+    break;
+  case JE_CON:
+    jc_emit_r(JB_LOAD_CON, reg)->imm = e->node.node_bits;
+    break;
+  case JE_PRIM:
+    jc_emit_r(JB_LOAD_PRIM, reg)->imm = e->node.node_bits;
+    break;
+  case JE_LIT:
+    jc_load_ref_to(reg, depth, jc_add_ref(e->node), e);
+    break;
+  default:
+    jc_unsupported();
+  }
+}
+
+/* Allocate a cell, for MKAP or BOX. */
+static void
+jc_alloc1(struct jc_block *b)
+{
+  b->l1 = jc_fresh_lbl();
+  b->l2 = jc_fresh_lbl();
+  jc_stub_l(JB_LABEL, b->l1);
+  jc_emit_to(&jc_cg.stubs, JB_ALLOC1_SLOW);
+  jc_stub_l(JB_JUMP, b->l2);
+}
+
+/* Put the unboxed value in R0, of type ty, in a new value node, and push it. */
+static void
+jc_box_r0(int ty)
+{
+  struct jc_block *b = jc_emit(JB_BOX);
+  b->ty = (uint8_t)ty;
+  jc_alloc1(b);
+}
+
+/* Evaluate x, the first argument of a seq. */
+static struct jc_env *
+jc_seq_arg(int arity, int depth, struct jc_env *env, struct jc_exp *x)
+{
+  if (x->kind == JE_LIT || x->kind == JE_PRIM)
+    return env;
+  if (x->kind == JE_VAR) {
+    struct jc_env *v = jc_lookup(env, x->var);
+    if (v && v->kind != JN_REF && v->ev)
+      return env;
+    if (v && v->kind == JN_DIRECT) {
+      /* Evaluate the variable and update its slot with the value.
+       * For a constructor with fields, or a PAP, the evaluator returns just the head
+       * and leaves the spine on the stack; then the value is the outermost cell
+       * of the spine, i.e., the cell just below the stack pointer before the call. */
+      struct jc_block *b = jc_emit_a(JB_SEQ_DIRECT, depth - 1 - v->ix);
+      b->var = x->var;
+      b->l1 = jc_fresh_lbl();
+      b->l2 = depth;
+      b->l3 = jc_cg.cpush;
+      return jc_mark_evaluated(x->var, env);
+    }
+  }
+  jc_emit(JB_SEQ_ARG);
+  jc_to_r0(arity, depth, env, x);
+  struct jc_block *se = jc_emit(JB_SEQ_EVAL);
+  se->a = depth;
+  se->b = jc_cg.cpush;
+  return env;
+}
+
+/* True if w fits in an ARM64 ADD/SUB/CMP/CMN 12-bit immediate (+0..4095 or -1..-4095). */
+static bool
+jc_is_addimm(uint64_t w)
+{
+  return w < 4096 || ((uint64_t)0 - w) < 4096;
+}
+
+/* True if the binary op can use literal b directly as an immediate operand. */
+static bool
+jc_can_imm_op(struct jc_prim p, struct jc_exp *b)
+{
+  if (b->kind != JE_LIT || p.cls != JP_ARITH2 || (p.ty != JT_INT && p.ty != JT_INT64))
+    return false;
+  switch (p.code) {
+  case JI_ADD: case JI_SUB:
+    return jc_is_addimm(b->bits);
+  case JI_SHL: case JI_SHR: case JI_SAR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/* True if e can be unboxed directly into JR_T0 without clobbering JR_R0 or calling L_evala. */
+static bool
+jc_is_simple_rhs(struct jc_env *env, struct jc_exp *e)
+{
+  return e->kind == JE_LIT || (e->kind == JE_VAR && jc_is_evaluated(env, e->var));
+}
+
+/* True if jc_unboxed_sd(e) makes no L_evala calls (so JR_T2/JR_T3 survive it). */
+static bool
+jc_no_call(struct jc_env *env, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
+    bool a_ok = a->kind == JE_LIT || a->kind == JE_PRIM ||
+                (a->kind == JE_VAR && jc_is_evaluated(env, a->var));
+    return a_ok && jc_no_call(env, b);
+  }
+  if (e->kind == JE_LIT)
+    return true;
+  if (e->kind == JE_VAR)
+    return jc_is_evaluated(env, e->var);
+  if (jc_prim2(e, &op, &a, &b) && jc_is_arith2(jc_prim(op)))
+    return jc_no_call(env, a) && jc_no_call(env, b);
+  if (jc_prim1(e, &op, &a) && jc_prim(op).cls == JP_ARITH1)
+    return jc_no_call(env, a);
+  return false;
+}
+
+static uint8_t
+jc_flip_cond(uint8_t c)
+{
+  switch (c) {
+  case JC_LT:  return JC_GT;
+  case JC_LE:  return JC_GE;
+  case JC_GT:  return JC_LT;
+  case JC_GE:  return JC_LE;
+  case JC_LO:  return JC_HI;
+  case JC_LS:  return JC_HS;
+  case JC_HI:  return JC_LO;
+  case JC_HS:  return JC_LS;
+  case JC_FLT: return JC_FGT;
+  case JC_FLE: return JC_FGE;
+  case JC_FGT: return JC_FLT;
+  case JC_FGE: return JC_FLE;
+  default:     return c;
+  }
+}
+
+/* Unbox a simple leaf (literal or already-evaluated variable) into reg (JR_R0 or JR_T0). */
+static void
+jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg)
+{
+  if (e->kind == JE_LIT) {
+    struct jc_block *k = jc_emit_r(JB_IMM, reg);
+    k->ty = e->ty;
+    k->imm = e->bits;
+    return;
+  }
+  struct jc_env *v = jc_lookup(env, e->var);
+  static const int ops[3] = {
+    [JN_PARAM]  = JB_UNBOX_EVALED_ARG,
+    [JN_SLOT]   = JB_UNBOX_EVALED_SLOT,
+    [JN_DIRECT] = JB_UNBOX_EVALED_DIRECT,
+  };
+  struct jc_block *k = jc_emit_a(ops[v->kind], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
+  k->reg = (uint8_t)reg;
+  k->b = v->ix;
+  k->var = e->var;
+  if (v->kind != JN_DIRECT)
+    k->l1 = jc_fresh_lbl();
+}
+
+static void
+jc_emit_arith2(enum node_tag op, struct jc_prim p, int rhs_in_t0, int reg, struct jc_exp *rhs_exp)
+{
+  struct jc_block *k = jc_emit_a(JB_ARITH2, (int)op);
+  k->ty = p.ty;
+  k->b = rhs_in_t0;
+  k->reg = (uint8_t)reg;
+  k->l1 = k->l2 = k->l3 = -1;
+  if (p.cls == JP_DIV) {
+    bool need_div0 = !(rhs_exp && rhs_exp->kind == JE_LIT && rhs_exp->bits != 0);
+    bool need_ovf = p.code == JD_SQUOT && !(rhs_exp && rhs_exp->kind == JE_LIT && rhs_exp->bits != ~(uint64_t)0);
+    if (need_div0) {
+      k->l1 = jc_fresh_lbl();
+      jc_stub_l(JB_LABEL, k->l1);
+      jc_emit_to(&jc_cg.stubs, JB_DIVIDE_BY_ZERO);
+      jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_DIV0;
+    }
+    if (need_ovf) {
+      k->l2 = jc_fresh_lbl();
+      k->l3 = jc_fresh_lbl();
+      jc_stub_l(JB_LABEL, k->l2);
+      jc_emit_to(&jc_cg.stubs, JB_OVERFLOW);
+      jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_OVF;
+    }
+  }
+}
+
+/* Evaluate an expression to its unboxed value in R0, and return env updated
+ * with the variables that became known to be evaluated.
+ * save_depth is how many of {JR_T2, JR_T3} are currently holding outer saved LHS values.
+ * The value of a variable is the payload of its value node, whatever its type. */
+static struct jc_env *
+jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int save_depth)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  struct jc_prim p;
+  struct jc_block *k;
+
+  if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
+    env = jc_seq_arg(arity, depth, env, a);
+    return jc_unboxed_sd(arity, depth, env, b, save_depth);
+  }
+  if (e->kind == JE_LIT) {
+    jc_unboxed_leaf(depth, env, e, JR_R0);
+    return env;
+  }
+  if (e->kind == JE_VAR) {
+    struct jc_env *v = jc_lookup(env, e->var);
+    if (v && v->kind != JN_REF) {
+      if (v->ev) {
+        jc_unboxed_leaf(depth, env, e, JR_R0);
+        return env;
+      }
+      static const int ops[3] = {
+        [JN_PARAM]  = JB_EVAL_UNBOX_ARG,
+        [JN_SLOT]   = JB_EVAL_UNBOX_SLOT,
+        [JN_DIRECT] = JB_EVAL_UNBOX_DIRECT,
+      };
+      k = jc_emit_a(ops[v->kind], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
+      k->b = v->ix;
+      k->l2 = depth;
+      k->l3 = jc_cg.cpush;
+      k->var = e->var;
+      return jc_mark_evaluated(e->var, env);
+    }
+    jc_to_r0(arity, depth, env, e);
+    k = jc_emit(JB_EVAL_UNBOX);
+    k->a = depth;
+    k->b = jc_cg.cpush;
+    return env;
+  }
+  if (jc_prim2(e, &op, &a, &b) && jc_is_arith2(p = jc_prim(op))) {
+    /* If LHS is a literal and RHS is not, evaluate RHS first (a literal cannot
+     * fail or diverge) and avoid saving LHS across RHS. */
+    if (a->kind == JE_LIT && b->kind != JE_LIT) {
+      env = jc_unboxed_sd(arity, depth, env, b, save_depth);
+      if (p.cls == JP_ARITH2 && p.code == JI_ADD && jc_can_imm_op(p, a)) {
+        k = jc_emit_a(JB_ARITH2_IMM, (int)op);
+        k->ty = p.ty;
+        k->imm = a->bits;
+        return env;
+      }
+      jc_unboxed_leaf(depth, env, a, JR_T0);
+      jc_emit_arith2(op, p, 0, JR_T0, b);
+      return env;
+    }
+    env = jc_unboxed_sd(arity, depth, env, a, save_depth);
+    if (jc_can_imm_op(p, b)) {
+      k = jc_emit_a(JB_ARITH2_IMM, (int)op);
+      k->ty = p.ty;
+      k->imm = b->bits;
+      return env;
+    }
+    if (jc_is_simple_rhs(env, b)) {
+      jc_unboxed_leaf(depth, env, b, JR_T0);
+      jc_emit_arith2(op, p, 1, JR_R0, b);
+      return env;
+    }
+    if (jc_no_call(env, b) && save_depth < 2) {
+      int sreg = save_depth == 0 ? JR_T2 : JR_T3;
+      jc_emit_r(JB_SAVE, sreg);
+      env = jc_unboxed_sd(arity, depth, env, b, save_depth + 1);
+      jc_emit_arith2(op, p, 0, sreg, b);
+      return env;
+    }
+    jc_emit_r(JB_SAVE, JR_R0);
+    jc_cg.cpush++;
+    env = jc_unboxed_sd(arity, depth, env, b, save_depth);
+    jc_cg.cpush--;
+    jc_emit_arith2(op, p, 0, JR_R0, b);
+    return env;
+  }
+  if (jc_prim1(e, &op, &a) && (p = jc_prim(op)).cls == JP_ARITH1) {
+    env = jc_unboxed_sd(arity, depth, env, a, save_depth);
+    k = jc_emit_a(JB_ARITH1, (int)op);
+    k->ty = p.ty;
+    return env;
+  }
+  jc_to_r0(arity, depth, env, e);
+  k = jc_emit(JB_EVAL_UNBOX);
+  k->a = depth;
+  k->b = jc_cg.cpush;
+  return env;
+}
+
+static struct jc_env *
+jc_unboxed(int arity, int depth, struct jc_env *env, struct jc_exp *e)
+{
+  return jc_unboxed_sd(arity, depth, env, e, 0);
+}
+
+/* Build the graph of the expression in the block of cells, from cell idx.
+ * Returns the next unused cell. */
+static int
+jc_fast_app(int arity, int depth, struct jc_env *env, int idx, struct jc_exp *e)
+{
+  int ty;
+  if (jc_boxed_safe_arith(env, e) && jc_unboxed_ty(e, &ty)) {
+    (void)jc_unboxed(arity, depth, env, e);
+    jc_emit_a(JB_STORE_VALUE, idx)->ty = (uint8_t)ty;
+    return idx + 1;
+  }
+  if (e->kind != JE_APP)
+    return idx;
+  struct jc_exp *f = e->a, *a = e->b;
+  int next1 = f->kind == JE_APP ? jc_fast_app(arity, depth, env, idx + 1, f) : idx + 1;
+  int next2 = a->kind == JE_APP ? jc_fast_app(arity, depth, env, next1, a) : next1;
+  if (f->kind == JE_APP)
+    jc_emit_r(JB_CELL_ADDR, JR_T0)->a = idx + 1;
+  else
+    jc_load_leaf_to(JR_T0, depth, env, f);
+  if (a->kind == JE_APP)
+    jc_emit_r(JB_CELL_ADDR, JR_T1)->a = next1;
+  else
+    jc_load_leaf_to(JR_T1, depth, env, a);
+  jc_emit_a(JB_STORE_AP, idx);
+  return next2;
+}
+
+/* Generate code with gen, and put it after the stubs. */
+#define JC_STUB(gen) do {                               \
+    struct jc_blist saved_ = jc_cg.code;                \
+    jc_cg.code = (struct jc_blist){ 0, 0 };             \
+    gen;                                                \
+    struct jc_blist stub_ = jc_cg.code;                 \
+    jc_cg.code = saved_;                                \
+    jc_append(&jc_cg.stubs, stub_);                     \
+  } while (0)
+
+/* Compile an expression into R0, using a single contiguous bump check on the
+ * fast path and an out-of-line per-cell fallback on the slow path. */
+static void
+jc_to_r0(int arity, int depth, struct jc_env *env, struct jc_exp *e)
+{
+  int k = jc_count_apps(env, e);
+  if (k == 0) {
+    jc_load_leaf_to(JR_R0, depth, env, e);
+  } else if (k > 255) {
+    jc_push_exp(arity, depth, env, e);
+    jc_emit_r(JB_POP, JR_R0);
+  } else {
+    int lslow = jc_fresh_lbl();
+    int ljoin = jc_fresh_lbl();
+    jc_emit_a(JB_ALLOC_BLOCK, k)->l1 = lslow;
+    (void)jc_fast_app(arity, depth, env, 0, e);
+    jc_emit_a(JB_TAKE_BLOCK, k);
+    jc_emit_l(JB_LABEL, ljoin);
+    JC_STUB({
+        jc_emit_l(JB_LABEL, lslow);
+        jc_emit_a(JB_SLOW_BLOCK, k);
+        jc_push_exp(arity, depth, env, e);
+        jc_emit_r(JB_POP, JR_R0);
+        jc_emit_l(JB_JUMP, ljoin);
+      });
+  }
+}
+
+/* Build the graph of the expression, and push it. */
+static void
+jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e)
+{
+  int ty;
+  jc_note_depth(depth + 1);
+  switch (e->kind) {
+  case JE_VAR:
+    jc_load_var_to(JR_T0, depth, env, e);
+    jc_emit_r(JB_PUSH, JR_T0);
+    break;
+  case JE_CON:
+    jc_emit(JB_PUSH_CON)->imm = e->node.node_bits;
+    break;
+  case JE_PRIM:
+    jc_emit(JB_PUSH_PRIM)->imm = e->node.node_bits;
+    break;
+  case JE_LIT:
+    jc_load_ref_to(JR_T0, depth, jc_add_ref(e->node), e);
+    jc_emit_r(JB_PUSH, JR_T0);
+    break;
+  case JE_APP:
+    if (jc_boxed_safe_arith(env, e) && jc_unboxed_ty(e, &ty)) {
+      (void)jc_unboxed(arity, depth, env, e);
+      jc_box_r0(ty);
+    } else {
+      jc_push_exp(arity, depth, env, e->a);
+      jc_push_exp(arity, depth + 1, env, e->b);
+      jc_alloc1(jc_emit(JB_MKAP));
+    }
+    break;
+  default:
+    jc_unsupported();
+  }
+}
+
+/* True if no intermediate node on the left spine of e is folded by
+ * jc_boxed_safe_arith, so jc_fast_app lays out all n-1 spine cells contiguously. */
+static bool
+jc_spine_plain(struct jc_env *env, struct jc_exp *e)
+{
+  for (struct jc_exp *p = e->a; p->kind == JE_APP; p = p->a)
+    if (jc_boxed_safe_arith(env, p))
+      return false;
+  return true;
+}
+
+enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND };
+
+/* Compile a tail application f a by allocating only the child cells,
+ * overwriting the redex node with (f, a), leaving the redex on top of the
+ * stack, and f in R0.  tk selects the fast-path exit:
+ *  - JTK_CON: push con_n-1 spine cells and return directly via JH_RET;
+ *  - JTK_JIT: push tail_n-1 spine cells, check slice, and jump directly to JIT code;
+ *  - JTK_UNWIND: pre-push tail_n-1 spine cells and jump to JH_TOP with head in R0;
+ *  - JTK_TOP: jump to JH_TOP as usual. */
+static void
+jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
+            enum jc_tail_kind tk, struct jc_exp *head, int tail_n, NODEPTR jit_fn)
+{
+  struct jc_exp *f = e->a, *a = e->b;
+  int k = jc_count_apps(env, e) - 1; /* child cells only; the root overwrites the redex */
+  int pop = depth + arity - 1;
+  if (k > 255) {
+    jc_push_exp(arity, depth, env, f);
+    jc_push_exp(arity, depth + 1, env, a);
+    jc_emit(JB_POP_PAIR);
+    jc_emit_a(JB_OVERWRITE_REDEX, pop);
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+    return;
+  }
+  int lslow = 0, ljoin = 0;
+  if (k > 0) {
+    lslow = jc_fresh_lbl();
+    if (tk == JTK_TOP)
+      ljoin = jc_fresh_lbl();
+    jc_emit_a(JB_ALLOC_BLOCK, k)->l1 = lslow;
+    int next1 = f->kind == JE_APP ? jc_fast_app(arity, depth, env, 0, f) : 0;
+    if (a->kind == JE_APP)
+      (void)jc_fast_app(arity, depth, env, next1, a);
+  }
+  if (f->kind == JE_APP)
+    jc_emit_r(JB_CELL_ADDR, JR_T0)->a = 0;
+  else
+    jc_load_leaf_to(JR_T0, depth, env, f);
+  if (a->kind == JE_APP)
+    jc_emit_r(JB_CELL_ADDR, JR_T1)->a = f->kind == JE_APP ? jc_count_apps(env, f) : 0;
+  else
+    jc_load_leaf_to(JR_T1, depth, env, a);
+  if (k > 0)
+    jc_emit_a(JB_BUMP, k);
+  if (tk == JTK_UNWIND && head->kind == JE_VAR)
+    jc_load_leaf_to(JR_T3, depth, env, head);
+  jc_emit_a(JB_OVERWRITE_REDEX, pop);
+  switch (tk) {
+  case JTK_CON:
+    if (tail_n >= 2) {
+      struct jc_block *rc = jc_emit_a(JB_RETURN_CON, tail_n);
+      rc->imm = head->node.node_bits;
+    }
+    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+    break;
+  case JTK_JIT: {
+    struct jc_block *tj = jc_emit_a(JB_TAIL_JIT, tail_n);
+    tj->imm = jit_fn.node_bits;
+    tj->l1 = jc_yield_lbl();
+    break;
+  }
+  case JTK_UNWIND: {
+    struct jc_block *ps = jc_emit_a(JB_PUSH_SPINE, tail_n);
+    ps->b = head->kind == JE_PRIM;
+    if (ps->b)
+      ps->imm = head->node.node_bits;
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+    break;
+  }
+  default:
+    if (k > 0)
+      jc_emit_l(JB_LABEL, ljoin);
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+    break;
+  }
+  if (k > 0) {
+    JC_STUB({
+        jc_emit_l(JB_LABEL, lslow);
+        jc_emit_a(JB_SLOW_BLOCK, k);
+        jc_push_exp(arity, depth, env, f);
+        jc_push_exp(arity, depth + 1, env, a);
+        jc_emit(JB_POP_PAIR);
+        jc_emit_a(JB_OVERWRITE_REDEX, pop);
+        if (tk == JTK_TOP)
+          jc_emit_l(JB_JUMP, ljoin);
+        else
+          jc_emit_a(JB_TAIL_JUMP, (tk == JTK_CON && tail_n == 1) ? JH_RET : JH_TOP);
+      });
+  }
+}
+
+/* The self loop of a function: its name, arity, and the label of the loop. */
+struct jc_loop { int self, arity, label; };
+
+/* The right hand side of the arm for constructor k without fields. */
+static struct jc_exp *
+jc_find_arm(struct jc_exp *e, int k)
+{
+  for (int j = 0; j < e->narms; j++)
+    if (e->arms[j].k == k && e->arms[j].n == 0)
+      return e->arms[j].rhs;
+  return 0;
+}
+
+/* Compile an expression in tail position: its value is the value of the function. */
+static void
+jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct jc_exp *e)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  struct jc_prim p;
+  struct jc_block *k;
+  int ty;
+
+  jc_note_depth(depth);
+  switch (e->kind) {
+  case JE_CASE: {
+    struct jc_exp *rfalse, *rtrue;
+    if (!e->b && jc_prim2(e->a, &op, &a, &b) && (p = jc_prim(op)).cls == JP_CMP &&
+        (rfalse = jc_find_arm(e, 0)) && (rtrue = jc_find_arm(e, 1))) {
+      /* A comparison of unboxed values, and a branch. */
+      jc_emit_a(JB_CMP_OP, (int)op)->ty = p.ty;
+      uint8_t cond = p.code;
+      if (a->kind == JE_LIT && b->kind != JE_LIT) {
+        struct jc_exp *tmp = a;
+        a = b;
+        b = tmp;
+        cond = jc_flip_cond(cond);
+      }
+      env = jc_unboxed(arity, depth, env, a);
+      if (b->kind == JE_LIT && p.ty != JT_DBL && p.ty != JT_FLT && jc_is_addimm(b->bits)) {
+        jc_emit(JB_CMP_IMM)->imm = b->bits;
+      } else if (jc_is_simple_rhs(env, b)) {
+        jc_unboxed_leaf(depth, env, b, JR_T0);
+        k = jc_emit(JB_CMP);
+        k->ty = p.ty;
+        k->b = 1;
+      } else if (jc_no_call(env, b)) {
+        jc_emit_r(JB_SAVE, JR_T2);
+        env = jc_unboxed_sd(arity, depth, env, b, 1);
+        k = jc_emit_r(JB_CMP, JR_T2);
+        k->ty = p.ty;
+      } else {
+        jc_emit_r(JB_SAVE, JR_R0);
+        jc_cg.cpush++;
+        env = jc_unboxed(arity, depth, env, b);
+        jc_cg.cpush--;
+        k = jc_emit_r(JB_CMP, JR_R0);
+        k->ty = p.ty;
+      }
+      int ltrue = jc_fresh_lbl();
+      k = jc_emit(JB_BRANCH);
+      k->cond = cond;
+      k->l1 = ltrue;
+      jc_emit_a(JB_ARM_BOOL, 0);
+      jc_tail(loop, arity, depth, env, rfalse);
+      jc_emit_l(JB_LABEL, ltrue);
+      jc_emit_a(JB_ARM_BOOL, 1);
+      jc_tail(loop, arity, depth, env, rtrue);
+      return;
+    }
+    jc_emit(JB_CASE_SCRUT);
+    jc_to_r0(arity, depth, env, e->a);
+    if (e->a->kind == JE_VAR) {
+      int lslow = jc_fresh_lbl();
+      int ldone = jc_fresh_lbl();
+      k = jc_emit(JB_EVAL_CONSTR);
+      k->l1 = lslow;
+      k->l2 = ldone;
+      jc_emit_l(JB_LABEL, ldone);
+      JC_STUB({
+          jc_emit_l(JB_LABEL, lslow);
+          struct jc_block *cs = jc_emit(JB_EVAL_CONSTR_SLOW);
+          cs->a = depth;
+          cs->b = jc_cg.cpush;
+          jc_emit_l(JB_JUMP, ldone);
+        });
+    } else {
+      k = jc_emit(JB_EVAL);
+      k->a = depth;
+      k->b = jc_cg.cpush;
+    }
+    /* Without a default the arms cover all the constructors,
+     * so the last arm needs no test: it is what is left. */
+    int ntested = !e->b && e->narms > 0 ? e->narms - 1 : e->narms;
+    if (ntested > 0)
+      jc_emit(JB_CASE_TAG);
+    if (e->b)
+      jc_emit(JB_CASE_NFIELDS);
+    int lbl0 = jc_cg.next_lbl;
+    jc_cg.next_lbl += ntested;
+    for (int j = 0; j < ntested; j++)
+      jc_emit_a(JB_CASE_MATCH, e->arms[j].k)->l1 = lbl0 + j;
+    if (e->b) {
+      jc_emit(JB_CASE_DEFAULT);
+      jc_tail(loop, arity, depth, env, e->b);
+    } else if (e->narms == 0) {
+      jc_emit_a(JB_TAIL_JUMP, JH_TOP); /* no alternatives, cannot happen */
+    }
+    for (int jj = 0; jj < e->narms; jj++) {
+      /* The arm that is not tested, and then the tested ones. */
+      int j = ntested < e->narms ? (jj == 0 ? ntested : jj - 1) : jj;
+      struct jc_arm *arm = &e->arms[j];
+      if (j < ntested)
+        jc_emit_l(JB_LABEL, lbl0 + j);
+      k = jc_emit_a(JB_ARM, arm->k);
+      k->b = arm->n;
+      k->vars = arm->vars;
+      /* The evaluation has pushed the fields: the spine of the constructor. */
+      struct jc_env *aenv = env;
+      for (int i = arm->n; i-- > 0; )
+        aenv = jc_bind(aenv, arm->vars[i], JN_SLOT, depth + arm->n - 1 - i, false);
+      jc_tail(loop, arity, depth + arm->n, aenv, arm->rhs);
+    }
+    return;
+  }
+
+  case JE_LET1:
+    if (jc_unboxed_ty(e->a, &ty) && jc_strict_in(e->var, e->b)) {
+      /* The body evaluates the variable, so its value can be computed now. */
+      k = jc_emit(JB_LET1_STRICT);
+      k->ty = (uint8_t)ty;
+      k->var = e->var;
+      env = jc_unboxed(arity, depth, env, e->a);
+      jc_box_r0(ty);
+      jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, true), e->b);
+    } else {
+      jc_emit(JB_LET1)->var = e->var;
+      jc_to_r0(arity, depth, env, e->a);
+      jc_emit_r(JB_PUSH, JR_R0);
+      jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, false), e->b);
+    }
+    return;
+
+  case JE_APP: {
+    if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
+      env = jc_seq_arg(arity, depth, env, a);
+      jc_tail(loop, arity, depth, env, b);
+      return;
+    }
+    if (jc_unboxed_ty(e, &ty)) {
+      /* Return arithmetic: overwrite the redex with the value node. */
+      (void)jc_unboxed(arity, depth, env, e);
+      k = jc_emit_a(JB_RETURN_VALUE, depth + arity);
+      k->ty = (uint8_t)ty;
+      jc_emit_a(JB_TAIL_JUMP, JH_RET);
+      return;
+    }
+    int n;
+    struct jc_exp *h = jc_head(e, &n);
+    struct jc_env *s;
+    if (loop && h->kind == JE_VAR && h->var == loop->self && n == loop->arity &&
+        (s = jc_lookup(env, loop->self)) && s->kind == JN_DIRECT && s->ix == 1 && s->ev) {
+      /* A tail call of the function itself: a jump to the start of the loop. */
+      struct jc_exp **as = jc_args(e, n, 0);
+      jc_emit(JB_SELF_TAIL_CALL)->var = loop->self;
+      jc_note_depth(depth + n);
+      /* Build all the new arguments on the stack, then move them to the parameters. */
+      for (int i = 0; i < n; i++) {
+        jc_to_r0(arity, depth + i, env, as[i]);
+        jc_emit_r(JB_PUSH, JR_R0);
+      }
+      jc_emit_a(JB_MOVE_ARGS, n)->b = depth;
+      jc_emit_l(JB_JUMP, loop->label);
+      return;
+    }
+    int entry_arity = loop ? loop->arity : arity;
+    if (h->kind == JE_CON) {
+      jc_note_depth(n - entry_arity - jc_cg.depth_base);
+      jc_tail_app(arity, depth, env, e, JTK_CON, h, n, NIL_NODEPTR);
+      return;
+    }
+    if (h->kind == JE_VAR) {
+      struct jc_env *ve = jc_lookup(env, h->var);
+      if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) && !is_AP(FUN(ve->ref)) &&
+          get_DATA_TAG(FUN(ve->ref)) == D_JIT && JIT(ve->ref)->jd_arity > 0) {
+        jc_note_depth(n - entry_arity - jc_cg.depth_base);
+        jc_tail_app(arity, depth, env, e, JTK_JIT, h, n, ve->ref);
+        return;
+      }
+    }
+    if (n >= 2 && (h->kind == JE_VAR || (h->kind == JE_PRIM && jc_spine_plain(env, e)))) {
+      jc_note_depth(n - entry_arity - jc_cg.depth_base);
+      jc_tail_app(arity, depth, env, e, JTK_UNWIND, h, n, NIL_NODEPTR);
+      return;
+    }
+    jc_tail_app(arity, depth, env, e, JTK_TOP, 0, 0, NIL_NODEPTR);
+    return;
+  }
+
+  case JE_CON:
+    jc_load_leaf_to(JR_R0, depth, env, e);
+    jc_emit_a(JB_SETIND_REDEX, depth + arity);
+    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+    return;
+
+  case JE_LIT:
+    jc_unboxed_leaf(depth, env, e, JR_R0);
+    k = jc_emit_a(JB_RETURN_VALUE, depth + arity);
+    k->ty = e->ty;
+    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+    return;
+
+  default:
+    jc_to_r0(arity, depth, env, e);
+    jc_emit_a(JB_SETIND_REDEX, depth + arity);
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+    return;
+  }
+}
+
+/*****************************************************************************/
+/* Expanding the blocks to instructions. */
+
+static struct jc_insn *jc_insns;
+static int jc_ninsns, jc_maxinsns;
+
+static struct jc_insn *
+jc_insn(int op)
+{
+  if (jc_ninsns >= jc_maxinsns) {
+    int max = jc_maxinsns ? 2 * jc_maxinsns : 256;
+    struct jc_insn *is = jc_alloc((size_t)max * sizeof(struct jc_insn));
+    if (jc_ninsns)
+      memcpy(is, jc_insns, (size_t)jc_ninsns * sizeof(struct jc_insn));
+    jc_insns = is;
+    jc_maxinsns = max;
+  }
+  struct jc_insn *i = &jc_insns[jc_ninsns++];
+  memset(i, 0, sizeof *i);
+  i->op = (uint8_t)op;
+  i->cmt = "";
+  return i;
+}
+
+static void
+jc_i(int op, int a, int b, int c, int imm)
+{
+  struct jc_insn *i = jc_insn(op);
+  i->a = (uint8_t)a;
+  i->b = (uint8_t)b;
+  i->c = (uint8_t)c;
+  i->imm = imm;
+}
+
+#if !defined(__x86_64__)
+static void
+jc_i4(int op, int a, int b, int c, int d)
+{
+  struct jc_insn *i = jc_insn(op);
+  i->a = (uint8_t)a;
+  i->b = (uint8_t)b;
+  i->c = (uint8_t)c;
+  i->d = (uint8_t)d;
+}
+#endif
+
+static void
+jc_i2imm(int op, int a, int b, int imm, int imm2)
+{
+  struct jc_insn *i = jc_insn(op);
+  i->a = (uint8_t)a;
+  i->b = (uint8_t)b;
+  i->imm = imm;
+  i->imm2 = imm2;
+}
+
+static void
+jc_if(int op, int ty, int a, int b, int c)
+{
+  struct jc_insn *i = jc_insn(op);
+  i->ty = (uint8_t)ty;
+  i->a = (uint8_t)a;
+  i->b = (uint8_t)b;
+  i->c = (uint8_t)c;
+}
+
+static void
+jc_li(int r, uint64_t v, const char *cmt)
+{
+  struct jc_insn *i = jc_insn(JI_LI);
+  i->a = (uint8_t)r;
+  i->imm64 = v;
+  i->cmt = cmt;
+}
+
+#define I_LABEL(l)           jc_i(JI_LABEL, 0, 0, 0, (l))
+#define I_B(l)               jc_i(JI_B, 0, 0, 0, (l))
+#define I_BCOND(cc, l)       jc_i(JI_BCOND, (cc), 0, 0, (l))
+#define I_MOV(rd, rm)        jc_i(JI_MOV, (rd), (rm), 0, 0)
+#define I_OP3(op, rd, rn, rm) jc_i((op), (rd), (rn), (rm), 0)
+#define I_OP2(op, rd, rm)    jc_i((op), (rd), (rm), 0, 0)
+#define I_ADDI(rd, rn, imm)  jc_i(JI_ADDI, (rd), (rn), 0, (imm))
+#define I_CMP(rn, rm)        jc_i(JI_CMP, (rn), (rm), 0, 0)
+#define I_CMPI(rn, imm)      jc_i(JI_CMPI, (rn), 0, 0, (imm))
+#define I_LOAD(rt, rn, off)  jc_i(JI_LOAD, (rt), (rn), 0, (off))
+#define I_STORE(rt, rn, off) jc_i(JI_STORE, (rt), (rn), 0, (off))
+#define I_PUSH(rt)           jc_i(JI_PUSH, (rt), 0, 0, 0)
+#define I_CPUSH(rt)          jc_i(JI_CPUSH, (rt), 0, 0, 0)
+#define I_CPOP(rt)           jc_i(JI_CPOP, (rt), 0, 0, 0)
+#define WORD                 ((int)sizeof(NODEPTR))     /* a stack entry */
+#define CELL                 ((int)NODE_SIZE)
+#define ARG_OFF              ((int)offsetof(struct node, uarg))
+
+/* Call, or jump to, a runtime helper. */
+static void
+jc_x_call(int h)
+{
+  struct jc_insn *i = jc_insn(JI_CALL_ABS);
+  i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
+  i->cmt = jc_hname[h];
+}
+
+/* Call L_jit_evala (which pushes a 48-byte struct jit_frame and branches into
+ * L_evala_top), record the resched() checkpoint site, and emit the epilogue
+ * that pops the remaining 32 bytes and unlinks jit_frame_top. */
+static void
+jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
+{
+#if defined(__x86_64__)
+  /* Reserve +16..+47 on C stack before call (which pushes jf_ret_pc at +8;
+   * L_jit_evala then pushes jf_saved_rstk at +0, keeping rsp 16-byte aligned). */
+  jc_i(JI_CSUB, 0, 0, 0, 32);
+#endif
+  jc_x_call(JH_JIT_EVALA);
+  jc_add_site(resume_insn, jc_ninsns, depth, cpush, flags);
+  jc_i(JI_UNLINK_JF, 0, 0, 0, 0);
+}
+
+static void
+jc_x_jump(int h)
+{
+  struct jc_insn *i = jc_insn(JI_JMP_ABS);
+  i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
+  i->cmt = jc_hname[h];
+}
+
+/* R1 := a new cell. */
+static void
+jc_x_alloc1(struct jc_block *b)
+{
+  I_CMP(JR_BUMP, JR_BEND);
+  I_BCOND(JC_EQ, b->l1);
+  I_MOV(JR_R1, JR_BUMP);
+  I_ADDI(JR_BUMP, JR_BUMP, CELL);
+  I_LABEL(b->l2);
+}
+
+/* Store the unboxed value in R0, of type ty, as a value node at off(rb).
+ * An Int has its tag in a register, the others use T2. */
+static void
+jc_x_store_value(int ty, int rb, int off)
+{
+  static const char *const names[] = { "D_INT", "D_INT64", "D_DBL", "D_FLT" };
+  if (ty == JT_INT) {
+    I_STORE(JR_DINT, rb, off);
+  } else {
+    jc_li(JR_T2, MK_DATA_TAG(jc_tytag[ty]), names[ty]);
+    I_STORE(JR_T2, rb, off);
+  }
+  I_STORE(JR_R0, rb, off + ARG_OFF);
+}
+
+static void
+jc_expand(struct jc_block *b)
+{
+  int a = b->a;
+  int ty = b->ty;
+  struct jc_prim p;
+
+  switch (b->op) {
+  case JB_LABEL:
+    I_LABEL(b->l1);
+    break;
+  case JB_JUMP:
+    I_B(b->l1);
+    break;
+  case JB_BRANCH:
+    I_BCOND(b->cond, b->l1);
+    break;
+  case JB_TAIL_JUMP:
+    if (a == JH_RET) {
+      jc_i(JI_CPOP2, JR_BASE, JR_LR, 0, 0);
+      jc_i(JI_RET, 0, 0, 0, 0);
+    } else {
+      jc_x_jump(a);
+    }
+    break;
+  case JB_EVAL: {
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    break;
+  }
+  case JB_EVAL_CONSTR: {
+    int lloop = jc_fresh_lbl();
+    int lpush = jc_fresh_lbl();
+    int lvirt = jc_fresh_lbl();
+    int lind = jc_fresh_lbl();
+    I_MOV(JR_T0, JR_R0);
+    I_MOV(JR_T1, JR_STK);
+    jc_i2imm(JI_TBNZW, JR_R0, 0, lvirt, 1);
+    I_LABEL(lloop);
+    I_LOAD(JR_T2, JR_R0, 0);
+    jc_i2imm(JI_TBNZW, JR_T2, 0, lind, 0);
+    I_LABEL(lpush);
+    I_CMP(JR_STK, JR_LIMIT);
+    I_BCOND(JC_LS, b->l1);
+    I_PUSH(JR_R0);
+    I_MOV(JR_R0, JR_T2);
+    jc_i2imm(JI_TBZW, JR_T2, 0, lloop, 1);
+    I_LABEL(lvirt);
+    jc_i(JI_ANDIW_BITS, JR_T2, JR_R0, 0, PTR_TAG_BITS + PTR_TAG_TAG_BITS);
+    jc_i(JI_CMPIW, JR_T2, 0, 0, (int)MK_TAG(V_CONSTR));
+    I_BCOND(JC_EQ, b->l2);
+    I_LABEL(lind);
+    /* Fallthrough from lvirt has bit 0 == 0 in JR_T2, so never equals JR_DIND. */
+    I_CMP(JR_T2, JR_DIND);
+    I_BCOND(JC_NE, b->l1);
+    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    jc_i2imm(JI_TBNZW, JR_R0, 0, lvirt, 1);
+    I_LOAD(JR_T2, JR_R0, 0);
+    jc_i2imm(JI_TBZW, JR_T2, 0, lpush, 0); /* real AP -> push and continue */
+    I_B(b->l1);                             /* 2nd data/D_IND -> slow (prevents cycles) */
+    break;
+  }
+  case JB_EVAL_CONSTR_SLOW: {
+    I_MOV(JR_R0, JR_T0);
+    I_MOV(JR_STK, JR_T1);
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    break;
+  }
+
+  case JB_CHECK_STACK:
+    /* The code pushes on the stack without checking for overflow, so check
+     * that there is room for all the pushes on entry. */
+    if (a * WORD < 4096) {
+      jc_i(JI_SUBI, JR_T0, JR_STK, 0, a * WORD);
+    } else {
+      jc_li(JR_T1, (uint64_t)a * WORD, "");
+      I_OP3(JI_SUB, JR_T0, JR_STK, JR_T1);
+    }
+    I_CMP(JR_T0, JR_LIMIT);
+    I_BCOND(JC_LO, b->l1);
+    break;
+  case JB_CHECK_ARITY:
+#if defined(__x86_64__)
+    I_ADDI(JR_T0, JR_STK, a * WORD);
+    I_CMP(JR_BASE, JR_T0);
+    I_BCOND(JC_LO, b->l1);
+#else
+    I_OP3(JI_SUB, JR_T0, JR_BASE, JR_STK);
+    I_CMPI(JR_T0, a * WORD);
+    I_BCOND(JC_LT, b->l1);
+#endif
+    break;
+  case JB_PUSH_SELF_ENTRY:
+    I_PUSH(JR_R0);
+    break;
+  case JB_SELF_LOOP_PROLOGUE:
+    I_PUSH(JR_R0);
+    for (int i = 0; i < a; i++) {
+      I_LOAD(JR_T0, JR_STK, (1 + 2 * i) * WORD);
+      I_LOAD(JR_T0, JR_T0, ARG_OFF);
+      I_PUSH(JR_T0);
+    }
+    if (a > 1) {
+      /* Stack top->bottom: a_{arity-1}..a_0, self, AP_0..AP_{arity-2}, redex.
+       * Shift (a_{arity-1}..a_0, self) down by (arity - 1) slots over AP_0..AP_{arity-2}. */
+      for (int k = 0; k <= a; k++) {
+        I_LOAD(JR_T0, JR_STK, (a - k) * WORD);
+        I_STORE(JR_T0, JR_STK, (2 * a - 1 - k) * WORD);
+      }
+      I_ADDI(JR_STK, JR_STK, (a - 1) * WORD);
+    }
+    break;
+  case JB_SLICE_CHECK:
+    jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
+    I_BCOND(JC_LE, b->l1);
+    break;
+  case JB_JIT_YIELD: {
+    int r_insn = jc_ninsns;
+    jc_x_call(JH_JIT_YIELD_LOOP);
+    jc_add_site(r_insn, jc_ninsns, a, 0, JSF_YIELD);
+    break;
+  }
+  case JB_FORWARD:
+    I_LOAD(JR_R0, JR_R1, (int)offsetof(struct jit_desc, jd_refs));
+    if (b->a) {
+      I_LOAD(JR_R1, JR_R0, ARG_OFF);
+      I_LOAD(JR_R2, JR_R1, (int)offsetof(struct jit_desc, jd_code));
+      jc_i(JI_BR, JR_R2, 0, 0, 0);
+    }
+    break;
+
+  case JB_LOAD_DIRECT:
+    I_LOAD(b->reg, JR_STK, a * WORD);
+    break;
+  case JB_LOAD_SLOT:
+  case JB_LOAD_ARG:
+    I_LOAD(b->reg, JR_STK, a * WORD);
+    I_LOAD(b->reg, b->reg, ARG_OFF);
+    break;
+  case JB_LOAD_REF:
+    I_LOAD(b->reg, JR_STK, a * WORD);
+    I_LOAD(b->reg, b->reg, ARG_OFF);    /* the struct jit_desc */
+    I_LOAD(b->reg, b->reg, (int)offsetof(struct jit_desc, jd_refs) + b->b * WORD);
+    break;
+  case JB_LOAD_CON:
+  case JB_LOAD_PRIM:
+    jc_li(b->reg, b->imm, "");
+    break;
+
+  case JB_PUSH:
+    I_PUSH(b->reg);
+    break;
+  case JB_POP:
+    jc_i(JI_POP, b->reg, 0, 0, 0);
+    break;
+  case JB_PUSH_CON:
+  case JB_PUSH_PRIM:
+    jc_li(JR_T0, b->imm, "");
+    I_PUSH(JR_T0);
+    break;
+  case JB_MKAP:
+    jc_x_alloc1(b);
+    jc_i(JI_POP2, JR_T1, JR_T0, 0, 0);
+    I_STORE(JR_T0, JR_R1, 0);
+    I_STORE(JR_T1, JR_R1, ARG_OFF);
+    I_PUSH(JR_R1);
+    break;
+  case JB_BOX:
+    /* ALLOC1 fast path and L_alloc1_slow both preserve JR_R0. */
+    jc_x_alloc1(b);
+    jc_x_store_value(ty, JR_R1, 0);
+    I_PUSH(JR_R1);
+    break;
+  case JB_ALLOC1_SLOW:
+    jc_x_call(JH_ALLOC1_SLOW);
+    break;
+
+  case JB_ALLOC_BLOCK:
+#if defined(__x86_64__)
+    I_ADDI(JR_T0, JR_BUMP, a * CELL);
+    I_CMP(JR_T0, JR_BEND);
+    I_BCOND(JC_HI, b->l1);
+#else
+    I_OP3(JI_SUB, JR_T0, JR_BEND, JR_BUMP);
+    I_CMPI(JR_T0, a * CELL);
+    I_BCOND(JC_LO, b->l1);
+#endif
+    break;
+  case JB_CELL_ADDR:
+    I_ADDI(b->reg, JR_BUMP, a * CELL);
+    break;
+  case JB_STORE_AP:
+    I_STORE(JR_T0, JR_BUMP, a * CELL);
+    I_STORE(JR_T1, JR_BUMP, a * CELL + ARG_OFF);
+    break;
+  case JB_STORE_VALUE:
+    jc_x_store_value(ty, JR_BUMP, a * CELL);
+    break;
+  case JB_TAKE_BLOCK:
+    I_MOV(JR_R0, JR_BUMP);
+    I_ADDI(JR_BUMP, JR_BUMP, a * CELL);
+    break;
+  case JB_BUMP:
+    I_ADDI(JR_BUMP, JR_BUMP, a * CELL);
+    break;
+
+  case JB_IMM:
+    jc_li(b->reg, b->imm, "");
+    break;
+  case JB_UNBOX_EVALED_ARG:
+  case JB_UNBOX_EVALED_SLOT:
+    /* The cell got the evaluated node, but a GC since then can have made
+     * that node an indirection: it replaces a small Int by the shared one,
+     * and it does not redirect a cell whose node it has already marked.
+     * (A slot of the stack is a root, and is always redirected.) */
+    I_LOAD(b->reg, JR_STK, a * WORD);
+    I_LOAD(b->reg, b->reg, ARG_OFF);
+    I_LABEL(b->l1);
+    I_LOAD(JR_T1, b->reg, 0);
+    I_LOAD(b->reg, b->reg, ARG_OFF);
+    I_CMP(JR_T1, JR_DIND);
+    I_BCOND(JC_EQ, b->l1);
+    break;
+  case JB_EVAL_UNBOX_ARG:
+  case JB_EVAL_UNBOX_SLOT: {
+    I_LOAD(JR_R0, JR_STK, a * WORD);
+    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->l2, b->l3, 0);
+    I_LOAD(JR_T1, JR_STK, a * WORD);
+    I_STORE(JR_R0, JR_T1, ARG_OFF);
+    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    break;
+  }
+  case JB_UNBOX_EVALED_DIRECT:
+    I_LOAD(b->reg, JR_STK, a * WORD);
+    I_LOAD(b->reg, b->reg, ARG_OFF);
+    break;
+  case JB_EVAL_UNBOX_DIRECT: {
+    I_LOAD(JR_R0, JR_STK, a * WORD);
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->l2, b->l3, 0);
+    I_STORE(JR_R0, JR_STK, a * WORD);
+    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    break;
+  }
+  case JB_EVAL_UNBOX: {
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    break;
+  }
+  case JB_SAVE:
+    if (b->reg == JR_R0)
+      I_CPUSH(JR_R0);
+    else
+      I_MOV(b->reg, JR_R0);
+    break;
+  case JB_ARITH2_IMM:
+    p = jc_prim((enum node_tag)a);
+    switch (p.code) {
+    case JI_ADD:
+      if (b->imm == 0)
+        break;
+      if (b->imm < 4096)
+        I_ADDI(JR_R0, JR_R0, (int)b->imm);
+      else
+        jc_i(JI_SUBI, JR_R0, JR_R0, 0, (int)((uint64_t)0 - b->imm));
+      break;
+    case JI_SUB:
+      if (b->imm == 0)
+        break;
+      if (b->imm < 4096)
+        jc_i(JI_SUBI, JR_R0, JR_R0, 0, (int)b->imm);
+      else
+        I_ADDI(JR_R0, JR_R0, (int)((uint64_t)0 - b->imm));
+      break;
+    case JI_SHL:
+    case JI_SHR:
+    case JI_SAR: {
+      int sh = (int)(b->imm & 63);
+      if (sh > 0)
+        jc_i(p.code == JI_SHL ? JI_SHLI : p.code == JI_SHR ? JI_SHRI : JI_SARI, JR_R0, JR_R0, 0, sh);
+      break;
+    }
+    default:
+      jc_fail("bad immediate op");
+    }
+    break;
+  case JB_ARITH2: {
+    int lhs, rhs;
+    p = jc_prim((enum node_tag)a);
+    if (b->b) {
+      lhs = JR_R0;
+      rhs = JR_T0;
+    } else if (b->reg != JR_R0) {
+      lhs = b->reg;
+      rhs = JR_R0;
+    } else {
+      I_CPOP(JR_T0);
+      lhs = JR_T0;
+      rhs = JR_R0;
+    }
+    if (p.cls == JP_ARITH2 && (ty == JT_INT || ty == JT_INT64)) {
+      I_OP3(p.code, JR_R0, lhs, rhs);
+    } else if (p.cls == JP_ARITH2) {
+      jc_if(JI_FMOVTO, ty, JF_0, lhs, 0);
+      jc_if(JI_FMOVTO, ty, JF_1, rhs, 0);
+      jc_if(p.code, ty, JF_0, JF_0, JF_1);
+      jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
+    } else {
+      if (b->l1 >= 0) {
+        I_CMPI(rhs, 0);
+        I_BCOND(JC_EQ, b->l1);
+      }
+      switch (p.code) {
+      case JD_SQUOT:
+        if (b->l2 >= 0) {
+          jc_i(JI_CMNI, rhs, 0, 0, 1);
+          I_BCOND(JC_NE, b->l3);
+          jc_li(JR_T1, (uint64_t)1 << 63, "minBound");
+          I_CMP(lhs, JR_T1);
+          I_BCOND(JC_EQ, b->l2);
+          I_LABEL(b->l3);
+        }
+        I_OP3(JI_SDIV, JR_R0, lhs, rhs);
+        break;
+      case JD_SREM:
+#if defined(__x86_64__)
+        /* On x86-64 idiv traps (SIGFPE) on INT64_MIN % -1; JI_SREM handles rhs == -1 -> 0. */
+        I_OP3(JI_SREM, JR_R0, lhs, rhs);
+#else
+        /* The rem by -1 needs no test: the division gives -lhs (minBound for
+         * minBound), so the result is 0, as in the runtime. */
+        I_OP3(JI_SDIV, JR_T1, lhs, rhs);
+        jc_i4(JI_MSUB, JR_R0, JR_T1, rhs, lhs);
+#endif
+        break;
+      case JD_UQUOT:
+        I_OP3(JI_UDIV, JR_R0, lhs, rhs);
+        break;
+      default:
+#if defined(__x86_64__)
+        I_OP3(JI_UREM, JR_R0, lhs, rhs);
+#else
+        I_OP3(JI_UDIV, JR_T1, lhs, rhs);
+        jc_i4(JI_MSUB, JR_R0, JR_T1, rhs, lhs);
+#endif
+        break;
+      }
+    }
+    break;
+  }
+  case JB_ARITH1:
+    p = jc_prim((enum node_tag)a);
+    switch (p.code) {
+    case JU_INT:
+      I_OP2(p.code2, JR_R0, JR_R0);
+      break;
+    case JU_FNEG:
+      jc_if(JI_FMOVTO, ty, JF_0, JR_R0, 0);
+      jc_if(JI_FNEG, ty, JF_0, JF_0, 0);
+      jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
+      break;
+    case JU_FROM_SIGNED:
+    case JU_FROM_UNSIGNED:
+      jc_if(p.code == JU_FROM_SIGNED ? JI_SCVTF : JI_UCVTF, ty, JF_0, JR_R0, 0);
+      jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
+      break;
+    case JU_TO_INT:
+      jc_if(JI_FMOVTO, p.ty2, JF_0, JR_R0, 0);
+      jc_if(JI_FCVTZS, p.ty2, JR_R0, JF_0, 0);
+      break;
+    case JU_FP_TO_FP:
+      jc_if(JI_FMOVTO, p.ty2, JF_0, JR_R0, 0);
+      jc_if(JI_FCVT, ty, JF_0, JF_0, 0);
+      jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
+      break;
+    case JU_FROM_FLT:
+      I_OP2(JI_MOVW, JR_R0, JR_R0);
+      break;
+    default:                    /* JU_CAST: no code */
+      break;
+    }
+    break;
+  case JB_CMP_IMM:
+    if (b->imm < 4096)
+      I_CMPI(JR_R0, (int)b->imm);
+    else
+      jc_i(JI_CMNI, JR_R0, 0, 0, (int)((uint64_t)0 - b->imm));
+    break;
+  case JB_CMP: {
+    int lhs, rhs;
+    if (b->b) {
+      lhs = JR_R0;
+      rhs = JR_T0;
+    } else if (b->reg != JR_R0) {
+      lhs = b->reg;
+      rhs = JR_R0;
+    } else {
+      I_CPOP(JR_T0);
+      lhs = JR_T0;
+      rhs = JR_R0;
+    }
+    if (ty == JT_INT || ty == JT_INT64) {
+      I_CMP(lhs, rhs);
+    } else {
+      jc_if(JI_FMOVTO, ty, JF_0, lhs, 0);
+      jc_if(JI_FMOVTO, ty, JF_1, rhs, 0);
+      jc_if(JI_FCMP, ty, JF_0, JF_1, 0);
+    }
+    break;
+  }
+
+  case JB_SEQ_DIRECT: {
+    I_LOAD(JR_R0, JR_STK, a * WORD);
+    int r_insn = jc_ninsns;
+    I_CPUSH(JR_STK);
+    jc_x_jit_evala(r_insn, b->l2, b->l3, JSF_SAVED_STK);
+    I_CPOP(JR_T1);
+    I_CMP(JR_STK, JR_T1);
+    I_BCOND(JC_EQ, b->l1);
+    jc_i(JI_LOADU, JR_R0, JR_T1, 0, -WORD);
+    I_LABEL(b->l1);
+    I_MOV(JR_STK, JR_T1);
+    I_STORE(JR_R0, JR_STK, a * WORD);
+    break;
+  }
+  case JB_SEQ_EVAL: {
+    int r_insn = jc_ninsns;
+    I_CPUSH(JR_STK);
+    jc_x_jit_evala(r_insn, b->a, b->b, JSF_SAVED_STK);
+    I_CPOP(JR_STK);
+    break;
+  }
+
+  case JB_CASE_TAG:
+    jc_i2imm(JI_UBFXW, JR_T2, JR_R0, PTR_TAG_BITS + PTR_TAG_TAG_BITS, PTR_TAG_NCON_BITS);
+    break;
+  case JB_CASE_NFIELDS:
+    jc_i(JI_SHRIW, JR_T3, JR_R0, 0, PTR_TAG_BITS + PTR_TAG_TAG_BITS + PTR_TAG_NCON_BITS);
+    break;
+  case JB_CASE_MATCH:
+    jc_i(JI_CMPIW, JR_T2, 0, 0, a);
+    I_BCOND(JC_EQ, b->l1);
+    break;
+  case JB_CASE_DEFAULT:
+    jc_i(JI_ADDSTKW, JR_T3, 0, 0, 0);
+    break;
+
+  case JB_POP_PAIR:
+    jc_i(JI_POP2, JR_T1, JR_T0, 0, 0);
+    break;
+  case JB_OVERWRITE_REDEX:
+    I_LOAD(JR_T2, JR_STK, a * WORD);
+    I_ADDI(JR_STK, JR_STK, a * WORD);
+    I_STORE(JR_T0, JR_T2, 0);
+    I_STORE(JR_T1, JR_T2, ARG_OFF);
+    I_MOV(JR_R0, JR_T0);
+    break;
+  case JB_SETIND_REDEX:
+    I_LOAD(JR_T1, JR_STK, (a - 1) * WORD);
+    I_ADDI(JR_STK, JR_STK, a * WORD);
+    I_STORE(JR_DIND, JR_T1, 0);
+    I_STORE(JR_R0, JR_T1, ARG_OFF);
+    break;
+  case JB_RETURN_VALUE:
+    I_LOAD(JR_T1, JR_STK, (a - 1) * WORD);
+    I_ADDI(JR_STK, JR_STK, a * WORD);
+    jc_x_store_value(ty, JR_T1, 0);
+    I_MOV(JR_R0, JR_T1);
+    break;
+  case JB_RETURN_CON:
+    for (int i = 0; i < a - 1; i++) {
+      if (i == 0) {
+        I_PUSH(JR_R0);
+      } else {
+        I_ADDI(JR_T0, JR_R0, i * CELL);
+        I_PUSH(JR_T0);
+      }
+    }
+    jc_li(JR_R0, b->imm, "");
+    break;
+  case JB_TAIL_JIT:
+    for (int i = 0; i < a - 1; i++) {
+      if (i == 0) {
+        I_PUSH(JR_R0);
+      } else {
+        I_ADDI(JR_T0, JR_R0, i * CELL);
+        I_PUSH(JR_T0);
+      }
+    }
+    if (a >= 2)
+      jc_li(JR_R0, b->imm, "D_JIT");
+    jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
+    I_BCOND(JC_LE, b->l1);
+    {
+      struct jc_insn *ti = jc_insn(JI_JMP_ABS);
+      ti->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
+      ti->cmt = "jit_code";
+    }
+    break;
+  case JB_PUSH_SPINE:
+    for (int i = 0; i < a - 1; i++) {
+      if (i == 0) {
+        I_PUSH(JR_R0);
+      } else {
+        I_ADDI(JR_T0, JR_R0, i * CELL);
+        I_PUSH(JR_T0);
+      }
+    }
+    if (b->b)
+      jc_li(JR_R0, b->imm, "");
+    else
+      I_MOV(JR_R0, JR_T3);
+    break;
+  case JB_MOVE_ARGS: {
+    /* The parameters of the loop are in slots 2.., and the new arguments on
+     * top of the b slots. */
+    int cur = b->b + a;
+    for (int i = 0; i < a; i++) {
+      I_LOAD(JR_T0, JR_STK, (a - 1 - i) * WORD);
+      I_STORE(JR_T0, JR_STK, (cur - 1 - (2 + i)) * WORD);
+    }
+    I_ADDI(JR_STK, JR_STK, (cur - (2 + a)) * WORD);
+    break;
+  }
+
+  default:                      /* a block that is only there for the listing */
+    break;
+  }
+}
+
+/*****************************************************************************/
+/* The listing. */
+
+static void
+jc_pp_block(FILE *f, struct jc_block *b)
+{
+  const char *name = jc_bname[b->op];
+  const char *reg = ja_regname(b->reg);
+  struct jc_exp lit = { .kind = JE_LIT, .ty = b->ty, .bits = b->imm };
+  int k, n;
+
+  fprintf(f, "; ");
+  switch (b->op) {
+  case JB_LABEL:
+    fprintf(f, "L%d:", b->l1);
+    break;
+  case JB_JUMP: case JB_SLICE_CHECK:
+    fprintf(f, "%s L%d", name, b->l1);
+    break;
+  case JB_BRANCH:
+    fprintf(f, "%s_%s L%d", name, ja_cond[b->cond].name, b->l1);
+    break;
+  case JB_TAIL_JUMP:
+    fprintf(f, "%s %s", name, jc_hname[b->a]);
+    break;
+  case JB_CHECK_STACK: case JB_CHECK_ARITY: case JB_ALLOC_BLOCK: case JB_CASE_MATCH:
+    fprintf(f, "%s %d L%d", name, b->a, b->l1);
+    break;
+  case JB_LOAD_DIRECT: case JB_LOAD_SLOT:
+    fprintf(f, "%s %s <- %s", name, reg, jc_varname(b->var));
+    break;
+  case JB_LOAD_ARG:
+    fprintf(f, "%s %s <- %s (param %d)", name, reg, jc_varname(b->var), b->b);
+    break;
+  case JB_LOAD_REF:
+    fprintf(f, "%s %s <- #%d (", name, reg, b->b);
+    if (b->var != JC_NOVAR)
+      fprintf(f, "%s", jc_varname(b->var));
+    else
+      jc_pp_leaf(f, &lit);
+    fprintf(f, ")");
+    break;
+  case JB_LOAD_CON: case JB_PUSH_CON:
+    get_CON_info((NODEPTR){ .node_bits = (tag_t)b->imm }, &k, &n);
+    if (b->op == JB_LOAD_CON)
+      fprintf(f, "%s %s <- C_%d_%d", name, reg, k, n);
+    else
+      fprintf(f, "%s C_%d_%d", name, k, n);
+    break;
+  case JB_LOAD_PRIM: case JB_PUSH_PRIM:
+    k = (int)get_VIRT_TAG((NODEPTR){ .node_bits = (tag_t)b->imm });
+    if (b->op == JB_LOAD_PRIM)
+      fprintf(f, "%s %s <- %s (tag %d)", name, reg, TAGNAME(k) ? TAGNAME(k) : "?", k);
+    else
+      fprintf(f, "%s %s (tag %d)", name, TAGNAME(k) ? TAGNAME(k) : "?", k);
+    break;
+  case JB_PUSH: case JB_POP:
+    fprintf(f, "%s %s", name, reg);
+    break;
+  case JB_CELL_ADDR:
+    fprintf(f, "%s %s <- #%d", name, reg, b->a);
+    break;
+  case JB_MKAP:
+    fprintf(f, "%s L%d L%d", name, b->l1, b->l2);
+    break;
+  case JB_BOX:
+    fprintf(f, "%s_D%s L%d L%d", name, jc_tyname[b->ty], b->l1, b->l2);
+    break;
+  case JB_STORE_VALUE:
+    fprintf(f, "STORE_D%s #%d", jc_tyname[b->ty], b->a);
+    break;
+  case JB_STORE_AP:
+    fprintf(f, "%s #%d", name, b->a);
+    break;
+  case JB_IMM:
+    fprintf(f, "%s_IMM %s <- ", jc_tyname[b->ty], reg);
+    jc_pp_leaf(f, &lit);
+    break;
+  case JB_UNBOX_EVALED_ARG: case JB_UNBOX_EVALED_SLOT: case JB_UNBOX_EVALED_DIRECT:
+    fprintf(f, "%s %s <- %s", name, reg, jc_varname(b->var));
+    break;
+  case JB_EVAL_UNBOX_ARG: case JB_EVAL_UNBOX_SLOT:
+  case JB_EVAL_UNBOX_DIRECT: case JB_SEQ_DIRECT:
+  case JB_LET1: case JB_SELF_TAIL_CALL:
+    fprintf(f, "%s %s", name, jc_varname(b->var));
+    break;
+  case JB_SAVE:
+    if (b->reg != JR_R0)
+      fprintf(f, "%s %s", name, reg);
+    else
+      fprintf(f, "%s", name);
+    break;
+  case JB_ARITH2_IMM:
+    fprintf(f, "%s_%s_IMM %"PRId64, jc_tyname[b->ty], TAGNAME(b->a), (int64_t)b->imm);
+    break;
+  case JB_ARITH2: case JB_ARITH1:
+    fprintf(f, "%s_%s", jc_tyname[b->ty], TAGNAME(b->a));
+    break;
+  case JB_CMP_OP:
+    fprintf(f, "%s_CMP %s", jc_tyname[b->ty], TAGNAME(b->a));
+    break;
+  case JB_CMP_IMM:
+    fprintf(f, "%s %"PRId64, name, (int64_t)b->imm);
+    break;
+  case JB_CMP:
+    fprintf(f, "%s_%s", name, jc_tyname[b->ty]);
+    break;
+  case JB_ARM:
+    fprintf(f, "%s C_%d_%d", name, b->a, b->b);
+    for (int i = 0; i < b->b; i++)
+      fprintf(f, " %s", jc_varname(b->vars[i]));
+    break;
+  case JB_ARM_BOOL:
+    fprintf(f, "ARM %s", b->a ? "True" : "False");
+    break;
+  case JB_LET1_STRICT:
+    fprintf(f, "%s_%s %s", name, jc_tyname[b->ty], jc_varname(b->var));
+    break;
+  case JB_OVERWRITE_REDEX: case JB_SETIND_REDEX:
+    fprintf(f, "%s (pop=%d)", name, b->a);
+    break;
+  case JB_RETURN_VALUE:
+    fprintf(f, "RETURN_D%s (pop=%d)", jc_tyname[b->ty], b->a);
+    break;
+  case JB_RETURN_CON:
+    get_CON_info((NODEPTR){ .node_bits = (tag_t)b->imm }, &k, &n);
+    fprintf(f, "RETURN_CON C_%d_%d (n=%d)", k, n, b->a);
+    break;
+  case JB_TAIL_JIT:
+    fprintf(f, "TAIL_JIT (n=%d) L%d", b->a, b->l1);
+    break;
+  case JB_PUSH_SPINE:
+    fprintf(f, "PUSH_SPINE (n=%d)", b->a);
+    break;
+  case JB_SELF_LOOP_PROLOGUE: case JB_SLOW_BLOCK: case JB_TAKE_BLOCK: case JB_BUMP: case JB_MOVE_ARGS:
+    fprintf(f, "%s %d", name, b->a);
+    break;
+  default:
+    fprintf(f, "%s", name);
+    break;
+  }
+  fprintf(f, "\n");
+}
+
+/*****************************************************************************/
+/* Compiling a function. */
+
+/* Make a D_JIT node. */
+static NODEPTR
+jc_mkjit(const uint8_t *code, int nbytes, int arity, int nrefs, const NODEPTR *refs, NODEPTR orig)
+{
+  if (++jc_nodes > JC_MAX_NODES)
+    jc_fail("too many functions");
+  const char *err = "out of memory";
+  struct jit_desc *jd = new_jit_raw_try(jc_eng, code, (size_t)nbytes, (uint32_t)arity,
+                                        (size_t)nrefs, refs, orig, true, &err);
+  if (!jd)
+    jc_fail(err);
+  NODEPTR n = alloc_node(jc_eng, D_JIT);
+  JIT(n) = jd;
+  return n;
+}
+
+/* Expand and assemble the blocks. */
+static int
+jc_assemble(struct jc_block *blocks, uint8_t **code)
+{
+  jc_insns = 0;
+  jc_ninsns = jc_maxinsns = 0;
+  for (struct jc_block *b = blocks; b; b = b->next) {
+    b->first = jc_ninsns;
+    jc_expand(b);
+  }
+  return ja_assemble(jc_insns, jc_ninsns, jc_cg.next_lbl, code);
+}
+
+static void
+jc_list(FILE *f, struct jc_block *blocks)
+{
+  for (struct jc_block *b = blocks; b; b = b->next) {
+    if (b->op != JB_LABEL)
+      jc_pp_block(f, b);
+    int end = b->next ? b->next->first : jc_ninsns;
+    for (int i = b->first; i < end; i++)
+      ja_list_insn(f, jc_insns, i);
+  }
+  ja_list_pool(f);
+}
+
+/* Compile the function expr, which has no case, let, or lambda that is not
+ * in tail position.  self is its name for itself, if it has one, and name
+ * its name for the listing. */
+static NODEPTR
+jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int name)
+{
+  struct jc_exp *body;
+  int arity = jc_peel_lams(expr, &body);
+  bool self_loop = self != JC_NOVAR && arity > 0 && jc_has_tail_self_call(self, arity, body);
+  struct jc_env *env = base_env;
+
+  memset(&jc_cg, 0, sizeof jc_cg);
+  jc_cg.yield_lbl = -1;
+  /* The self loop prologue pushes self and the arguments, 1 + arity words,
+   * and then keeps the redex and self below the arguments,
+   * so its depth 2 + arity is 2 words below the entry stack pointer. */
+  jc_cg.self_slot = (self_loop || arity == 0) ? 1 : 0;
+  jc_cg.max_push = self_loop ? 1 + arity : (arity == 0 ? 2 : 0);
+  jc_cg.depth_base = self_loop ? -arity : 0;
+  jc_cg.self_loop = self_loop;
+
+  int *params = jc_params(expr, arity);
+  int lret = jc_fresh_lbl();
+  if (arity > 0)
+    jc_emit_a(JB_CHECK_ARITY, arity)->l1 = lret;
+  if (self_loop) {
+    /* The slots are the redex, the function, and the arguments. */
+    struct jc_loop loop = { self, arity, jc_fresh_lbl() };
+    for (int i = arity; i-- > 0; )
+      env = jc_bind(env, params[i], JN_DIRECT, 2 + i, false);
+    env = jc_bind(env, self, JN_DIRECT, 1, true);
+    jc_emit_a(JB_SELF_LOOP_PROLOGUE, arity);
+    jc_emit_l(JB_LABEL, loop.label);
+    int lbody = jc_fresh_lbl();
+    int lyield = jc_fresh_lbl();
+    jc_emit_l(JB_SLICE_CHECK, lyield);
+    jc_emit_l(JB_LABEL, lbody);
+    jc_stub_l(JB_LABEL, lyield);
+    jc_emit_to(&jc_cg.stubs, JB_JIT_YIELD)->a = 2 + arity;
+    jc_stub_l(JB_JUMP, lbody);
+    jc_tail(&loop, 0, 2 + arity, env, body);
+  } else if (arity == 0) {
+    /* Slot 0 is the redex, slot 1 is the function (kept separate so resched()
+     * checkpointing can overwrite redex without clobbering self). */
+    if (self != JC_NOVAR)
+      env = jc_bind(env, self, JN_DIRECT, 0, false);
+    jc_emit(JB_PUSH_SELF_ENTRY);
+    jc_emit(JB_PUSH_SELF_ENTRY);
+    jc_tail(0, 0, 2, env, body);
+  } else {
+    /* Slot 0 is the function; the arguments stay on the spine. */
+    for (int i = arity; i-- > 0; )
+      env = jc_bind(env, params[i], JN_PARAM, i, false);
+    if (self != JC_NOVAR)
+      env = jc_bind(env, self, JN_DIRECT, 0, true);
+    jc_emit(JB_PUSH_SELF_ENTRY);
+    jc_tail(0, arity, 1, env, body);
+  }
+  if (arity > 0) {
+    jc_emit_l(JB_LABEL, lret);
+    jc_emit(JB_UNDERFLOW_RET);
+    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+  }
+  /* The whole function: the stack check, the code, the stubs, and the stack overflow. */
+  int lstackerr = jc_fresh_lbl();
+  struct jc_blist all = { 0, 0 };
+  struct jc_block *b = jc_emit_to(&all, JB_CHECK_STACK);
+  b->a = jc_cg.max_push;
+  b->l1 = lstackerr;
+  jc_append(&all, jc_cg.code);
+  jc_append(&all, jc_cg.stubs);
+  jc_emit_to(&all, JB_LABEL)->l1 = lstackerr;
+  jc_emit_to(&all, JB_STACK_OVERFLOW);
+  jc_emit_to(&all, JB_TAIL_JUMP)->a = JH_STACKERR;
+
+  uint8_t *code;
+  int nbytes = jc_assemble(all.head, &code);
+  if (jit_debug) {
+    fprintf(stderr, "=== JIT%s%s arity=%d nbytes=%d nrefs=%d ===\n", name != JC_NOVAR ? " " : "",
+            name != JC_NOVAR ? jc_varname(name) : "", arity, nbytes, jc_cg.nrefs);
+    jc_pp_tail(stderr, expr, 0);
+    jc_list(stderr, all.head);
+  }
+  NODEPTR fn = jc_mkjit(code, nbytes, arity, jc_cg.nrefs, jc_cg.refs, orig);
+  struct jit_desc *jd = JIT(fn);
+  jd->jd_aux2 = (uint16_t)jc_cg.max_push;
+  if (jc_cg.nsites > 0) {
+    struct jit_site *sites = MALLOC((size_t)jc_cg.nsites * sizeof(struct jit_site));
+    if (!sites)
+      jc_fail("out of memory");
+    for (int i = 0; i < jc_cg.nsites; i++) {
+      sites[i].js_ret_off    = (uint32_t)ja_offs[jc_cg.sites[i].ret_insn];
+      sites[i].js_resume_off = (uint32_t)ja_offs[jc_cg.sites[i].resume_insn];
+      sites[i].js_depth      = jc_cg.sites[i].depth;
+      sites[i].js_cpush      = jc_cg.sites[i].cpush;
+      sites[i].js_flags      = jc_cg.sites[i].flags;
+    }
+    jd->jd_aux = sites;
+    jd->jd_aux1 = (uint32_t)jc_cg.nsites;
+  }
+  return fn;
+}
+
+/*****************************************************************************/
+/* Lambda lifting: the lambdas, and the cases and lets that are not in tail
+ * position, become functions of their own, which take the free variables of
+ * the expression as parameters.  They are compiled, and the expression is
+ * replaced by a call.  A foreign function becomes a reference to its node. */
+
+/* A list of variables. */
+struct jc_vars { struct jc_vars *next; int var; };
+
+static bool
+jc_elem(int v, struct jc_vars *vs)
+{
+  for (; vs; vs = vs->next)
+    if (vs->var == v)
+      return true;
+  return false;
+}
+
+/* The state of the lifting: the environment with the functions made so far,
+ * and the number of the next one. */
+struct jc_lift { struct jc_env *env; int n; };
+
+static NODEPTR jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name);
+
+/* The free variables of the expression that are in outer, in the order they occur. */
+struct jc_fvs { int *vars; int n, max; struct jc_vars *outer; };
+
+static void
+jc_fv(struct jc_fvs *fv, struct jc_vars *bound, struct jc_exp *e)
+{
+  struct jc_vars b;
+  switch (e->kind) {
+  case JE_VAR:
+    if (!jc_elem(e->var, fv->outer) || jc_elem(e->var, bound))
+      return;
+    for (int i = 0; i < fv->n; i++)
+      if (fv->vars[i] == e->var)
+        return;
+    if (fv->n >= fv->max) {
+      int max = fv->max ? 2 * fv->max : 8;
+      int *vars = jc_alloc((size_t)max * sizeof(int));
+      if (fv->n)
+        memcpy(vars, fv->vars, (size_t)fv->n * sizeof(int));
+      fv->vars = vars;
+      fv->max = max;
+    }
+    fv->vars[fv->n++] = e->var;
+    return;
+  case JE_LAM:
+    b = (struct jc_vars){ bound, e->var };
+    jc_fv(fv, &b, e->a);
+    return;
+  case JE_APP:
+    jc_fv(fv, bound, e->a);
+    jc_fv(fv, bound, e->b);
+    return;
+  case JE_CASE:
+    jc_fv(fv, bound, e->a);
+    for (int j = 0; j < e->narms; j++) {
+      struct jc_arm *arm = &e->arms[j];
+      struct jc_vars *bs = jc_alloc((size_t)(arm->n + 1) * sizeof(struct jc_vars));
+      struct jc_vars *bb = bound;
+      for (int i = 0; i < arm->n; i++) {
+        bs[i] = (struct jc_vars){ bb, arm->vars[i] };
+        bb = &bs[i];
+      }
+      jc_fv(fv, bb, arm->rhs);
+    }
+    if (e->b)
+      jc_fv(fv, bound, e->b);
+    return;
+  case JE_LET1:
+    jc_fv(fv, bound, e->a);
+    b = (struct jc_vars){ bound, e->var };
+    jc_fv(fv, &b, e->b);
+    return;
+  case JE_LETREC:
+    b = (struct jc_vars){ bound, e->var };
+    jc_fv(fv, &b, e->a);
+    return;
+  default:
+    return;
+  }
+}
+
+/* Replace the variable v by repl. */
+static struct jc_exp *
+jc_subst(int v, struct jc_exp *repl, struct jc_exp *e)
+{
+  struct jc_exp *r;
+  switch (e->kind) {
+  case JE_VAR:
+    return e->var == v ? repl : e;
+  case JE_LAM:
+    if (e->var == v)
+      return e;
+    r = jc_exp(JE_LAM);
+    r->var = e->var;
+    r->a = jc_subst(v, repl, e->a);
+    return r;
+  case JE_APP:
+    r = jc_subst(v, repl, e->a);
+    return jc_app(r, jc_subst(v, repl, e->b));
+  case JE_CASE:
+    r = jc_exp(JE_CASE);
+    r->node = e->node;
+    r->a = jc_subst(v, repl, e->a);
+    r->narms = e->narms;
+    r->arms = jc_alloc((size_t)(e->narms + 1) * sizeof(struct jc_arm));
+    for (int j = 0; j < e->narms; j++) {
+      bool bound = false;
+      r->arms[j] = e->arms[j];
+      for (int i = 0; i < e->arms[j].n; i++)
+        bound |= e->arms[j].vars[i] == v;
+      if (!bound)
+        r->arms[j].rhs = jc_subst(v, repl, e->arms[j].rhs);
+    }
+    r->b = e->b ? jc_subst(v, repl, e->b) : 0;
+    return r;
+  case JE_LET1:
+    r = jc_subst(v, repl, e->a);
+    return jc_let(JE_LET1, e->var, r, e->var == v ? e->b : jc_subst(v, repl, e->b));
+  case JE_LETREC:
+    return e->var == v ? e : jc_let(JE_LETREC, e->var, jc_subst(v, repl, e->a), 0);
+  default:
+    return e;
+  }
+}
+
+/*****************************************************************************/
+/* The commuting conversion.
+ *
+ * A case, a let, or a seq that is the scrutinee of a case is not in tail
+ * position, so the lambda lifting makes a function of it, and the case calls
+ * it by building a thunk for the evaluator.  Here the outer case moves into
+ * the inner expression instead, which leaves both in tail position:
+ *   case (case s of p -> r; ...) of alts  =>  case s of p -> case r of alts; ...
+ *   case (let v = a in b) of alts         =>  let v = a in case b of alts
+ *   case (seq a b) of alts                =>  seq a (case b of alts)
+ * and a case of a constructor is the alternative for it:
+ *   case C a ... of ...; C v ... -> r     =>  r, with v ... bound to a ...
+ *
+ * The first rule has the alternatives once for each arm of the inner case,
+ * and the last rule then takes one of them where the arm is a constructor.
+ * It is used only if that leaves no expression in two places, except for
+ * atoms: an alternative that is not an atom has to be used by at most one
+ * arm.  E.g., if x > 0 && x < 10 then a else b is
+ *   case (case x > 0 of False -> False; True -> x < 10) of False -> b; True -> a
+ * which becomes
+ *   case x > 0 of False -> b; True -> case x < 10 of False -> b; True -> a
+ * if b is an atom.  If it is not, the expression stays as it is.  (To share
+ * b between the two arms takes a join point, which there is none of.) */
+
+static long jc_ncc;             /* the number of times a rule has been used */
+
+/* Is e a constructor with all its fields? */
+static bool
+jc_is_con_app(struct jc_exp *e, int *k, int *n, struct jc_exp ***args)
+{
+  int na;
+  struct jc_exp *h = jc_head(e, &na);
+  if (h->kind != JE_CON)
+    return false;
+  get_CON_info(h->node, k, n);
+  if (na != *n)
+    return false;
+  *args = jc_args(e, na, 0);
+  return true;
+}
+
+/* The alternative of the case c for constructor k with n fields: the number
+ * of an arm, narms for the default, or -1 if there is none. */
+static int
+jc_alt_of(struct jc_exp *c, int k, int n)
+{
+  for (int j = 0; j < c->narms; j++)
+    if (c->arms[j].k == k)
+      return c->arms[j].n == n ? j : -1;
+  return c->b ? c->narms : -1;
+}
+
+static void jc_cc_uses(struct jc_exp *s, struct jc_exp *c, int *uses);
+
+/* Can the case c move into the arms of the case s?  uses gets the number of
+ * times each alternative of c is used then. */
+static bool
+jc_cc_commutes(struct jc_exp *s, struct jc_exp *c, int *uses)
+{
+  for (int j = 0; j < s->narms; j++)
+    jc_cc_uses(s->arms[j].rhs, c, uses);
+  if (s->b)
+    jc_cc_uses(s->b, c, uses);
+  for (int j = 0; j < c->narms; j++)
+    if (uses[j] > 1 && !jc_is_atom(c->arms[j].rhs))
+      return false;
+  return !(c->b && uses[c->narms] > 1 && !jc_is_atom(c->b));
+}
+
+/* Add the number of times that case s of the alternatives of c uses each of
+ * them, after the conversion. */
+static void
+jc_cc_uses(struct jc_exp *s, struct jc_exp *c, int *uses)
+{
+  int k, n, j;
+  struct jc_exp **args, *a, *b;
+  enum node_tag op;
+  if (jc_is_con_app(s, &k, &n, &args) && (j = jc_alt_of(c, k, n)) >= 0) {
+    uses[j]++;
+    return;
+  }
+  if (s->kind == JE_LET1) {
+    jc_cc_uses(s->b, c, uses);
+    return;
+  }
+  if (jc_prim2(s, &op, &a, &b) && op == T_SEQ) {
+    jc_cc_uses(b, c, uses);
+    return;
+  }
+  if (s->kind == JE_CASE) {
+    int *u = jc_alloc((size_t)(c->narms + 1) * sizeof(int));
+    if (jc_cc_commutes(s, c, u)) {
+      for (j = 0; j <= c->narms; j++)
+        uses[j] += u[j];
+      return;
+    }
+  }
+  /* The case stays here, with all its alternatives. */
+  for (j = 0; j <= c->narms; j++)
+    uses[j]++;
+}
+
+/* case s of the alternatives of c.  Both are converted already. */
+static struct jc_exp *
+jc_case_of(struct jc_exp *s, struct jc_exp *c)
+{
+  int k, n, j;
+  struct jc_exp **args, *a, *b, *r;
+  enum node_tag op;
+  if (jc_is_con_app(s, &k, &n, &args) && (j = jc_alt_of(c, k, n)) >= 0) {
+    jc_ncc++;
+    if (j == c->narms)
+      return c->b;
+    struct jc_arm *arm = &c->arms[j];
+    r = arm->rhs;
+    for (int i = n; i-- > 0; )
+      r = jc_is_atom(args[i]) ? jc_subst(arm->vars[i], args[i], r) : jc_let(JE_LET1, arm->vars[i], args[i], r);
+    return r;
+  }
+  if (s->kind == JE_LET1) {
+    jc_ncc++;
+    return jc_let(JE_LET1, s->var, s->a, jc_case_of(s->b, c));
+  }
+  if (jc_prim2(s, &op, &a, &b) && op == T_SEQ) {
+    jc_ncc++;
+    return jc_app(jc_app(s->a->a, a), jc_case_of(b, c));
+  }
+  if (s->kind == JE_CASE && jc_cc_commutes(s, c, jc_alloc((size_t)(c->narms + 1) * sizeof(int)))) {
+    jc_ncc++;
+    r = jc_exp(JE_CASE);
+    *r = *s;
+    r->arms = jc_alloc((size_t)(s->narms + 1) * sizeof(struct jc_arm));
+    for (j = 0; j < s->narms; j++) {
+      r->arms[j] = s->arms[j];
+      r->arms[j].rhs = jc_case_of(s->arms[j].rhs, c);
+    }
+    r->b = s->b ? jc_case_of(s->b, c) : 0;
+    return r;
+  }
+  r = jc_exp(JE_CASE);
+  *r = *c;
+  r->a = s;
+  return r;
+}
+
+/* The expression with its cases converted, innermost first. */
+static struct jc_exp *
+jc_cc(struct jc_exp *e)
+{
+  struct jc_exp *r;
+  switch (e->kind) {
+  case JE_LAM:
+    r = jc_exp(JE_LAM);
+    r->var = e->var;
+    r->a = jc_cc(e->a);
+    return r;
+  case JE_APP:
+    r = jc_cc(e->a);
+    return jc_app(r, jc_cc(e->b));
+  case JE_CASE:
+    r = jc_exp(JE_CASE);
+    *r = *e;
+    r->arms = jc_alloc((size_t)(e->narms + 1) * sizeof(struct jc_arm));
+    for (int j = 0; j < e->narms; j++) {
+      r->arms[j] = e->arms[j];
+      r->arms[j].rhs = jc_cc(e->arms[j].rhs);
+    }
+    r->b = e->b ? jc_cc(e->b) : 0;
+    return jc_case_of(jc_cc(e->a), r);
+  case JE_LET1:
+    r = jc_cc(e->a);
+    return jc_let(JE_LET1, e->var, r, jc_cc(e->b));
+  case JE_LETREC:
+    return jc_let(JE_LETREC, e->var, jc_cc(e->a), 0);
+  default:
+    return e;
+  }
+}
+
+/*****************************************************************************/
+/* The graph of a function that the lambda lifting makes.
+ *
+ * Compiled code has the graph that it was compiled from, jd_orig: it is what
+ * is serialized, since the code is not, and what the extraction of a
+ * function that uses the code looks through.  A lifted function is a piece
+ * of a lambda expression with its free variables as parameters, and no node
+ * of the graph is that function, since a graph has no variables.  So its
+ * graph is made here, by bracket abstraction, from the lambda expression
+ * that its code is generated from, the one that +RTS -dj prints.  Like the
+ * code, the graph refers to the code of the functions that were lifted out
+ * of it, and each of those has its own graph.
+ * This is MicroHs.Abstract with only the rules for K, I, B, C, S', and C'.
+ * The other combinators of the compiler make a graph smaller, and faster in
+ * the evaluator.  This graph is compiled again where it is read, and the
+ * evaluator only runs it where that cannot be done. */
+
+static struct jc_exp *
+jc_comb(enum node_tag t)
+{
+  return jc_leaf(mk_TAG(t));
+}
+
+static bool
+jc_is_comb(struct jc_exp *e, enum node_tag t)
+{
+  return e->kind == JE_PRIM && jc_tag(e) == t;
+}
+
+/* The x of c x, for the combinator c, or null. */
+static struct jc_exp *
+jc_comb_arg(struct jc_exp *e, enum node_tag t)
+{
+  return e->kind == JE_APP && jc_is_comb(e->a, t) ? e->b : 0;
+}
+
+static struct jc_exp *
+jc_app2(enum node_tag t, struct jc_exp *x, struct jc_exp *y)
+{
+  return jc_app(jc_app(jc_comb(t), x), y);
+}
+
+/* S f a, which is [x] (f0 a0) for f = [x] f0 and a = [x] a0, made smaller. */
+static struct jc_exp *
+jc_abs_app(struct jc_exp *f, struct jc_exp *a)
+{
+  struct jc_exp *kf = jc_comb_arg(f, T_K), *ka = jc_comb_arg(a, T_K);
+  if (jc_is_comb(f, T_K))
+    return jc_comb(T_I);                                    /* S K a           = I */
+  if (kf && ka)
+    return jc_app(jc_comb(T_K), jc_app(kf, ka));            /* S (K f) (K a)   = K (f a) */
+  if (kf && jc_is_comb(a, T_I))
+    return kf;                                              /* S (K f) I       = f */
+  if (kf)
+    return jc_is_comb(kf, T_I) ? a : jc_app2(T_B, kf, a);   /* S (K f) a       = B f a, and B I a = a */
+  struct jc_exp *p = f->kind == JE_APP ? jc_comb_arg(f->a, T_B) : 0; /* f = B p q */
+  if (ka)
+    return p ? jc_app(jc_app2(T_CC, p, f->b), ka)           /* S (B p q) (K a) = C' p q a */
+             : jc_app2(T_C, f, ka);                         /* S f (K a)       = C f a */
+  return p ? jc_app(jc_app2(T_SS, p, f->b), a)              /* S (B p q) a     = S' p q a */
+           : jc_app2(T_S, f, a);
+}
+
+/* [x] e, for an expression of applications. */
+static struct jc_exp *
+jc_abs(int x, struct jc_exp *e)
+{
+  if (e->kind == JE_VAR && e->var == x)
+    return jc_comb(T_I);
+  if (e->kind != JE_APP)
+    return jc_app(jc_comb(T_K), e);
+  struct jc_exp *f = jc_abs(x, e->a);
+  struct jc_exp *a = jc_abs(x, e->b);
+  /* Most of the time x is not in e.  Then it is K e, with e as it is. */
+  if (jc_comb_arg(f, T_K) == e->a && jc_comb_arg(a, T_K) == e->b)
+    return jc_app(jc_comb(T_K), e);
+  return jc_abs_app(f, a);
+}
+
+/* The expression as applications: without lambda, case, and let. */
+static struct jc_exp *
+jc_combs(struct jc_exp *e)
+{
+  struct jc_exp *r;
+  switch (e->kind) {
+  case JE_APP:
+    r = jc_combs(e->a);
+    return jc_app(r, jc_combs(e->b));
+  case JE_LAM:
+    return jc_abs(e->var, jc_combs(e->a));
+  case JE_LET1:
+    /* let v = a in b  is  (\ v -> b) a */
+    r = jc_abs(e->var, jc_combs(e->b));
+    return jc_app(r, jc_combs(e->a));
+  case JE_LETREC:
+    /* let v = a in v  is  Y (\ v -> a) */
+    return jc_app(jc_comb(T_Y), jc_abs(e->var, jc_combs(e->a)));
+  case JE_CASE:
+    /* The case combinator, the default if there is one, the arms, and the scrutinee. */
+    r = jc_leaf(e->node);
+    if (e->b)
+      r = jc_app(r, jc_combs(e->b));
+    for (int j = 0; j < e->narms; j++) {
+      struct jc_arm *arm = &e->arms[j];
+      struct jc_exp *f = jc_combs(arm->rhs);
+      for (int i = arm->n; i-- > 0; )
+        f = jc_abs(arm->vars[i], f);
+      r = jc_app(r, f);
+    }
+    return jc_app(r, jc_combs(e->a));
+  default:
+    return e;
+  }
+}
+
+/* The number of application nodes of the graph of the expression. */
+static int
+jc_graph_size(struct jc_exp *e)
+{
+  int n = 0;
+  for (; e->kind == JE_APP; e = e->a)
+    n += 1 + jc_graph_size(e->b);
+  return n;
+}
+
+/* The graph of an expression of applications.  A variable that is left is a
+ * reference: to a node of the extracted code, or to a lifted function. */
+static NODEPTR
+jc_graph_node(struct jc_env *env, struct jc_exp *e)
+{
+  if (e->kind == JE_APP) {
+    NODEPTR f = jc_graph_node(env, e->a);
+    NODEPTR a = jc_graph_node(env, e->b);
+    return new_ap(jc_eng, f, a);
+  }
+  if (e->kind == JE_VAR) {
+    struct jc_env *b = jc_lookup(env, e->var);
+    if (!b || b->kind != JN_REF)
+      jc_fail("a lifted function has a free variable");
+    return b->ref;
+  }
+  return e->node;
+}
+
+/* The graph of the function. */
+static NODEPTR
+jc_graph(struct jc_env *env, struct jc_exp *e)
+{
+  e = jc_combs(e);
+  jc_nodes += jc_graph_size(e);
+  if (jc_nodes > JC_MAX_NODES)
+    jc_fail("too many nodes");
+  return jc_graph_node(env, e);
+}
+
+static struct jc_exp *jc_lift_nontail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e);
+
+/* Make the expression a function of its free variables, and return a call of it.
+ * For let v = d in v the function is recursive instead, and v is a call of it. */
+static struct jc_exp *
+jc_lift_helper(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
+{
+  struct jc_fvs fv = { 0, 0, 0, bound };
+  jc_fv(&fv, 0, e);
+  int name = JC_MKVAR(JV_LIFT, st->n);
+  struct jc_exp *call = jc_app_vars(jc_var(name), fv.vars, fv.n);
+  bool rec = e->kind == JE_LETREC;
+  struct jc_exp *lifted = jc_lams(fv.vars, fv.n, rec ? jc_subst(e->var, call, e->a) : e);
+  int n = st->n + 1;
+  NODEPTR fun = jc_lifted_fun(st->env, &n, rec ? name : JC_NOVAR, NIL_NODEPTR, lifted, name);
+  st->env = jc_bind_ref(st->env, name, fun);
+  st->n = n;
+  return call;
+}
+
+static struct jc_exp *
+jc_lift_tail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
+{
+  struct jc_exp *r, *x;
+  switch (e->kind) {
+  case JE_CASE:
+    r = jc_exp(JE_CASE);
+    r->node = e->node;
+    r->a = jc_lift_nontail(st, bound, e->a);
+    r->narms = e->narms;
+    r->arms = jc_alloc((size_t)(e->narms + 1) * sizeof(struct jc_arm));
+    for (int j = 0; j < e->narms; j++) {
+      struct jc_arm *arm = &e->arms[j];
+      struct jc_vars *bs = jc_alloc((size_t)(arm->n + 1) * sizeof(struct jc_vars));
+      struct jc_vars *bb = bound;
+      for (int i = 0; i < arm->n; i++) {
+        bs[i] = (struct jc_vars){ bb, arm->vars[i] };
+        bb = &bs[i];
+      }
+      r->arms[j] = *arm;
+      r->arms[j].rhs = jc_lift_tail(st, bb, arm->rhs);
+    }
+    r->b = e->b ? jc_lift_tail(st, bound, e->b) : 0;
+    return r;
+  case JE_LET1: {
+    struct jc_vars b = { bound, e->var };
+    x = jc_lift_nontail(st, bound, e->a);
+    return jc_let(JE_LET1, e->var, x, jc_lift_tail(st, &b, e->b));
+  }
+  case JE_LAM:
+    return jc_lift_helper(st, bound, e);
+  case JE_APP: {
+    /* seq a b has b in tail position too (see jc_tail), so a case or a let
+     * there is not a function of its own. */
+    enum node_tag op;
+    struct jc_exp *a, *b;
+    if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
+      x = jc_lift_nontail(st, bound, a);
+      return jc_app(jc_app(e->a->a, x), jc_lift_tail(st, bound, b));
+    }
+    return jc_lift_nontail(st, bound, e);
+  }
+  default:
+    return jc_lift_nontail(st, bound, e);
+  }
+}
+
+static struct jc_exp *
+jc_lift_nontail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
+{
+  struct jc_exp *x;
+  switch (e->kind) {
+  case JE_APP:
+    x = jc_lift_nontail(st, bound, e->a);
+    return jc_app(x, jc_lift_nontail(st, bound, e->b));
+  case JE_FFI: {
+    int name = JC_MKVAR(JV_FFI, st->n++);
+    st->env = jc_bind_ref(st->env, name, e->node);
+    return jc_var(name);
+  }
+  case JE_LAM: case JE_CASE: case JE_LET1: case JE_LETREC:
+    return jc_lift_helper(st, bound, e);
+  default:
+    return e;
+  }
+}
+
+/* Lambda lift and compile a function.  next_id is the number of the next
+ * lifted function.  orig is the node that the function was extracted from;
+ * a lifted function has none, and gets a graph here. */
+static NODEPTR
+jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, struct jc_exp *expr, int name)
+{
+  struct jc_exp *body;
+  int arity = jc_peel_lams(expr, &body);
+  int *params = jc_params(expr, arity);
+  struct jc_vars *bound = 0;
+  for (int i = 0; i < arity; i++) {
+    struct jc_vars *b = jc_alloc(sizeof(struct jc_vars));
+    *b = (struct jc_vars){ bound, params[i] };
+    bound = b;
+  }
+  if (self != JC_NOVAR) {
+    struct jc_vars *b = jc_alloc(sizeof(struct jc_vars));
+    *b = (struct jc_vars){ bound, self };
+    bound = b;
+  }
+  struct jc_lift st = { base_env, *next_id };
+  body = jc_lift_tail(&st, bound, body);
+  *next_id = st.n;
+  expr = jc_lams(params, arity, body);
+  if (is_NIL(orig)) {
+    /* A function that uses itself is let self = function in self, i.e., Y.
+     * (A graph with the cycle already in it, as Y makes it when it is run,
+     * is compiled to better code where it is read, since it has no redex
+     * for the code to call the evaluator for.  But +RTS -j did worse with
+     * it: at a threshold of 2 a compile of the compiler took 5% more
+     * instructions in 5 of 8 runs, and with Y in 1 of 8, as without the
+     * graphs.  Why is not known.) */
+    orig = jc_graph(st.env, self != JC_NOVAR ? jc_let(JE_LETREC, self, expr, 0) : expr);
+  }
+  return jc_fun(st.env, self, expr, orig, name);
+}
+
+/*****************************************************************************/
+/* Compiling the extracted code. */
+
+/* A function that is used before it is compiled, i.e., a definition, is a
+ * stub that enters its reference 0, which is set when it is compiled.
+ * When direct is true (the target has arity > 0 and will never overwrite
+ * itself), jump straight to its JIT code; otherwise (an arity-0 thunk that
+ * overwrites itself on first evaluation), enter via JH_TOP. */
+static NODEPTR
+jc_mkstub(bool direct)
+{
+  memset(&jc_cg, 0, sizeof jc_cg);
+  jc_cg.yield_lbl = -1;
+  jc_emit_a(JB_FORWARD, direct ? 1 : 0);
+  if (!direct)
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+  uint8_t *code;
+  int nbytes = jc_assemble(jc_cg.code.head, &code);
+  NODEPTR init = combI;
+  return jc_mkjit(code, nbytes, 0, 1, &init, NIL_NODEPTR);
+}
+
+/* Print the extracted code: the definitions and the expression. */
+static void
+jc_pp_prog(const char *what, struct jc_def *defs, int ndefs, struct jc_exp *e)
+{
+  fprintf(stderr, "=== JIT %s ===\n", what);
+  for (int i = 0; i < ndefs; i++) {
+    fprintf(stderr, "%s =\n", jc_varname(defs[i].var));
+    jc_pp_tail(stderr, defs[i].exp, 2);
+  }
+  jc_pp_tail(stderr, e, 0);
+}
+
+/* Compile the code that jx_extract has extracted.  Returns the compiled
+ * function, or NIL if the code is not a function with parameters. */
+static NODEPTR
+jc_compile(void)
+{
+  int ndefs;
+  struct jc_exp *e, *body;
+  struct jc_env *env;
+  struct jc_def *defs = jc_prog(&ndefs, &e, &env);
+
+  jc_nfresh = 1;
+  for (int i = 0; i < ndefs; i++)
+    defs[i].exp = jc_dec(defs[i].exp);
+  e = jc_dec(e);
+  /* What is compiled, before the lambda lifting makes functions of its parts. */
+  if (jit_debug)
+    jc_pp_prog("decompiled", defs, ndefs, e);
+  long ncc = jc_ncc;
+  for (int i = 0; i < ndefs; i++)
+    defs[i].exp = jc_cc(defs[i].exp);
+  e = jc_cc(e);
+  if (jit_debug && jc_ncc != ncc)
+    jc_pp_prog("converted", defs, ndefs, e);
+
+  /* The function to compile: the body, or the definition that is the body. */
+  int self = JC_NOVAR;
+  if (e->kind == JE_VAR) {
+    for (int i = 0; i < ndefs; i++) {
+      if (defs[i].var == e->var) {
+        self = e->var;
+        e = defs[i].exp;
+        break;
+      }
+    }
+  } else if (e->kind == JE_LETREC) {
+    self = e->var;
+    e = e->a;
+  }
+  if (jc_peel_lams(e, &body) == 0)
+    return NIL_NODEPTR;
+
+  /* The other definitions can use each other, so first make a stub for each.
+   * They can also use the function itself, which then needs a stub too. */
+  NODEPTR self_stub = NIL_NODEPTR;
+  if (self != JC_NOVAR) {
+    struct jc_vars outer = { 0, self };
+    struct jc_fvs fv = { 0, 0, 0, &outer };
+    for (int i = 0; i < ndefs; i++)
+      if (defs[i].var != self)
+        jc_fv(&fv, 0, defs[i].exp);
+    if (fv.n > 0) {
+      self_stub = jc_mkstub(true);
+      env = jc_bind_ref(env, self, self_stub);
+    }
+  }
+  NODEPTR *stubs = jc_alloc((size_t)(ndefs + 1) * sizeof(NODEPTR));
+  for (int i = 0; i < ndefs; i++)
+    if (defs[i].var != self)
+      stubs[i] = jc_mkstub(jc_peel_lams(defs[i].exp, &body) > 0);
+  for (int i = ndefs; i-- > 0; )
+    if (defs[i].var != self)
+      env = jc_bind_ref(env, defs[i].var, stubs[i]);
+  for (int i = 0; i < ndefs; i++) {
+    if (defs[i].var == self)
+      continue;
+    int id = 0;
+    NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, defs[i].orig, defs[i].exp, defs[i].var);
+    JIT(stubs[i])->jd_refs[0] = JIT(stubs[i])->jd_orig = fun;
+    env = jc_bind_ref(env, defs[i].var, fun);
+  }
+  int id = 0;
+  NODEPTR res = jc_lifted_fun(env, &id, self, jx[0].orig, e, self);
+  if (!is_NIL(self_stub))
+    JIT(self_stub)->jd_refs[0] = JIT(self_stub)->jd_orig = res;
+  return res;
+}
+
+/* Compile the function f, which must be evaluated, to machine code.
+ * Returns the compiled function, or f if it is not a function, i.e., a
+ * partial application, or cannot be compiled.
+ * There must be JC_MAX_NODES free nodes. */
+static NODEPTR
+jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_why, counter_t *kind_counts)
+{
+  NODEPTR res = NIL_NODEPTR;
+  bool extracted;
+#if WANT_ENGINES
+  mtx_lock(&jit_mtx);
+#endif
+  jc_eng = eng;
+  jc_why = 0;
+  jc_no_ticks = no_ticks;
+  eng->jit_micros -= GETTIMEMICRO();
+  extracted = jx_extract(eng, f, JC_LIMIT);
+  if (extracted) {
+    jc_nodes = 0;
+    if (setjmp(jc_failed) == 0) {
+      res = jc_compile();
+      if (!is_NIL(res) && kind_counts) {
+        for (int i = 0; i < jx_n; i++)
+          kind_counts[jx[i].kind]++;
+      }
+    } else {
+      if (jit_debug)
+        fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
+      res = NIL_NODEPTR;
+    }
+    jc_free_all();
+  }
+  if (out_why)
+    *out_why = jc_why;
+  jc_no_ticks = false;
+  jc_eng = NULL;
+#if WANT_ENGINES
+  mtx_unlock(&jit_mtx);
+#endif
+#if !defined(__APPLE__)
+  /* Flip newly written pages back to RX after releasing jit_mtx (ERR-safe). */
+  if (extracted)
+    jit_code_finish_write(eng);
+#endif
+  eng->jit_micros += GETTIMEMICRO();
+  return is_NIL(res) ? f : res;
+}
+
+NODEPTR
+jit_compile(struct engine *eng, NODEPTR f)
+{
+  return jit_compile_ex(eng, f, false, NULL, NULL);
+}
+
+#undef I_LABEL
+#undef I_B
+#undef I_BCOND
+#undef I_MOV
+#undef I_OP3
+#undef I_OP2
+#undef I_ADDI
+#undef I_CMP
+#undef I_CMPI
+#undef I_LOAD
+#undef I_STORE
+#undef I_PUSH
+#undef I_CPUSH
+#undef I_CPOP
+#undef WORD
+#undef CELL
+#undef ARG_OFF

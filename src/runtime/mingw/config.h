@@ -52,6 +52,7 @@
 
 #define POPCOUNT __builtin_popcountll
 
+#ifndef __ASSEMBLER__
 #include <inttypes.h>
 
 static INLINE uint64_t clz(uint64_t x) {
@@ -65,6 +66,7 @@ static INLINE uint64_t ctz(uint64_t x) {
   return __builtin_ctzll(x);
 }
 #define CTZ ctz
+#endif  /* !__ASSEMBLER__ */
 
 /*
  * This is the character used for comma-separation in printf.
@@ -73,11 +75,13 @@ static INLINE uint64_t ctz(uint64_t x) {
 /* #define PCOMMA "'" */
 
 /*
- * The ERR macro should report an error and exit.
- * If not defined, a generic one will be used.
+ * The ERR/FATAL macros should report an error and stop the engine / exit.
+ * If not defined, generic ones will be used.
  */
-/* #define ERR(s,a) */
+/* #define ERR(s) */
 /* #define ERR1(s,a) */
+/* #define FATAL(s) */
+/* #define FATAL1(s,a) */
 
 #define GCRED    1              /* do some reductions during GC */
 #define INTTABLE 1              /* use fixed table of small INT nodes */

@@ -23,10 +23,11 @@ let
   self = \x1 ->
     case (==) 0 x1 of {
       C_0_0 ->
-        case (==) 0 (subtract 1 x1) of {
-          C_0_0 -> self (subtract 1 (subtract 1 x1));
-          C_1_0 -> C_0_0
-        };
+        let { x2 = subtract 1 x1 }
+        in case (==) 0 x2 of {
+             C_0_0 -> self (subtract 1 x2);
+             C_1_0 -> C_0_0
+           };
       C_1_0 -> C_1_0
     }
 in  self

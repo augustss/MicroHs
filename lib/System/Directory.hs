@@ -91,22 +91,22 @@ import System.Environment
 data DIR
 data Dirent
 
-foreign import ccall "remove"   c_remove   :: CString -> IO Int
-foreign import ccall "opendir"  c_opendir  :: CString -> IO (Ptr DIR)
-foreign import ccall "closedir" c_closedir :: Ptr DIR -> IO Int
-foreign import ccall "readdir"  c_readdir  :: Ptr DIR -> IO (Ptr Dirent)
-foreign import ccall "c_d_name" c_d_name   :: Ptr Dirent -> IO CString
-foreign import ccall "chdir"    c_chdir    :: CString -> IO Int
-foreign import ccall "mkdir"    c_mkdir    :: CString -> Int -> IO Int
-foreign import ccall "getcwd"   c_getcwd   :: CString -> Int -> IO CString
-foreign import ccall "get_permissions"   c_getPermissions   :: CString -> IO Int
-foreign import ccall "set_permissions"   c_setPermissions   :: CString -> Int -> IO Int
-foreign import ccall "get_file_size"     c_getFileSize      :: CString -> IO Int64
-foreign import ccall "get_file_mtime"    c_getFileMTime     :: CString -> IO CTime
-foreign import ccall "get_file_atime"    c_getFileATime     :: CString -> IO CTime
-foreign import ccall "rmdir"             c_rmdir            :: CString -> IO Int
-foreign import ccall "rename_path"       c_renamePath       :: CString -> CString -> Int -> IO Int
-foreign import ccall "canon_path"        c_canonPath        :: CString -> IO CString
+foreign import ccall unsafe "remove"   c_remove   :: CString -> IO Int
+foreign import ccall unsafe "opendir"  c_opendir  :: CString -> IO (Ptr DIR)
+foreign import ccall unsafe "closedir" c_closedir :: Ptr DIR -> IO Int
+foreign import ccall unsafe "readdir"  c_readdir  :: Ptr DIR -> IO (Ptr Dirent)
+foreign import ccall unsafe "c_d_name" c_d_name   :: Ptr Dirent -> IO CString
+foreign import ccall unsafe "chdir"    c_chdir    :: CString -> IO Int
+foreign import ccall unsafe "mkdir"    c_mkdir    :: CString -> Int -> IO Int
+foreign import ccall unsafe "getcwd"   c_getcwd   :: CString -> Int -> IO CString
+foreign import ccall unsafe "get_permissions"   c_getPermissions   :: CString -> IO Int
+foreign import ccall unsafe "set_permissions"   c_setPermissions   :: CString -> Int -> IO Int
+foreign import ccall unsafe "get_file_size"     c_getFileSize      :: CString -> IO Int64
+foreign import ccall unsafe "get_file_mtime"    c_getFileMTime     :: CString -> IO CTime
+foreign import ccall unsafe "get_file_atime"    c_getFileATime     :: CString -> IO CTime
+foreign import ccall unsafe "rmdir"             c_rmdir            :: CString -> IO Int
+foreign import ccall unsafe "rename_path"       c_renamePath       :: CString -> CString -> Int -> IO Int
+foreign import ccall unsafe "canon_path"        c_canonPath        :: CString -> IO CString
 
 
 -- XXX Use Foreign.C.Error

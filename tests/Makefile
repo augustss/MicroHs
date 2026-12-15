@@ -1,17 +1,18 @@
 MHSTARGET=
 MHSOUTPUT=
 MHS=../bin/mhs
+CACHEMHS=$(MHS)
 TMHS=$(MHS) $(MHSTARGET) $(MHSOUTPUT)
 EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
-.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam
+.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback testengine testprocess
 
-alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testforexp testforimpexp testapplysp testpipenonblockio testpreprocessorpaths testcpphost testcacheinstance
+alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testengine testforexp testforimpexp testapplysp testpipenonblockio testprocess testpreprocessorpaths testcpphost testcacheinstance
 
 cache:
 	rm -f .mhscache
-	MHSDIR=.. $(TMHS) -CW AllOfLib
+	MHSDIR=.. $(CACHEMHS) -CW AllOfLib
 
 info:
 	MHSDIR=.. $(TMHS) -r Info
@@ -43,6 +44,18 @@ testforimp:
 # `foreign import ccall "dynamic"`: calls through C function pointers of several types.
 testfordynamic:
 	$(TMHS) -optc -I. Dynamic dynamic.c -oDynamic.exe && ./Dynamic.exe > Dynamic.out && diff Dynamic.ref Dynamic.out
+
+# Imports marked safe, whose calls the runtime can make on other OS threads (WANT_THREADS).
+testffithread:
+	$(TMHS) -optc -I. FFIThread ffithread.c -oFFIThread.exe && ./FFIThread.exe > FFIThread.out && diff FFIThread.ref FFIThread.out
+
+# Callbacks into Haskell from C running on pool threads and external pthreads.
+testfficallback:
+	$(TMHS) -optc -I. FFICallback fficallback.c -oFFICallback.exe && ./FFICallback.exe > FFICallback.out && diff FFICallback.ref FFICallback.out
+
+# Concurrent MicroHs engines (Mhs.Engine, WANT_ENGINES).
+testengine:
+	MHSDIR=.. $(TMHS) Engine -oEngine.exe && ./Engine.exe > Engine.out 2> Engine.err && diff Engine.ref Engine.out && grep -q "child boom" Engine.err && grep -q "stack overflow" Engine.err && grep -q "heap exhausted" Engine.err && grep -q "Bad LZMA signature" Engine.err && rm -f Engine.err
 
 testforimpforall:
 	$(TMHS) ForImpForall -of.exe && ./f.exe > ForImpForall.out && diff ForImpForall.ref ForImpForall.out
@@ -160,6 +173,9 @@ testapplysp:
 
 testpipenonblockio:
 	MHSDIR=.. $(TMHS) -oPipeNonBlockIO.exe PipeNonBlockIO && ./PipeNonBlockIO.exe > PipeNonBlockIO.out && diff PipeNonBlockIO.ref PipeNonBlockIO.out
+
+testprocess:
+	MHSDIR=.. $(TMHS) -CR -r Process > Process.out && diff Process.ref Process.out
 
 testpipenonblockioem:
 	$(TMHS) PipeNonBlockIO && $(EVAL) > PipeNonBlockIO.out && diff PipeNonBlockIO.ref PipeNonBlockIO.out

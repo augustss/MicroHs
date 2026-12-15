@@ -76,11 +76,13 @@
 
 
 /*
- * The ERR macro should report an error and exit.
- * If not defined, a generic one will be used.
+ * The ERR/FATAL macros should report an error and stop the engine / exit.
+ * If not defined, generic ones will be used.
  */
 /* #define ERR(s) */
 /* #define ERR1(s,a) */
+/* #define FATAL(s) */
+/* #define FATAL1(s,a) */
 
 #define GCRED    0              /* do some reductions during GC */
 #define INTTABLE 1              /* use fixed table of small INT nodes */
@@ -91,6 +93,7 @@
 #define HEAP_CELLS 4000
 #define STACK_SIZE 500
 
+#ifndef __ASSEMBLER__
 #include "stm32f4xx.h"
 
 #define INITIALIZATION
@@ -154,3 +157,4 @@ ffs(uintptr_t x)
 #define FFI_EXTRA \
   { "set_led",   (funptr_t)set_led,   FFI_IIV }, \
   { "busy_wait", (funptr_t)busy_wait, FFI_IV },
+#endif  /* !__ASSEMBLER__ */

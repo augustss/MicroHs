@@ -67,8 +67,8 @@ withMany wth (x : xs) f =
   wth x $ \ x' ->
     withMany wth xs (\ xs' -> f (x' : xs'))
 
-foreign import ccall "memcpy"  c_memcpy  :: Ptr () -> Ptr () -> CSize -> IO ()
-foreign import ccall "memmove" c_memmove :: Ptr () -> Ptr () -> CSize -> IO ()
+foreign import ccall unsafe "memcpy"  c_memcpy  :: Ptr () -> Ptr () -> CSize -> IO ()
+foreign import ccall unsafe "memmove" c_memmove :: Ptr () -> Ptr () -> CSize -> IO ()
 
 copyBytes :: forall a b . Ptr a -> Ptr a -> Int -> IO ()
 copyBytes p q i = c_memcpy (castPtr p) (castPtr q) (intToCSize i)

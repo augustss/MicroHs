@@ -22,7 +22,10 @@ typedef float         HsFloat;
 typedef double        HsDouble;
 typedef int           HsBool;
 typedef void         *HsPtr;
+#if !defined(MHS_HSFUNPTR_TYPEDEF)
+#define MHS_HSFUNPTR_TYPEDEF
 typedef void        (*HsFunPtr)(void);
+#endif
 typedef	void         *HsStablePtr;
 
 #define HS_CHAR_MIN     0

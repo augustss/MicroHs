@@ -66,6 +66,23 @@
 #define strerror_r(errnum, buf, len) strerror_s((buf), (len), (errnum))
 
 /*
+ * Call foreign imports that are marked safe on other OS threads,
+ * so the Haskell threads keep running while the C function does.
+ * This needs C11 <threads.h> (MSVC from Visual Studio 2022 17.9 with -std:c11).
+ */
+#if !defined(WANT_THREADS)
+#if !defined(__STDC_NO_THREADS__) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && defined(__has_include)
+#if __has_include(<threads.h>)
+#define WANT_THREADS 1
+#else
+#define WANT_THREADS 0
+#endif
+#else
+#define WANT_THREADS 0
+#endif
+#endif
+
+/*
  * This is Windows
  */
 #define ISWINDOWS 1
@@ -144,11 +161,13 @@
 #define INLINE __inline
 
 /*
- * The ERR macro should report an error and exit.
- * If not defined, a generic one will be used.
+ * The ERR/FATAL macros should report an error and stop the engine / exit.
+ * If not defined, generic ones will be used.
  */
 /* #define ERR(s) */
 /* #define ERR1(s,a) */
+/* #define FATAL(s) */
+/* #define FATAL1(s,a) */
 
 #define GCRED    1              /* do some reductions during GC */
 #define INTTABLE 1              /* use fixed table of small INT nodes */

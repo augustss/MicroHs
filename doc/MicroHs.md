@@ -267,8 +267,10 @@ Besides the usual modules, `base` has some modules that are specific to MicroHs:
 * `Data.String.Interpolate` and `Data.String.Interpolate.Basic`, for [string interpolation](#string-interpolation).
 * `Data.TypeLits`, for [type-level literals](#type-level-literals).
 * `Mhs.Builtin` exports what the compiler refers to in the code it generates, e.g., in derived instances. It is imported automatically, qualified with a name that cannot be written in a program.
+* `Mhs.Engine` runs concurrent MicroHs engines in separate OS threads, communicating by `ByteString` messages, see [below](#concurrent-engines).
 * `Mhs.Print` has `cuprint` and `cprint`, which print the combinator graph of a value (see [Debugging](#debugging)).
 * `Mhs.IntMap` is a simple map from `Int`s that are not negative, `Mhs.Text.ParserComb` a parser combinator library, and `Mhs.Text.PrettyPrint.HughesPJLite` a pretty printer, with the class `Pretty` in `Mhs.Text.PrettyPrint.HughesPJLiteClass`. The compiler uses them too, see `lib/libmhs`.
+* `Mhs.Compile` has `compile :: a -> a`, which compiles a function to machine code at run time (see [Compiling functions to machine code](#compiling-functions-to-machine-code)).
 * `Mhs.Reflect` turns a value, or a combinator file, back into lambda expressions. `Mhs.Extract` reads the graph directly (with the primitive `nodeAddr`), and extracts the code of a function, i.e., the partial applications in the graph of its value that make up the function.
 * `System.Compress` compresses and decompresses strings of bytes, e.g., `compressLZMA` and `decompressLZMA`.
 * `System.IO.MD5` computes MD5 checksums of strings, files, and handles.
@@ -298,6 +300,43 @@ main = do
   print (r :: Maybe [Shape])      -- Just [Circle 1.0,Rect 2.0 3.0]
 ```
 `hSerialize` and `hDeserialize` do no check at all, and reading a value as the wrong type will probably crash the program. Use them only for values whose type has no `Data` instance. There are also `writeSerialized` and `readSerialized`, which work on files, and `writeSerializedCompressed`, which compresses the data (`readSerialized` handles both).
+
+### Concurrent engines
+
+While `Control.Concurrent` runs lightweight Haskell threads cooperatively on one OS thread, `Mhs.Engine` lets a program run several independent MicroHs evaluators in parallel, each in its own OS thread with its own heap, stack, garbage collector, and thread scheduler. Engines share no heap nodes — only `ByteString` messages and `EngineId`s pass between them — so garbage collection in one engine never stops the others.
+
+`Mhs.Engine` exports:
+* `EngineId` — an abstract identifier for an engine (`Eq`, `Ord`, `Show`, `Hashable`). IDs increase monotonically and are never reused within a process.
+* `EngineParams { heapSize, stackSize, engineArgs }` and `defaultEngineParams` — configuration for a new engine. A `heapSize` or `stackSize` of `0` inherits the creator's setting; an empty `engineArgs` uses the default program name.
+* `newEngine :: EngineParams -> IO () -> IO EngineId` — serializes the action with `System.IO.Serialize` and runs it in a new OS thread. `newEngineFromBS` starts an engine directly from already-serialized (or compiled) combinator bytes.
+* `sendEngine :: EngineId -> ByteString -> IO ()` and `trySendEngine :: EngineId -> ByteString -> IO Bool` — enqueue a message in the target engine's mailbox without blocking. Message order between a given sender and receiver is preserved. `sendEngine` throws `EngineNotFound` if no live engine has that ID; `trySendEngine` returns `False`.
+* `receive :: IO ByteString` and `tryReceive :: IO (Maybe ByteString)` — receive the next message from this engine's mailbox. `receive` blocks only the calling Haskell thread (so `timeout` and `killThread` work as usual), and waiting on the mailbox does not trigger deadlock detection.
+* `myEngineId :: IO EngineId` — returns the calling engine's ID.
+* `EngineException` — `EnginesUnsupported`, `InvalidEngineParams`, `EngineCreationFailed`, `EngineNotFound`, and `EngineSendFailed`.
+
+For example:
+```haskell
+import qualified Data.ByteString.Char8 as BS8
+import Mhs.Engine
+
+worker :: EngineId -> IO ()
+worker parent = do
+  msg <- receive
+  sendEngine parent (BS8.pack "echo: " <> msg)
+
+main :: IO ()
+main = do
+  me <- myEngineId
+  child <- newEngine defaultEngineParams (worker me)
+  sendEngine child (BS8.pack "hello")
+  BS8.putStrLn =<< receive        -- echo: hello
+```
+
+Some things to keep in mind:
+* Because `newEngine` serializes the action, the closure cannot capture non-serializable values (`Ptr`, `FunPtr`, `IORef`, `MVar`, `StablePtr`, or file handles other than `stdin`, `stdout`, and `stderr`). Everything reachable from the action is copied into the new engine.
+* A child engine ends when its main action returns, raises an uncaught exception (including `exitWith`), or hits a per-engine runtime error such as `heap exhausted` or `stack overflow`; the other engines keep running. When the initial engine ends, the whole process exits.
+* `foreign export` callbacks belong to the initial engine only.
+* Concurrent engines require a runtime compiled with `WANT_ENGINES`, which the Unix and Windows configurations enable (turn it off with `-optc -DWANT_ENGINES=0`). Without it, e.g., on emscripten or microcontroller targets, `newEngine` and `sendEngine` throw `EnginesUnsupported`.
 
 ### Report compliance
 
@@ -353,6 +392,20 @@ As in GHC, `foreign import ccall "dynamic"` turns a pointer to a C function into
 foreign import ccall "dynamic" callIntFun :: FunPtr (CInt -> IO CInt) -> CInt -> IO CInt
 ```
 Like other imports of C functions, it needs a `.c` file or an executable. A call through a pointer has no C prototype to convert the arguments and the result, so the types must match the C function exactly. The types from `Foreign.C.Types`, `Int8` to `Int64`, `Word8` to `Word64`, `Float`, `Double`, `Ptr`, and `FunPtr` (and newtypes of them) are passed as the corresponding C types; `Int` and `Word` are `intptr_t` and `uintptr_t`.
+
+All Haskell threads run on one OS thread, so nothing else runs until a C function that is called on that thread returns. As in the Haskell report, an import of a C function is `safe` unless it is marked `unsafe` (`interruptible` means the same as `safe` here). For a safe import, when another Haskell thread could run in the meantime, the runtime makes the call on another OS thread, and the calling Haskell thread waits for it as for any other blocking operation. For example:
+```haskell
+foreign import ccall        "unistd.h sleep"  sleep  :: CUInt -> IO CUInt
+foreign import ccall unsafe "unistd.h getpid" getpid :: IO CInt
+```
+Handing a call to another OS thread costs a few microseconds, so mark an import `unsafe` when the C function is quick and cannot block; the imports of the libraries are. An `unsafe` import is always called on the OS thread that runs Haskell, and so is the C code of a `"value EXPR"` import. Some things to know about calls that are made on another OS thread:
+* The C function runs at the same time as the Haskell program and as other such calls, and on a different OS thread each time, so it must be thread-safe and must not depend on thread-local state.
+* It may call back into Haskell (`foreign export ccall` functions, `apply_sp`, `hs_perform_gc`, and `hs_free_stable_ptr`). A callback from another OS thread runs as its own Haskell thread on the evaluator, so it can freely block on `MVar`s or `threadDelay`, fork threads, and make nested `safe` foreign calls. A callback from an `unsafe` import runs directly on the evaluator's OS thread and must not block.
+* An exception thrown to the calling thread (e.g., by `killThread` or `timeout`) is not delivered until the C function has returned.
+* `errno` is preserved across both foreign calls and callbacks.
+* The OS threads come from a pool. A new one is started when a call finds none idle, without any limit, and a thread that finds nothing to do ends when 4 others are idle already. Each has a 1 MB stack. Change this by compiling the runtime with `-DTHREAD_MAX_IDLE=N` or `-DTHREAD_STACK_SIZE=N`.
+
+This needs a runtime that is compiled with `WANT_THREADS`, which the Unix and Windows configurations turn on (turn it off with `-optc -DWANT_THREADS=0`). Without it, e.g., with emscripten, a safe import is called as an `unsafe` one. The same goes for runtime-internal C functions without a header, and for a program that is run with `-r`.
 
 Some of the FFI is still missing compared to GHC. In particular, `foreign import ccall "wrapper"` is not implemented.
 
@@ -785,6 +838,63 @@ The profiling runtime uses 80 bytes per cell instead of 16, and compiling the co
 
 For overall numbers, use `+RTS -v -RTS`, which prints the number of reductions, allocated cells, garbage collections, etc. In interactive mode, `:set +s` shows the time, reductions, and allocated cells for each evaluation.
 
+### Sampling hot function nodes
+
+`+RTS -S -RTS` samples the evaluation, and prints the hottest function nodes of the graph when the program exits. It is also how the JIT finds what to compile: with `+RTS -j -RTS` the nodes that get hot are compiled to machine code (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). It needs no special compilation, but the runtime must have been compiled with `WANT_SAMPLE` (the default on Unix).
+
+In a combinator graph most functions only exist at run time: a function value is any partial application, e.g., an overloaded function applied to its dictionary. So what is sampled is function nodes in the graph, not definitions.
+
+Every `N` reductions (`-S[N]`, default 1000) the sampler looks at the spine of the node that is being evaluated. The application nodes inside the outermost one are the candidates: partial applications and their parts. The outermost node is not a candidate, since it is the redex, which is overwritten in place, e.g., by every iteration of a loop. Each candidate is counted by its address in a hash table. A node that is built for one call never shows up again, so only shared nodes get counts. Of the candidates that recur, the outermost one that is not a redex is taken to be the function, and gets a count as the outermost. (A redex is an expression whose value is a function, e.g., `C f g x` applied to `y`; it recurs while it is evaluated, but it is evaluated once, and the function is inside it.) When that count reaches the threshold (`-S[N,T]`, default 8), the node is hot.
+
+The report has the share of the samples that had a recurring candidate, the number of nodes that got hot, and the 30 nodes with the most hits: their hits, how often they were the outermost, their address, and the head of their spine. The 10 hottest nodes are also written to `mhs-sample-NN.comb` in the current directory, in the [combinator file format](COMB.md), which `hReflect` from `Mhs.Reflect` turns into lambda expressions.
+
+Sampling costs nothing when it is off, and about 3% of the time when it is on (1% more instructions, measured on a compile of the compiler): the evaluator already counts down the reductions of a thread's time slice, and with sampling it counts down a sample interval instead, and the time slice is as many of them as fit in it. The limits, and why:
+* One sample per 1000 reductions. Sampling every 10 reductions finds the same hot nodes at the same time, so coarse sampling is good enough.
+* A table with an entry per 256 cells of the heap, rounded up to a power of 2, i.e., 2^18 entries for the default heap. The recurring nodes are live, so the heap bounds how many there can be. A node that misses its slot decrements the count there, and takes the slot over when it reaches 0, so the slot keeps the node that is hit most. With 2^14 entries about 10% of the recurring nodes in the compiler were lost to collisions.
+* At most 32 nodes down a spine, to bound the cost of a sample.
+* A threshold of 8. That gives a good trade-off between speed and code size: a compile of the compiler takes ~3.6 s (~13 MB of code), compared to ~4.1 s (~8 MB) at a threshold of 20.
+* Entries for nodes that are freed are dropped at every garbage collection, since their addresses are reused.
+
+### Compiling functions to machine code
+
+`compile` from `Mhs.Compile` compiles a function to machine code, with the JIT compiler in the runtime (see [JIT.md](JIT.md) for how it works internally):
+```haskell
+import Mhs.Compile
+
+nfib :: Int -> Int
+nfib n = if n < 2 then 1 else nfib (n - 1) + nfib (n - 2) + 1
+
+main :: IO ()
+main = do
+  let nfib' = compile nfib
+  print (nfib' 30)
+```
+`compile f` is a function that does what `f` does. It is compiled when it is first used; `compileIO :: a -> IO a` compiles when the action is run.
+
+What is compiled is the function value as it is in the graph when it is compiled, i.e., a partial application and the partial applications it is made of (see [Sampling hot function nodes](#sampling-hot-function-nodes)). So `compile (f d)` compiles `f` for the dictionary `d`. Only what has been evaluated is code, so compile a function after it has been used, not before. The code calls the evaluator for what it does not contain: redexes (which is where `error` calls are), values that are not functions, and functions that are too far away (code for at most 4000 application nodes is compiled at a time). A function that is used and is already compiled is not called: it is compiled again as a part of the new function, from what it was compiled from. The exception is a recursive function, which is a function of its own, and is called.
+
+The JIT compiler is included in runtimes with the assembly evaluator: ARM64 and x86-64 on Unix (`WANT_JIT`, which follows `HAS_ASM`). In other runtimes `compile` returns its argument, and it does that everywhere for what is not a function and for what it cannot compile. A compiled function is [serialized](#serialization) as the function it was compiled from, and it is compiled again when it is read and used. (The compiler makes some functions of its own out of parts of a function, e.g., out of a local function. Such a function is serialized as a graph that the compiler makes for it.)
+
+`+RTS -j -RTS` compiles without any `compile` in the program: each function node that the sampler finds hot is compiled, and the node is made an indirection to the code, so everything that uses the function uses the code from then on. `-j[N[,T]]` sets the sample interval and the threshold, as for `-S`. With `-S` as well, the report at exit also has the number of nodes that were compiled, why the others were not, and the size of the code. A compile of the compiler takes ~4.0 s with `-j` and ~12.2 s without (Apple Silicon, December 2026). It is off by default, and a function with ticks (see [Profiling](#profiling)) is not compiled, so the counts stay right.
+
+`+RTS -dj -RTS` prints what is compiled. First the lambda expression that the function was decompiled to, after `=== JIT decompiled ===`. If the compiler rearranges it (it moves a `case` into a `case` that it scrutinizes), the result follows after `=== JIT converted ===`. The compiler makes functions of its own out of parts of it, e.g., out of a local function, and then comes each function that is compiled, with its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
+```
+=== JIT self arity=1 nbytes=596 nrefs=1 ===
+\ x1 ->
+  case < x1 2 of
+    C_0_0 ->
+      + (+ (self (- x1 1)) (self (- x1 2))) 1
+    C_1_0 ->
+      1
+; CHECK_STACK 3 L14
+  0000: d1006288    sub x8, x20, #24
+  0004: eb15011f    cmp x8, x21
+  0008: 540013a3    b.lo L14
+; CHECK_ARITY 1 L0
+  000c: cb140268    sub x8, x19, x20
+...
+```
+
 ## Debugging
 
 * `Debug.Trace` has the usual `trace` functions.
@@ -800,9 +910,12 @@ Programs compiled with MicroHs, including `mhs` itself, take runtime flags betwe
 
 * `-HSIZE` set the heap size to `SIZE` cells. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `50M`.
 * `-KSIZE` set the stack size to `SIZE` entries. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `300k`.
-* `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, and garbage collections. Can be repeated for more output.
+* `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, garbage collections, and functions compiled to machine code, with the time that the compiler took. Can be repeated for more output.
 * `-T` print how many times each function was called, for a program compiled with `-T` (see [Profiling](#profiling)).
 * `-B` ring the bell on every garbage collection.
+* `-S[N[,T]]` sample the evaluation about every `N` reductions (default 1000), and print the hottest function nodes when the program exits; a node is hot when it has been the function in `T` samples (default 8). Only in a runtime compiled with `WANT_SAMPLE` (see [Sampling hot function nodes](#sampling-hot-function-nodes)).
+* `-j[N[,T]]` compile the function nodes that get hot to machine code while the program runs; `N` and `T` are as for `-S` (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). In a runtime without the JIT compiler it does nothing.
+* `-dj` print the code of each function that the JIT compiler compiles (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). Only in a runtime with the JIT compiler.
 * `-rFILE` read the combinators from `FILE` instead of `out.comb` (for `mhseval`).
 * `-oFILE` read the program, run a garbage collection, and write the resulting graph to `FILE`.
 
@@ -1021,6 +1134,7 @@ The runtime system is written in C and is mainly in `src/runtime/eval.c`. It is 
 The runtime also contains:
 * A mark-scan garbage collector.
 * Lightweight threads (for `Control.Concurrent`, `MVar`, and STM), with non-blocking IO where available. Threads are preemptive: the running thread is switched out after a fixed number of reductions, 100000 by default. This can be changed by compiling the runtime with `-DSLICE=N`, e.g., `mhs -optc -DSLICE=10000 ...`.
+* Concurrent engines (`Mhs.Engine`, enabled with `WANT_ENGINES`), each running an isolated evaluator in its own OS thread and communicating via `ByteString` mailboxes.
 * Weak pointers with finalizers. When the key of a weak pointer dies, its finalizer runs in a new thread, so output from a finalizer can be interleaved with output from other threads.
 * Bignums for `Integer`, using [imath](https://github.com/creachadair/imath) (included) or [GMP](https://gmplib.org/). There is also an implementation in Haskell (see [Implementations of `Integer`](#implementations-of-integer)).
 * Serialization and deserialization of arbitrary expressions, preserving sharing and cycles, using the [combinator file format](COMB.md). The only exceptions are C pointers (e.g., file handles) other than `stdin`, `stdout`, and `stderr`.
@@ -1050,13 +1164,14 @@ An IO action is a function that takes a world token and returns a pair of the re
 Each thread has a root node, its IO action applied to a world token, and the scheduler evaluates the root of the thread at the front of the run queue. When the thread's time slice runs out, or the thread blocks, e.g., on an `MVar`, the thread's stack is simply thrown away, and the next thread runs. All reductions have been done in place in the graph, so evaluating the root again later resumes the computation where it left off. Exception handlers are set up again when the evaluation passes the `catch`.
 
 ### Configuration
-The runtime is configured for each platform by a `config.h` in a subdirectory of `src/runtime/`. It contains a number of `WANT_` macros that select functionality, e.g., `WANT_STDIO` (file I/O), `WANT_FLOAT32`/`WANT_FLOAT64` (floating point), `WANT_INT64` (64 bit integers on 32 bit platforms), `WANT_IMATH` and `WANT_GMP` (which implementation of `Integer` to use), `WANT_DIR`, `WANT_TIME`, `WANT_SOCKET`, etc. It also defines how to do platform specific things, such as finding the first set bit. Platform specific code goes in `extra.c` in the same directory.
+The runtime is configured for each platform by a `config.h` in a subdirectory of `src/runtime/`. It contains a number of `WANT_` macros that select functionality, e.g., `WANT_STDIO` (file I/O), `WANT_FLOAT32`/`WANT_FLOAT64` (floating point), `WANT_INT64` (64 bit integers on 32 bit platforms), `WANT_IMATH` and `WANT_GMP` (which implementation of `Integer` to use), `WANT_DIR`, `WANT_TIME`, `WANT_SOCKET`, `WANT_THREADS` (thread pool for `safe` FFI), `WANT_ENGINES` (concurrent engines), etc. It also defines how to do platform specific things, such as finding the first set bit. Platform specific code goes in `extra.c` in the same directory.
 
 Some other macros control how the runtime works. These are set in `config.h`:
 * `GCRED` do some reductions during garbage collection (see [Combinators](#combinators)).
 * `INTTABLE` share the cells for small integers (from -10 to 255).
 * `SANITY` do some sanity checks during evaluation.
 * `STACKOVL` check for stack overflow.
+* `WANT_SAMPLE` include the sampler for hot function nodes, `+RTS -S` (see [Sampling hot function nodes](#sampling-hot-function-nodes)). It is on in `unix/config.h`.
 * `WANT_KPERF` make `+RTS -v` also print the number of instructions executed, using the CPU's performance counters. This only works on some CPUs, see the comment in `unix/config.h`.
 
 These have defaults, and can be set with `-D`, e.g., `mhs -optc -DMARK_PFQ=0 ...`:
