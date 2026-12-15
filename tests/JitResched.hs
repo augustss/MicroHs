@@ -8,7 +8,7 @@ import Control.Concurrent
 import Control.Exception
 import Data.Bits((.&.))
 import Data.IORef
-import Mhs.CompileC(compile)
+import Mhs.Compile(compile)
 import System.Mem(performGCWithReduction)
 
 -- Self-loop (32-bit safe accumulator; 400000 iterations > 4 default slices).

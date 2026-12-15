@@ -33,6 +33,7 @@ extra-source-files:
       mhs/**/*.hs
       src/runtime/*.c
       src/runtime/*.h
+      src/runtime/*.S
       src/runtime/**/*.c
       src/runtime/**/*.h
       tests/Makefile
@@ -45,6 +46,7 @@ data-files:
       mhs.conf.in
       src/runtime/*.c
       src/runtime/*.h
+      src/runtime/*.S
       src/runtime/**/*.c
       src/runtime/**/*.h
 -- I would like to have these two only for ghc, but I can't figure out how.

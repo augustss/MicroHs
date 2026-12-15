@@ -539,7 +539,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   return nwords * (int)sizeof(uint32_t);
 }
 
-/* The listing has the format of Mhs.Compile's, so they can be compared. */
+/* Format one assembled instruction for the +RTS -dj listing. */
 static void
 ja_list_line(FILE *f, int off, uint32_t w, const char *txt)
 {

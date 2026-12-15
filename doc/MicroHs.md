@@ -270,7 +270,7 @@ Besides the usual modules, `base` has some modules that are specific to MicroHs:
 * `Mhs.Engine` runs concurrent MicroHs engines in separate OS threads, communicating by `ByteString` messages, see [below](#concurrent-engines).
 * `Mhs.Print` has `cuprint` and `cprint`, which print the combinator graph of a value (see [Debugging](#debugging)).
 * `Mhs.IntMap` is a simple map from `Int`s that are not negative, `Mhs.Text.ParserComb` a parser combinator library, and `Mhs.Text.PrettyPrint.HughesPJLite` a pretty printer, with the class `Pretty` in `Mhs.Text.PrettyPrint.HughesPJLiteClass`. The compiler uses them too, see `lib/libmhs`.
-* `Mhs.CompileC` has `compile :: a -> a`, which compiles a function to machine code at run time (see [Compiling functions to machine code](#compiling-functions-to-machine-code)).
+* `Mhs.Compile` has `compile :: a -> a`, which compiles a function to machine code at run time (see [Compiling functions to machine code](#compiling-functions-to-machine-code)).
 * `Mhs.Reflect` turns a value, or a combinator file, back into lambda expressions. `Mhs.Extract` reads the graph directly (with the primitive `nodeAddr`), and extracts the code of a function, i.e., the partial applications in the graph of its value that make up the function.
 * `System.Compress` compresses and decompresses strings of bytes, e.g., `compressLZMA` and `decompressLZMA`.
 * `System.IO.MD5` computes MD5 checksums of strings, files, and handles.
@@ -829,9 +829,9 @@ Sampling costs nothing when it is off, and about 3% of the time when it is on (1
 
 ### Compiling functions to machine code
 
-`compile` from `Mhs.CompileC` compiles a function to machine code, with the JIT compiler in the runtime:
+`compile` from `Mhs.Compile` compiles a function to machine code, with the JIT compiler in the runtime (see [JIT.md](JIT.md) for how it works internally):
 ```haskell
-import Mhs.CompileC
+import Mhs.Compile
 
 nfib :: Int -> Int
 nfib n = if n < 2 then 1 else nfib (n - 1) + nfib (n - 2) + 1
@@ -845,13 +845,13 @@ main = do
 
 What is compiled is the function value as it is in the graph when it is compiled, i.e., a partial application and the partial applications it is made of (see [Sampling hot function nodes](#sampling-hot-function-nodes)). So `compile (f d)` compiles `f` for the dictionary `d`. Only what has been evaluated is code, so compile a function after it has been used, not before. The code calls the evaluator for what it does not contain: redexes (which is where `error` calls are), values that are not functions, and functions that are too far away (code for at most 4000 application nodes is compiled at a time). A function that is used and is already compiled is not called: it is compiled again as a part of the new function, from what it was compiled from. The exception is a recursive function, which is a function of its own, and is called.
 
-The JIT compiler is only in runtimes with the assembly evaluator, which for now is ARM64 on Unix (`WANT_JIT`, which follows `HAS_ASM`). In other runtimes `compile` returns its argument, and it does that everywhere for what is not a function and for what it cannot compile. A compiled function is [serialized](#serialization) as the function it was compiled from, and it is compiled again when it is read and used. (The compiler makes some functions of its own out of parts of a function, e.g., out of a local function. Such a function is serialized as a graph that the compiler makes for it.)
+The JIT compiler is included in runtimes with the assembly evaluator: ARM64 and x86-64 on Unix (`WANT_JIT`, which follows `HAS_ASM`). In other runtimes `compile` returns its argument, and it does that everywhere for what is not a function and for what it cannot compile. A compiled function is [serialized](#serialization) as the function it was compiled from, and it is compiled again when it is read and used. (The compiler makes some functions of its own out of parts of a function, e.g., out of a local function. Such a function is serialized as a graph that the compiler makes for it.)
 
-`+RTS -j -RTS` compiles without any `compile` in the program: each function node that the sampler finds hot is compiled, and the node is made an indirection to the code, so everything that uses the function uses the code from then on. `-j[N[,T]]` sets the sample interval and the threshold, as for `-S`. With `-S` as well, the report at exit also has the number of nodes that were compiled, why the others were not, and the size of the code. A compile of the compiler takes 4.7 s with `-j` and 12.2 s without (Apple Silicon, December 2026). It is off by default, and a function with ticks (see [Profiling](#profiling)) is not compiled, so the counts stay right.
+`+RTS -j -RTS` compiles without any `compile` in the program: each function node that the sampler finds hot is compiled, and the node is made an indirection to the code, so everything that uses the function uses the code from then on. `-j[N[,T]]` sets the sample interval and the threshold, as for `-S`. With `-S` as well, the report at exit also has the number of nodes that were compiled, why the others were not, and the size of the code. A compile of the compiler takes ~4.0 s with `-j` and ~12.2 s without (Apple Silicon, December 2026). It is off by default, and a function with ticks (see [Profiling](#profiling)) is not compiled, so the counts stay right.
 
 `+RTS -dj -RTS` prints what is compiled. First the lambda expression that the function was decompiled to, after `=== JIT decompiled ===`. If the compiler rearranges it (it moves a `case` into a `case` that it scrutinizes), the result follows after `=== JIT converted ===`. The compiler makes functions of its own out of parts of it, e.g., out of a local function, and then comes each function that is compiled, with its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
 ```
-=== JIT self arity=1 ninsns=172 nrefs=1 ===
+=== JIT self arity=1 nbytes=596 nrefs=1 ===
 \ x1 ->
   case < x1 2 of
     C_0_0 ->

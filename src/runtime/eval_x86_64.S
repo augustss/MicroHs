@@ -4,7 +4,7 @@
  * x86-64 (System V ABI) assembly evaluator (L_evala) and C-ABI wrapper (evali).
  * Enabled only for the standard build configuration:
  *   BUMP_ALLOC=1, STACKOVL=1, WANT_OVERFLOW=0, EXTRASANITY=0.
- * See AsmEval.md and JIT-X86_64.md for the calling convention and design.
+ * See doc/JIT.md for the calling convention and design.
  */
 #ifndef EVAL_ASM_DEFS_H
 #include "config.h"

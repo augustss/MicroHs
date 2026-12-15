@@ -35,27 +35,25 @@ first version, and the geometric mean of the changes, is written to
 deterministic, so they show small changes that the wall clock time does
 not.
 
-## The JIT compilers
+## The JIT compiler
 
-`jit.sh` times the JIT compilers, `Mhs.CompileC` (the compiler in the
-runtime, `src/runtime/jit.c`) and `Mhs.Compile` (the same compiler in
-Haskell), on the insert and lookup of `Mhs.WordMap` and `MicroHs.IdentMap`:
+`jit.sh` times the runtime JIT compiler (`Mhs.Compile`, `src/runtime/jit.c`)
+on the insert and lookup of `Mhs.WordMap` and `MicroHs.IdentMap`:
 
     benchmarks/jit.sh
     make jit                                     # the same, from benchmarks/
 
 It compiles `Jit/MapCompile.hs` with the libraries and the runtime of the
-working tree, and runs it once for each function and compiler. The table
-has the time of the first compilation of the function, the average of the
-following ones, and the run time of 100000 inserts or 1000000 lookups
-before and after, with the speedup. On macOS a second table has the
-instructions and cycles of a compilation, from `/usr/bin/time -l`. The
-comment at the top of `Jit/MapCompile.hs` says what is measured and why;
-the function must have been used before it is compiled, since only what
-has been evaluated is code. The results are in `AsmEval.md`.
+working tree, and runs it once for each function. The table has the time of
+the first compilation of the function, the average of the following ones, and
+the run time of 100000 inserts or 1000000 lookups before and after, with the
+speedup. On macOS a second table has the instructions and cycles of a
+compilation, from `/usr/bin/time -l`. The comment at the top of
+`Jit/MapCompile.hs` says what is measured and why; the function must have been
+used before it is compiled, since only what has been evaluated is code.
 
-The JIT compilers only exist in a runtime with the assembly evaluator
-(ARM64).
+The JIT compiler exists in runtimes with the assembly evaluator (ARM64 and
+x86-64 on Unix).
 
 ## Files
 

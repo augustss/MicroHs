@@ -1,13 +1,11 @@
 #!/bin/sh
-# Timing of the JIT compilers: Mhs.CompileC, the compiler in the runtime
-# (src/runtime/jit.c), and Mhs.Compile, the same compiler in Haskell.
+# Timing of the JIT compiler (Mhs.Compile, src/runtime/jit.c).
 # It compiles and runs Jit/MapCompile.hs (see there for what is measured)
 # with the libraries and the runtime of the working tree, and prints
 #  - the time of a compilation, and the run time of the function before and
 #    after it, for the insert and lookup of Mhs.WordMap and MicroHs.IdentMap;
 #  - on macOS, the instructions and cycles of a compilation, from
 #    /usr/bin/time -l of a run with COMPILES compilations and one with none.
-# The results are in AsmEval.md.
 #
 # Usage: benchmarks/jit.sh [-m MHS] [-n RUNS] [-H HEAP]
 #   -m MHS   the compiler to compile the benchmark with (default bin/mhs)
@@ -39,11 +37,9 @@ run() { $EXE +RTS -H$HEAP -RTS "$@"; }
 echo "Times in ms: the first compilation, the average of the following ones,"
 echo "and the best of $RUNS runs of the work, interpreted and compiled."
 echo
-printf '%-16s%-3s%10s%10s%10s%10s%8s\n' function "" first more interp compiled speedup
+printf '%-16s%10s%10s%10s%10s%8s\n' function first more interp compiled speedup
 for f in $FUNS; do
-  for c in hs c; do
-    run $f $c $RUNS
-  done
+  run $f $RUNS
 done
 
 # The instructions retired and the cycles of a process.
@@ -57,14 +53,12 @@ if [ "$(uname)" = Darwin ]; then
   echo "Per compilation, from runs with COMPILES compilations and with none"
   echo "(the cycles of a short compilation drown in the noise of the rest of the run):"
   echo
-  printf '%-16s%-3s%14s%14s\n' function "" instructions cycles
+  printf '%-16s%14s%14s\n' function instructions cycles
   for f in $FUNS; do
-    for c in hs c; do
-      if [ $c = hs ]; then n=20; else n=1000; fi
-      a=$(counts $f $c 0 0)
-      z=$(counts $f $c 0 $n)
-      echo "$f $c $n $a $z" |
-        awk '{ printf "%-16s%-3s%14.0f%14.0f\n", $1, $2, ($6 - $4) / $3, ($7 - $5) / $3 }'
-    done
+    n=1000
+    a=$(counts $f 0 0)
+    z=$(counts $f 0 $n)
+    echo "$f $n $a $z" |
+      awk '{ printf "%-16s%14.0f%14.0f\n", $1, ($5 - $3) / $2, ($6 - $4) / $2 }'
   done
 fi

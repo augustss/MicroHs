@@ -15,7 +15,7 @@ Serdes
 SerdesDescr
 Reflect
 Extract
-JitCompileC
+JitCompile
 JitAuto = - - -r +RTS -j10,2 -RTS
 JitResched = - - -r +RTS -j10,2 -RTS
 FullLaziness

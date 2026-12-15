@@ -352,7 +352,7 @@ MRUNTIME=$(MDATA)/$(RTS)
 MCABALBIN=$(MCABAL)/bin
 MCABALLIBEXEC=$(MCABAL)/libexec
 BASE=base-$(VERSION)
-$(MCABALBIN)/mhs: bin/mhs $(RTS)/*.[ch] mhs.conf machdep
+$(MCABALBIN)/mhs: bin/mhs $(RTS)/*.[chS] mhs.conf machdep
 	@mkdir -p $(MCABALBIN)
 	bin/mhs -z $(MHSINCNP) $(MAINMODULE) -o$(MCABALBIN)/mhs
 

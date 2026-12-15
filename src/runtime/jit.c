@@ -3,9 +3,8 @@
  */
 /*
  * The JIT compiler: it compiles a function value to machine code.
- * This file is included by eval.c.  It is lib/Mhs/Compile.hs in C, with the
- * parts of lib/Mhs/Extract.hs and lib/Mhs/Reflect.hs that it uses; it makes
- * the same code.
+ * This file is included by eval.c; see doc/JIT.md for an overview of the
+ * pipeline, runtime integration, and backend interface.
  *
  * The steps:
  *  1. extract.c copies the code of the function out of the graph.
