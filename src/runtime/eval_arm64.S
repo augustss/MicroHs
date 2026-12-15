@@ -1484,37 +1484,35 @@ L_jit_yield:
 /* JIT-to-L_evala entry: links a 48-byte struct jit_frame on the C stack
  * (sharing [rstk, x30] at +0/+8 with L_evala's own frame) and branches
  * straight into L_evala_top so EVALA_RET returns directly to the JIT caller
- * (1 blr/ret pair, no RSB doubling).  The JIT call site unlinks eng->jit_frame_top
- * in 2 instructions right after blr. */
+ * (1 bl/ret pair, no RSB doubling).  The JIT call site unlinks eng->jit_frame_top
+ * in 2 instructions right after the call using pinned reng (x26). */
 L_jit_evala:
-    add  x9, reng, #ASM_ENG_JIT_FRAME_TOP
-    ldr  x10, [x9]
+    ldr  x10, [reng, #ASM_ENG_JIT_FRAME_TOP]
     stp  rstk, x30, [sp, #-48]!        /* +0: saved_rstk, +8: jf_ret_pc */
-    stp  x10, x9, [sp, #16]            /* +16: jf_prev,   +24: &eng->jit_frame_top */
+    str  x10, [sp, #16]                /* +16: jf_prev (8B matches unlink ldr) */
     stp  rstack_ptr, rn, [sp, #32]     /* +32: jf_stk,    +40: jf_arg (= c) */
     mov  x10, sp
-    str  x10, [x9]
+    str  x10, [reng, #ASM_ENG_JIT_FRAME_TOP]
     mov  rstk, rstack_ptr
     b    L_evala_top
 
 /* Yield from a JIT self-loop: links a 48-byte struct jit_frame with jf_arg = NIL
  * so resched() checkpoints the loop redex and any outer JIT frames. */
 L_jit_yield_loop:
-    add  x9, reng, #ASM_ENG_JIT_FRAME_TOP
-    ldr  x10, [x9]
+    ldr  x10, [reng, #ASM_ENG_JIT_FRAME_TOP]
     stp  rstk, x30, [sp, #-48]!        /* +0: saved_rstk, +8: jf_ret_pc */
-    stp  x10, x9, [sp, #16]            /* +16: jf_prev,   +24: &eng->jit_frame_top */
+    str  x10, [sp, #16]                /* +16: jf_prev (8B matches epilogue ldr) */
     stp  rstack_ptr, xzr, [sp, #32]    /* +32: jf_stk,    +40: jf_arg = NIL */
     mov  x10, sp
-    str  x10, [x9]
+    str  x10, [reng, #ASM_ENG_JIT_FRAME_TOP]
     EV_SAVE
     mov  x0, reng
     mov  x1, #0                        /* NIL_NODEPTR */
     bl   SYM(slice_end)
     EV_LOAD
     ldp  rstk, x30, [sp], #16
-    ldp  x10, x9, [sp], #32
-    str  x10, [x9]
+    ldr  x10, [sp], #32
+    str  x10, [reng, #ASM_ENG_JIT_FRAME_TOP]
     ret
 
 /* Shared continuation resume entry for checkpointed JIT frames.
@@ -1754,10 +1752,11 @@ DEF_ALLOC_STUB T_IO_THEN, L_alloc2_slow
 DEF_ALLOC_STUB CONSTR2,   L_alloc1_slow
 DEF_ALLOC_STUB CASED2,    L_alloc1_slow
 
-/* L_alloc1_slow: rbump_ptr == rbump_end. Preserves x11..x13! Returns p0 in x1. */
+/* L_alloc1_slow: rbump_ptr == rbump_end. Preserves x0 and x11..x13! Returns p0 in x1. */
 L_alloc1_slow:
-    stp  x30, x11, [sp, #-32]!
-    stp  x12, x13, [sp, #16]
+    stp  x30, x0, [sp, #-48]!
+    stp  x11, x12, [sp, #16]
+    stp  x13, xzr, [sp, #32]
     ldr  x8, [reng, #ASM_ENG_NUM_FREE]
     cmp  x8, #1
     b.hi 1f
@@ -1766,8 +1765,9 @@ L_alloc1_slow:
 1:  bl   L_bump_refill_asm
     mov  x1, rbump_ptr
     add  rbump_ptr, rbump_ptr, #ASM_NODE_SIZE
-    ldp  x12, x13, [sp, #16]
-    ldp  x30, x11, [sp], #32
+    ldp  x13, xzr, [sp, #32]
+    ldp  x11, x12, [sp, #16]
+    ldp  x30, x0, [sp], #48
     ret
 
 /* L_alloc2_slow: rbump_end - rbump_ptr < 32. Returns p0 in x1, p1 in x2. */

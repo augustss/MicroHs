@@ -98,6 +98,7 @@ static const char **ja_poolcmt; /*   and their comments */
 static int       ja_npool;
 static int       ja_poolstart;  /* the offset of the pool */
 static int       ja_total;      /* the number of words of code, without the pool */
+static uintptr_t ja_base;       /* destination runtime address of assembled code */
 
 static int
 ja_pool_index(uint64_t w)
@@ -108,14 +109,52 @@ ja_pool_index(uint64_t w)
   return -1;
 }
 
-/* The number of words of an instruction. */
+static void
+ja_pool_add(uint64_t w, const char *cmt)
+{
+  int k = ja_pool_index(w);
+  if (k < 0) {
+    k = ja_npool++;
+    ja_pool[k] = w;
+    ja_poolcmt[k] = "";
+  }
+  if (!ja_poolcmt[k][0])
+    ja_poolcmt[k] = cmt;        /* the first comment there is */
+}
+
+/* True if target can be reached from ja_base + pc*4 via a direct 26-bit b/bl. */
+static bool
+ja_rel26_ok(int pc, uint64_t target, int32_t *out_off)
+{
+  if (!ja_base || (target & 3) != 0)
+    return false;
+  int64_t diff = (int64_t)(uintptr_t)target - (int64_t)(ja_base + (uintptr_t)pc * 4);
+  int64_t off = diff >> 2;
+  if (off < -0x2000000 || off > 0x1FFFFFF)
+    return false;
+  if (out_off)
+    *out_off = (int32_t)off;
+  return true;
+}
+
+/* The number of words of an instruction at word offset pc. */
 static int
-ja_size(const struct jc_insn *i)
+ja_size(const struct jc_insn *i, int pc)
 {
   switch (i->op) {
-  case JI_LABEL: return 0;
-  case JI_LI:    return ja_in_pool(i->imm64) ? 1 : ja_movimm(0, i->imm64, 0, 0);
-  default:       return 1;
+  case JI_LABEL:
+    return 0;
+  case JI_LI:
+    return ja_in_pool(i->imm64) ? 1 : ja_movimm(0, i->imm64, 0, 0);
+  case JI_JMP_ABS:
+  case JI_CALL_ABS:
+    if (ja_rel26_ok(pc, i->imm64, NULL))
+      return 1;
+    return (ja_in_pool(i->imm64) ? 1 : ja_movimm(0, i->imm64, 0, 0)) + 1;
+  case JI_UNLINK_JF:
+    return 2;
+  default:
+    return 1;
   }
 }
 
@@ -200,6 +239,36 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0xD63F0000 | (a << 5);
     TXT("blr x%u", a);
     break;
+  case JI_JMP_ABS:
+  case JI_CALL_ABS: {
+    bool is_call = (i->op == JI_CALL_ABS);
+    int32_t rel;
+    if (ja_rel26_ok(pc, i->imm64, &rel)) {
+      ws[0] = (is_call ? 0x94000000u : 0x14000000u) | ((uint32_t)rel & 0x03FFFFFFu);
+      TXT("%s 0x%"PRIx64"%s%s", is_call ? "bl" : "b", i->imm64, i->cmt[0] ? " ; " : "", i->cmt);
+      return 1;
+    }
+    /* Fallback when target is outside +/-128 MB: load into x2 (JR_R2) + blr/br x2. */
+    uint32_t r2 = ja_reg[JR_R2];
+    int n;
+    if (ja_in_pool(i->imm64)) {
+      int off = ja_poolstart + 2 * ja_pool_index(i->imm64) - pc;
+      RANGE(off >= -0x40000 && off < 0x40000);
+      ws[0] = 0x58000000u | (((uint32_t)off & 0x7FFFFu) << 5) | r2;
+      TXT("ldr x%u, =0x%"PRIx64"%s%s", r2, i->imm64, i->cmt[0] ? " ; " : "", i->cmt);
+      n = 1;
+    } else {
+      n = ja_movimm((int)r2, i->imm64, ws, txt);
+      if (txt && i->cmt[0]) {
+        size_t l = strlen(txt[n - 1]);
+        snprintf(txt[n - 1] + l, JA_TXT - l, " ; %s", i->cmt);
+      }
+    }
+    ws[n] = (is_call ? 0xD63F0000u : 0xD61F0000u) | (r2 << 5);
+    if (txt)
+      snprintf(txt[n], JA_TXT, "%s x%u", is_call ? "blr" : "br", r2);
+    return n + 1;
+  }
   case JI_RET:
     w = 0xD65F03C0;
     TXT("ret");
@@ -326,6 +395,15 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     TXT("ldp x%u, x%u, [sp], #%u", a, b, off);
     break;
   }
+  case JI_UNLINK_JF:
+    /* Pop +16..+47 (8B load matching L_jit_evala's 8B str) and unlink via pinned x26 (reng). */
+    ws[0] = 0xF8400400u | ((32u & 0x1FFu) << 12) | (31u << 5) | 9u;
+    ws[1] = 0xF9000000u | (((uint32_t)ASM_ENG_JIT_FRAME_TOP / 8u) << 10) | (26u << 5) | 9u;
+    if (txt) {
+      snprintf(txt[0], JA_TXT, "ldr x9, [sp], #32");
+      snprintf(txt[1], JA_TXT, "str x9, [x26, #%d]", (int)ASM_ENG_JIT_FRAME_TOP);
+    }
+    return 2;
   case JI_UBFXW:
     w = 0x53000000 | (imm << 16) | ((imm + (uint32_t)i->imm2 - 1) << 10) | (b << 5) | a;
     TXT("ubfx w%u, w%u, #%d, #%d", a, b, i->imm, i->imm2);
@@ -387,6 +465,8 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
 }
 
 /* Assemble the n instructions, which use the labels 0..nlabels-1.
+ * Pre-reserves the destination address in jc_eng->jit_chunks so JI_JMP_ABS /
+ * JI_CALL_ABS can emit direct 4-byte b/bl rel26 whenever within +/-128 MB.
  * Returns the number of bytes, and the code in *code. */
 static int
 ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
@@ -398,26 +478,44 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   ja_npool = 0;
   for (int l = 0; l < nlabels; l++)
     ja_labels[l] = -1;
+
+  /* Pre-reserve destination chunk before Pass 1 so ja_base is exact.
+   * Fast path: current chunk has >= (n * 5 + 1) words free (O(1), >99% of calls). */
+  struct jit_chunk *cur = jc_eng->jit_chunks;
+  size_t need = (size_t)(n * 5 + 1) * sizeof(uint32_t);
+  if (!cur || need > cur->jk_size - cur->jk_used) {
+    ja_base = 0;
+    int max_pc = 0, max_pool = 0;
+    for (int i = 0; i < n; i++) {
+      if ((is[i].op == JI_LI || is[i].op == JI_JMP_ABS || is[i].op == JI_CALL_ABS) &&
+          ja_in_pool(is[i].imm64))
+        max_pool++;
+      max_pc += ja_size(&is[i], max_pc);
+    }
+    need = (size_t)(max_pc + (max_pool ? max_pc % 2 + 2 * max_pool : 0)) * sizeof(uint32_t);
+  }
+  const char *err = "out of memory";
+  void *dest = jit_code_reserve_try(jc_eng, need, &err);
+  if (!dest)
+    jc_fail(err);
+  ja_base = (uintptr_t)dest;
+
   int pc = 0;
   for (int i = 0; i < n; i++) {
     ja_offs[i] = pc * 4;
     if (is[i].op == JI_LABEL) {
       ja_labels[is[i].imm] = pc;
     } else if (is[i].op == JI_LI && ja_in_pool(is[i].imm64)) {
-      int k = ja_pool_index(is[i].imm64);
-      if (k < 0) {
-        k = ja_npool++;
-        ja_pool[k] = is[i].imm64;
-        ja_poolcmt[k] = "";
-      }
-      if (!ja_poolcmt[k][0])
-        ja_poolcmt[k] = is[i].cmt; /* the first comment there is */
+      ja_pool_add(is[i].imm64, is[i].cmt);
+    } else if ((is[i].op == JI_JMP_ABS || is[i].op == JI_CALL_ABS) &&
+               !ja_rel26_ok(pc, is[i].imm64, NULL) && ja_in_pool(is[i].imm64)) {
+      ja_pool_add(is[i].imm64, is[i].cmt);
     }
-    pc += ja_size(&is[i]);
+    pc += ja_size(&is[i], pc);
   }
   ja_offs[n] = pc * 4;
   ja_total = pc;
-  ja_poolstart = pc + pc % 2;
+  ja_poolstart = ja_npool ? pc + pc % 2 : pc;
   for (int i = 0; i < n; i++)
     if ((is[i].op == JI_B || is[i].op == JI_BCOND || is[i].op == JI_TBZW || is[i].op == JI_TBNZW) &&
         ja_labels[is[i].imm] < 0)
@@ -425,9 +523,13 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
 
   int nwords = ja_poolstart + 2 * ja_npool;
   uint32_t *ws = jc_alloc((nwords + JA_MAXLI) * sizeof(uint32_t));
-  for (int i = 0; i < n; i++)
-    (void)ja_encode(&is[i], ja_offs[i] / 4, &ws[ja_offs[i] / 4], 0);
-  if (ja_total % 2)
+  for (int i = 0; i < n; i++) {
+    int p = ja_offs[i] / 4;
+    int k = ja_encode(&is[i], p, &ws[p], 0);
+    if ((p + k) * 4 != ja_offs[i + 1])
+      jc_fail("arm64 pass size mismatch");
+  }
+  if (ja_npool && ja_total % 2)
     ws[ja_total] = 0;           /* pool alignment */
   for (int k = 0; k < ja_npool; k++) {
     ws[ja_poolstart + 2 * k] = (uint32_t)ja_pool[k];
@@ -465,7 +567,7 @@ static void
 ja_list_pool(FILE *f)
 {
   char txt[JA_TXT];
-  if (ja_total % 2)
+  if (ja_npool && ja_total % 2)
     ja_list_line(f, ja_total, 0, ".word 0 (pool alignment)");
   for (int k = 0; k < ja_npool; k++) {
     snprintf(txt, sizeof txt, ".quad 0x%"PRIx64"%s%s", ja_pool[k], ja_poolcmt[k][0] ? " ; " : "", ja_poolcmt[k]);

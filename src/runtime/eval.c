@@ -1311,7 +1311,7 @@ struct jit_frame {
   NODEPTR          *jf_saved_rstk; /* +0:  saved rstk (popped by EVALA_RET) */
   void             *jf_ret_pc;     /* +8:  return PC in JIT code (popped by EVALA_RET) */
   struct jit_frame *jf_prev;       /* +16: previous active JIT frame */
-  void             *jf_top_addr;   /* +24: &eng->jit_frame_top (for 2-insn JIT unlink) */
+  void             *jf_top_addr;   /* +24: unused padding (keeps 48B 16-byte aligned frame) */
   NODEPTR          *jf_stk;        /* +32: caller's rstack_ptr at call site */
   NODEPTR           jf_arg;        /* +40: thunk passed to L_evala (or NIL for yield) */
 };
@@ -1933,8 +1933,9 @@ jit_code_finish_write(struct engine *eng)
 
 /* Ensure eng->jit_chunks has room for at least `bytes` (aligned to JIT_ALIGN)
  * and return the target address where the next function will be placed.
- * On x86-64 non-Apple, pass an mmap hint near evala_jit_helpers[0] so JIT code
- * lands within +/-2 GB of runtime helpers and other JIT chunks for rel32 call/jmp. */
+ * On non-Apple x86-64 / aarch64, pass an mmap hint near evala_jit_helpers[0]
+ * so JIT code lands within direct branch range (+/-2 GB on x86-64, +/-128 MB
+ * on aarch64) of runtime helpers and other JIT chunks. */
 static void *
 jit_code_reserve_try(struct engine *eng, size_t bytes, const char **errp)
 {
@@ -1953,6 +1954,11 @@ jit_code_reserve_try(struct engine *eng, size_t bytes, const char **errp)
       hint = (void *)(((uintptr_t)k->jk_base + k->jk_size + pagesz - 1) & ~(pagesz - 1));
     else
       hint = (void *)(((uintptr_t)evala_jit_helpers[0] + 0x20000000ULL) & ~(pagesz - 1));
+#elif defined(__aarch64__)
+    if (k)
+      hint = (void *)(((uintptr_t)k->jk_base + k->jk_size + pagesz - 1) & ~(pagesz - 1));
+    else
+      hint = (void *)(((uintptr_t)evala_jit_helpers[0] + 0x02000000ULL) & ~(pagesz - 1));
 #endif
     /* New chunk starts RW (no RW mprotect needed until first RX transition). */
     void *mem = mmap(hint, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);

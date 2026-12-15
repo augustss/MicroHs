@@ -2425,14 +2425,9 @@ jc_li(int r, uint64_t v, const char *cmt)
 static void
 jc_x_call(int h)
 {
-#if defined(__x86_64__)
   struct jc_insn *i = jc_insn(JI_CALL_ABS);
   i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
   i->cmt = jc_hname[h];
-#else
-  jc_li(JR_R2, (uint64_t)(uintptr_t)evala_jit_helpers[h], jc_hname[h]);
-  jc_i(JI_BLR, JR_R2, 0, 0, 0);
-#endif
 }
 
 /* Call L_jit_evala (which pushes a 48-byte struct jit_frame and branches into
@@ -2445,28 +2440,18 @@ jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
   /* Reserve +16..+47 on C stack before call (which pushes jf_ret_pc at +8;
    * L_jit_evala then pushes jf_saved_rstk at +0, keeping rsp 16-byte aligned). */
   jc_i(JI_CSUB, 0, 0, 0, 32);
+#endif
   jc_x_call(JH_JIT_EVALA);
   jc_add_site(resume_insn, jc_ninsns, depth, cpush, flags);
   jc_i(JI_UNLINK_JF, 0, 0, 0, 0);
-#else
-  jc_x_call(JH_JIT_EVALA);
-  jc_add_site(resume_insn, jc_ninsns, depth, cpush, flags);
-  jc_i(JI_CPOP2, JR_T1, JR_T2, 0, 32);
-  I_STORE(JR_T1, JR_T2, 0);
-#endif
 }
 
 static void
 jc_x_jump(int h)
 {
-#if defined(__x86_64__)
   struct jc_insn *i = jc_insn(JI_JMP_ABS);
   i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
   i->cmt = jc_hname[h];
-#else
-  jc_li(JR_R2, (uint64_t)(uintptr_t)evala_jit_helpers[h], jc_hname[h]);
-  jc_i(JI_BR, JR_R2, 0, 0, 0);
-#endif
 }
 
 /* R1 := a new cell. */
@@ -2664,27 +2649,13 @@ jc_expand(struct jc_block *b)
     I_PUSH(JR_R1);
     break;
   case JB_BOX:
-#if defined(__x86_64__)
-    /* On x86-64, ALLOC1 fast path and L_alloc1_slow both preserve JR_R0 (rax). */
+    /* ALLOC1 fast path and L_alloc1_slow both preserve JR_R0. */
     jc_x_alloc1(b);
     jc_x_store_value(ty, JR_R1, 0);
     I_PUSH(JR_R1);
-#else
-    I_CPUSH(JR_R0);
-    jc_x_alloc1(b);
-    I_CPOP(JR_R0);
-    jc_x_store_value(ty, JR_R1, 0);
-    I_PUSH(JR_R1);
-#endif
     break;
   case JB_ALLOC1_SLOW:
-#if !defined(__x86_64__)
-    I_CPUSH(JR_LR);
     jc_x_call(JH_ALLOC1_SLOW);
-    I_CPOP(JR_LR);
-#else
-    jc_x_call(JH_ALLOC1_SLOW);
-#endif
     break;
 
   case JB_ALLOC_BLOCK:
@@ -3006,16 +2977,11 @@ jc_expand(struct jc_block *b)
       jc_li(JR_R0, b->imm, "D_JIT");
     jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
     I_BCOND(JC_LE, b->l1);
-#if defined(__x86_64__)
     {
       struct jc_insn *ti = jc_insn(JI_JMP_ABS);
       ti->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
       ti->cmt = "jit_code";
     }
-#else
-    jc_li(JR_R2, (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code, "jit_code");
-    jc_i(JI_BR, JR_R2, 0, 0, 0);
-#endif
     break;
   case JB_PUSH_SPINE:
     for (int i = 0; i < a - 1; i++) {
@@ -4046,6 +4012,7 @@ static NODEPTR
 jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_why, counter_t *kind_counts)
 {
   NODEPTR res = NIL_NODEPTR;
+  bool extracted;
 #if WANT_ENGINES
   mtx_lock(&jit_mtx);
 #endif
@@ -4053,7 +4020,8 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_wh
   jc_why = 0;
   jc_no_ticks = no_ticks;
   eng->jit_micros -= GETTIMEMICRO();
-  if (jx_extract(eng, f, JC_LIMIT)) {
+  extracted = jx_extract(eng, f, JC_LIMIT);
+  if (extracted) {
     jc_nodes = 0;
     if (setjmp(jc_failed) == 0) {
       res = jc_compile();
@@ -4066,12 +4034,8 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_wh
         fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
       res = NIL_NODEPTR;
     }
-#if !defined(__APPLE__)
-    jit_code_finish_write(eng);
-#endif
     jc_free_all();
   }
-  eng->jit_micros += GETTIMEMICRO();
   if (out_why)
     *out_why = jc_why;
   jc_no_ticks = false;
@@ -4079,6 +4043,12 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_wh
 #if WANT_ENGINES
   mtx_unlock(&jit_mtx);
 #endif
+#if !defined(__APPLE__)
+  /* Flip newly written pages back to RX after releasing jit_mtx (ERR-safe). */
+  if (extracted)
+    jit_code_finish_write(eng);
+#endif
+  eng->jit_micros += GETTIMEMICRO();
   return is_NIL(res) ? f : res;
 }
 
