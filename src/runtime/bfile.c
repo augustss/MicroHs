@@ -669,7 +669,14 @@ setfilesizeb_file(int64_t size, BFILE *bp)
   if (size < 0)
     return -1;
   /* Flush buffered writes and discard any buffered read data while
-   * preserving the logical file offset. */
+   * preserving the logical file offset.  On glibc, fseeko(f, 0, SEEK_CUR)
+   * keeps unread bytes within the current read buffer, whereas POSIX.1-2008
+   * fflush() on a seekable stream discards them and syncs the fd offset;
+   * seekb_file(0, 1, bp) also discards read buffers on BSD/Windows. */
+#if !defined(_WIN32)
+  if (fflush(p->file) != 0)
+    return -1;
+#endif
   if (seekb_file(0, 1, bp) < 0)
     return -1;
   return set_FILE_size(p->file, size);

@@ -234,7 +234,7 @@ L_evala_dispatch:
     cmp  ecx, (TAG_EVALA_LAST - TAG_V_CONSTR)
     ja   L_evala_primop
     lea  r10, [rip + L_evala_jt]
-    movsx r11, dword ptr [r10 + rcx * 4]
+    movsxd r11, dword ptr [r10 + rcx * 4]
     add  r10, r11
     jmp  r10
 
@@ -1998,9 +1998,11 @@ L_alloc3_slow:
     ret
 
 /* =========================================================================
- * Main dispatch jump table (indexed by tag - TAG_V_CONSTR, tags 18..90)
+ * Main dispatch jump table (indexed by tag - TAG_V_CONSTR, tags 18..90).
+ * Kept in .text so (L_op - L_evala_jt) folds to a constant at assembly time
+ * without cross-section subtractor relocations (rejected by Mach-O ld64).
  * ========================================================================= */
-RODATA_SECTION
+    .text
     .p2align 2
 L_evala_jt:
     .long L_evala_ret - L_evala_jt         /* 18: V_CONSTR (unwound return!) */
