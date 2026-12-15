@@ -746,7 +746,15 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     return;
 
   case JI_CMPI:
-    xa_alu64_ri(b, 7, "cmp", a, i->imm);
+    if (i->imm == 0) {
+      xa_begin(b);
+      xa_rex(b, true, a, 0, a);
+      xa_b(b, 0x85);
+      xa_modrm_reg(b, a, a);
+      xa_end(b, "test %s, %s", xa_r64[a], xa_r64[a]);
+    } else {
+      xa_alu64_ri(b, 7, "cmp", a, i->imm);
+    }
     return;
 
   case JI_CMNI:
@@ -754,7 +762,15 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     return;
 
   case JI_CMPIW:
-    xa_alu32_ri(b, 7, "cmp", a, i->imm);
+    if (i->imm == 0) {
+      xa_begin(b);
+      xa_rex(b, false, a, 0, a);
+      xa_b(b, 0x85);
+      xa_modrm_reg(b, a, a);
+      xa_end(b, "test %s, %s", xa_r32[a], xa_r32[a]);
+    } else {
+      xa_alu32_ri(b, 7, "cmp", a, i->imm);
+    }
     return;
 
   case JI_SUBSIW:

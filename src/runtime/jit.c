@@ -2664,11 +2664,18 @@ jc_expand(struct jc_block *b)
     I_PUSH(JR_R1);
     break;
   case JB_BOX:
+#if defined(__x86_64__)
+    /* On x86-64, ALLOC1 fast path and L_alloc1_slow both preserve JR_R0 (rax). */
+    jc_x_alloc1(b);
+    jc_x_store_value(ty, JR_R1, 0);
+    I_PUSH(JR_R1);
+#else
     I_CPUSH(JR_R0);
     jc_x_alloc1(b);
     I_CPOP(JR_R0);
     jc_x_store_value(ty, JR_R1, 0);
     I_PUSH(JR_R1);
+#endif
     break;
   case JB_ALLOC1_SLOW:
 #if !defined(__x86_64__)

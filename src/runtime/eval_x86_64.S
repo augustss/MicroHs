@@ -234,8 +234,7 @@ L_evala_dispatch:
     cmp  ecx, (TAG_EVALA_LAST - TAG_V_CONSTR)
     ja   L_evala_primop
     lea  r10, [rip + L_evala_jt]
-    movzx r11d, word ptr [r10 + rcx * 2]
-    lea  r10, [rip + L_evala]
+    movsx r11, dword ptr [r10 + rcx * 4]
     add  r10, r11
     jmp  r10
 
@@ -1919,11 +1918,13 @@ DEF_ALLOC_STUB T_IO_THEN, L_alloc2_slow
 DEF_ALLOC_STUB CONSTR2,   L_alloc1_slow
 DEF_ALLOC_STUB CASED2,    L_alloc1_slow
 
-/* L_alloc1_slow: rbump_ptr == rbump_end. Preserves r8..r10! Returns p0 in rdi. */
+/* L_alloc1_slow: rbump_ptr == rbump_end. Preserves rax and r8..r10! Returns p0 in rdi. */
 L_alloc1_slow:
+    push rax
     push r8
     push r9
-    push r10                                   /* entry rsp % 16 == 8; +24 -> rsp % 16 == 0 */
+    push r10
+    sub  rsp, 8                                /* entry rsp % 16 == 8; +40 -> rsp % 16 == 0 */
     cmp  qword ptr [reng + ASM_ENG_NUM_FREE], 1
     ja   1f
     mov  edi, 1
@@ -1931,9 +1932,11 @@ L_alloc1_slow:
 1:  call L_bump_refill_asm
     mov  rdi, rbump_ptr
     add  rbump_ptr, ASM_NODE_SIZE
+    add  rsp, 8
     pop  r10
     pop  r9
     pop  r8
+    pop  rax
     ret
 
 /* L_alloc2_slow: rbump_end - rbump_ptr < 32. Returns p0 in rdi, p1 in rsi. */
@@ -2000,79 +2003,79 @@ L_alloc3_slow:
 RODATA_SECTION
     .p2align 2
 L_evala_jt:
-    .short L_evala_ret - L_evala         /* 18: V_CONSTR (unwound return!) */
-    .short L_evala_primop - L_evala      /* 19: V_TAG */
-    .short L_op_V_CASED - L_evala        /* 20: V_CASED */
-    .short L_evala_ret - L_evala         /* 21: V_LOOKD */
-    .short L_op_V_CASES - L_evala        /* 22: V_CASES */
-    .short L_evala_ret - L_evala         /* 23: V_LOOKS */
-    .short L_evala_primop - L_evala      /* 24: T_FIRST_REAL_TAG */
-    .short L_op_T_S - L_evala            /* 25: T_S */
-    .short L_op_T_K - L_evala            /* 26: T_K */
-    .short L_op_T_I - L_evala            /* 27: T_I */
-    .short L_op_T_B - L_evala            /* 28: T_B */
-    .short L_op_T_C - L_evala            /* 29: T_C */
-    .short L_op_T_A - L_evala            /* 30: T_A */
-    .short L_op_T_Y - L_evala            /* 31: T_Y */
-    .short L_op_T_SS - L_evala           /* 32: T_SS */
-    .short L_op_T_BB - L_evala           /* 33: T_BB */
-    .short L_op_T_CC - L_evala           /* 34: T_CC */
-    .short L_op_T_P - L_evala            /* 35: T_P */
-    .short L_op_T_R - L_evala            /* 36: T_R */
-    .short L_op_T_O - L_evala            /* 37: T_O */
-    .short L_op_T_U - L_evala            /* 38: T_U */
-    .short L_op_T_Z - L_evala            /* 39: T_Z */
-    .short L_op_T_K2 - L_evala           /* 40: T_K2 */
-    .short L_op_T_K3 - L_evala           /* 41: T_K3 */
-    .short L_op_T_K4 - L_evala           /* 42: T_K4 */
-    .short L_op_T_CCB - L_evala          /* 43: T_CCB */
-    .short L_op_T_ADD - L_evala          /* 44: T_ADD */
-    .short L_op_T_SUB - L_evala          /* 45: T_SUB */
-    .short L_op_T_MUL - L_evala          /* 46: T_MUL */
-    .short L_op_T_QUOT - L_evala         /* 47: T_QUOT */
-    .short L_op_T_REM - L_evala          /* 48: T_REM */
-    .short L_op_T_SUBR - L_evala         /* 49: T_SUBR */
-    .short L_op_T_ADD - L_evala          /* 50: T_UADD (same as T_ADD when WANT_OVERFLOW=0) */
-    .short L_op_T_SUB - L_evala          /* 51: T_USUB */
-    .short L_op_T_MUL - L_evala          /* 52: T_UMUL */
-    .short L_op_T_UQUOT - L_evala        /* 53: T_UQUOT */
-    .short L_op_T_UREM - L_evala         /* 54: T_UREM */
-    .short L_op_T_SUBR - L_evala         /* 55: T_USUBR */
-    .short L_op_T_AND - L_evala          /* 56: T_AND */
-    .short L_op_T_OR - L_evala           /* 57: T_OR */
-    .short L_op_T_XOR - L_evala          /* 58: T_XOR */
-    .short L_op_T_SHL - L_evala          /* 59: T_SHL */
-    .short L_op_T_SHR - L_evala          /* 60: T_SHR */
-    .short L_op_T_ASHR - L_evala         /* 61: T_ASHR */
-    .short L_op_T_EQ - L_evala           /* 62: T_EQ */
-    .short L_op_T_NE - L_evala           /* 63: T_NE */
-    .short L_op_T_LT - L_evala           /* 64: T_LT */
-    .short L_op_T_LE - L_evala           /* 65: T_LE */
-    .short L_op_T_GT - L_evala           /* 66: T_GT */
-    .short L_op_T_GE - L_evala           /* 67: T_GE */
-    .short L_op_T_ULT - L_evala          /* 68: T_ULT */
-    .short L_op_T_ULE - L_evala          /* 69: T_ULE */
-    .short L_op_T_UGT - L_evala          /* 70: T_UGT */
-    .short L_op_T_UGE - L_evala          /* 71: T_UGE */
-    .short L_op_T_ICMP - L_evala         /* 72: T_ICMP */
-    .short L_op_T_UCMP - L_evala         /* 73: T_UCMP */
-    .short L_op_T_NEG - L_evala          /* 74: T_NEG */
-    .short L_op_T_NEG - L_evala          /* 75: T_UNEG (same as T_NEG when WANT_OVERFLOW=0) */
-    .short L_op_T_INV - L_evala          /* 76: T_INV */
-    .short L_op_T_POPCOUNT - L_evala     /* 77: T_POPCOUNT */
-    .short L_op_T_CLZ - L_evala          /* 78: T_CLZ */
-    .short L_op_T_CTZ - L_evala          /* 79: T_CTZ */
-    .short L_op_T_SEQ - L_evala          /* 80: T_SEQ */
-    .short L_op_T_C - L_evala            /* 81: T_IO_BIND */
-    .short L_op_T_IO_THEN - L_evala      /* 82: T_IO_THEN */
-    .short L_op_T_P - L_evala            /* 83: T_IO_RETURN */
-    .short L_op_T_BSEQ - L_evala         /* 84: T_BSEQ */
-    .short L_op_T_BSNE - L_evala         /* 85: T_BSNE */
-    .short L_op_T_BSLT - L_evala         /* 86: T_BSLT */
-    .short L_op_T_BSLE - L_evala         /* 87: T_BSLE */
-    .short L_op_T_BSGT - L_evala         /* 88: T_BSGT */
-    .short L_op_T_BSGE - L_evala         /* 89: T_BSGE */
-    .short L_op_T_BSCMP - L_evala        /* 90: T_BSCMP */
+    .long L_evala_ret - L_evala_jt         /* 18: V_CONSTR (unwound return!) */
+    .long L_evala_primop - L_evala_jt      /* 19: V_TAG */
+    .long L_op_V_CASED - L_evala_jt        /* 20: V_CASED */
+    .long L_evala_ret - L_evala_jt         /* 21: V_LOOKD */
+    .long L_op_V_CASES - L_evala_jt        /* 22: V_CASES */
+    .long L_evala_ret - L_evala_jt         /* 23: V_LOOKS */
+    .long L_evala_primop - L_evala_jt      /* 24: T_FIRST_REAL_TAG */
+    .long L_op_T_S - L_evala_jt            /* 25: T_S */
+    .long L_op_T_K - L_evala_jt            /* 26: T_K */
+    .long L_op_T_I - L_evala_jt            /* 27: T_I */
+    .long L_op_T_B - L_evala_jt            /* 28: T_B */
+    .long L_op_T_C - L_evala_jt            /* 29: T_C */
+    .long L_op_T_A - L_evala_jt            /* 30: T_A */
+    .long L_op_T_Y - L_evala_jt            /* 31: T_Y */
+    .long L_op_T_SS - L_evala_jt           /* 32: T_SS */
+    .long L_op_T_BB - L_evala_jt           /* 33: T_BB */
+    .long L_op_T_CC - L_evala_jt           /* 34: T_CC */
+    .long L_op_T_P - L_evala_jt            /* 35: T_P */
+    .long L_op_T_R - L_evala_jt            /* 36: T_R */
+    .long L_op_T_O - L_evala_jt            /* 37: T_O */
+    .long L_op_T_U - L_evala_jt            /* 38: T_U */
+    .long L_op_T_Z - L_evala_jt            /* 39: T_Z */
+    .long L_op_T_K2 - L_evala_jt           /* 40: T_K2 */
+    .long L_op_T_K3 - L_evala_jt           /* 41: T_K3 */
+    .long L_op_T_K4 - L_evala_jt           /* 42: T_K4 */
+    .long L_op_T_CCB - L_evala_jt          /* 43: T_CCB */
+    .long L_op_T_ADD - L_evala_jt          /* 44: T_ADD */
+    .long L_op_T_SUB - L_evala_jt          /* 45: T_SUB */
+    .long L_op_T_MUL - L_evala_jt          /* 46: T_MUL */
+    .long L_op_T_QUOT - L_evala_jt         /* 47: T_QUOT */
+    .long L_op_T_REM - L_evala_jt          /* 48: T_REM */
+    .long L_op_T_SUBR - L_evala_jt         /* 49: T_SUBR */
+    .long L_op_T_ADD - L_evala_jt          /* 50: T_UADD (same as T_ADD when WANT_OVERFLOW=0) */
+    .long L_op_T_SUB - L_evala_jt          /* 51: T_USUB */
+    .long L_op_T_MUL - L_evala_jt          /* 52: T_UMUL */
+    .long L_op_T_UQUOT - L_evala_jt        /* 53: T_UQUOT */
+    .long L_op_T_UREM - L_evala_jt         /* 54: T_UREM */
+    .long L_op_T_SUBR - L_evala_jt         /* 55: T_USUBR */
+    .long L_op_T_AND - L_evala_jt          /* 56: T_AND */
+    .long L_op_T_OR - L_evala_jt           /* 57: T_OR */
+    .long L_op_T_XOR - L_evala_jt          /* 58: T_XOR */
+    .long L_op_T_SHL - L_evala_jt          /* 59: T_SHL */
+    .long L_op_T_SHR - L_evala_jt          /* 60: T_SHR */
+    .long L_op_T_ASHR - L_evala_jt         /* 61: T_ASHR */
+    .long L_op_T_EQ - L_evala_jt           /* 62: T_EQ */
+    .long L_op_T_NE - L_evala_jt           /* 63: T_NE */
+    .long L_op_T_LT - L_evala_jt           /* 64: T_LT */
+    .long L_op_T_LE - L_evala_jt           /* 65: T_LE */
+    .long L_op_T_GT - L_evala_jt           /* 66: T_GT */
+    .long L_op_T_GE - L_evala_jt           /* 67: T_GE */
+    .long L_op_T_ULT - L_evala_jt          /* 68: T_ULT */
+    .long L_op_T_ULE - L_evala_jt          /* 69: T_ULE */
+    .long L_op_T_UGT - L_evala_jt          /* 70: T_UGT */
+    .long L_op_T_UGE - L_evala_jt          /* 71: T_UGE */
+    .long L_op_T_ICMP - L_evala_jt         /* 72: T_ICMP */
+    .long L_op_T_UCMP - L_evala_jt         /* 73: T_UCMP */
+    .long L_op_T_NEG - L_evala_jt          /* 74: T_NEG */
+    .long L_op_T_NEG - L_evala_jt          /* 75: T_UNEG (same as T_NEG when WANT_OVERFLOW=0) */
+    .long L_op_T_INV - L_evala_jt          /* 76: T_INV */
+    .long L_op_T_POPCOUNT - L_evala_jt     /* 77: T_POPCOUNT */
+    .long L_op_T_CLZ - L_evala_jt          /* 78: T_CLZ */
+    .long L_op_T_CTZ - L_evala_jt          /* 79: T_CTZ */
+    .long L_op_T_SEQ - L_evala_jt          /* 80: T_SEQ */
+    .long L_op_T_C - L_evala_jt            /* 81: T_IO_BIND */
+    .long L_op_T_IO_THEN - L_evala_jt      /* 82: T_IO_THEN */
+    .long L_op_T_P - L_evala_jt            /* 83: T_IO_RETURN */
+    .long L_op_T_BSEQ - L_evala_jt         /* 84: T_BSEQ */
+    .long L_op_T_BSNE - L_evala_jt         /* 85: T_BSNE */
+    .long L_op_T_BSLT - L_evala_jt         /* 86: T_BSLT */
+    .long L_op_T_BSLE - L_evala_jt         /* 87: T_BSLE */
+    .long L_op_T_BSGT - L_evala_jt         /* 88: T_BSGT */
+    .long L_op_T_BSGE - L_evala_jt         /* 89: T_BSGE */
+    .long L_op_T_BSCMP - L_evala_jt        /* 90: T_BSCMP */
 
 /* =========================================================================
  * Error message strings
