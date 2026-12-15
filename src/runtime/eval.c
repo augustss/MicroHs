@@ -10716,9 +10716,9 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 static NOINLINE struct prim_res
 evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
 {
-  uvalue_t yu, ru;
 #if WANT_INT64
-  uint64_t x64u, y64u, r64u;
+  uvalue_t yu = 0, ru;
+  uint64_t x64u, y64u = 0, r64u;
 #endif  /* WANT_INT64 */
 #if WANT_FLOAT32
   flt32_t xf, yf, rf;
