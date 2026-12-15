@@ -165,6 +165,7 @@ enum jc_iop {
   JI_POP2,                      /* pop a, and then b */
   JI_CPUSH, JI_CPOP, JI_CPOP2,  /* push a on, pop a (or a, b) off, the C stack */
   JI_CSUB,                      /* rsp -= imm (reserve C-stack space) */
+  JI_UNLINK_JF,                 /* unlink struct jit_frame from [reng + JIT_FRAME_TOP] & pop 32B */
   JI_UBFXW,                     /* a := the imm2 bits of b from bit imm */
   JI_ANDIW_BITS,                /* a := the low imm bits of b (1..31) */
   JI_SHRIW,                     /* a := the low 32 bits of b, shifted right imm */
@@ -2444,11 +2445,15 @@ jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
   /* Reserve +16..+47 on C stack before call (which pushes jf_ret_pc at +8;
    * L_jit_evala then pushes jf_saved_rstk at +0, keeping rsp 16-byte aligned). */
   jc_i(JI_CSUB, 0, 0, 0, 32);
-#endif
+  jc_x_call(JH_JIT_EVALA);
+  jc_add_site(resume_insn, jc_ninsns, depth, cpush, flags);
+  jc_i(JI_UNLINK_JF, 0, 0, 0, 0);
+#else
   jc_x_call(JH_JIT_EVALA);
   jc_add_site(resume_insn, jc_ninsns, depth, cpush, flags);
   jc_i(JI_CPOP2, JR_T1, JR_T2, 0, 32);
   I_STORE(JR_T1, JR_T2, 0);
+#endif
 }
 
 static void

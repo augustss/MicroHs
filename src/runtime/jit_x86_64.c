@@ -839,6 +839,14 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     xa_alu64_ri(b, 5, "sub", XA_RSP, i->imm);
     return;
 
+  case JI_UNLINK_JF:
+    /* Restore [rbp + ASM_ENG_JIT_FRAME_TOP] from [rsp] (jf_prev), pop 32B.
+     * Uses mov [rsp] + add rsp, 32 (single rsp update, avoids pop+add stack-engine sync). */
+    xa_load64(b, XA_RCX, XA_RSP, 0);
+    xa_store64(b, XA_RBP, ASM_ENG_JIT_FRAME_TOP, XA_RCX);
+    xa_alu64_ri(b, 0, "add", XA_RSP, 32);
+    return;
+
   case JI_UBFXW:
     if (a != rb)
       xa_mov32(b, a, rb);

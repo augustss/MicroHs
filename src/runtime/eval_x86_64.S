@@ -1630,13 +1630,11 @@ L_jit_yield:
  *   so EVALA_RET returns directly to the JIT caller (single call/ret, no RSB doubling). */
 L_jit_evala:
     push rstk                                  /* +0: saved_rstk, +8: jf_ret_pc */
-    lea  r9, [reng + ASM_ENG_JIT_FRAME_TOP]
-    mov  r10, [r9]
+    mov  r10, [reng + ASM_ENG_JIT_FRAME_TOP]
     mov  [rsp + ASM_JIT_FRAME_PREV], r10       /* +16: jf_prev */
-    mov  [rsp + ASM_JIT_FRAME_TOP_ADDR], r9    /* +24: &eng->jit_frame_top */
     mov  [rsp + ASM_JIT_FRAME_STK], rstack_ptr /* +32: jf_stk */
     mov  [rsp + ASM_JIT_FRAME_ARG], rn         /* +40: jf_arg (= c) */
-    mov  [r9], rsp
+    mov  [reng + ASM_ENG_JIT_FRAME_TOP], rsp
     mov  rstk, rstack_ptr
     jmp  L_evala_top
 
