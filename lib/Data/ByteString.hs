@@ -180,8 +180,8 @@ import System.IO.Internal(BFILE, withHandleRd, withHandleWr)
 import qualified Text.Read.Lex as L
 import Text.Read
 
-foreign import ccall "readb" c_readb :: CString -> Int -> Ptr BFILE -> IO Int
-foreign import ccall "writeb" c_writeb :: CString -> Int -> Ptr BFILE -> IO Int
+foreign import ccall unsafe "readb" c_readb :: CString -> Int -> Ptr BFILE -> IO Int
+foreign import ccall unsafe "writeb" c_writeb :: CString -> Int -> Ptr BFILE -> IO Int
 
 bsUnimp :: String -> a
 bsUnimp s = P.error $ "Data.ByteString." P.++ s P.++ " unimplemented"

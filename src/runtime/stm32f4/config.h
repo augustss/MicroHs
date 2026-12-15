@@ -76,11 +76,13 @@
 
 
 /*
- * The ERR macro should report an error and exit.
- * If not defined, a generic one will be used.
+ * The ERR/FATAL macros should report an error and stop the engine / exit.
+ * If not defined, generic ones will be used.
  */
 /* #define ERR(s) */
 /* #define ERR1(s,a) */
+/* #define FATAL(s) */
+/* #define FATAL1(s,a) */
 
 #define GCRED    0              /* do some reductions during GC */
 #define INTTABLE 1              /* use fixed table of small INT nodes */

@@ -183,6 +183,7 @@ library base
         Mhs.Builtin
         Mhs.Compile
         Mhs.CompileC
+        Mhs.Engine
         Mhs.MutArr
         Mhs.MutUArr
         Mhs.UArr

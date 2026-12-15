@@ -51,6 +51,7 @@ int jit_debug = 0;              /* +RTS -dj */
 
 struct jc_chunk { struct jc_chunk *next; size_t used, size; };
 static struct jc_chunk *jc_chunks;
+static struct engine *jc_eng;   /* engine being compiled for (protected by jit_mtx) */
 static jmp_buf jc_failed;
 static const char *jc_why;      /* why the compilation failed */
 static int jc_nodes;            /* the number of nodes the compilation has allocated */
@@ -71,7 +72,9 @@ jc_alloc(size_t n)
   struct jc_chunk *c = jc_chunks;
   if (!c || c->used + n > c->size) {
     size_t size = n > JC_CHUNK ? n : JC_CHUNK;
-    c = mmalloc(sizeof(struct jc_chunk) + size);
+    c = MALLOC(sizeof(struct jc_chunk) + size);
+    if (!c)
+      jc_fail("out of memory");
     c->next = jc_chunks;
     c->used = 0;
     c->size = size;
@@ -723,7 +726,7 @@ jc_dec(struct jc_exp *e)
     }
     if (t == V_CASED || t == V_CASES) {
       /* D_a0_..._a{m-1} f0 ... f{m-1} e, and E_k1_n1_..._km_nm d f1 ... fm e */
-      struct case_arity *ca = get_case_arity(h->node);
+      struct case_arity *ca = get_case_arity(jc_eng, h->node);
       int m = ca->m;
       int first = t == V_CASES; /* the first arm */
       int need = first + m + 1;
@@ -3130,8 +3133,12 @@ jc_mkjit(const uint32_t *code, int nwords, int arity, int nrefs, const NODEPTR *
 {
   if (++jc_nodes > JC_MAX_NODES)
     jc_fail("too many functions");
-  struct jit_desc *jd = new_jit_raw(code, (size_t)nwords * sizeof(uint32_t), (uint32_t)arity, (size_t)nrefs, refs, orig);
-  NODEPTR n = alloc_node(D_JIT);
+  const char *err = "out of memory";
+  struct jit_desc *jd = new_jit_raw_try(jc_eng, code, (size_t)nwords * sizeof(uint32_t), (uint32_t)arity,
+                                        (size_t)nrefs, refs, orig, &err);
+  if (!jd)
+    jc_fail(err);
+  NODEPTR n = alloc_node(jc_eng, D_JIT);
   JIT(n) = jd;
   return n;
 }
@@ -3249,7 +3256,9 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   struct jit_desc *jd = JIT(fn);
   jd->jd_aux2 = (uint16_t)jc_cg.max_push;
   if (jc_cg.nsites > 0) {
-    struct jit_site *sites = mmalloc((size_t)jc_cg.nsites * sizeof(struct jit_site));
+    struct jit_site *sites = MALLOC((size_t)jc_cg.nsites * sizeof(struct jit_site));
+    if (!sites)
+      jc_fail("out of memory");
     for (int i = 0; i < jc_cg.nsites; i++) {
       sites[i].js_ret_off    = (uint32_t)(ja_offs[jc_cg.sites[i].ret_insn] * 4);
       sites[i].js_resume_off = (uint32_t)(ja_offs[jc_cg.sites[i].resume_insn] * 4);
@@ -3704,7 +3713,7 @@ jc_graph_node(struct jc_env *env, struct jc_exp *e)
   if (e->kind == JE_APP) {
     NODEPTR f = jc_graph_node(env, e->a);
     NODEPTR a = jc_graph_node(env, e->b);
-    return new_ap(f, a);
+    return new_ap(jc_eng, f, a);
   }
   if (e->kind == JE_VAR) {
     struct jc_env *b = jc_lookup(env, e->var);
@@ -3965,15 +3974,25 @@ jc_compile(void)
  * Returns the compiled function, or f if it is not a function, i.e., a
  * partial application, or cannot be compiled.
  * There must be JC_MAX_NODES free nodes. */
-NODEPTR
-jit_compile(NODEPTR f)
+static NODEPTR
+jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_why, counter_t *kind_counts)
 {
   NODEPTR res = NIL_NODEPTR;
-  jit_micros -= GETTIMEMICRO();
-  if (jx_extract(f, JC_LIMIT)) {
+#if WANT_ENGINES
+  mtx_lock(&jit_mtx);
+#endif
+  jc_eng = eng;
+  jc_why = 0;
+  jc_no_ticks = no_ticks;
+  eng->jit_micros -= GETTIMEMICRO();
+  if (jx_extract(eng, f, JC_LIMIT)) {
     jc_nodes = 0;
     if (setjmp(jc_failed) == 0) {
       res = jc_compile();
+      if (!is_NIL(res) && kind_counts) {
+        for (int i = 0; i < jx_n; i++)
+          kind_counts[jx[i].kind]++;
+      }
     } else {
       if (jit_debug)
         fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
@@ -3981,8 +4000,21 @@ jit_compile(NODEPTR f)
     }
     jc_free_all();
   }
-  jit_micros += GETTIMEMICRO();
+  eng->jit_micros += GETTIMEMICRO();
+  if (out_why)
+    *out_why = jc_why;
+  jc_no_ticks = false;
+  jc_eng = NULL;
+#if WANT_ENGINES
+  mtx_unlock(&jit_mtx);
+#endif
   return is_NIL(res) ? f : res;
+}
+
+NODEPTR
+jit_compile(struct engine *eng, NODEPTR f)
+{
+  return jit_compile_ex(eng, f, false, NULL, NULL);
 }
 
 #undef I_LABEL

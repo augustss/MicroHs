@@ -61,7 +61,7 @@ SYM(\name):
 #define rbump_ptr     x23   /* bump allocator cursor */
 #define rbump_end     x24   /* bump allocator end */
 #define rdispatch     x25   /* base of main 16-bit dispatch offset table */
-#define rcase_arities x26   /* &case_arities */
+#define reng          x26   /* struct engine *eng */
 #define rdint_tag     x27   /* DATA_TAG_INT = 0xf */
 #define rdind_tag     x28   /* DATA_TAG_IND = 0xb */
 
@@ -69,28 +69,19 @@ SYM(\name):
  * Reusable zero-cost macros
  * ========================================================================= */
 
-/* Flush / reload mutable hot globals around C calls (longjmp-safe).
- * Clobbers x8 only. */
+/* Flush / reload mutable hot engine fields around C calls (longjmp-safe). */
 .macro EV_SAVE
-    LOAD_ADDR x8, SYM(stack_ptr)
-    str  rstack_ptr, [x8]
-    LOAD_ADDR x8, SYM(glob_slice)
-    str  rglob_slice_w, [x8]
-    LOAD_ADDR x8, SYM(bump_ptr)
-    str  rbump_ptr, [x8]
-    LOAD_ADDR x8, SYM(bump_end)
-    str  rbump_end, [x8]
+    str  rstack_ptr, [reng, #ASM_ENG_STACK_PTR]
+    str  rglob_slice_w, [reng, #ASM_ENG_GLOB_SLICE]
+    str  rbump_ptr, [reng, #ASM_ENG_BUMP_PTR]
+    str  rbump_end, [reng, #ASM_ENG_BUMP_END]
 .endm
 
 .macro EV_LOAD
-    LOAD_ADDR x8, SYM(stack_ptr)
-    ldr  rstack_ptr, [x8]
-    LOAD_ADDR x8, SYM(glob_slice)
-    ldr  rglob_slice_w, [x8]
-    LOAD_ADDR x8, SYM(bump_ptr)
-    ldr  rbump_ptr, [x8]
-    LOAD_ADDR x8, SYM(bump_end)
-    ldr  rbump_end, [x8]
+    ldr  rstack_ptr, [reng, #ASM_ENG_STACK_PTR]
+    ldr  rglob_slice_w, [reng, #ASM_ENG_GLOB_SLICE]
+    ldr  rbump_ptr, [reng, #ASM_ENG_BUMP_PTR]
+    ldr  rbump_end, [reng, #ASM_ENG_BUMP_END]
 .endm
 
 /* Require at least k arguments on the stack above rstk, else return WHNF/PAP. */
@@ -162,16 +153,17 @@ SYM(\name):
     b.ne \fail
 .endm
 
-/* Increment a global 64-bit statistics counter (clobbers x8, x9). */
-.macro INC_COUNTER sym
-    LOAD_ADDR x8, SYM(\sym)
-    ldr  x9, [x8]
+/* Increment a per-engine 64-bit GCRED counter (clobbers x9). */
+.macro INC_COUNTER off
+#if GCRED
+    ldr  x9, [reng, #\off]
     add  x9, x9, #1
-    str  x9, [x8]
+    str  x9, [reng, #\off]
+#endif
 .endm
 
 /* =========================================================================
- * C-ABI entry point: NODEPTR evali(NODEPTR an)
+ * C-ABI entry point: NODEPTR evali(struct engine *eng, NODEPTR an)
  * ========================================================================= */
 FUNC_START evali
     stp  x29, x30, [sp, #-96]!
@@ -182,11 +174,11 @@ FUNC_START evali
     stp  x25, x26, [sp, #64]
     stp  x27, x28, [sp, #80]
 
+    mov  reng, x0
+    mov  rn, x1
     EV_LOAD
-    LOAD_ADDR x8, SYM(stack_limit)
-    ldr  rstack_limit, [x8]
+    ldr  rstack_limit, [reng, #ASM_ENG_STACK_LIMIT]
     LOAD_ADDR rdispatch, L_evala_jt
-    LOAD_ADDR rcase_arities, SYM(case_arities)
     mov  rdint_tag, #DATA_TAG_INT
     mov  rdind_tag, #DATA_TAG_IND
 
@@ -439,7 +431,7 @@ L_op_T_BB_2:
     cmp  x8, #(2 * 8)
     b.lt L_evala_ret
     ALLOC1 T_BB_2
-    INC_COUNTER red_bb
+    INC_COUNTER ASM_ENG_RED_BB
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1) */
     add  rstack_ptr, rstack_ptr, #8    /* POP(2 - 1) */
@@ -469,7 +461,7 @@ L_op_T_Z_2:
     cmp  x8, #(2 * 8)
     b.lt L_evala_ret
     ALLOC1 T_Z_2
-    INC_COUNTER red_z
+    INC_COUNTER ASM_ENG_RED_Z
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1) */
     add  rstack_ptr, rstack_ptr, #8    /* POP(2 - 1) */
@@ -552,7 +544,7 @@ L_op_T_R_2:
     cmp  x8, #(2 * 8)
     b.lt L_evala_ret
     ALLOC1 T_R_2
-    INC_COUNTER red_r
+    INC_COUNTER ASM_ENG_RED_R
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1); POP(2 - 2) */
     ldr  x10, [x8, #8]                 /* x */
@@ -593,7 +585,7 @@ L_op_T_K2:
 L_op_T_K2_2:
     cmp  x8, #(2 * 8)
     b.lt L_evala_ret
-    INC_COUNTER red_k2
+    INC_COUNTER ASM_ENG_RED_K2
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1) */
     add  rstack_ptr, rstack_ptr, #8    /* POP(2 - 1) */
@@ -616,7 +608,7 @@ L_op_T_K3:
 L_op_T_K3_2:
     cmp  x8, #(2 * 8)
     b.lt L_evala_ret
-    INC_COUNTER red_k3
+    INC_COUNTER ASM_ENG_RED_K3
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]
     add  rstack_ptr, rstack_ptr, #8
@@ -639,7 +631,7 @@ L_op_T_K4:
 L_op_T_K4_2:
     cmp  x8, #(2 * 8)
     b.lt L_evala_ret
-    INC_COUNTER red_k4
+    INC_COUNTER ASM_ENG_RED_K4
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]
     add  rstack_ptr, rstack_ptr, #8
@@ -672,7 +664,7 @@ L_op_T_CCB_3:
     cmp  x8, #(3 * 8)
     b.lt L_evala_ret
     ALLOC2 T_CCB_3
-    INC_COUNTER red_ccb
+    INC_COUNTER ASM_ENG_RED_CCB
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), TOP(1) */
     ldr  x10, [rstack_ptr, #16]        /* n = TOP(2) */
@@ -735,7 +727,7 @@ L_op_T_SEQ:
  * Case analysis (V_CASED, V_CASES) — recursive bl L_evala, no V_LOOKD/V_LOOKS
  * ========================================================================= */
 L_op_V_CASED:
-    ldr  x8, [rcase_arities]           /* case_arities */
+    ldr  x8, [reng, #ASM_ENG_CASE_ARITIES] /* eng->case_arities */
     lsr  w10, rn_w, #13                /* table index i */
     add  x10, x10, x10, lsl #1         /* i * 3 */
     lsl  x10, x10, #3                  /* i * 24 (ASM_CASE_ARITY_SIZE) */
@@ -890,14 +882,15 @@ L_evala_constr_apply:
     b    L_evala_top
 
 L_constr_alloc_slow:
-    /* Call C ev_constr_alloc(stack_ptr, bump_ptr, bump_end, fidx, nn) */
+    /* Call C ev_constr_alloc(eng, stack_ptr, bump_ptr, bump_end, fidx, nn) */
     stp  x11, x13, [sp, #-16]!         /* save nn, npop */
     EV_SAVE
-    mov  x0, rstack_ptr
-    mov  x1, rbump_ptr
-    mov  x2, rbump_end
-    mov  w3, w12                       /* fidx */
-    mov  w4, w11                       /* nn */
+    mov  x0, reng
+    mov  x1, rstack_ptr
+    mov  x2, rbump_ptr
+    mov  x3, rbump_end
+    mov  w4, w12                       /* fidx */
+    mov  w5, w11                       /* nn */
     bl   SYM(ev_constr_alloc)          /* returns fk in x0 (rn) */
     EV_LOAD
     ldp  x11, x13, [sp], #16
@@ -906,7 +899,7 @@ L_constr_alloc_slow:
 
 L_op_V_CASES:
     lsr  w8, rn_w, #13                 /* table index i */
-    ldr  x9, [rcase_arities]
+    ldr  x9, [reng, #ASM_ENG_CASE_ARITIES]
     add  x10, x8, x8, lsl #1           /* i * 3 */
     lsl  x10, x10, #3                  /* i * 24 (ASM_CASE_ARITY_SIZE) */
     ldrh w9, [x9, x10]                 /* m = case_arities[i].m */
@@ -925,8 +918,8 @@ L_op_V_CASES:
     b.ne L_evala_err_constr
     ubfx w10, rn_w, #13, #11           /* k */
     lsr  w11, rn_w, #24                /* nn */
-    /* Reload c = &case_arities[i] */
-    ldr  x9, [rcase_arities]
+    /* Reload c = &eng->case_arities[i] */
+    ldr  x9, [reng, #ASM_ENG_CASE_ARITIES]
     add  x8, x8, x8, lsl #1
     add  x9, x9, x8, lsl #3            /* c = &case_arities[i] */
     ldrh w14, [x9, #ASM_CASE_ARITY_M]  /* hi = c->m */
@@ -1467,20 +1460,22 @@ L_op_T_BSCMP:
 /* =========================================================================
  * Cold C-call trampolines & error handlers
  * ========================================================================= */
-/* The slice ran out: slice_end(n) takes a sample of n, or yields. */
+/* The slice ran out: slice_end(eng, n) takes a sample of n, or yields
+ * (rooting n across any GC in yield and returning the updated n in x0). */
 L_evala_yield:
-    stp  rn, xzr, [sp, #-16]!
     EV_SAVE
-    bl   SYM(slice_end)                /* x0 is still rn */
+    mov  x1, rn
+    mov  x0, reng
+    bl   SYM(slice_end)
     EV_LOAD
-    ldp  rn, xzr, [sp], #16
     b    L_evala_unwind
 
 /* The same from the loop of a JIT function, where there is no node to sample. */
 L_jit_yield:
     stp  x30, xzr, [sp, #-16]!
     EV_SAVE
-    mov  x0, #0                        /* NIL_NODEPTR */
+    mov  x0, reng
+    mov  x1, #0                        /* NIL_NODEPTR */
     bl   SYM(slice_end)
     EV_LOAD
     ldp  x30, xzr, [sp], #16
@@ -1489,13 +1484,13 @@ L_jit_yield:
 /* JIT-to-L_evala entry: links a 48-byte struct jit_frame on the C stack
  * (sharing [rstk, x30] at +0/+8 with L_evala's own frame) and branches
  * straight into L_evala_top so EVALA_RET returns directly to the JIT caller
- * (1 blr/ret pair, no RSB doubling).  The JIT call site unlinks jit_frame_top
+ * (1 blr/ret pair, no RSB doubling).  The JIT call site unlinks eng->jit_frame_top
  * in 2 instructions right after blr. */
 L_jit_evala:
-    LOAD_ADDR x9, SYM(jit_frame_top)
+    add  x9, reng, #ASM_ENG_JIT_FRAME_TOP
     ldr  x10, [x9]
     stp  rstk, x30, [sp, #-48]!        /* +0: saved_rstk, +8: jf_ret_pc */
-    stp  x10, x9, [sp, #16]            /* +16: jf_prev,   +24: &jit_frame_top */
+    stp  x10, x9, [sp, #16]            /* +16: jf_prev,   +24: &eng->jit_frame_top */
     stp  rstack_ptr, rn, [sp, #32]     /* +32: jf_stk,    +40: jf_arg (= c) */
     mov  x10, sp
     str  x10, [x9]
@@ -1505,15 +1500,16 @@ L_jit_evala:
 /* Yield from a JIT self-loop: links a 48-byte struct jit_frame with jf_arg = NIL
  * so resched() checkpoints the loop redex and any outer JIT frames. */
 L_jit_yield_loop:
-    LOAD_ADDR x9, SYM(jit_frame_top)
+    add  x9, reng, #ASM_ENG_JIT_FRAME_TOP
     ldr  x10, [x9]
     stp  rstk, x30, [sp, #-48]!        /* +0: saved_rstk, +8: jf_ret_pc */
-    stp  x10, x9, [sp, #16]            /* +16: jf_prev,   +24: &jit_frame_top */
+    stp  x10, x9, [sp, #16]            /* +16: jf_prev,   +24: &eng->jit_frame_top */
     stp  rstack_ptr, xzr, [sp, #32]    /* +32: jf_stk,    +40: jf_arg = NIL */
     mov  x10, sp
     str  x10, [x9]
     EV_SAVE
-    mov  x0, #0                        /* NIL_NODEPTR */
+    mov  x0, reng
+    mov  x1, #0                        /* NIL_NODEPTR */
     bl   SYM(slice_end)
     EV_LOAD
     ldp  rstk, x30, [sp], #16
@@ -1560,9 +1556,12 @@ SYM(L_jit_resume):
     br   x2
 
 L_evala_primop:
-    /* evalprimop(n=x0, tag=w1, stk=rstk) -> (pr.n=x0, pr.next=w1) */
+    /* evalprimop(eng=x0, n=x1, tag=w2, stk=x3) -> (pr.n=x0, pr.next=w1) */
     EV_SAVE
-    mov  x2, rstk
+    mov  w2, w1
+    mov  x1, rn
+    mov  x0, reng
+    mov  x3, rstk
     bl   SYM(evalprimop)
     EV_LOAD
     cbnz w1, L_evala_ret                 /* PRIM_RET == 1 */
@@ -1574,12 +1573,14 @@ L_evala_stackerr:
 
 L_evala_raise_div0:
     EV_SAVE
-    mov  w0, #ASM_EXN_DIVIDEBYZERO
+    mov  x0, reng
+    mov  w1, #ASM_EXN_DIVIDEBYZERO
     bl   SYM(raise_rts)
 
 L_evala_raise_ovf:
     EV_SAVE
-    mov  w0, #ASM_EXN_OVERFLOW
+    mov  x0, reng
+    mov  w1, #ASM_EXN_OVERFLOW
     bl   SYM(raise_rts)
 
 L_evala_err_constr:
@@ -1620,11 +1621,13 @@ L_evala_err_binbs1:
  *   All update rbump_ptr / rbump_end in place; only call C gc_for() if needed.
  * ========================================================================= */
 
-/* Internal helper: call C gc_for(x0), preserving x11..x13 across C call?
+/* Internal helper: call C gc_for(eng, x0).
  * Caller saves x11..x13 if needed. On return rbump_ptr = rbump_end = 0. */
 L_gc_for_asm:
     stp  x30, xzr, [sp, #-16]!
     EV_SAVE
+    mov  x1, x0
+    mov  x0, reng
     bl   SYM(gc_for)
     EV_LOAD
     mov  rbump_ptr, #0
@@ -1633,20 +1636,16 @@ L_gc_for_asm:
     ret
 
 /* L_bump_refill_asm:
- *   Assembly-ABI version of bump_refill_body() (eval.c).
+ *   Assembly-ABI version of bump_refill_body(eng) (eval.c).
  *   Updates num_free, num_alloc, next_scan_index, free_map[], rbump_ptr, rbump_end.
  *   Clobbers x0..x10 ONLY (preserves x11..x16 and all callee-saved regs!). */
 L_bump_refill_asm:
-    LOAD_ADDR x0, SYM(num_free)
-    ldr  x1, [x0]                      /* x1 = nf */
+    ldr  x1, [reng, #ASM_ENG_NUM_FREE]        /* x1 = nf */
     cbz  x1, .Lerr_alloc_node
-    LOAD_ADDR x2, SYM(next_scan_index)
-    ldr  x3, [x2]
-    lsr  x3, x3, #6                    /* x3 = i = next_scan_index / 64 */
-    LOAD_ADDR x4, SYM(free_map_nwords)
-    ldr  x4, [x4]                      /* x4 = nwords */
-    LOAD_ADDR x5, SYM(free_map)
-    ldr  x5, [x5]                      /* x5 = fmap */
+    ldr  x3, [reng, #ASM_ENG_NEXT_SCAN_INDEX]
+    lsr  x3, x3, #6                           /* x3 = i = next_scan_index / 64 */
+    ldr  x4, [reng, #ASM_ENG_FREE_MAP_NWORDS] /* x4 = nwords */
+    ldr  x5, [reng, #ASM_ENG_FREE_MAP]        /* x5 = fmap */
 1:  cmp  x3, x4
     b.hs .Lerr_refill_map
     ldr  x6, [x5, x3, lsl #3]          /* x6 = word = fmap[i] */
@@ -1666,8 +1665,7 @@ L_bump_refill_asm:
     sub  x9, x9, x7                    /* run = 64 - k */
 4:  lsl  x8, x3, #6
     add  x8, x8, x7                    /* x8 = pos = i*64 + k */
-    LOAD_ADDR x10, SYM(heap_size)
-    ldr  x10, [x10]                    /* x10 = h_size */
+    ldr  x10, [reng, #ASM_ENG_HEAP_SIZE] /* x10 = h_size */
     add  x4, x8, x9                    /* pos + run */
     cmp  x4, x10
     b.ls 5f
@@ -1716,17 +1714,15 @@ L_bump_refill_asm:
     add  x9, x9, x7                    /* run += r2 */
 9:  /* Update num_free, num_alloc, next_scan_index, rbump_ptr, rbump_end */
     sub  x1, x1, x9
-    str  x1, [x0]                      /* num_free = nf - run */
-    LOAD_ADDR x4, SYM(num_alloc)
-    ldr  x6, [x4]
+    str  x1, [reng, #ASM_ENG_NUM_FREE]        /* num_free = nf - run */
+    ldr  x6, [reng, #ASM_ENG_NUM_ALLOC]
     add  x6, x6, x9
-    str  x6, [x4]                      /* num_alloc += run */
+    str  x6, [reng, #ASM_ENG_NUM_ALLOC]       /* num_alloc += run */
     add  x6, x8, x9
-    str  x6, [x2]                      /* next_scan_index = pos + run */
-    LOAD_ADDR x4, SYM(cells)
-    ldr  x4, [x4]
-    add  rbump_ptr, x4, x8, lsl #4     /* bump_ptr = &cells[pos] */
-    add  rbump_end, rbump_ptr, x9, lsl #4 /* bump_end = bump_ptr + run */
+    str  x6, [reng, #ASM_ENG_NEXT_SCAN_INDEX] /* next_scan_index = pos + run */
+    ldr  x4, [reng, #ASM_ENG_CELLS]
+    add  rbump_ptr, x4, x8, lsl #4            /* bump_ptr = &cells[pos] */
+    add  rbump_end, rbump_ptr, x9, lsl #4     /* bump_end = bump_ptr + run */
     ret
 
 .Lerr_alloc_node:
@@ -1762,8 +1758,7 @@ DEF_ALLOC_STUB CASED2,    L_alloc1_slow
 L_alloc1_slow:
     stp  x30, x11, [sp, #-32]!
     stp  x12, x13, [sp, #16]
-    LOAD_ADDR x8, SYM(num_free)
-    ldr  x8, [x8]
+    ldr  x8, [reng, #ASM_ENG_NUM_FREE]
     cmp  x8, #1
     b.hi 1f
     mov  x0, #1
@@ -1778,8 +1773,7 @@ L_alloc1_slow:
 /* L_alloc2_slow: rbump_end - rbump_ptr < 32. Returns p0 in x1, p1 in x2. */
 L_alloc2_slow:
     stp  x30, xzr, [sp, #-16]!
-    LOAD_ADDR x8, SYM(num_free)
-    ldr  x8, [x8]
+    ldr  x8, [reng, #ASM_ENG_NUM_FREE]
     sub  x9, rbump_end, rbump_ptr
     add  x8, x8, x9, lsr #4            /* num_free + rem */
     cmp  x8, #2
@@ -1803,8 +1797,7 @@ L_alloc2_slow:
 /* L_alloc3_slow: rbump_end - rbump_ptr < 48. Returns p0 in x1, p1 in x2, p2 in x3. */
 L_alloc3_slow:
     stp  x30, xzr, [sp, #-16]!
-    LOAD_ADDR x8, SYM(num_free)
-    ldr  x8, [x8]
+    ldr  x8, [reng, #ASM_ENG_NUM_FREE]
     sub  x9, rbump_end, rbump_ptr
     add  x8, x8, x9, lsr #4
     cmp  x8, #3

@@ -74,7 +74,7 @@ reflect a = decompile <$> reflectCombinators a
 reflectCombinators :: a -> IO Prog
 reflectCombinators a = parseCombinators . unpack <$> writeSerializedBS a
 
-foreign import ccall "add_lzma_decompressor" c_add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_lzma_decompressor" c_add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
 
 -- | Read a serialized value, e.g., a combinator file written by mhs or a
 -- file written by writeSerialized, and turn it into an expression.

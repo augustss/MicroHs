@@ -14,7 +14,7 @@ module MicroHs.Expr(
   Listish(..),
   Lit(..), showLit,
   PrimOp(..), mkPrimOp, primOpName, lPrim,
-  ImpEnt(..), ImpVal(..),
+  ImpEnt(..), ImpVal(..), ffiName,
   CType(..),
   EBind, showEBind, showEBinds,
   Eqn(..),
@@ -457,6 +457,7 @@ data ImpEnt
   | ImpDynamic
   | ImpWrapper
   | ImpJS Safety String
+  | ImpThread ImpEnt                   -- a C function call that can be made on another OS thread
   deriving (Eq, Show)
 
 instance NFData ImpEnt where
@@ -464,6 +465,15 @@ instance NFData ImpEnt where
   rnf ImpDynamic = ()
   rnf ImpWrapper = ()
   rnf (ImpJS a s) = rnf a `seq` rnf s
+  rnf (ImpThread a) = rnf a
+
+-- The name of a foreign import in the FFI table of the runtime: f is a call of f,
+-- &f is the address of f, and @f is a call of f by a function of its own, one
+-- that can make the call on another OS thread.
+ffiName :: ImpEnt -> String -> String
+ffiName (ImpStatic _ IPtr _) f = '&' : f
+ffiName (ImpThread _)        f = '@' : f
+ffiName _                    f = f
 
 data ImpVal = IPtr | IValue | IFunc
   deriving (Eq, Show)
@@ -1182,8 +1192,7 @@ instance Pretty Lit where
     LBStr s    -> show s
     LPrim p    -> primOpName p
     LExn s     -> s
-    LForImp _ ie s _-> '^' : if isPtr then '&':s else s
-      where isPtr = case ie of ImpStatic _ IPtr _ -> True; _ -> False
+    LForImp _ ie s _-> '^' : ffiName ie s
     LCType (CType t) -> showEType t
     LTick s    -> '!' : s
 

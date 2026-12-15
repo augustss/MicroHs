@@ -37,7 +37,7 @@ Pinned callee-saved globals inside `L_evala` (never touch platform register `x18
 | `x23` | `rbump_ptr` | Bump allocator cursor |
 | `x24` | `rbump_end` | Bump allocator end |
 | `x25` | `rdispatch` | Base of `L_evala_jt` 16-bit offset table |
-| `x26` | `rcase_arities` | `&case_arities` |
+| `x26` | `reng` | `struct engine *eng` |
 | `x27` | `rdint_tag` | `DATA_TAG_INT` (`0xf`) |
 | `x28` | `rdind_tag` | `DATA_TAG_IND` (`0xb`) |
 
@@ -96,7 +96,7 @@ Pinned callee-saved globals inside `L_evala` (never touch platform register `x18
 - **Sync contract:** Any change to tag order/values (`D_NONE..TAG_EVALA_LAST`),
   bit-tag encodings, or C struct offsets MUST update:
   1. `src/runtime/eval.c` (plus `_Static_assert`s verifying every new tag/offset/size)
-  2. `src/runtime/eval_asm_defs.h`
+  2. `src/runtime/eval_asm_defs_<arch>.h` (regenerate with `make gen-asm-defs`, and update `src/runtime/gen_asm_defs.c` / `src/runtime/eval_asm_defs.h` if adding new constants)
   3. `src/runtime/eval_arm64.S` (`L_evala_jt` order and handlers)
 - **Preserve `SANITY=1` checks:** Keep runtime type checks matching C under
   `SANITY=1` (e.g., `D_INT`, `D_FORPTR` + `finalizer->fptype == FP_BSTR`).

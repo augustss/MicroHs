@@ -8,19 +8,19 @@ import Foreign.Ptr(Ptr)
 import System.IO.Base
 import System.IO.Internal
 
-foreign import ccall add_utf8              :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_crlf              :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_buf        :: Ptr BFILE -> Int -> IO (Ptr BFILE)
-foreign import ccall add_lz77_compressor   :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_lz77_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_lzma_compressor   :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_rle_compressor    :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_rle_decompressor  :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_bwt_compressor    :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_bwt_decompressor  :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_base64_encoder    :: Ptr BFILE -> IO (Ptr BFILE)
-foreign import ccall add_base64_decoder    :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_utf8              :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_crlf              :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_buf        :: Ptr BFILE -> Int -> IO (Ptr BFILE)
+foreign import ccall unsafe add_lz77_compressor   :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_lz77_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_lzma_compressor   :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_rle_compressor    :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_rle_decompressor  :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_bwt_compressor    :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_bwt_decompressor  :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_base64_encoder    :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe add_base64_decoder    :: Ptr BFILE -> IO (Ptr BFILE)
 
 addTransducerRW :: (Ptr BFILE -> IO (Ptr BFILE)) -> (Ptr BFILE -> IO (Ptr BFILE)) -> Handle -> IO Handle
 addTransducerRW rd wr h = do

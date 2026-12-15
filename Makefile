@@ -23,7 +23,8 @@ CCWARNS= -Wall
 CCOPTS= -O3
 # CCOPTS+=  -flto             # useful, but generates harmless warning with gcc
 # CCOPTS+=  -march=native     # useful on x86, but breaks on some platforms
-CCLIBS= $(MHSGMPCCLIBS) -lm
+# -pthread: the runtime starts OS threads for foreign calls (WANT_THREADS), and some C libraries need the flag.
+CCLIBS= $(MHSGMPCCLIBS) -lm -pthread
 CCSANITIZE= -fsanitize=undefined -fsanitize=address -fsanitize=pointer-compare -fsanitize=pointer-subtract
 CCEVAL= $(CC) $(CCWARNS) $(CCOPTS) $(MHSGMPCCFLAGS) $(RTSINC) $(MAINC) $(RTS)/eval.c $(RTS)/eval_asm.S
 #
@@ -56,7 +57,7 @@ MHSINCNP= -i $(MHSGMP) -imhs -isrc -ilib -ilib/libmhs
 MHSINC=$(MHSINCNP)
 MAINMODULE=MicroHs.Main
 #
-.PHONY:	clean bootstrap install ghcgen newmhs newmhsz cachelib timecompile exampletest cachetest runtest runtestmhs everytest everytestmhs nfibtest info install minstall installmsg
+.PHONY:	clean bootstrap bootstrapjit gen-asm-defs install ghcgen newmhs newmhsz cachelib timecompile exampletest cachetest runtest runtestmhs everytest everytestmhs nfibtest info install minstall installmsg
 
 all:	bin/mhs libexec/cpphs bin/mcabal
 
@@ -181,6 +182,16 @@ bootstrap:	bin/mhs-stage2
 	cp bin/mhs-stage2 bin/mhs
 	cp generated/mhs-stage2.c generated/mhs.c
 
+# Make sure bootstrapping works with the JIT enabled (+RTS -j -RTS).
+# On platforms without the JIT, +RTS -j -RTS is a no-op for code generation
+# and still exercises sampling.
+bootstrapjit:	bin/mhs-stage1 src/*/*.hs $(LIBMHS)
+	@echo "*** Build stage2 compiler with JIT (+RTS -j -RTS)"
+	bin/mhs-stage1 +RTS -j -RTS -z $(MHSINC) $(MAINMODULE) -ogenerated/mhs-stage2-jit.c
+	cmp generated/mhs-stage1.c generated/mhs-stage2-jit.c
+	@echo "*** JIT stage2 equal to stage1"
+	rm -f generated/mhs-stage2-jit.c
+
 # Build stage1 compiler with existing compiler
 bin/mhs-stage1:	bin/mhs src/*/*.hs $(LIBMHS)
 	@mkdir -p generated
@@ -297,7 +308,7 @@ oldinstall:
 	@echo "*** Set environment variable MHSDIR to $(PREFIX)/lib/mhs"
 	@echo "***"
 
-everytest:	bin/mhs libexec/cpphs bin/mhseval bin/tester exampletest cachetest runtest bootstrap nfibtest
+everytest:	bin/mhs libexec/cpphs bin/mhseval bin/tester exampletest cachetest runtest bootstrap bootstrapjit nfibtest
 
 #everytestmhs:	bin/mhs libexec/cpphs bin/mhseval exampletest info cachetest bootstrap runtestmhs nfibtest
 everytestmhs:	everytest
@@ -404,6 +415,13 @@ install-pgo: bin/install
 
 machdep:
 	$(CC) Tools/machdep.c -o machdep.exe && ./machdep.exe > $(RTS)/MachDeps.h && rm machdep.exe
+
+# Regenerate checked-in architecture-specific assembly evaluator constants (src/runtime/eval_asm_defs_<arch>.h).
+# Run manually whenever struct layouts, enum node_tag values, or pointer tags in eval.c change.
+gen-asm-defs:
+	$(CC) $(CCWARNS) $(MHSGMPCCFLAGS) $(RTSINC) $(RTS)/gen_asm_defs.c $(RTS)/comb.c $(CCLIBS) -o gen_asm_defs.exe
+	./gen_asm_defs.exe --write $(RTS)
+	rm -f gen_asm_defs.exe
 
 # Install with recompiling
 slowinstall:	libexec/cpphs bin/mcabal bin/mhs machdep

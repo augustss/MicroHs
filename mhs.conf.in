@@ -22,7 +22,7 @@ packageDbPath = "$MHSPKG:$HOME/.mcabal/mhs-$VERSION"
 [unix]
 cc = "cc"
 ccflags = "-w -Wall -O3 %GMPFLAGS"
-cclibs = "%GMPLIBS -lm"
+cclibs = "%GMPLIBS -lm -pthread"
 conf = "unix"
 
 -- As above, but with -flto
@@ -30,21 +30,21 @@ conf = "unix"
 [unix_lto]
 cc = "cc"
 ccflags = "-w -Wall -O3 -flto %GMPFLAGS"
-cclibs = "%GMPLIBS -lm"
+cclibs = "%GMPLIBS -lm -pthread"
 conf = "unix"
 
 -- As above, but with the non-portable flag -march=native
 [unix_x86]
 cc = "cc"
 ccflags = "-w -Wall -O3 -flto -march=native %GMPFLAGS"
-cclibs = "%GMPLIBS -lm"
+cclibs = "%GMPLIBS -lm -pthread"
 conf = "unix"
 
 -- Compile with debugging instead of optimization
 [debug]
 cc = "cc"
 ccflags = "-w -Wall -g"
-cclibs = "-lm"
+cclibs = "-lm -pthread"
 conf = "unix"
 
 -- Generate JavaScript&Wasm
@@ -108,13 +108,13 @@ conf = "unix"
 [tcc]
 cc = "tcc"
 ccflags = "-D__TCC__=1"
-cclibs = "-lm"
+cclibs = "-lm -pthread"
 conf = "unix"
 
 -- Windows flags, with stdout supressed
 [windows]
 cc = "cl > NUL /nologo"
-ccflags = "-O2"
+ccflags = "-std:c11 -O2"
 cclibs = ""
 conf = "windows"
 cout = "-Fe"

@@ -11,7 +11,7 @@ import Foreign.Ptr
 import Foreign.ForeignPtr_Type
 import Foreign.Storable
 
-foreign import ccall "free" c_free :: Ptr () -> IO ()
+foreign import ccall unsafe "free" c_free :: Ptr () -> IO ()
 
 free :: forall a . Ptr a -> IO ()
 free p = c_free (castPtr p)
@@ -21,17 +21,17 @@ foreign import ccall "&free" c_freefun :: IO (FinalizerPtr ())
 finalizerFree :: FinalizerPtr a
 finalizerFree = primUnsafeCoerce (primPerformIO c_freefun)
 
-foreign import ccall "malloc" c_malloc :: CSize -> IO (Ptr ())
+foreign import ccall unsafe "malloc" c_malloc :: CSize -> IO (Ptr ())
 
 mallocBytes :: forall a . Int -> IO (Ptr a)
 mallocBytes n = c_malloc (intToCSize n) `primBind` \ p -> primReturn (castPtr p)
 
-foreign import ccall "calloc" c_calloc :: CSize -> CSize -> IO (Ptr ())
+foreign import ccall unsafe "calloc" c_calloc :: CSize -> CSize -> IO (Ptr ())
 
 callocBytes :: forall a . Int -> IO (Ptr a)
 callocBytes n = c_calloc (intToCSize (1::Int)) (intToCSize n) `primBind` \p -> primReturn (castPtr p)
 
-foreign import ccall "realloc" c_realloc :: Ptr () -> CSize -> IO (Ptr ())
+foreign import ccall unsafe "realloc" c_realloc :: Ptr () -> CSize -> IO (Ptr ())
 
 reallocBytes :: Ptr a -> Int -> IO (Ptr a)
 reallocBytes p n = c_realloc (castPtr p) (intToCSize n) `primBind` \q -> primReturn (castPtr q)

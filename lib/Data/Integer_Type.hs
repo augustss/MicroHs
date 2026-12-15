@@ -27,12 +27,12 @@ data MPZ
 
 newtype Integer = I (ForeignPtr MPZ)
 
-foreign import capi "new_mpz"         new_mpz         :: IO (Ptr MPZ)  -- it really returns a ForeignPtr
-foreign import capi "mpz_init_set_si" mpz_init_set_si :: Ptr MPZ -> Int -> IO ()
-foreign import capi "mpz_init_set_ui" mpz_init_set_ui :: Ptr MPZ -> Word -> IO ()
-foreign import capi "mpz_get_si"      mpz_get_si      :: Ptr MPZ -> IO Int
-foreign import capi "mpz_get_f"       mpz_get_f       :: Ptr MPZ -> IO Float
-foreign import capi "mpz_get_d"       mpz_get_d       :: Ptr MPZ -> IO Double
+foreign import capi unsafe "new_mpz"         new_mpz         :: IO (Ptr MPZ)  -- it really returns a ForeignPtr
+foreign import capi unsafe "mpz_init_set_si" mpz_init_set_si :: Ptr MPZ -> Int -> IO ()
+foreign import capi unsafe "mpz_init_set_ui" mpz_init_set_ui :: Ptr MPZ -> Word -> IO ()
+foreign import capi unsafe "mpz_get_si"      mpz_get_si      :: Ptr MPZ -> IO Int
+foreign import capi unsafe "mpz_get_f"       mpz_get_f       :: Ptr MPZ -> IO Float
+foreign import capi unsafe "mpz_get_d"       mpz_get_d       :: Ptr MPZ -> IO Double
 
 newMPZ :: IO (ForeignPtr MPZ)
 newMPZ =
@@ -67,9 +67,9 @@ _integerToDouble (I x) = primPerformIO (withForeignPtr x mpz_get_d)
 
 -------
 
-foreign import capi "mpz_init_set_si64" mpz_init_set_si64 :: Ptr MPZ -> Int64 -> IO ()
-foreign import capi "mpz_init_set_ui64" mpz_init_set_ui64 :: Ptr MPZ -> Word64 -> IO ()
-foreign import capi "mpz_get_si64"      mpz_get_si64      :: Ptr MPZ -> IO Int64
+foreign import capi unsafe "mpz_init_set_si64" mpz_init_set_si64 :: Ptr MPZ -> Int64 -> IO ()
+foreign import capi unsafe "mpz_init_set_ui64" mpz_init_set_ui64 :: Ptr MPZ -> Word64 -> IO ()
+foreign import capi unsafe "mpz_get_si64"      mpz_get_si64      :: Ptr MPZ -> IO Int64
 
 _integerToInt64 :: Integer -> Int64
 _integerToInt64 (I x) = primPerformIO (withForeignPtr x mpz_get_si64)

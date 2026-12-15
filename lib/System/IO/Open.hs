@@ -4,7 +4,7 @@ module System.IO.Open(
   openBinaryFileM,
   ) where
 import qualified Prelude()              -- do not import Prelude
-import Primitives(ForeignPtr, IO)
+import Primitives(ForeignPtr, IO, Int)
 import Control.Monad
 import Data.Char
 import Data.Function
@@ -29,16 +29,16 @@ primStderr        = _primitive "IO.stderr"
 data FILE
 
 -- FILE stuff
-foreign import ccall "fopen"        c_fopen        :: CString -> CString -> IO (Ptr FILE)
-foreign import ccall "add_FILE"     c_add_FILE     :: Ptr FILE           -> IO (Ptr BFILE)
-foreign import ccall "add_utf8"     c_add_utf8     :: Ptr BFILE          -> IO (Ptr BFILE)
+foreign import ccall unsafe "fopen"        c_fopen        :: CString -> CString -> IO (Ptr FILE)
+foreign import ccall unsafe "add_FILE"     c_add_FILE     :: Ptr FILE           -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_utf8"     c_add_utf8     :: Ptr BFILE          -> IO (Ptr BFILE)
 
 stdin  :: Handle
-stdin  = unsafeHandle primStdin  HRead  "stdin"
+stdin  = stdHandle (0::Int) primStdin  HRead  "stdin"
 stdout :: Handle
-stdout = unsafeHandle primStdout HWrite "stdout"
+stdout = stdHandle (1::Int) primStdout HWrite "stdout"
 stderr :: Handle
-stderr = unsafeHandle primStderr HWrite "stderr"
+stderr = stdHandle (2::Int) primStderr HWrite "stderr"
 
 openFILEM :: FilePath -> IOMode -> Bool -> IO (Maybe (Ptr FILE))
 openFILEM p m bin = do

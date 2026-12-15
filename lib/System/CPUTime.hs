@@ -7,7 +7,7 @@ import Foreign.Marshal.Utils
 import Foreign.Ptr
 import Foreign.Storable
 
-foreign import ccall getcpu :: Ptr CULong -> Ptr CULong -> IO ()
+foreign import ccall unsafe getcpu :: Ptr CULong -> Ptr CULong -> IO ()
 
 getCPUTime :: IO Integer
 getCPUTime = do

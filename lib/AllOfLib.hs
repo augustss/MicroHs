@@ -155,6 +155,7 @@ import Mhs.Array
 import Mhs.Builtin
 import Mhs.Compile
 import Mhs.CompileC
+import Mhs.Engine
 import Mhs.MutArr
 import Mhs.MutUArr
 import Mhs.UArr

@@ -162,7 +162,7 @@ hIsWritable h = do
       HReadWrite -> True
       _ -> False
 
-foreign import ccall "seekb" c_seekb :: Int64 -> Int -> Ptr BFILE -> IO Int64
+foreign import ccall unsafe "seekb" c_seekb :: Int64 -> Int -> Ptr BFILE -> IO Int64
 
 withOpenBFILE :: String -> Handle -> (Ptr BFILE -> IO a) -> IO a
 withOpenBFILE loc h io =
