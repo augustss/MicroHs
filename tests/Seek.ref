@@ -148,3 +148,20 @@ lzma-rd seekable=False
 lzma-rd tell: illegal=True
 lzma-rd seek: illegal=True
 lzma roundtrip=True
+=== ReadWriteMode & hFileSize flush ===
+10
+'a'
+10
+True
+0
+'d'
+12
+"abcdXYghij!!"
+0
+5
+0
+6
+'w'
+'o'
+6
+'o'

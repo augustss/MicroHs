@@ -513,6 +513,7 @@ get_mem(struct BFILE *bp, uint8_t **bufp, size_t *lenp)
 struct BFILE_file {
   BFILE    mets;
   FILE    *file;
+  int      dirty;               /* buffered write(s) not yet flushed */
 };
 
 int
@@ -537,6 +538,7 @@ putb_file(int c, BFILE *bp)
   struct BFILE_file *p = (struct BFILE_file *)bp;
   CHECKBFILE(bp, getb_file);
   (void)fputc(c, p->file);
+  p->dirty = 1;
 }
 
 void
@@ -545,6 +547,7 @@ flushb_file(BFILE *bp)
   struct BFILE_file *p = (struct BFILE_file *)bp;
   CHECKBFILE(bp, getb_file);
   fflush(p->file);
+  p->dirty = 0;
 }
 
 void
@@ -574,6 +577,10 @@ filesizeb_file(BFILE *bp)
   struct BFILE_file *p = (struct BFILE_file *)bp;
   CHECKBFILE(bp, getb_file);
 #if WANT_DIR
+  if (p->dirty) {
+    fflush(p->file);
+    p->dirty = 0;
+  }
   return get_FILE_size(p->file);
 #else
   return -1;
@@ -591,6 +598,7 @@ seekb_file(int64_t off, int mode, BFILE *bp)
 #if defined(_WIN32)
   if (_fseeki64(p->file, off, whence) != 0)
     return -1;
+  p->dirty = 0;
   return _ftelli64(p->file);
 #elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L) || \
       (defined(_POSIX_VERSION) && _POSIX_VERSION >= 200112L && !defined(__STRICT_ANSI__))
@@ -598,12 +606,14 @@ seekb_file(int64_t off, int mode, BFILE *bp)
     return -1;
   if (fseeko(p->file, (off_t)off, whence) != 0)
     return -1;
+  p->dirty = 0;
   return (int64_t)ftello(p->file);
 #else
   if (off != (long)off)
     return -1;
   if (fseek(p->file, (long)off, whence) != 0)
     return -1;
+  p->dirty = 0;
   return (int64_t)ftell(p->file);
 #endif
 }
@@ -629,7 +639,10 @@ writeb_file(const uint8_t *str, size_t size, BFILE *bp)
 {
   struct BFILE_file *p = (struct BFILE_file *)bp;
   CHECKBFILE(bp, getb_file);
-  return fwrite(str, 1, size, p->file);
+  size_t r = fwrite(str, 1, size, p->file);
+  if (r > 0)
+    p->dirty = 1;
+  return r;
 }
 
 BFILE *
@@ -649,6 +662,7 @@ add_FILE(FILE *f)
   p->mets.filesizeb = filesizeb_file;
   p->mets.seekb = seekb_file;
   p->file = f;
+  p->dirty = 0;
   return (BFILE*)p;
 }
 #endif
@@ -1800,7 +1814,11 @@ filesizeb_buf(BFILE *bp)
 {
   struct BFILE_buf *p = (struct BFILE_buf*)bp;
   CHECKBFILE(bp, getb_buf);
-
+  if (!p->read && p->pos > 0) {
+    if (writeb(p->buf, p->pos, p->bfile) != p->pos)
+      return -1;
+    p->pos = 0;
+  }
   return filesizeb(p->bfile);
 }
 

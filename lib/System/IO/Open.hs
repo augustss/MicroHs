@@ -43,13 +43,15 @@ stderr = stdHandle (2::Int) primStderr HWrite "stderr"
 openFILEM :: FilePath -> IOMode -> Bool -> IO (Maybe (Ptr FILE))
 openFILEM p m bin = do
   let
-    ms = case m of
-          ReadMode -> "r"
-          WriteMode -> "w"
-          AppendMode -> "a"
-          ReadWriteMode -> "w+"
-         ++ if bin then "b" else ""
-  h <- withCAString p $ \cp -> withCAString ms $ \ cm -> c_fopen cp cm
+    suffix = if bin then "b" else ""
+    tryOpen mode = withCAString p $ \cp -> withCAString (mode ++ suffix) $ \cm -> c_fopen cp cm
+  h <- case m of
+        ReadMode      -> tryOpen "r"
+        WriteMode     -> tryOpen "w"
+        AppendMode    -> tryOpen "a"
+        ReadWriteMode -> do
+          h1 <- tryOpen "r+"
+          if h1 == nullPtr then tryOpen "w+" else return h1
   if h == nullPtr then
     return Nothing
    else

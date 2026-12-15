@@ -243,3 +243,50 @@ runTests fn = do
   testTransducerRW fn "lz77" addLZ77
   testTransducerRW fn "bwt" addBWT
   testTransducerRW fn "lzma" addLZMA
+
+  putStrLn "=== ReadWriteMode & hFileSize flush ==="
+  -- Existing file must not be truncated by ReadWriteMode (text & binary)
+  writeFile fn "abcdefghij"
+  hrwt <- openFile fn ReadWriteMode
+  print =<< hFileSize hrwt
+  print =<< hGetChar hrwt
+  hClose hrwt
+
+  hrwb <- openBinaryFile fn ReadWriteMode
+  print =<< hFileSize hrwb
+  print =<< hIsSeekable hrwb
+  print =<< hTell hrwb
+  hSeek hrwb AbsoluteSeek 3
+  print =<< hGetChar hrwb
+  hSeek hrwb AbsoluteSeek 4
+  hPutStr hrwb "XY"
+  -- hFileSize after unflushed write at EOF must flush first
+  hSeek hrwb SeekFromEnd 0
+  hPutStr hrwb "!!"
+  print =<< hFileSize hrwb
+  hSeek hrwb AbsoluteSeek 0
+  print =<< readN hrwb 12
+  hClose hrwb
+
+  -- ReadWriteMode creates missing file (text & binary) and hFileSize flushes
+  removePathForcibly fn
+  hc1 <- openFile fn ReadWriteMode
+  print =<< hFileSize hc1
+  hPutStr hc1 "hello"
+  print =<< hFileSize hc1
+  hClose hc1
+
+  removePathForcibly fn
+  hc2 <- openBinaryFile fn ReadWriteMode
+  print =<< hFileSize hc2
+  hPutStr hc2 "world!"
+  print =<< hFileSize hc2
+  hClose hc2
+
+  -- hFileSize on ReadMode must not disturb hLookAhead / read position
+  hlk <- openBinaryFile fn ReadMode
+  print =<< hGetChar hlk
+  print =<< hLookAhead hlk
+  print =<< hFileSize hlk
+  print =<< hGetChar hlk
+  hClose hlk

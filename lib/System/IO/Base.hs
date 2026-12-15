@@ -348,9 +348,14 @@ hIsTerminalDevice h = do
     return (i /= 0)
 
 hFileSize :: Handle -> IO Integer
-hFileSize h = do
-  i <- withHandleAny h c_filesizeb
-  if i < 0 then
-    ioErrH h InvalidArgument "hFileSize"
-   else
-    return (toInteger i)
+hFileSize h =
+  withHandleLocked h $ \ st p ->
+    case st of
+      HClosed     -> ioError (mkIOError illegalOperationErrorType "hFileSize" (Just h) Nothing)
+      HSemiClosed -> ioError (mkIOError illegalOperationErrorType "hFileSize" (Just h) Nothing)
+      _ -> do
+        i <- c_filesizeb p
+        if i < 0 then
+          ioErrH h InvalidArgument "hFileSize"
+         else
+          return (toInteger i)
