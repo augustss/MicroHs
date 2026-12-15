@@ -3158,7 +3158,7 @@ jc_mkjit(const uint8_t *code, int nbytes, int arity, int nrefs, const NODEPTR *r
     jc_fail("too many functions");
   const char *err = "out of memory";
   struct jit_desc *jd = new_jit_raw_try(jc_eng, code, (size_t)nbytes, (uint32_t)arity,
-                                        (size_t)nrefs, refs, orig, &err);
+                                        (size_t)nrefs, refs, orig, true, &err);
   if (!jd)
     jc_fail(err);
   NODEPTR n = alloc_node(jc_eng, D_JIT);
@@ -4021,6 +4021,9 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_wh
         fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
       res = NIL_NODEPTR;
     }
+#if !defined(__APPLE__)
+    jit_code_finish_write(eng);
+#endif
     jc_free_all();
   }
   eng->jit_micros += GETTIMEMICRO();

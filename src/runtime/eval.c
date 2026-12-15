@@ -1354,6 +1354,8 @@ struct jit_chunk {
   size_t jk_size;
   size_t jk_used;               /* bytes used, from the front */
   size_t jk_live;               /* number of functions in it */
+  char  *jk_rw_lo;              /* non-Apple: page-aligned writable range [lo, hi) */
+  char  *jk_rw_hi;
 };
 #endif
 
@@ -1914,20 +1916,40 @@ arr_copy(struct engine *eng, struct ioarray *oarr)
 }
 
 #if HAS_ASM
-/* Copy the code to executable memory.  Returns NULL on failure (never calls ERR). */
+#if !defined(__APPLE__)
+/* Finish writing to JIT chunks: flip any writable page ranges back to RX (W^X). */
+static void
+jit_code_finish_write(struct engine *eng)
+{
+  for (struct jit_chunk *k = eng->jit_chunks; k; k = k->jk_next) {
+    if (k->jk_rw_lo < k->jk_rw_hi) {
+      if (mprotect(k->jk_rw_lo, (size_t)(k->jk_rw_hi - k->jk_rw_lo), PROT_READ | PROT_EXEC) != 0)
+        ERR("mprotect JIT failed");
+      k->jk_rw_lo = k->jk_rw_hi = NULL;
+    }
+  }
+}
+#endif
+
+/* Copy the code to executable memory.  When batch_write is true (during
+ * jit_compile_ex), non-Apple chunks mark only the touched pages RW and defer
+ * flipping them back to RX until jit_code_finish_write() at the end of the
+ * compilation batch (strict W^X, minimal mprotect syscalls and TLB flushes).
+ * Returns NULL on failure (never calls ERR). */
 static void *
-jit_code_alloc_copy_try(struct engine *eng, const void *code, size_t bytes, const char **errp)
+jit_code_alloc_copy_try(struct engine *eng, const void *code, size_t bytes, bool batch_write, const char **errp)
 {
   size_t n = (bytes + JIT_ALIGN - 1) / JIT_ALIGN * JIT_ALIGN;
   struct jit_chunk *k = eng->jit_chunks;
+  size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
   if (!k || n > k->jk_size - k->jk_used) {
-    size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
     size_t sz = n > JIT_CHUNK ? (n + pagesz - 1) / pagesz * pagesz : JIT_CHUNK;
 #if defined(__APPLE__)
     /* Memory that is writable or executable, by pthread_jit_write_protect_np. */
     void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
 #else
-    void *mem = mmap(NULL, sz, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    /* New chunk starts RW (no RW mprotect needed until first RX transition). */
+    void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 #endif
     if (mem == MAP_FAILED) {
       if (errp) *errp = "mmap JIT failed";
@@ -1943,26 +1965,51 @@ jit_code_alloc_copy_try(struct engine *eng, const void *code, size_t bytes, cons
     k->jk_size = sz;
     k->jk_used = 0;
     k->jk_live = 0;
+#if defined(__APPLE__)
+    k->jk_rw_lo = k->jk_rw_hi = NULL;
+#else
+    k->jk_rw_lo = k->jk_base;
+    k->jk_rw_hi = k->jk_base + sz;
+#endif
     k->jk_next = eng->jit_chunks;
     eng->jit_chunks = k;
     eng->jit_code_alloc += sz;
   }
   char *mem = k->jk_base + k->jk_used;
 #if defined(__APPLE__)
+  (void)batch_write;
   pthread_jit_write_protect_np(0);
   memcpy(mem, code, bytes);
   pthread_jit_write_protect_np(1);
   sys_icache_invalidate(mem, bytes);
 #else
-  /* No code in this engine runs now, so the chunk can be without execute permission for a moment. */
-  if (mprotect(k->jk_base, k->jk_size, PROT_READ | PROT_WRITE) != 0) {
-    if (errp) *errp = "mprotect JIT failed";
-    return NULL;
+  char *p0 = (char *)((uintptr_t)mem & ~(pagesz - 1));
+  char *p1 = (char *)(((uintptr_t)mem + bytes + pagesz - 1) & ~(pagesz - 1));
+  if (p0 < k->jk_rw_lo || p1 > k->jk_rw_hi) {
+    /* Only mprotect the newly touched page(s) RW (chunk fills linearly from front,
+     * so when a range is already open, p0 >= jk_rw_lo and at most [max(p0, jk_rw_hi), p1) needs RW). */
+    char *mp_lo = (k->jk_rw_lo < k->jk_rw_hi && p0 < k->jk_rw_hi) ? k->jk_rw_hi : p0;
+    if (mp_lo < p1) {
+      if (mprotect(mp_lo, (size_t)(p1 - mp_lo), PROT_READ | PROT_WRITE) != 0) {
+        if (errp) *errp = "mprotect JIT failed";
+        return NULL;
+      }
+    }
+    if (k->jk_rw_lo == k->jk_rw_hi) {
+      k->jk_rw_lo = p0;
+      k->jk_rw_hi = p1;
+    } else {
+      if (p0 < k->jk_rw_lo) k->jk_rw_lo = p0;
+      if (p1 > k->jk_rw_hi) k->jk_rw_hi = p1;
+    }
   }
   memcpy(mem, code, bytes);
-  if (mprotect(k->jk_base, k->jk_size, PROT_READ | PROT_EXEC) != 0) {
-    if (errp) *errp = "mprotect JIT failed";
-    return NULL;
+  if (!batch_write) {
+    if (mprotect(k->jk_rw_lo, (size_t)(k->jk_rw_hi - k->jk_rw_lo), PROT_READ | PROT_EXEC) != 0) {
+      if (errp) *errp = "mprotect JIT failed";
+      return NULL;
+    }
+    k->jk_rw_lo = k->jk_rw_hi = NULL;
   }
   __builtin___clear_cache(mem, mem + bytes);
 #endif
@@ -1996,14 +2043,14 @@ jit_code_free(struct engine *eng, void *code)
 
 static struct jit_desc *
 new_jit_raw_try(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
-                size_t nrefs, const NODEPTR *refs, NODEPTR orig, const char **errp)
+                size_t nrefs, const NODEPTR *refs, NODEPTR orig, bool batch_write, const char **errp)
 {
   struct jit_desc *jd = MALLOC(sizeof(struct jit_desc) + nrefs * sizeof(NODEPTR));
   if (!jd) {
     if (errp) *errp = "Out of memory";
     return NULL;
   }
-  void *mem = jit_code_alloc_copy_try(eng, code, bytes, errp);
+  void *mem = jit_code_alloc_copy_try(eng, code, bytes, batch_write, errp);
   if (!mem) {
     FREE(jd);
     return NULL;
@@ -2032,7 +2079,7 @@ new_jit_raw(struct engine *eng, const void *code, size_t bytes, uint32_t arity,
             size_t nrefs, const NODEPTR *refs, NODEPTR orig)
 {
   const char *err = "Out of memory";
-  struct jit_desc *jd = new_jit_raw_try(eng, code, bytes, arity, nrefs, refs, orig, &err);
+  struct jit_desc *jd = new_jit_raw_try(eng, code, bytes, arity, nrefs, refs, orig, false, &err);
   if (!jd)
     ERR(err);
   return jd;
