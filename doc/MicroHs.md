@@ -267,6 +267,7 @@ Besides the usual modules, `base` has some modules that are specific to MicroHs:
 * `Data.String.Interpolate` and `Data.String.Interpolate.Basic`, for [string interpolation](#string-interpolation).
 * `Data.TypeLits`, for [type-level literals](#type-level-literals).
 * `Mhs.Builtin` exports what the compiler refers to in the code it generates, e.g., in derived instances. It is imported automatically, qualified with a name that cannot be written in a program.
+* `Mhs.Engine` runs concurrent MicroHs engines in separate OS threads, communicating by `ByteString` messages, see [below](#concurrent-engines).
 * `Mhs.Print` has `cuprint` and `cprint`, which print the combinator graph of a value (see [Debugging](#debugging)).
 * `Mhs.IntMap` is a simple map from `Int`s that are not negative, `Mhs.Text.ParserComb` a parser combinator library, and `Mhs.Text.PrettyPrint.HughesPJLite` a pretty printer, with the class `Pretty` in `Mhs.Text.PrettyPrint.HughesPJLiteClass`. The compiler uses them too, see `lib/libmhs`.
 * `Mhs.Reflect` turns a value, or a combinator file, back into lambda expressions. `Mhs.Extract` reads the graph directly (with the primitive `nodeAddr`), and extracts the code of a function, i.e., the partial applications in the graph of its value that make up the function.
@@ -298,6 +299,43 @@ main = do
   print (r :: Maybe [Shape])      -- Just [Circle 1.0,Rect 2.0 3.0]
 ```
 `hSerialize` and `hDeserialize` do no check at all, and reading a value as the wrong type will probably crash the program. Use them only for values whose type has no `Data` instance. There are also `writeSerialized` and `readSerialized`, which work on files, and `writeSerializedCompressed`, which compresses the data (`readSerialized` handles both).
+
+### Concurrent engines
+
+While `Control.Concurrent` runs lightweight Haskell threads cooperatively on one OS thread, `Mhs.Engine` lets a program run several independent MicroHs evaluators in parallel, each in its own OS thread with its own heap, stack, garbage collector, and thread scheduler. Engines share no heap nodes — only `ByteString` messages and `EngineId`s pass between them — so garbage collection in one engine never stops the others.
+
+`Mhs.Engine` exports:
+* `EngineId` — an abstract identifier for an engine (`Eq`, `Ord`, `Show`, `Hashable`). IDs increase monotonically and are never reused within a process.
+* `EngineParams { heapSize, stackSize, engineArgs }` and `defaultEngineParams` — configuration for a new engine. A `heapSize` or `stackSize` of `0` inherits the creator's setting; an empty `engineArgs` uses the default program name.
+* `newEngine :: EngineParams -> IO () -> IO EngineId` — serializes the action with `System.IO.Serialize` and runs it in a new OS thread. `newEngineFromBS` starts an engine directly from already-serialized (or compiled) combinator bytes.
+* `sendEngine :: EngineId -> ByteString -> IO ()` and `trySendEngine :: EngineId -> ByteString -> IO Bool` — enqueue a message in the target engine's mailbox without blocking. Message order between a given sender and receiver is preserved. `sendEngine` throws `EngineNotFound` if no live engine has that ID; `trySendEngine` returns `False`.
+* `receive :: IO ByteString` and `tryReceive :: IO (Maybe ByteString)` — receive the next message from this engine's mailbox. `receive` blocks only the calling Haskell thread (so `timeout` and `killThread` work as usual), and waiting on the mailbox does not trigger deadlock detection.
+* `myEngineId :: IO EngineId` — returns the calling engine's ID.
+* `EngineException` — `EnginesUnsupported`, `InvalidEngineParams`, `EngineCreationFailed`, `EngineNotFound`, and `EngineSendFailed`.
+
+For example:
+```haskell
+import qualified Data.ByteString.Char8 as BS8
+import Mhs.Engine
+
+worker :: EngineId -> IO ()
+worker parent = do
+  msg <- receive
+  sendEngine parent (BS8.pack "echo: " <> msg)
+
+main :: IO ()
+main = do
+  me <- myEngineId
+  child <- newEngine defaultEngineParams (worker me)
+  sendEngine child (BS8.pack "hello")
+  BS8.putStrLn =<< receive        -- echo: hello
+```
+
+Some things to keep in mind:
+* Because `newEngine` serializes the action, the closure cannot capture non-serializable values (`Ptr`, `FunPtr`, `IORef`, `MVar`, `StablePtr`, or file handles other than `stdin`, `stdout`, and `stderr`). Everything reachable from the action is copied into the new engine.
+* A child engine ends when its main action returns, raises an uncaught exception (including `exitWith`), or hits a per-engine runtime error such as `heap exhausted` or `stack overflow`; the other engines keep running. When the initial engine ends, the whole process exits.
+* `foreign export` callbacks belong to the initial engine only.
+* Concurrent engines require a runtime compiled with `WANT_ENGINES`, which the Unix and Windows configurations enable (turn it off with `-optc -DWANT_ENGINES=0`). Without it, e.g., on emscripten or microcontroller targets, `newEngine` and `sendEngine` throw `EnginesUnsupported`.
 
 ### Report compliance
 
@@ -1007,6 +1045,7 @@ The runtime system is written in C and is mainly in `src/runtime/eval.c`. It is 
 The runtime also contains:
 * A mark-scan garbage collector.
 * Lightweight threads (for `Control.Concurrent`, `MVar`, and STM), with non-blocking IO where available. Threads are preemptive: the running thread is switched out after a fixed number of reductions, 100000 by default. This can be changed by compiling the runtime with `-DSLICE=N`, e.g., `mhs -optc -DSLICE=10000 ...`.
+* Concurrent engines (`Mhs.Engine`, enabled with `WANT_ENGINES`), each running an isolated evaluator in its own OS thread and communicating via `ByteString` mailboxes.
 * Weak pointers with finalizers. When the key of a weak pointer dies, its finalizer runs in a new thread, so output from a finalizer can be interleaved with output from other threads.
 * Bignums for `Integer`, using [imath](https://github.com/creachadair/imath) (included) or [GMP](https://gmplib.org/). There is also an implementation in Haskell (see [Implementations of `Integer`](#implementations-of-integer)).
 * Serialization and deserialization of arbitrary expressions, preserving sharing and cycles, using the [combinator file format](COMB.md). The only exceptions are C pointers (e.g., file handles) other than `stdin`, `stdout`, and `stderr`.
@@ -1036,7 +1075,7 @@ An IO action is a function that takes a world token and returns a pair of the re
 Each thread has a root node, its IO action applied to a world token, and the scheduler evaluates the root of the thread at the front of the run queue. When the thread's time slice runs out, or the thread blocks, e.g., on an `MVar`, the thread's stack is simply thrown away, and the next thread runs. All reductions have been done in place in the graph, so evaluating the root again later resumes the computation where it left off. Exception handlers are set up again when the evaluation passes the `catch`.
 
 ### Configuration
-The runtime is configured for each platform by a `config.h` in a subdirectory of `src/runtime/`. It contains a number of `WANT_` macros that select functionality, e.g., `WANT_STDIO` (file I/O), `WANT_FLOAT32`/`WANT_FLOAT64` (floating point), `WANT_INT64` (64 bit integers on 32 bit platforms), `WANT_IMATH` and `WANT_GMP` (which implementation of `Integer` to use), `WANT_DIR`, `WANT_TIME`, `WANT_SOCKET`, etc. It also defines how to do platform specific things, such as finding the first set bit. Platform specific code goes in `extra.c` in the same directory.
+The runtime is configured for each platform by a `config.h` in a subdirectory of `src/runtime/`. It contains a number of `WANT_` macros that select functionality, e.g., `WANT_STDIO` (file I/O), `WANT_FLOAT32`/`WANT_FLOAT64` (floating point), `WANT_INT64` (64 bit integers on 32 bit platforms), `WANT_IMATH` and `WANT_GMP` (which implementation of `Integer` to use), `WANT_DIR`, `WANT_TIME`, `WANT_SOCKET`, `WANT_THREADS` (thread pool for `safe` FFI), `WANT_ENGINES` (concurrent engines), etc. It also defines how to do platform specific things, such as finding the first set bit. Platform specific code goes in `extra.c` in the same directory.
 
 Some other macros control how the runtime works. These are set in `config.h`:
 * `GCRED` do some reductions during garbage collection (see [Combinators](#combinators)).

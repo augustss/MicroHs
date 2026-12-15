@@ -98,7 +98,7 @@ match(uint8_t *src, uint8_t *win, uint8_t *end)
 {
   size_t n;
 
-  for(n = 0; *src == *win && src < end && n < MAXLEN; src++, win++, n++)
+  for(n = 0; src < end && n < MAXLEN && *src == *win; src++, win++, n++)
     ;
   return n;
 }
@@ -164,9 +164,15 @@ lz77c(uint8_t *src, size_t srclen, uint8_t **bufp)
   uint8_t *end = src + srclen;
   size_t outsize = 25000;
   uint8_t *outbuf = malloc(outsize);
+  if (!outbuf)
+    memerr();
   size_t outoffs = 0;
 
-  lzoffs_t lzhashes[HASHSIZE][NUMPREV];
+  lzoffs_t (*lzhashes)[NUMPREV] = malloc(sizeof(*lzhashes) * HASHSIZE);
+  if (!lzhashes) {
+    free(outbuf);
+    memerr();
+  }
 
   for(size_t i = 0; i < HASHSIZE; i++) {
     for(size_t k = 0; k < NUMPREV; k++)
@@ -216,6 +222,7 @@ lz77c(uint8_t *src, size_t srclen, uint8_t **bufp)
       }
     }
   }
+  free(lzhashes);
   *bufp = outbuf;
   return outoffs;
 }
