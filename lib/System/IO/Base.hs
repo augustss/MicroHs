@@ -33,6 +33,7 @@ module System.IO.Base(
 
   hIsTerminalDevice,
   hFileSize,
+  hSetFileSize,
   ) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
@@ -42,6 +43,7 @@ import Control.Exception.Internal(bracket)
 import Control.Monad
 import Control.Monad.Fail
 import Data.Bool
+import Data.Bounded
 import Data.Char
 import Data.Eq
 import Data.Function
@@ -76,6 +78,7 @@ foreign import ccall unsafe "writeb"       c_writeb       :: Ptr a -> Int -> Ptr
 foreign import ccall unsafe "readb"        c_readb        :: Ptr a -> Int -> Ptr BFILE -> IO Int
 foreign import ccall unsafe "isattyb"      c_isattyb      ::                 Ptr BFILE -> IO Int
 foreign import ccall unsafe "filesizeb"    c_filesizeb    ::                 Ptr BFILE -> IO Int64
+foreign import ccall unsafe "setfilesizeb" c_setfilesizeb :: Int64 ->        Ptr BFILE -> IO Int
 
 ----------------------------------------------------------
 
@@ -359,3 +362,18 @@ hFileSize h =
           ioErrH h InvalidArgument "hFileSize"
          else
           return (toInteger i)
+
+hSetFileSize :: Handle -> Integer -> IO ()
+hSetFileSize h sz =
+  withHandleLocked h $ \ st p ->
+    case st of
+      HWrite     -> go p
+      HReadWrite -> go p
+      _          -> ioError (mkIOError illegalOperationErrorType "hSetFileSize" (Just h) Nothing)
+  where
+    go p = do
+      when (sz < 0 || sz > toInteger (maxBound :: Int64)) $
+        ioError (IOError (Just h) InvalidArgument "hSetFileSize" "size out of range" Nothing Nothing)
+      r <- c_setfilesizeb (fromInteger sz) p
+      when (r < 0) $
+        ioError (IOError (Just h) IllegalOperation "hSetFileSize" "cannot set file size" Nothing Nothing)

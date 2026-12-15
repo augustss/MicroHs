@@ -290,3 +290,94 @@ runTests fn = do
   print =<< hFileSize hlk
   print =<< hGetChar hlk
   hClose hlk
+
+  putStrLn "=== hSetFileSize ==="
+  -- Binary ReadWriteMode: truncate, extend (zero-filled), truncate to 0
+  hsf <- openBinaryFile fn ReadWriteMode
+  hSetFileSize hsf 4
+  print =<< hFileSize hsf
+  hSeek hsf AbsoluteSeek 0
+  print =<< readN hsf 4
+  hSetFileSize hsf 7
+  print =<< hFileSize hsf
+  hSeek hsf AbsoluteSeek 0
+  print =<< readN hsf 7
+  hSetFileSize hsf 0
+  print =<< hFileSize hsf
+
+  -- Unflushed writes are flushed before truncation
+  hSeek hsf AbsoluteSeek 0
+  hPutStr hsf "abcdef"
+  hSetFileSize hsf 3
+  print =<< hFileSize hsf
+  hSeek hsf AbsoluteSeek 0
+  print =<< readN hsf 3
+
+  -- Stale read buffer is invalidated when truncating below current position
+  hSeek hsf AbsoluteSeek 0
+  print =<< readN hsf 2
+  hSetFileSize hsf 1
+  reof <- tryIOError (hGetChar hsf)
+  print (either isEOFError (const False) reof)
+  hClose hsf
+
+  -- Text handle WriteMode: unflushed write + hSetFileSize
+  hst <- openFile fn WriteMode
+  hPutStr hst "hello world"
+  hSetFileSize hst 5
+  print =<< hFileSize hst
+  hClose hst
+  print =<< readBinaryFile fn
+
+  -- AppendMode: hSetFileSize + append
+  hsa <- openBinaryFile fn AppendMode
+  hSetFileSize hsa 2
+  hPutStr hsa "!"
+  print =<< hFileSize hsa
+  hClose hsa
+  print =<< readBinaryFile fn
+
+  -- BFILE_buf: unflushed writes flushed by hFileSize and hSetFileSize
+  hsb0 <- openBinaryFile fn WriteMode
+  hsb <- addBuffer (BlockBuffering (Just 4)) hsb0
+  hPutStr hsb "abcdefghij"
+  print =<< hFileSize hsb
+  hSetFileSize hsb 5
+  print =<< hFileSize hsb
+  hClose hsb
+  print =<< readBinaryFile fn
+
+  -- BFILE_mem (writable): truncate & extend
+  bs3 <- handleWriteToByteString $ \ hm -> do
+    hPutStr hm "abcdef"
+    hSetFileSize hm 3
+    print =<< hFileSize hm
+    hSetFileSize hm 5
+    print =<< hFileSize hm
+  print (strFromBS bs3)
+
+  -- hSetFileSize & hFileSize error cases
+  hrerr <- openBinaryFile fn ReadMode
+  expectIllegal "setsize readmode" (hSetFileSize hrerr 0)
+  hClose hrerr
+  expectIllegal "filesize closed" (hFileSize hrerr)
+  expectIllegal "setsize closed" (hSetFileSize hrerr 0)
+
+  hssc <- openBinaryFile fn ReadMode
+  cssc <- hGetContents hssc
+  expectIllegal "filesize semiclosed" (hFileSize hssc)
+  expectIllegal "setsize semiclosed" (hSetFileSize hssc 0)
+  print (length cssc)
+
+  withByteStringHandle (bsFromStr "abc") $ \ hm ->
+    expectIllegal "setsize mem rd" (hSetFileSize hm 1)
+
+  hwerr <- openBinaryFile fn ReadWriteMode
+  expectIOErr "setsize neg" (hSetFileSize hwerr (-1))
+  expectIOErr "setsize huge" (hSetFileSize hwerr (10 ^ (30 :: Int)))
+  hClose hwerr
+
+  hlz0 <- openBinaryFile fn WriteMode
+  hlz <- addLZ77 hlz0
+  expectIllegal "setsize lz77" (hSetFileSize hlz 0)
+  hClose hlz

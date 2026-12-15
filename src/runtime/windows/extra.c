@@ -394,6 +394,27 @@ get_FILE_size(FILE *f)
 }
 #endif  /* WANT_STDIO */
 
+int
+set_fd_size(int fd, int64_t size)
+{
+  if (size < 0) {
+    return -1;
+  }
+  return _chsize_s(fd, size) == 0 ? 0 : -1;
+}
+
+#if WANT_STDIO
+int
+set_FILE_size(FILE *f, int64_t size)
+{
+  int fd = _fileno(f);
+  if (fd < 0) {
+    return -1;
+  }
+  return set_fd_size(fd, size);
+}
+#endif  /* WANT_STDIO */
+
 #endif  /* defined(WANT_DIR) */
 
 #if WANT_FILE_TIME

@@ -165,3 +165,33 @@ True
 'o'
 6
 'o'
+=== hSetFileSize ===
+4
+"worl"
+7
+"worl\NUL\NUL\NUL"
+0
+3
+"abc"
+"ab"
+True
+5
+"hello"
+3
+"he!"
+10
+5
+"abcde"
+3
+5
+"abc\NUL\NUL"
+setsize readmode: illegal=True
+filesize closed: illegal=True
+setsize closed: illegal=True
+filesize semiclosed: illegal=True
+setsize semiclosed: illegal=True
+5
+setsize mem rd: illegal=True
+setsize neg: err=True
+setsize huge: err=True
+setsize lz77: illegal=True

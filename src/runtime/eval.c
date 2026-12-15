@@ -12543,6 +12543,7 @@ from_t mhs_writeb(struct engine *eng, int s) { return mhs_from_Int(eng, s, 3, wr
 from_t mhs_isattyb(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, isattyb(mhs_to_Ptr(eng, s, 0))); }
 #if WANT_INT64
 from_t mhs_filesizeb(struct engine *eng, int s) { return mhs_from_Int64(eng, s, 1, filesizeb(mhs_to_Ptr(eng, s, 0))); }
+from_t mhs_setfilesizeb(struct engine *eng, int s) { return mhs_from_Int(eng, s, 2, setfilesizeb(mhs_to_Int64(eng, s, 0), mhs_to_Ptr(eng, s, 1))); }
 from_t mhs_seekb(struct engine *eng, int s) { return mhs_from_Int64(eng, s, 3, seekb(mhs_to_Int64(eng, s, 0), mhs_to_Int(eng, s, 1), mhs_to_Ptr(eng, s, 2))); }
 #endif  /* WANT_INT64 */
 
@@ -12987,6 +12988,7 @@ const struct ffi_entry ffi_table[] = {
   { "isattyb", 1, mhs_isattyb},
 #if WANT_INT64
   { "filesizeb", 1, mhs_filesizeb},
+  { "setfilesizeb", 2, mhs_setfilesizeb},
   { "seekb", 3, mhs_seekb},
 #endif  /* WANT_INT64 */
 
