@@ -2578,9 +2578,15 @@ jc_expand(struct jc_block *b)
     I_BCOND(JC_LO, b->l1);
     break;
   case JB_CHECK_ARITY:
+#if defined(__x86_64__)
+    I_ADDI(JR_T0, JR_STK, a * WORD);
+    I_CMP(JR_BASE, JR_T0);
+    I_BCOND(JC_LO, b->l1);
+#else
     I_OP3(JI_SUB, JR_T0, JR_BASE, JR_STK);
     I_CMPI(JR_T0, a * WORD);
     I_BCOND(JC_LT, b->l1);
+#endif
     break;
   case JB_PUSH_SELF_ENTRY:
     I_PUSH(JR_R0);
@@ -2675,9 +2681,15 @@ jc_expand(struct jc_block *b)
     break;
 
   case JB_ALLOC_BLOCK:
+#if defined(__x86_64__)
+    I_ADDI(JR_T0, JR_BUMP, a * CELL);
+    I_CMP(JR_T0, JR_BEND);
+    I_BCOND(JC_HI, b->l1);
+#else
     I_OP3(JI_SUB, JR_T0, JR_BEND, JR_BUMP);
     I_CMPI(JR_T0, a * CELL);
     I_BCOND(JC_LO, b->l1);
+#endif
     break;
   case JB_CELL_ADDR:
     I_ADDI(b->reg, JR_BUMP, a * CELL);

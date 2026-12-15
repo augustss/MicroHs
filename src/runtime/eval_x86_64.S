@@ -90,10 +90,9 @@ SYM(\name):
 
 /* Require at least k arguments on the stack above rstk, else return WHNF/PAP. */
 .macro CHECK k
-    mov  rcx, rstk
-    sub  rcx, rstack_ptr
-    cmp  rcx, (\k * 8)
-    jl   L_evala_ret
+    lea  rcx, [rstack_ptr + \k * 8]
+    cmp  rstk, rcx
+    jb   L_evala_ret
 .endm
 
 /* Fast-path bump allocation of 1, 2, or 3 cells into rdi / rdi,rsi / rdi,rsi,rdx.
@@ -108,25 +107,23 @@ SYM(\name):
 .endm
 
 .macro ALLOC2 tag
-    mov  rcx, rbump_end
-    sub  rcx, rbump_ptr
-    cmp  rcx, (2 * ASM_NODE_SIZE)
-    jb   .Lcold_alloc_\tag
+    lea  rcx, [rbump_ptr + 2 * ASM_NODE_SIZE]
+    cmp  rcx, rbump_end
+    ja   .Lcold_alloc_\tag
     mov  rdi, rbump_ptr
     lea  rsi, [rbump_ptr + ASM_NODE_SIZE]
-    add  rbump_ptr, (2 * ASM_NODE_SIZE)
+    mov  rbump_ptr, rcx
 .Lret_alloc_\tag:
 .endm
 
 .macro ALLOC3 tag
-    mov  rcx, rbump_end
-    sub  rcx, rbump_ptr
-    cmp  rcx, (3 * ASM_NODE_SIZE)
-    jb   .Lcold_alloc_\tag
+    lea  rcx, [rbump_ptr + 3 * ASM_NODE_SIZE]
+    cmp  rcx, rbump_end
+    ja   .Lcold_alloc_\tag
     mov  rdi, rbump_ptr
     lea  rsi, [rbump_ptr + ASM_NODE_SIZE]
     lea  rdx, [rbump_ptr + 2 * ASM_NODE_SIZE]
-    add  rbump_ptr, (3 * ASM_NODE_SIZE)
+    mov  rbump_ptr, rcx
 .Lret_alloc_\tag:
 .endm
 
@@ -1025,10 +1022,9 @@ L_op_V_CASES:
  *   Evaluates y = ARG(TOP(1)) then x = ARG(TOP(0)) to D_INT, pops 2.
  *   Returns: rax = n (redex), r8 = xu, rcx = yu. */
 L_eval_binint:
-    mov  rcx, rstk
-    sub  rcx, rstack_ptr
-    cmp  rcx, (2 * 8)
-    jl   L_evala_ret_from_helper
+    lea  rcx, [rstack_ptr + 2 * 8]
+    cmp  rstk, rcx
+    jb   L_evala_ret_from_helper
     /* Fast path: both operands already D_INT */
     mov  r10, [rstack_ptr]             /* TOP(0) */
     mov  r9,  [rstack_ptr + 8]         /* n = TOP(1) */
@@ -1098,10 +1094,9 @@ L_eval_binint_slow_y:
  *   Evaluates x = ARG(TOP(0)) to D_INT, pops 1.
  *   Returns: rax = n (redex), r8 = xu. */
 L_eval_unint:
-    mov  rcx, rstk
-    sub  rcx, rstack_ptr
-    cmp  rcx, 8
-    jl   L_evala_ret_from_helper
+    lea  rcx, [rstack_ptr + 8]
+    cmp  rstk, rcx
+    jb   L_evala_ret_from_helper
     mov  r9, [rstack_ptr]              /* n = TOP(0) */
     mov  r8, [r9 + 8]                  /* x = ARG(TOP(0)) */
     test r8b, 2
@@ -1345,10 +1340,9 @@ L_op_T_CTZ:
  *   Evaluates y = ARG(TOP(1)) then x = ARG(TOP(0)) to D_FORPTR (FP_BSTR), pops 2.
  *   Returns: rax = n (redex), r8 = len_x, r9 = len_y, r10 = ptr_x, r11 = ptr_y. */
 L_eval_binbs:
-    mov  rcx, rstk
-    sub  rcx, rstack_ptr
-    cmp  rcx, (2 * 8)
-    jl   L_evala_ret_from_helper
+    lea  rcx, [rstack_ptr + 2 * 8]
+    cmp  rstk, rcx
+    jb   L_evala_ret_from_helper
     mov  r10, [rstack_ptr]             /* TOP(0) */
     mov  r9,  [rstack_ptr + 8]         /* n = TOP(1) */
     mov  rcx, [r9 + 8]                 /* y = ARG(TOP(1)) */
