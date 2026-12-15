@@ -31,15 +31,15 @@ foreign import ccall safe   "fficallback.h fc_deadlock_cb" fc_deadlock_cb :: IO 
 foreign import ccall safe   "fficallback.h fc_ext_pthread" fc_ext_pthread :: Int -> IO Int
 foreign import ccall unsafe "fficallback.h fc_unsafe_cb"   fc_unsafe_cb   :: Int -> IO Int
 
-foreign export ccall hs_pure        :: Int -> Int -> Int
-foreign export ccall hs_sum         :: Int -> Word -> Int64 -> Word64 -> Double -> Float -> Ptr CInt -> IO Double
-foreign export ccall hs_unit        :: Ptr CInt -> IO ()
-foreign export ccall hs_funptr      :: FunPtr (CInt -> IO CInt) -> IO (FunPtr (CInt -> IO CInt))
-foreign export ccall hs_block       :: Int -> IO Int
-foreign export ccall hs_pong        :: Int -> IO Int
-foreign export ccall hs_par         :: Int -> IO Int
-foreign export ccall hs_errno_cb    :: Int -> IO Int
-foreign export ccall hs_deadlock_cb :: IO Int
+foreign export ccall "hs_pure"        hsPure       :: Int -> Int -> Int
+foreign export ccall "hs_sum"         hsSum        :: Int -> Word -> Int64 -> Word64 -> Double -> Float -> Ptr CInt -> IO Double
+foreign export ccall "hs_unit"        hsUnit       :: Ptr CInt -> IO ()
+foreign export ccall "hs_funptr"      hsFunptr     :: FunPtr (CInt -> IO CInt) -> IO (FunPtr (CInt -> IO CInt))
+foreign export ccall "hs_block"       hsBlock      :: Int -> IO Int
+foreign export ccall "hs_pong"        hsPong       :: Int -> IO Int
+foreign export ccall "hs_par"         hsPar        :: Int -> IO Int
+foreign export ccall "hs_errno_cb"    hsErrnoCb    :: Int -> IO Int
+foreign export ccall "hs_deadlock_cb" hsDeadlockCb :: IO Int
 
 parAcc :: MVar Int
 parAcc = unsafePerformIO (newMVar 0)
@@ -47,26 +47,26 @@ parAcc = unsafePerformIO (newMVar 0)
 wantThreadsRef :: IORef Bool
 wantThreadsRef = unsafePerformIO (newIORef False)
 
-hs_pure :: Int -> Int -> Int
-hs_pure x y = x * y
+hsPure :: Int -> Int -> Int
+hsPure x y = x * y
 
-hs_sum :: Int -> Word -> Int64 -> Word64 -> Double -> Float -> Ptr CInt -> IO Double
-hs_sum i w i64 w64 d f p = do
+hsSum :: Int -> Word -> Int64 -> Word64 -> Double -> Float -> Ptr CInt -> IO Double
+hsSum i w i64 w64 d f p = do
   v <- peek p
   return (fromIntegral i + fromIntegral w + fromIntegral i64 + fromIntegral w64
           + d + realToFrac f + fromIntegral v)
 
-hs_unit :: Ptr CInt -> IO ()
-hs_unit p = do
+hsUnit :: Ptr CInt -> IO ()
+hsUnit p = do
   v <- peek p
   poke p (v + 10)
 
-hs_funptr :: FunPtr (CInt -> IO CInt) -> IO (FunPtr (CInt -> IO CInt))
-hs_funptr fp = return fp
+hsFunptr :: FunPtr (CInt -> IO CInt) -> IO (FunPtr (CInt -> IO CInt))
+hsFunptr fp = return fp
 
 -- Callback that forks a thread, sleeps, and blocks on an MVar.
-hs_block :: Int -> IO Int
-hs_block n = do
+hsBlock :: Int -> IO Int
+hsBlock n = do
   mv <- newEmptyMVar
   _ <- forkIO $ do
     threadDelay 10000
@@ -74,8 +74,8 @@ hs_block n = do
   takeMVar mv
 
 -- Re-entrant callback: exercises blocking/forking at each nesting level when threaded.
-hs_pong :: Int -> IO Int
-hs_pong n = do
+hsPong :: Int -> IO Int
+hsPong n = do
   threaded <- readIORef wantThreadsRef
   m <- if threaded then do
          mv <- newEmptyMVar
@@ -85,22 +85,22 @@ hs_pong n = do
          return n
   if m <= 0 then return 0 else (m +) <$> fc_ping (m - 1)
 
-hs_par :: Int -> IO Int
-hs_par i = do
+hsPar :: Int -> IO Int
+hsPar i = do
   yield
   modifyMVar_ parAcc (\ acc -> yield >> return (acc + i))
   return (i * 10)
 
-hs_errno_cb :: Int -> IO Int
-hs_errno_cb newE = do
+hsErrnoCb :: Int -> IO Int
+hsErrnoCb newE = do
   Errno oldE <- getErrno
   threaded <- readIORef wantThreadsRef
   when threaded yield
   setErrno (Errno (fromIntegral newE))
   return (fromIntegral oldE)
 
-hs_deadlock_cb :: IO Int
-hs_deadlock_cb = do
+hsDeadlockCb :: IO Int
+hsDeadlockCb = do
   mv <- newEmptyMVar
   (takeMVar mv >> return 0) `catch` (\ BlockedIndefinitelyOnMVar -> return 77)
 

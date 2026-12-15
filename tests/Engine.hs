@@ -2,7 +2,7 @@
 module Engine(main) where
 import Control.Concurrent
 import Control.Exception(BlockedIndefinitelyOnMVar(..), SomeException, catch, try)
-import Control.Monad(forM, forM_, replicateM)
+import Control.Monad(forM, forM_, replicateM, void, when)
 import Data.ByteString(ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -92,7 +92,7 @@ deepSum n = 1 + deepSum (n - 1)
 childStackOverflow :: IO ()
 childStackOverflow = do
   _ <- myEngineId
-  if deepSum 100000 == 0 then error "zero" else return ()
+  when (deepSum 100000 == 0) $ error "zero"
 
 -- 9. Runtime ERR: heap exhausted.
 buildList :: Int -> [Int] -> [Int]
@@ -103,7 +103,7 @@ childHeapExhausted :: IO ()
 childHeapExhausted = do
   _ <- myEngineId
   let xs = buildList 20000 []
-  if length xs == 0 then error "zero" else return ()
+  when (length xs < 0) $ error "zero"
 
 -- 10. timeout and killThread on receive.
 childTimeoutKill :: EngineId -> IO ()
@@ -134,7 +134,7 @@ childPlainDeadlock parent = do
 childDynamicDeadlock :: EngineId -> IO ()
 childDynamicDeadlock parent = do
   regMv <- newEmptyMVar :: IO (MVar Int)
-  tid <- forkIO $ (receive >> return ()) `catch` (\(_ :: SomeException) -> return ())
+  tid <- forkIO $ void receive `catch` (\(_ :: SomeException) -> return ())
   _ <- forkIO $ do
     threadDelay 15000
     killThread tid
@@ -152,7 +152,7 @@ childBusyReceivers parent = do
   resMv <- newEmptyMVar
   _ <- forkIO $ do
     let s = busyLoop 400000 0
-    if s < 0 then error "neg" else return ()
+    when (s < 0) $ error "neg"
   forM_ [1 .. 3 :: Int] $ \_ ->
     forkIO $ receive >>= putMVar resMv
   got <- replicateM 3 (takeMVar resMv)
