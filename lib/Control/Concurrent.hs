@@ -65,9 +65,7 @@ realHandler se
 
 -- The child has an uncaught exception and has to die.
 reportError :: SomeException -> IO ()
-reportError se = do
-  -- Maybe report on stderr?
-  putStrLn $ "Uncaught child exception: " ++ show se
+reportError se = hPutStrLn stderr $ "Uncaught child exception: " ++ displayException se
 
 myThreadId :: IO ThreadId
 myThreadId = primMyThreadId
@@ -78,7 +76,7 @@ forkFinally action and_then =
     forkIO $ try (restore action) >>= and_then
 
 forkIOWithUnmask :: ((forall a . IO a -> IO a) -> IO ()) -> IO ThreadId
-forkIOWithUnmask io = forkIO (io unsafeUnmask)
+forkIOWithUnmask io = mask_ (forkIO (io unsafeUnmask))
 
 killThread :: ThreadId -> IO ()
 killThread tid = throwTo tid ThreadKilled
@@ -125,6 +123,7 @@ threadStatus thr = do
       3 -> ThreadFinished                     -- ts_finished
       4 -> ThreadDied                         -- ts_died
       5 -> ThreadBlocked BlockedOnForeignCall -- ts_wait_io
+      6 -> ThreadBlocked BlockedOnForeignCall -- ts_wait_ffi
 
 -------------------------------------------------------
 -- Just for GHC compatibility.

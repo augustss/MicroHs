@@ -14,7 +14,7 @@ import Data.Char
 import Data.List(isPrefixOf, tails)
 import System.IO
 
-foreign import ccall "GETRAW" c_getRaw :: IO Int
+foreign import ccall unsafe "GETRAW" c_getRaw :: IO Int
 
 
 -- Get an input line with editing.

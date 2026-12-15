@@ -15,6 +15,9 @@ Serdes
 SerdesDescr
 Reflect
 Extract
+JitCompile
+JitAuto = - - -r +RTS -j10,2 -RTS
+JitResched = - - -r +RTS -j10,2 -RTS
 FullLaziness
 StringTest
 LargeGetLine
@@ -87,6 +90,7 @@ OrPat
 PartRed
 PatSyn
 Coerce
+Roles
 PatBind
 NumUnder
 LocalFix
@@ -108,8 +112,10 @@ Block
 Fork
 # Concur        Concur.ref
 MVar
+STM
+BaseExtras
 Delay
-ThrSt
+ThrSt = ThrSt.err - -r
 Throw
 ThrowMVar
 ThrowToSync
@@ -131,6 +137,10 @@ Interpolate
 ExtraComma
 InterleaveIO
 CreateDir
+Directory
+FilePath
 IOEFileName
+Seek
+RnfNoErr
 DerivingBuiltin  - - -
 -                itest.ref   -   itest.in   --stdin -q

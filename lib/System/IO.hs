@@ -12,6 +12,8 @@ module System.IO(
   mkTextEncoding, hSetEncoding, hGetEncoding,
   latin1, utf8, utf8_bom, utf16, utf16le, utf16be, utf32, utf32le, utf32be, localeEncoding, char8,
   SeekMode(..),
+  hSeek,
+  hTell,
   hIsOpen,
   hIsClosed,
   hIsReadable,
@@ -29,12 +31,14 @@ import Control.Concurrent.MVar
 import Control.Exception
 import Control.Monad.Fix
 import Data.Bounded
-import Data.IORef
+import Data.Int.Int64
+import Data.Integer_Type
+import Foreign.Ptr
 import Mhs.Builtin
 import System.IO.Base
 import System.IO.Error
+import System.IO.Internal(BFILE, HandleState(..), getHandleState, withHandleLocked)
 import System.IO.Unsafe(unsafeInterleaveIO)
-import System.IO_Handle
 import Text.Read
 
 readLn :: Read a => IO a
@@ -124,8 +128,8 @@ data SeekMode = AbsoluteSeek | RelativeSeek | SeekFromEnd
 -------
 
 hIsOpen :: Handle -> IO Bool
-hIsOpen (Handle _ r _) = do
-  s <- readIORef r
+hIsOpen h = do
+  s <- getHandleState h
   return $
     case s of
       HSemiClosed -> False
@@ -133,16 +137,16 @@ hIsOpen (Handle _ r _) = do
       _ -> True
 
 hIsClosed :: Handle -> IO Bool
-hIsClosed (Handle _ r _) = do
-  s <- readIORef r
+hIsClosed h = do
+  s <- getHandleState h
   return $
     case s of
       HClosed -> True
       _ -> False
 
 hIsReadable :: Handle -> IO Bool
-hIsReadable (Handle _ r _) = do
-  s <- readIORef r
+hIsReadable h = do
+  s <- getHandleState h
   return $
     case s of
       HRead -> True
@@ -150,17 +154,42 @@ hIsReadable (Handle _ r _) = do
       _ -> False
 
 hIsWritable :: Handle -> IO Bool
-hIsWritable (Handle _ r _) = do
-  s <- readIORef r
+hIsWritable h = do
+  s <- getHandleState h
   return $
     case s of
       HWrite -> True
       HReadWrite -> True
       _ -> False
 
--- XXX This currently does nothing.
+foreign import ccall unsafe "seekb" c_seekb :: Int64 -> Int -> Ptr BFILE -> IO Int64
+
+withOpenBFILE :: String -> Handle -> (Ptr BFILE -> IO a) -> IO a
+withOpenBFILE loc h io =
+  withHandleLocked h $ \ st p ->
+    case st of
+      HClosed     -> ioError (mkIOError illegalOperationErrorType loc (Just h) Nothing)
+      HSemiClosed -> ioError (mkIOError illegalOperationErrorType loc (Just h) Nothing)
+      _           -> io p
+
 hIsSeekable :: Handle -> IO Bool
-hIsSeekable _ = return False
+hIsSeekable h = withOpenBFILE "hIsSeekable" h (fmap (>= 0) . c_seekb 0 1)
+
+hSeek :: Handle -> SeekMode -> Integer -> IO ()
+hSeek h mode off = withOpenBFILE "hSeek" h $ \ p -> do
+  when (off < toInteger (minBound :: Int64) || off > toInteger (maxBound :: Int64)) $
+    ioError (IOError (Just h) InvalidArgument "hSeek" "offset out of range" Nothing Nothing)
+  r <- c_seekb (fromInteger off) (fromEnum mode) p
+  when (r < 0) $
+    ioError (IOError (Just h) IllegalOperation "hSeek" "cannot seek" Nothing Nothing)
+
+hTell :: Handle -> IO Integer
+hTell h = withOpenBFILE "hTell" h $ \ p -> do
+  r <- c_seekb 0 1 p
+  if r < 0 then
+    ioError (IOError (Just h) IllegalOperation "hTell" "handle is not seekable" Nothing Nothing)
+   else
+    return (toInteger r)
 
 -- XXX This currently does nothing.
 hGetEcho :: Handle -> IO Bool

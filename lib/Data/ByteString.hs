@@ -161,7 +161,6 @@ import Control.Exception (evaluate)
 import Control.Monad.Fail
 import Data.Bits.Base
 import Data.ByteString.Internal
-import Data.Coerce
 import Data.Function (($!))
 import Data.List.NonEmpty (NonEmpty, fromList)
 import Data.Monoid.Internal
@@ -181,8 +180,8 @@ import System.IO.Internal(BFILE, withHandleRd, withHandleWr)
 import qualified Text.Read.Lex as L
 import Text.Read
 
-foreign import ccall "readb" c_readb :: CString -> Int -> Ptr BFILE -> IO Int
-foreign import ccall "writeb" c_writeb :: CString -> Int -> Ptr BFILE -> IO Int
+foreign import ccall unsafe "readb" c_readb :: CString -> Int -> Ptr BFILE -> IO Int
+foreign import ccall unsafe "writeb" c_writeb :: CString -> Int -> Ptr BFILE -> IO Int
 
 bsUnimp :: String -> a
 bsUnimp s = P.error $ "Data.ByteString." P.++ s P.++ " unimplemented"
@@ -594,8 +593,8 @@ hGetSome :: Handle -> Int -> IO ByteString
 hGetSome h i = bsUnimp "hGetSome"
 
 hGetContents :: Handle -> IO ByteString
-hGetContents h =
-  withHandleRd h $ \ bfile -> do
+hGetContents h = do
+  bs <- withHandleRd h $ \ bfile -> do
     let
       readChunks chunkSize chunks = do
         fp <- mallocForeignPtrBytes chunkSize
@@ -605,9 +604,9 @@ hGetContents h =
           evaluate $ chunks `append` primFPtr2BS fp bytesRead
         else
           readChunks (chunkSize * 2) (chunks `append` primFPtr2BS fp bytesRead)
-    bs <- readChunks 1024 empty
-    hClose h
-    return bs
+    readChunks 1024 empty
+  hClose h
+  return bs
 
 getContents :: IO ByteString
 getContents = hGetContents stdin
@@ -636,5 +635,5 @@ instance Read ByteString where
   readPrec =
     parens
     ( do L.String s <- lexP     -- Looks for "foo"
-         return (pack (coerce s))
+         return (fromString s)
     )

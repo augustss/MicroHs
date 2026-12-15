@@ -41,6 +41,7 @@ data Exp
   | Con Int Int                   -- constructor number k with n fields, C_k_n
   | Case Exp [(Pat, Exp)] (Maybe Exp)  -- scrutinee, arms, default
   | Let [(Ident, Exp)] Exp        -- recursive bindings
+  | Let1 Ident Exp Exp            -- non-recursive binding: let x = e in b
   | Array [Exp]
   deriving (Show)
 
@@ -73,7 +74,7 @@ reflect a = decompile <$> reflectCombinators a
 reflectCombinators :: a -> IO Prog
 reflectCombinators a = parseCombinators . unpack <$> writeSerializedBS a
 
-foreign import ccall "add_lzma_decompressor" c_add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe "add_lzma_decompressor" c_add_lzma_decompressor :: Ptr BFILE -> IO (Ptr BFILE)
 
 -- | Read a serialized value, e.g., a combinator file written by mhs or a
 -- file written by writeSerialized, and turn it into an expression.
@@ -318,7 +319,15 @@ dec = go
         (Lit (LPrim c), as)
           | Just (n, rule) <- combinator c ->
             if length as >= n then
-              go (apps (rule (take n as)) (drop n as))
+              let (cas, rest) = splitAt n as
+                  arg = last cas
+              in if c `elem` ["S", "S'"] && not (isAtom arg) then do
+                   arg' <- go arg
+                   v <- head <$> fresh 1
+                   body <- go (apps (rule (init cas ++ [Var v])) rest)
+                   return (Let1 v arg' body)
+                 else
+                   go (apps (rule cas) rest)
             else do
               -- Too few arguments, so eta expand.
               vs <- fresh (n - length as)
@@ -346,7 +355,21 @@ dec = go
                       CaseD ars -> dense ars cas
                       CaseS kns -> sparse kns cas
               apps c' <$> mapM go rest
-        (f, as) -> apps f <$> mapM go as
+        (Lam x b, as) -> do
+          b' <- go b
+          as' <- mapM go as
+          return (appLams (Lam x b') as')
+        (f, as) -> appLams f <$> mapM go as
+
+    isAtom :: Exp -> Bool
+    isAtom (Var _)   = True
+    isAtom (Lit _)   = True
+    isAtom (Con _ _) = True
+    isAtom _         = False
+
+    appLams :: Exp -> [Exp] -> Exp
+    appLams (Lam x b) (a : as) = Let1 x a (appLams b as)
+    appLams f         as       = apps f as
 
     -- D_a0_..._a{m-1} f0 ... f{m-1} e
     dense ars cas = do
@@ -419,6 +442,8 @@ ppr p (Case s arms md) = maybeParens (p > 0) $
         arm l b = hang (l <+> text "->") 2 (ppr 0 b)
 ppr p (Let bs b) = maybeParens (p > 0) $
   sep [block (text "let") (map pprDef bs), text "in" <+> ppr 0 b]
+ppr p (Let1 i e b) = maybeParens (p > 0) $
+  sep [block (text "let") [pprDef (i, e)], text "in" <+> ppr 0 b]
 
 -- A block, h { d1; ...; dn }, on one line, or with a line for each di.
 block :: Doc -> [Doc] -> Doc
@@ -465,5 +490,6 @@ occursIn v = occ
     occ (App f a) = occ f || occ a
     occ (Case s arms md) = occ s || any (\ (PCon _ _ vs, b) -> v `notElem` vs && occ b) arms || maybe False occ md
     occ (Let bs b) = v `notElem` map fst bs && (any (occ . snd) bs || occ b)
+    occ (Let1 i e b) = occ e || (i /= v && occ b)
     occ (Array es) = any occ es
     occ _ = False

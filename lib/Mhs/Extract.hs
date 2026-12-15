@@ -8,6 +8,8 @@
 -- decodeNodePtr says what it is, and a cell is read with peek.  See NODEPTR
 -- and struct node in eval.c for the encoding, and rts_info for the tables
 -- that describe it.
+-- The runtime has the same algorithm in C, src/runtime/extract.c, for the
+-- JIT; keep them in sync.
 --
 -- The graph is traversed depth first from the root, and the application
 -- nodes that are code, i.e., partial applications, are copied.
@@ -42,6 +44,8 @@ module Mhs.Extract(
   -- Extraction
   Extraction(..), EntryNo, Entry(..), Why(..), Opnd(..),
   defaultLimit, extract, extractionProg, extractionSummary,
+  -- Runtime info
+  Info(..), info, tagName,
   ) where
 import Control.Monad
 import Data.Bits
@@ -54,8 +58,8 @@ import Foreign.C.String(CString, peekCString)
 import Foreign.C.Types(CInt)
 import Foreign.Ptr
 import Foreign.Storable
-import Mhs.IntMap(IntMap)
-import qualified Mhs.IntMap as M
+import Mhs.WordMap(WordMap)
+import qualified Mhs.WordMap as M
 import Mhs.Reflect(Exp(..), Literal(..), Prog(..))
 import System.IO.Unsafe(unsafePerformIO)
 
@@ -207,10 +211,11 @@ data Info = Info
   , dArr, dThid, dMVar, dWeak, dCCall, dBadDyn, dTick
   , vConstr, vCaseD, vCaseS
   , forPtrFinalizer, forPtrPayload, finalFpType, fpBstr :: Int
+  , jitDescRefs :: Int            -- offset of jd_refs in struct jit_desc
   }
 
 rtsInfoVersion :: Int
-rtsInfoVersion = 2
+rtsInfoVersion = 3
 
 -- The unsafePerformIO is safe: rts_info is a static struct in the runtime,
 -- which is filled in before any Haskell code runs, and then never changes.
@@ -234,7 +239,7 @@ info = unsafePerformIO $ do
   [names, arities, cases, ffi, nffi, xffi] <- mapM ptr [4 .. 9]
   [ind, i, i64, dbl, flt, ptr', funptr, fp, arr, thid, mvar, weak, ccall, baddyn, tick,
    con, cased, cases',
-   fin, fppayload, fptype, bstr] <- mapM int [10 .. 31]
+   fin, fppayload, fptype, bstr, jdrefs] <- mapM int [10 .. 32]
   return Info
     { wordBytes = ws, nodeSize = size, payload = pl
     , tagNames = names, tagArities = arities, caseArities = cases
@@ -244,6 +249,7 @@ info = unsafePerformIO $ do
     , dCCall = ccall, dBadDyn = baddyn, dTick = tick
     , vConstr = con, vCaseD = cased, vCaseS = cases'
     , forPtrFinalizer = fin, forPtrPayload = fppayload, finalFpType = fptype, fpBstr = bstr
+    , jitDescRefs = jdrefs
     }
 
 tagName :: Int -> IO String
@@ -379,7 +385,7 @@ data Entry = Entry
   deriving (Show)
 
 -- | The extracted subgraph: the entries, by their EntryNo.
-newtype Extraction = Extraction (IntMap Entry)
+newtype Extraction = Extraction (WordMap Entry)
 
 -- | The default size limit.
 defaultLimit :: Int
@@ -425,27 +431,26 @@ data W = W
 
 -- The state of the traversal.
 data S = S
-  { sEntries :: IntMap W        -- the entries, by EntryNo; the ones from sN on were dropped
+  { sEntries :: WordMap W       -- the entries, by EntryNo; the ones from sN on were dropped
   , sN       :: Int             -- the number of entries
   , sMade    :: Int             -- the number of copies made, also dropped ones
-  , sNodes   :: IntMap EntryNo  -- the entry of a node, by nodeKey
+  , sNodes   :: WordMap EntryNo -- the entry of a node, by nodeKey
   }
 
 noOpnd :: Opnd
 noOpnd = Index (-1)
 
--- The key of a node in sNodes.  Nodes are at least 4 byte aligned, and the
--- key must not be negative.
-nodeKey :: Ptr Cell -> Int
-nodeKey p = fromIntegral ((fromIntegral (p `minusPtr` nullPtr) :: Word) `shiftR` 2)
+-- The key of a node in sNodes.  Nodes are at least 4 byte aligned.
+nodeKey :: Ptr Cell -> Word
+nodeKey p = (fromIntegral (p `minusPtr` nullPtr) :: Word) `shiftR` 2
 
 setEntry :: EntryNo -> W -> S -> S
-setEntry i w s = s{ sEntries = M.insert i w (sEntries s) }
+setEntry i w s = s{ sEntries = M.insert (fromIntegral i) w (sEntries s) }
 
 newEntry :: W -> S -> (S, EntryNo)
 newEntry w s =
   let i = sN s
-  in  (s{ sEntries = M.insert i w (sEntries s), sN = i + 1,
+  in  (s{ sEntries = M.insert (fromIntegral i) w (sEntries s), sN = i + 1,
           sNodes = M.insert (nodeKey (wNode w)) i (sNodes s) }, i)
 
 -- Find the entry of a node.  The entries of dropped nodes are left behind,
@@ -453,7 +458,7 @@ newEntry w s =
 lookupNode :: Ptr Cell -> S -> Maybe EntryNo
 lookupNode p s =
   case M.lookup (nodeKey p) (sNodes s) of
-    Just i | i < sN s && wNode (sEntries s M.! i) == p -> Just i
+    Just i | i < sN s && wNode (sEntries s M.! fromIntegral i) == p -> Just i
     _ -> Nothing
 
 -- Visit a node, and copy it if it is code.
@@ -464,7 +469,7 @@ visit limit s n0 = do
   case n of
     Comb c -> leaf <$> combExp c
     CellPtr p | Just i <- lookupNode p s -> do
-      let w = sEntries s M.! i
+      let w = sEntries s M.! fromIntegral i
       return (if wActive w && i /= 0 then setEntry i w{ wCycle = True } s else s, Index i)
     CellPtr p -> do
       c <- peek p
@@ -484,7 +489,7 @@ visit limit s n0 = do
             -- Each field is read again, just before it is visited, see above.
             (s2, fo) <- apFields p >>= visit limit s1{ sMade = sMade s1 + 1 } . fst
             (s3, ao) <- apFields p >>= visit limit s2 . snd
-            let w = sEntries s3 M.! i
+            let w = sEntries s3 M.! fromIntegral i
                 s4 | wCycle w  = -- Drop the copy, and everything after it.
                                  (setEntry i (W p Cycle False False Nothing noOpnd noOpnd) s3){ sN = i + 1 }
                    | otherwise = setEntry i w{ wActive = False, wFun = fo, wArg = ao } s3
@@ -511,17 +516,18 @@ select limit s = Extraction (M.fromList (zip [0 ..] (map entry (M.keys used))))
           (u', kp', nk', next') = foldl step (u, kp, nk, next) [wFun w, wArg w]
       in  bfs u' kp' nk' is next'
     step acc@(u, kp, nk, next) (Index j)
-      | isJust (M.lookup j u) = acc
-      | wWhy (es M.! j) == Copy && nk < limit = (M.insert j () u, M.insert j () kp, nk + 1, j : next)
-      | otherwise = (M.insert j () u, kp, nk, next)
+      | isJust (M.lookup jw u) = acc
+      | wWhy (es M.! jw) == Copy && nk < limit = (M.insert jw () u, M.insert jw () kp, nk + 1, jw : next)
+      | otherwise = (M.insert jw () u, kp, nk, next)
+      where jw = fromIntegral j
     step acc _ = acc
-    newIndex = M.fromList (zip (M.keys used) [0 ..])
-    re (Index j) = Index (newIndex M.! j)
-    re l = l
+    !newIndex = M.fromList (zip (M.keys used) [0 ..])
+    re ni (Index j) = Index (ni M.! fromIntegral j)
+    re _  l         = l
     entry i =
       let w = es M.! i in
       case wWhy w of
-        Copy | isJust (M.lookup i kept) -> Entry (wNode w) Copy Nothing (re (wFun w)) (re (wArg w))
+        Copy | isJust (M.lookup i kept) -> Entry (wNode w) Copy Nothing (re newIndex (wFun w)) (re newIndex (wArg w))
              | otherwise                -> Entry (wNode w) Depth Nothing noOpnd noOpnd
         why                             -> Entry (wNode w) why (wValue w) noOpnd noOpnd
 
@@ -548,10 +554,13 @@ extract limit a = a `seq` do
 -- Using the result
 
 -- The number of uses of each entry by the copies.
+useCounts :: Extraction -> WordMap Int
+useCounts (Extraction es) =
+  foldr (\ j -> M.insertWith (+) j 1) M.empty
+    [ fromIntegral j | (_, e) <- M.toList es, entryWhy e == Copy, Index j <- [entryFun e, entryArg e] ]
+
 uses :: Extraction -> EntryNo -> Int
-uses (Extraction es) = \ i -> fromMaybe 0 (M.lookup i us)
-  where us = foldr (\ j -> M.insertWith (+) j 1) M.empty
-               [ j | (_, e) <- M.toList es, entryWhy e == Copy, Index j <- [entryFun e, entryArg e] ]
+uses x = let !us = useCounts x in \ i -> fromMaybe 0 (M.lookup (fromIntegral i) us)
 
 -- | The extracted code as combinator code, for Mhs.Reflect.decompile, and
 -- the cells that its free variables refer to.
@@ -563,26 +572,27 @@ uses (Extraction es) = \ i -> fromMaybe 0 (M.lookup i us)
 extractionProg :: Extraction -> (Prog, [(String, Ptr Cell)])
 extractionProg x@(Extraction es) = (Prog defs body, refs)
   where
-    us = uses x
-    shared i = i /= 0 && entryWhy (es M.! i) == Copy && us i > 1
+    uc = useCounts x
+    us i = fromMaybe 0 (M.lookup (fromIntegral i) uc)
+    shared i = i /= 0 && entryWhy (es M.! fromIntegral i) == Copy && us i > 1
     name 0 = "self"
-    name i = case entryWhy (es M.! i) of
+    name i = case entryWhy (es M.! fromIntegral i) of
                Copy -> '_' : show i
                why  -> map toLower (show why) ++ "_" ++ show i
     opnd (Leaf _ e) = e
     opnd (Index i) | i == 0 || shared i = Var (name i)
                    | otherwise = entryExp i
     entryExp i =
-      let e = es M.! i in
+      let e = es M.! fromIntegral i in
       case entryWhy e of
         Copy -> App (opnd (entryFun e)) (opnd (entryArg e))
         _    -> fromMaybe (Var (name i)) (entryValue e)
     recursive = us 0 > 0
     defs = [ (name 0, entryExp 0) | recursive ] ++
-           [ (name i, entryExp i) | i <- M.keys es, shared i ]
+           [ (name (fromIntegral i), entryExp (fromIntegral i)) | i <- M.keys es, shared (fromIntegral i) ]
     body = if recursive then Var (name 0) else entryExp 0
-    refs = [ (name i, entryNode e) | (i, e) <- M.toList es,
-                                     entryWhy e /= Copy, isNothing (entryValue e) ]
+    refs = [ (name (fromIntegral i), entryNode e) | (i, e) <- M.toList es,
+                                                    entryWhy e /= Copy, isNothing (entryValue e) ]
 
 -- | The number of entries of each kind.
 extractionSummary :: Extraction -> String

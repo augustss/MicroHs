@@ -267,8 +267,10 @@ Besides the usual modules, `base` has some modules that are specific to MicroHs:
 * `Data.String.Interpolate` and `Data.String.Interpolate.Basic`, for [string interpolation](#string-interpolation).
 * `Data.TypeLits`, for [type-level literals](#type-level-literals).
 * `Mhs.Builtin` exports what the compiler refers to in the code it generates, e.g., in derived instances. It is imported automatically, qualified with a name that cannot be written in a program.
+* `Mhs.Engine` runs concurrent MicroHs engines in separate OS threads, communicating by `ByteString` messages, see [below](#concurrent-engines).
 * `Mhs.Print` has `cuprint` and `cprint`, which print the combinator graph of a value (see [Debugging](#debugging)).
 * `Mhs.IntMap` is a simple map from `Int`s that are not negative, `Mhs.Text.ParserComb` a parser combinator library, and `Mhs.Text.PrettyPrint.HughesPJLite` a pretty printer, with the class `Pretty` in `Mhs.Text.PrettyPrint.HughesPJLiteClass`. The compiler uses them too, see `lib/libmhs`.
+* `Mhs.Compile` has `compile :: a -> a`, which compiles a function to machine code at run time (see [Compiling functions to machine code](#compiling-functions-to-machine-code)).
 * `Mhs.Reflect` turns a value, or a combinator file, back into lambda expressions. `Mhs.Extract` reads the graph directly (with the primitive `nodeAddr`), and extracts the code of a function, i.e., the partial applications in the graph of its value that make up the function.
 * `System.Compress` compresses and decompresses strings of bytes, e.g., `compressLZMA` and `decompressLZMA`.
 * `System.IO.MD5` computes MD5 checksums of strings, files, and handles.
@@ -298,6 +300,43 @@ main = do
   print (r :: Maybe [Shape])      -- Just [Circle 1.0,Rect 2.0 3.0]
 ```
 `hSerialize` and `hDeserialize` do no check at all, and reading a value as the wrong type will probably crash the program. Use them only for values whose type has no `Data` instance. There are also `writeSerialized` and `readSerialized`, which work on files, and `writeSerializedCompressed`, which compresses the data (`readSerialized` handles both).
+
+### Concurrent engines
+
+While `Control.Concurrent` runs lightweight Haskell threads cooperatively on one OS thread, `Mhs.Engine` lets a program run several independent MicroHs evaluators in parallel, each in its own OS thread with its own heap, stack, garbage collector, and thread scheduler. Engines share no heap nodes — only `ByteString` messages and `EngineId`s pass between them — so garbage collection in one engine never stops the others.
+
+`Mhs.Engine` exports:
+* `EngineId` — an abstract identifier for an engine (`Eq`, `Ord`, `Show`, `Hashable`). IDs increase monotonically and are never reused within a process.
+* `EngineParams { heapSize, stackSize, engineArgs }` and `defaultEngineParams` — configuration for a new engine. A `heapSize` or `stackSize` of `0` inherits the creator's setting; an empty `engineArgs` uses the default program name.
+* `newEngine :: EngineParams -> IO () -> IO EngineId` — serializes the action with `System.IO.Serialize` and runs it in a new OS thread. `newEngineFromBS` starts an engine directly from already-serialized (or compiled) combinator bytes.
+* `sendEngine :: EngineId -> ByteString -> IO ()` and `trySendEngine :: EngineId -> ByteString -> IO Bool` — enqueue a message in the target engine's mailbox without blocking. Message order between a given sender and receiver is preserved. `sendEngine` throws `EngineNotFound` if no live engine has that ID; `trySendEngine` returns `False`.
+* `receive :: IO ByteString` and `tryReceive :: IO (Maybe ByteString)` — receive the next message from this engine's mailbox. `receive` blocks only the calling Haskell thread (so `timeout` and `killThread` work as usual), and waiting on the mailbox does not trigger deadlock detection.
+* `myEngineId :: IO EngineId` — returns the calling engine's ID.
+* `EngineException` — `EnginesUnsupported`, `InvalidEngineParams`, `EngineCreationFailed`, `EngineNotFound`, and `EngineSendFailed`.
+
+For example:
+```haskell
+import qualified Data.ByteString.Char8 as BS8
+import Mhs.Engine
+
+worker :: EngineId -> IO ()
+worker parent = do
+  msg <- receive
+  sendEngine parent (BS8.pack "echo: " <> msg)
+
+main :: IO ()
+main = do
+  me <- myEngineId
+  child <- newEngine defaultEngineParams (worker me)
+  sendEngine child (BS8.pack "hello")
+  BS8.putStrLn =<< receive        -- echo: hello
+```
+
+Some things to keep in mind:
+* Because `newEngine` serializes the action, the closure cannot capture non-serializable values (`Ptr`, `FunPtr`, `IORef`, `MVar`, `StablePtr`, or file handles other than `stdin`, `stdout`, and `stderr`). Everything reachable from the action is copied into the new engine.
+* A child engine ends when its main action returns, raises an uncaught exception (including `exitWith`), or hits a per-engine runtime error such as `heap exhausted` or `stack overflow`; the other engines keep running. When the initial engine ends, the whole process exits.
+* `foreign export` callbacks belong to the initial engine only.
+* Concurrent engines require a runtime compiled with `WANT_ENGINES`, which the Unix and Windows configurations enable (turn it off with `-optc -DWANT_ENGINES=0`). Without it, e.g., on emscripten or microcontroller targets, `newEngine` and `sendEngine` throw `EnginesUnsupported`.
 
 ### Report compliance
 
@@ -354,6 +393,20 @@ foreign import ccall "dynamic" callIntFun :: FunPtr (CInt -> IO CInt) -> CInt ->
 ```
 Like other imports of C functions, it needs a `.c` file or an executable. A call through a pointer has no C prototype to convert the arguments and the result, so the types must match the C function exactly. The types from `Foreign.C.Types`, `Int8` to `Int64`, `Word8` to `Word64`, `Float`, `Double`, `Ptr`, and `FunPtr` (and newtypes of them) are passed as the corresponding C types; `Int` and `Word` are `intptr_t` and `uintptr_t`.
 
+All Haskell threads run on one OS thread, so nothing else runs until a C function that is called on that thread returns. As in the Haskell report, an import of a C function is `safe` unless it is marked `unsafe` (`interruptible` means the same as `safe` here). For a safe import, when another Haskell thread could run in the meantime, the runtime makes the call on another OS thread, and the calling Haskell thread waits for it as for any other blocking operation. For example:
+```haskell
+foreign import ccall        "unistd.h sleep"  sleep  :: CUInt -> IO CUInt
+foreign import ccall unsafe "unistd.h getpid" getpid :: IO CInt
+```
+Handing a call to another OS thread costs a few microseconds, so mark an import `unsafe` when the C function is quick and cannot block; the imports of the libraries are. An `unsafe` import is always called on the OS thread that runs Haskell, and so is the C code of a `"value EXPR"` import. Some things to know about calls that are made on another OS thread:
+* The C function runs at the same time as the Haskell program and as other such calls, and on a different OS thread each time, so it must be thread-safe and must not depend on thread-local state.
+* It may call back into Haskell (`foreign export ccall` functions, `apply_sp`, `hs_perform_gc`, and `hs_free_stable_ptr`). A callback from another OS thread runs as its own Haskell thread on the evaluator, so it can freely block on `MVar`s or `threadDelay`, fork threads, and make nested `safe` foreign calls. A callback from an `unsafe` import runs directly on the evaluator's OS thread and must not block.
+* An exception thrown to the calling thread (e.g., by `killThread` or `timeout`) is not delivered until the C function has returned.
+* `errno` is preserved across both foreign calls and callbacks.
+* The OS threads come from a pool. A new one is started when a call finds none idle, without any limit, and a thread that finds nothing to do ends when 4 others are idle already. Each has a 1 MB stack. Change this by compiling the runtime with `-DTHREAD_MAX_IDLE=N` or `-DTHREAD_STACK_SIZE=N`.
+
+This needs a runtime that is compiled with `WANT_THREADS`, which the Unix and Windows configurations turn on (turn it off with `-optc -DWANT_THREADS=0`). Without it, e.g., with emscripten, a safe import is called as an `unsafe` one. The same goes for runtime-internal C functions without a header, and for a program that is run with `-r`.
+
 Some of the FFI is still missing compared to GHC. In particular, `foreign import ccall "wrapper"` is not implemented.
 
 ### Calling Haskell from C
@@ -392,17 +445,159 @@ Alternatively, `mhs -c ForExp -oForExpHs.c` writes the C code for the Haskell pa
 
 ### JavaScript
 
-With the `emscripten` target (see [Targets](#targets)), `foreign import javascript` calls JavaScript code. The import string is the body of a JavaScript function, where `$1`, `$2`, … (up to `$9`) are the arguments, numbered from 1 as in GHC and in a `"value"` import. The arguments can have the types `Int`, `Double`, `Float`, and `Ptr`, and the result can also be `()`. As usual, the result can be in `IO`:
-```haskell
-foreign import javascript "return jsAdd($1, $2)" jsAdd :: Int -> Int -> IO Int
+With the emscripten targets (`-temscripten`, `-tbrowser`, ...) Haskell code can call JavaScript,
+hold JavaScript values, and be called back from JavaScript.
+The module `GHC.Wasm.Prim` follows GHC's WebAssembly backend, so code written for it needs few changes.
+See `tests/JSVal.hs` and `tests/JSCallback.hs` for examples.
+
+#### Calling JavaScript
+```Haskell
+foreign import javascript [unsafe|safe|interruptible] "code" name :: type
 ```
-A function like `jsAdd` can be defined in a JavaScript file that is given on the command line, e.g., `mhs -temscripten add.js Main -oout.js`. The file is embedded in the output. A package can also provide JavaScript files, in its `jsbits` directory; they are embedded in every program that uses the package.
+The string is JavaScript code, with the arguments as `$1`, `$2`, etc.
+It can be an expression, or statements that use `return`:
+```Haskell
+foreign import javascript unsafe "$1 + $2"                            add     :: Int -> Int -> Int
+foreign import javascript unsafe "return document.getElementById($1)" getElem :: JSString -> IO JSVal
+foreign import javascript "return (await fetch($1)).status"             status  :: JSString -> IO Int
+```
+* The code becomes an emscripten `EM_JS` function in the output, so it is ordinary JavaScript
+  that emscripten's optimizer sees; nothing is compiled at run time.
+* It is statements if, outside brackets, strings and comments, it contains a `;` or the word `return`,
+  or starts with a statement keyword (`if`, `let`, `throw`, ...); otherwise it is an expression.
+* A `$k` that is not an argument is a compile time error; the arguments start at `$1`, not `$0`.
+* The code can use the emscripten `Module` object (e.g., `Module.UTF8ToString($1)`) and `mhsjs`,
+  the table of `JSVal`s.
+
+The allowed argument and result types are `Int`, `Word`, `Char`, `Bool`, `Double`, `Float`, `Ptr`, `JSVal`,
+newtypes of these (e.g., `JSString`), and `()` as a result.
+There is no automatic conversion of `String`, `Text`, lists, or 64 bit integers;
+strings go through `toJSString`/`textToJSString` (see below).
+
+As in GHC's WebAssembly backend, the safety annotation selects whether the import is synchronous or asynchronous:
+
+| annotation | the code is | while it runs | a JavaScript exception |
+|---|---|---|---|
+| `unsafe` | a function | the whole runtime waits | is fatal (use a JavaScript `catch`) |
+| `safe`, `interruptible`, or none | an `async` function, so it can use `await` | only the calling thread waits for its Promise; the other threads keep running | is raised as a `JSException`; so is a rejected Promise |
+
+An import without a safety annotation is `safe`, as in the Haskell report, so it is asynchronous.
+* A synchronous import is cheaper, and the JavaScript code can call back into Haskell (see below).
+  Use `unsafe` for code that does not wait for anything.
+* An asynchronous import must return `IO`; only an `unsafe` import can be a pure function.
+* The code of an asynchronous import returns a Promise of its value, so an import that should return a
+  Promise itself (as a `JSVal`, e.g., to `await` it later) must be `unsafe`.
+
+#### JavaScript values
+A `JSVal` is a reference to a JavaScript value, which is kept in a table on the JavaScript side
+until the `JSVal` is garbage collected, or `freeJSVal` is called.
+`GHC.Wasm.Prim` exports:
+```Haskell
+JSVal, JSString(..), JSException(..)
+toJSString, fromJSString            -- String
+textToJSString, textFromJSString    -- Text
+freeJSVal
+jsNull, jsUndefined, isNull, isUndefined
+syncCallback,  syncCallback1,  syncCallback2,  syncCallback3     -- IO ()
+syncCallback', syncCallback1', syncCallback2', syncCallback3'    -- IO JSVal, the callback returns a value
+asyncCallback, asyncCallback1, asyncCallback2, asyncCallback3
+```
+The string conversions go through UTF-8 with explicit lengths, so a NUL character and a leading U+FEFF survive.
+`JSString` has no `Eq`/`Show` instances, like GHC's.
+
+#### Callbacks: calling Haskell from JavaScript
+A Haskell function of type `JSVal -> ... -> IO ()` (or `IO JSVal`) can be turned into a JavaScript function
+with `syncCallback`/`asyncCallback` above, or with a `"wrapper"` import:
+```Haskell
+foreign import javascript "wrapper sync" mkHandler :: (JSVal -> IO ()) -> IO JSVal
+```
+* `"wrapper sync"` makes a JavaScript function that runs the Haskell code when called and returns when it is done.
+* `"wrapper"` makes one that runs the Haskell code later, from the event loop, and returns a `Promise`.
+
+A callback runs as a Haskell thread of its own (so `catch`, `forkIO`, `putMVar`, etc. work),
+first and without preemption.
+* Called from the JavaScript event loop it may block (e.g., in `takeMVar` or an asynchronous import):
+  it then waits like any other thread, and its JavaScript caller gets `undefined`
+  (or, for `"wrapper"`, an already resolved Promise).
+* A callback that returns a value, one called from the JavaScript code of an import (a Haskell thread
+  is then on the C stack), and a `foreign export` called from JavaScript must not block; that is a fatal error.
+  So they can only use `unsafe` imports.
+* An uncaught Haskell exception in a callback is thrown to the JavaScript caller as an `Error`
+  (an asynchronous callback rejects its Promise).
+* A callback is released when its `JSVal` is garbage collected or freed with `freeJSVal`.
+* A callback that returns a `JSVal` it has already freed gives its JavaScript caller an error; the runtime goes on.
 
 `foreign export javascript` makes a Haskell function callable from JavaScript, where its name gets a `_` prefix, as usual with emscripten. Such a function can also have `Bool` arguments and results, which become 0 and 1. As for C, compile the module with `-c`, and call `_mhs_init()` before any exported function. The `testforexpjs` target in `tests/Makefile` shows how to compile such a module with `emcc` and call it from JavaScript.
 
+#### The program and the event loop
+Haskell threads keep their state in the heap, so no C stack has to be preserved and emscripten's ASYNCIFY is not needed.
+* Whenever all Haskell threads are blocked (`main` included) the runtime returns to the JavaScript event loop;
+  a callback, a timer (for `threadDelay`), or a settling Promise resumes the threads.
+* While a program has live callbacks the runtime stays alive after `main` returns, so JavaScript events can
+  still call them. The program ends when `main` has finished and no callback is left.
+* When all threads are blocked and nothing on the JavaScript side can wake one (no callback, no timer, no Promise
+  being awaited), the threads blocked on an `MVar` get `BlockedIndefinitelyOnMVar`, as in a native program.
+  A Promise cannot be cancelled: one that never settles counts as being awaited for the rest of the program,
+  also when its thread has been killed (`killThread`), and no deadlock is detected then.
+* Without a `main` (a module compiled with `-c`, whose foreign exports JavaScript calls) the program does not end,
+  and blocked threads are not deadlocked: JavaScript can call an export at any time.
+* A fatal runtime error, a JavaScript exception from an `unsafe` import, or a WebAssembly trap (also one while `main`
+  is still running) stops the runtime.
+  In the browser the page lives on, so every later call into Haskell throws an `Error` saying that the runtime
+  has stopped, instead of running on a corrupted runtime.
+
+#### Targets
+| target | output | notes |
+|---|---|---|
+| `emscripten` | WebAssembly + JavaScript, for node | |
+| `emscripten_js` | JavaScript only (`-sWASM=0`), for node | |
+| `browser` | WebAssembly + JavaScript for the browser | no file system; `-Oz -sSUPPORT_LONGJMP=wasm`; 4M cell heap |
+| `browser_rts` | as `browser`, but the program is fetched at run time | see below |
+| `browser_js` | JavaScript only for the browser | `-O3`; 4M cell heap |
+
+(`emscripten_web`, which also exists, is not for programs: it runs `mhs` itself in a web page, see `web-mhs/`.)
+
+The browser targets use a 4M cell heap (about 60MB) instead of the default 50M, so that garbage collection,
+which also releases the JavaScript values referenced from Haskell, happens regularly;
+change it with `-optc -DHEAP_CELLS=N`.
+
+The `browser` target compiles with `-Oz -sSUPPORT_LONGJMP=wasm`.
+The evaluator uses `setjmp`, and with emscripten's default JavaScript implementation of `longjmp` every call
+out of a function that uses `setjmp` goes through a JavaScript trampoline, which makes `-Oz` (which does not
+inline) several times slower than `-O3`.
+With WebAssembly exception handling (browsers since 2022) `-Oz` is as fast as `-O3` and about 12% smaller compressed.
+`browser_js` has no WebAssembly and stays at `-O3`.
+
+#### The browser runtime (`browser_rts`)
+With `browser` every change of the program means running `emcc`.
+`browser_rts` builds the runtime once; a program is then compiled to a combinator file in seconds
+and fetched at run time:
+```
+mhs -tbrowser_rts [--embed-ffis PKG:...] -o rts.js Main src/runtime/web/rts-web.js   # once
+mhs -o app.comb Main                                                                 # per change
+```
+`src/runtime/web/rts-web.js` fetches `app.comb` (or `Module.combUrl`, the `data-comb` attribute of the
+script tag, or in node the `MHS_COMB` environment variable) and runs it.
+The runtime's FFI table has the foreign imports of the program it was built with and of the `--embed-ffis`
+packages; a program with other foreign imports needs a runtime built for it.
+A `.combffi` file (`mhs -o app.combffi Main`) lists the foreign imports of the program after a `#####FFI` line, so a tool can tell when that is.
+
+#### Embedded JavaScript files
+JavaScript files can be embedded in the generated output by giving `FILE.js` on the command line
+(e.g., a JavaScript library used via the FFI).
+A target supports this if it has a `js` key in `mhs.conf` giving the C compiler option to use
+(`js = "--pre-js"` for emscripten); for other targets the files are ignored.
+Installed packages can also carry JavaScript files, in a `jsbits` directory next to the package
+(mcabal puts the `js-sources` of a package there); these are embedded in the same way.
+
+The embedded files go through emscripten's JavaScript optimizer, which removes definitions that nothing uses.
+A definition is used when its name occurs in the code of a `foreign import javascript`
+(or in JavaScript code that is used); a function reached only through a computed name
+(`globalThis["f" + x]()`) is invisible to it.
+
 ## Preprocessor
 
-Sadly, many Haskell packages need the C preprocessor. MicroHs uses `cpphs`, and the distribution contains the combinator code for it, so `make` builds `bin/cpphs`. The symbol `__MHS__` is defined when compiling with MicroHs. As in GHC, so are `OS_HOST_OS` and `ARCH_HOST_ARCH` (and `OS_BUILD_OS` and `ARCH_BUILD_ARCH`), where `OS` and `ARCH` are the values of `System.Info.os` and `System.Info.arch`, which are the names GHC uses, e.g., `darwin_HOST_OS`, `linux_HOST_OS`, `aarch64_HOST_ARCH`, and `x86_64_HOST_ARCH`. On Windows the system is `mingw32` when the runtime is compiled with MinGW (as for GHC), and `windows` otherwise, e.g., with `cl`.
+Sadly, many Haskell packages need the C preprocessor. MicroHs uses `cpphs`, and the distribution contains the combinator code for it, so `make` builds `libexec/cpphs`. The compiler runs the `cpphs` in the `libexec` directory next to its own `bin` directory (`~/.mcabal/libexec` when installed), so it does not have to be in the `PATH`. If there is no such file, it runs the `cpphs` in the `PATH`. The symbol `__MHS__` is defined when compiling with MicroHs. As in GHC, so are `OS_HOST_OS` and `ARCH_HOST_ARCH` (and `OS_BUILD_OS` and `ARCH_BUILD_ARCH`), where `OS` and `ARCH` are the values of `System.Info.os` and `System.Info.arch`, which are the names GHC uses, e.g., `darwin_HOST_OS`, `linux_HOST_OS`, `aarch64_HOST_ARCH`, and `x86_64_HOST_ARCH`. On Windows the system is `mingw32` when the runtime is compiled with MinGW (as for GHC), and `windows` otherwise, e.g., with `cl`.
 
 ---
 
@@ -476,7 +671,7 @@ With the `-C` flag the compiler writes its internal cache of compiled modules to
 ## Environment variables
 
 * `MHSDIR` the directory where `lib/` and `src/runtime/` are expected to be.  By default this is found relative to the `mhs` binary.
-* `MHSCPPHS` command to use for `-XCPP`.  Defaults to `cpphs`.
+* `MHSCPPHS` command to use for `-XCPP`.  Defaults to the `cpphs` that comes with `mhs`, see [Preprocessor](#preprocessor).
 * `MHSHSC2HS` command to use for `.hsc` files.  Defaults to `hsc2hs`.
 * `NO_COLOR` disables colored error messages.
 
@@ -500,6 +695,7 @@ Commands can be abbreviated to any unique prefix, e.g., `:t` for `:type`.
 | `:defs` | Show the current definitions |
 | `:type EXPR` | Show the type of `EXPR` |
 | `:kind TYPE` | Show the kind of `TYPE` |
+| `:browse MOD` | Show what module `MOD` exports, with unqualified names |
 | `:main ARGS` | Run `main` with the given arguments |
 | `:save [FILE]` | Save the current definitions to a file |
 | `:edit [FILE]` | Edit a file, or the location of the last error, and then reload |
@@ -543,6 +739,30 @@ The input line can be edited with Emacs-like keys:
 During an incremental search (Ctrl-R), typed characters extend the search string, Ctrl-R finds the next older match, Backspace undoes the last step, and Ctrl-G aborts the search. Any other key accepts the found line and then performs its usual action.
 
 All input lines are saved in `~/.mhsi`, which is read at startup so the history persists between sessions.
+
+## Language server
+
+`mhs-lsp` is a language server, using the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/), that lets an editor use the compiler.  `make install` installs it in `~/.mcabal/bin`.  It gives
+* error messages, when a file is opened or saved,
+* the type of a name when the mouse hovers over it,
+* go to definition,
+* completion of names.
+
+Types, definitions, and completion work for the top level names that are in scope (defined in the module or imported), but not for local variables.  The compiler stops at the first error, so there is at most one error message per file.
+
+The server talks to the editor over standard input and output.  It finds modules and packages the way `mhs` does.  The source directory of each file the editor opens is added to the module search path; for a module `A.B.C` in `/x/y/A/B/C.hs` that is `/x/y`.  So are the `hs-source-dirs` of its package, as `mhs` gets them (`impl(mhs)` is true), from the nearest `.cabal` file in the directory of the file or above it.  Imported modules are read from disk, so changes in an imported module are seen when it is saved.
+
+The flags are:
+* `--on-change` check a file after every edit, not only when it is opened or saved
+* `-v` log each check, and its time, on standard error
+* `-iPATH` add `PATH` to the module search path
+* `-aPATH` add `PATH` to the package search path
+* `-CR[PATH]` start from a saved [compilation cache](#compilation-cache)
+* `--lib-source=PATH` add `PATH` to the directories with package sources
+
+The installed packages have no sources, so going to the definition of a library name only works with `--lib-source`.  For `base`, give it the `lib` directory of a MicroHs checkout of the same version; for a package from Hackage, the directory of its `.cabal` file.  The flag may be repeated, and `PATH` may have several directories separated by `:`.
+
+There is a VS Code extension in [`src/LSP/vscode`](../src/LSP/vscode/README.md).  It also puts a **Run** link above `main`, which runs the program with `mhs -r`.  VS Code only starts the extension in a trusted folder, not in Restricted Mode.  For other editors, configure `mhs-lsp` as the language server for Haskell; [`src/LSP/README.md`](../src/LSP/README.md) shows how for Neovim, Helix, and Emacs, and describes how the server works.
 
 ## Targets
 
@@ -590,6 +810,63 @@ Only code compiled with `-T` has counters, so, e.g., functions from installed pa
 
 For overall numbers, use `+RTS -v -RTS`, which prints the number of reductions, allocated cells, garbage collections, etc. In interactive mode, `:set +s` shows the time, reductions, and allocated cells for each evaluation.
 
+### Sampling hot function nodes
+
+`+RTS -S -RTS` samples the evaluation, and prints the hottest function nodes of the graph when the program exits. It is also how the JIT finds what to compile: with `+RTS -j -RTS` the nodes that get hot are compiled to machine code (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). It needs no special compilation, but the runtime must have been compiled with `WANT_SAMPLE` (the default on Unix).
+
+In a combinator graph most functions only exist at run time: a function value is any partial application, e.g., an overloaded function applied to its dictionary. So what is sampled is function nodes in the graph, not definitions.
+
+Every `N` reductions (`-S[N]`, default 1000) the sampler looks at the spine of the node that is being evaluated. The application nodes inside the outermost one are the candidates: partial applications and their parts. The outermost node is not a candidate, since it is the redex, which is overwritten in place, e.g., by every iteration of a loop. Each candidate is counted by its address in a hash table. A node that is built for one call never shows up again, so only shared nodes get counts. Of the candidates that recur, the outermost one that is not a redex is taken to be the function, and gets a count as the outermost. (A redex is an expression whose value is a function, e.g., `C f g x` applied to `y`; it recurs while it is evaluated, but it is evaluated once, and the function is inside it.) When that count reaches the threshold (`-S[N,T]`, default 8), the node is hot.
+
+The report has the share of the samples that had a recurring candidate, the number of nodes that got hot, and the 30 nodes with the most hits: their hits, how often they were the outermost, their address, and the head of their spine. The 10 hottest nodes are also written to `mhs-sample-NN.comb` in the current directory, in the [combinator file format](COMB.md), which `hReflect` from `Mhs.Reflect` turns into lambda expressions.
+
+Sampling costs nothing when it is off, and about 3% of the time when it is on (1% more instructions, measured on a compile of the compiler): the evaluator already counts down the reductions of a thread's time slice, and with sampling it counts down a sample interval instead, and the time slice is as many of them as fit in it. The limits, and why:
+* One sample per 1000 reductions. Sampling every 10 reductions finds the same hot nodes at the same time, so coarse sampling is good enough.
+* A table with an entry per 256 cells of the heap, rounded up to a power of 2, i.e., 2^18 entries for the default heap. The recurring nodes are live, so the heap bounds how many there can be. A node that misses its slot decrements the count there, and takes the slot over when it reaches 0, so the slot keeps the node that is hit most. With 2^14 entries about 10% of the recurring nodes in the compiler were lost to collisions.
+* At most 32 nodes down a spine, to bound the cost of a sample.
+* A threshold of 8. That gives a good trade-off between speed and code size: a compile of the compiler takes ~3.6 s (~13 MB of code), compared to ~4.1 s (~8 MB) at a threshold of 20.
+* Entries for nodes that are freed are dropped at every garbage collection, since their addresses are reused.
+
+### Compiling functions to machine code
+
+`compile` from `Mhs.Compile` compiles a function to machine code, with the JIT compiler in the runtime (see [JIT.md](JIT.md) for how it works internally):
+```haskell
+import Mhs.Compile
+
+nfib :: Int -> Int
+nfib n = if n < 2 then 1 else nfib (n - 1) + nfib (n - 2) + 1
+
+main :: IO ()
+main = do
+  let nfib' = compile nfib
+  print (nfib' 30)
+```
+`compile f` is a function that does what `f` does. It is compiled when it is first used; `compileIO :: a -> IO a` compiles when the action is run.
+
+What is compiled is the function value as it is in the graph when it is compiled, i.e., a partial application and the partial applications it is made of (see [Sampling hot function nodes](#sampling-hot-function-nodes)). So `compile (f d)` compiles `f` for the dictionary `d`. Only what has been evaluated is code, so compile a function after it has been used, not before. The code calls the evaluator for what it does not contain: redexes (which is where `error` calls are), values that are not functions, and functions that are too far away (code for at most 4000 application nodes is compiled at a time). A function that is used and is already compiled is not called: it is compiled again as a part of the new function, from what it was compiled from. The exception is a recursive function, which is a function of its own, and is called.
+
+The JIT compiler is included in runtimes with the assembly evaluator: ARM64 and x86-64 on Unix (`WANT_JIT`, which follows `HAS_ASM`). In other runtimes `compile` returns its argument, and it does that everywhere for what is not a function and for what it cannot compile. A compiled function is [serialized](#serialization) as the function it was compiled from, and it is compiled again when it is read and used. (The compiler makes some functions of its own out of parts of a function, e.g., out of a local function. Such a function is serialized as a graph that the compiler makes for it.)
+
+`+RTS -j -RTS` compiles without any `compile` in the program: each function node that the sampler finds hot is compiled, and the node is made an indirection to the code, so everything that uses the function uses the code from then on. `-j[N[,T]]` sets the sample interval and the threshold, as for `-S`. With `-S` as well, the report at exit also has the number of nodes that were compiled, why the others were not, and the size of the code. A compile of the compiler takes ~4.0 s with `-j` and ~12.2 s without (Apple Silicon, December 2026). It is off by default, and a function with ticks (see [Profiling](#profiling)) is not compiled, so the counts stay right.
+
+`+RTS -dj -RTS` prints what is compiled. First the lambda expression that the function was decompiled to, after `=== JIT decompiled ===`. If the compiler rearranges it (it moves a `case` into a `case` that it scrutinizes), the result follows after `=== JIT converted ===`. The compiler makes functions of its own out of parts of it, e.g., out of a local function, and then comes each function that is compiled, with its lambda expression and its code. The code is a list of blocks, e.g., `ALLOC_BLOCK 2 L2`, each followed by its machine instructions:
+```
+=== JIT self arity=1 nbytes=596 nrefs=1 ===
+\ x1 ->
+  case < x1 2 of
+    C_0_0 ->
+      + (+ (self (- x1 1)) (self (- x1 2))) 1
+    C_1_0 ->
+      1
+; CHECK_STACK 3 L14
+  0000: d1006288    sub x8, x20, #24
+  0004: eb15011f    cmp x8, x21
+  0008: 540013a3    b.lo L14
+; CHECK_ARITY 1 L0
+  000c: cb140268    sub x8, x19, x20
+...
+```
+
 ## Debugging
 
 * `Debug.Trace` has the usual `trace` functions.
@@ -605,9 +882,12 @@ Programs compiled with MicroHs, including `mhs` itself, take runtime flags betwe
 
 * `-HSIZE` set the heap size to `SIZE` cells. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `50M`.
 * `-KSIZE` set the stack size to `SIZE` entries. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `300k`.
-* `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, and garbage collections. Can be repeated for more output.
+* `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, garbage collections, and functions compiled to machine code, with the time that the compiler took. Can be repeated for more output.
 * `-T` print how many times each function was called, for a program compiled with `-T` (see [Profiling](#profiling)).
 * `-B` ring the bell on every garbage collection.
+* `-S[N[,T]]` sample the evaluation about every `N` reductions (default 1000), and print the hottest function nodes when the program exits; a node is hot when it has been the function in `T` samples (default 8). Only in a runtime compiled with `WANT_SAMPLE` (see [Sampling hot function nodes](#sampling-hot-function-nodes)).
+* `-j[N[,T]]` compile the function nodes that get hot to machine code while the program runs; `N` and `T` are as for `-S` (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). In a runtime without the JIT compiler it does nothing.
+* `-dj` print the code of each function that the JIT compiler compiles (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). Only in a runtime with the JIT compiler.
 * `-rFILE` read the combinators from `FILE` instead of `out.comb` (for `mhseval`).
 * `-oFILE` read the program, run a garbage collection, and write the resulting graph to `FILE`.
 
@@ -646,7 +926,8 @@ To get a consistent set of packages, MicroCabal uses Stackage (nightly by defaul
 ## Installed package organization
 
 Packages are installed in `~/.mcabal/` (or `$CABALDIR`) with the following layout:
-* `bin/` installed binaries, initially `mhs`, `cpphs`, and `mcabal`
+* `bin/` installed binaries, initially `mhs`, `mcabal`, and `mhs-lsp`
+* `libexec/` programs that `mhs` runs, i.e., `cpphs`
 * `mhs-VER/` installed files for a given `mhs` version
 * `mhs-VER/packages/` a `PKG.pkg` file for each library package and (maybe) a directory `PKG/` that contains `data/`, `include/`, and `cbits/` for the package
 * `mhs-VER/.../MODULE.txt` a file for each installed module, containing the name of the package that has that module
@@ -825,6 +1106,7 @@ The runtime system is written in C and is mainly in `src/runtime/eval.c`. It is 
 The runtime also contains:
 * A mark-scan garbage collector.
 * Lightweight threads (for `Control.Concurrent`, `MVar`, and STM), with non-blocking IO where available. Threads are preemptive: the running thread is switched out after a fixed number of reductions, 100000 by default. This can be changed by compiling the runtime with `-DSLICE=N`, e.g., `mhs -optc -DSLICE=10000 ...`.
+* Concurrent engines (`Mhs.Engine`, enabled with `WANT_ENGINES`), each running an isolated evaluator in its own OS thread and communicating via `ByteString` mailboxes.
 * Weak pointers with finalizers. When the key of a weak pointer dies, its finalizer runs in a new thread, so output from a finalizer can be interleaved with output from other threads.
 * Bignums for `Integer`, using [imath](https://github.com/creachadair/imath) (included) or [GMP](https://gmplib.org/). There is also an implementation in Haskell (see [Implementations of `Integer`](#implementations-of-integer)).
 * Serialization and deserialization of arbitrary expressions, preserving sharing and cycles, using the [combinator file format](COMB.md). The only exceptions are C pointers (e.g., file handles) other than `stdin`, `stdout`, and `stderr`.
@@ -854,13 +1136,14 @@ An IO action is a function that takes a world token and returns a pair of the re
 Each thread has a root node, its IO action applied to a world token, and the scheduler evaluates the root of the thread at the front of the run queue. When the thread's time slice runs out, or the thread blocks, e.g., on an `MVar`, the thread's stack is simply thrown away, and the next thread runs. All reductions have been done in place in the graph, so evaluating the root again later resumes the computation where it left off. Exception handlers are set up again when the evaluation passes the `catch`.
 
 ### Configuration
-The runtime is configured for each platform by a `config.h` in a subdirectory of `src/runtime/`. It contains a number of `WANT_` macros that select functionality, e.g., `WANT_STDIO` (file I/O), `WANT_FLOAT32`/`WANT_FLOAT64` (floating point), `WANT_INT64` (64 bit integers on 32 bit platforms), `WANT_IMATH` and `WANT_GMP` (which implementation of `Integer` to use), `WANT_DIR`, `WANT_TIME`, `WANT_SOCKET`, etc. It also defines how to do platform specific things, such as finding the first set bit. Platform specific code goes in `extra.c` in the same directory.
+The runtime is configured for each platform by a `config.h` in a subdirectory of `src/runtime/`. It contains a number of `WANT_` macros that select functionality, e.g., `WANT_STDIO` (file I/O), `WANT_FLOAT32`/`WANT_FLOAT64` (floating point), `WANT_INT64` (64 bit integers on 32 bit platforms), `WANT_IMATH` and `WANT_GMP` (which implementation of `Integer` to use), `WANT_DIR`, `WANT_TIME`, `WANT_SOCKET`, `WANT_THREADS` (thread pool for `safe` FFI), `WANT_ENGINES` (concurrent engines), etc. It also defines how to do platform specific things, such as finding the first set bit. Platform specific code goes in `extra.c` in the same directory.
 
 Some other macros control how the runtime works. These are set in `config.h`:
 * `GCRED` do some reductions during garbage collection (see [Combinators](#combinators)).
 * `INTTABLE` share the cells for small integers (from -10 to 255).
 * `SANITY` do some sanity checks during evaluation.
 * `STACKOVL` check for stack overflow.
+* `WANT_SAMPLE` include the sampler for hot function nodes, `+RTS -S` (see [Sampling hot function nodes](#sampling-hot-function-nodes)). It is on in `unix/config.h`.
 * `WANT_KPERF` make `+RTS -v` also print the number of instructions executed, using the CPU's performance counters. This only works on some CPUs, see the comment in `unix/config.h`.
 
 These have defaults, and can be set with `-D`, e.g., `mhs -optc -DMARK_PFQ=0 ...`:
@@ -914,7 +1197,7 @@ Requirements:
 Contributions are very welcome!  Bug reports, missing library functions, ported packages, and compiler improvements are all appreciated. Open an issue or a pull request at [github.com/augustss/MicroHs](https://github.com/augustss/MicroHs). See also the [AI policy](../AI-POLICY.md).
 
 ## Building
-* `make` builds `bin/mhs`, `bin/cpphs`, and `bin/mcabal` from the C files in `generated/`.
+* `make` builds `bin/mhs`, `libexec/cpphs`, and `bin/mcabal` from the C files in `generated/`.
 * `make bin/gmhs` builds the compiler with GHC, which is convenient while developing. The interactive mode only works in a compiler built by MicroHs, though.
 * `make newmhs` (or `make newmhsz`, which compresses the combinators) rebuilds `bin/mhs` and `generated/mhs.c` to include changes to the compiler. It uses `bin/gmhs`, so it needs GHC.
 * `make bootstrap` checks that the compiler can still compile itself.

@@ -67,6 +67,7 @@ import Data.String(IsString(..))
 import Data.String.Interpolate(interpolateRaw, interpolateValue, interpolateAppend, interpolateEmpty, interpolateFinalize)
 import Data.Records(HasField(..), SetField(..), composeSet)
 import Data.Traversable(Traversable(..))
+import Mhs.Wasm.Prim()  -- _jsAwaitResult, for MicroHs.Desugar.jsAwait
 import {-# SOURCE #-} Data.Typeable(Typeable(..), _mkTyCon, gcast1, gcast2)
 import Text.ParserCombinators.ReadPrec((+++), pfail, prec, step, reset)
 import Text.Read.Internal(Read(..), readListDefault, readListPrecDefault, parens, expectP, readField)

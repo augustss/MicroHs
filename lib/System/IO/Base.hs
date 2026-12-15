@@ -33,6 +33,7 @@ module System.IO.Base(
 
   hIsTerminalDevice,
   hFileSize,
+  hSetFileSize,
   ) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
@@ -42,6 +43,7 @@ import Control.Exception.Internal(bracket)
 import Control.Monad
 import Control.Monad.Fail
 import Data.Bool
+import Data.Bounded
 import Data.Char
 import Data.Eq
 import Data.Function
@@ -67,15 +69,16 @@ import System.IO.Open
 import System.IO.Unsafe
 
 -- BFILE stuff
-foreign import ccall "closeb"       c_closeb       ::                 Ptr BFILE -> IO ()
-foreign import ccall "flushb"       c_flushb       ::                 Ptr BFILE -> IO ()
-foreign import ccall "getb"         c_getb         ::                 Ptr BFILE -> IO Int
-foreign import ccall "ungetb"       c_ungetb       :: Int ->          Ptr BFILE -> IO ()
-foreign import ccall "putb"         c_putb         :: Int ->          Ptr BFILE -> IO ()
-foreign import ccall "writeb"       c_writeb       :: Ptr a -> Int -> Ptr BFILE -> IO Int
-foreign import ccall "readb"        c_readb        :: Ptr a -> Int -> Ptr BFILE -> IO Int
-foreign import ccall "isattyb"      c_isattyb      ::                 Ptr BFILE -> IO Int
-foreign import ccall "filesizeb"    c_filesizeb    ::                 Ptr BFILE -> IO Int64
+foreign import ccall unsafe "closeb"       c_closeb       ::                 Ptr BFILE -> IO ()
+foreign import ccall unsafe "flushb"       c_flushb       ::                 Ptr BFILE -> IO ()
+foreign import ccall unsafe "getb"         c_getb         ::                 Ptr BFILE -> IO Int
+foreign import ccall unsafe "ungetb"       c_ungetb       :: Int ->          Ptr BFILE -> IO ()
+foreign import ccall unsafe "putb"         c_putb         :: Int ->          Ptr BFILE -> IO ()
+foreign import ccall unsafe "writeb"       c_writeb       :: Ptr a -> Int -> Ptr BFILE -> IO Int
+foreign import ccall unsafe "readb"        c_readb        :: Ptr a -> Int -> Ptr BFILE -> IO Int
+foreign import ccall unsafe "isattyb"      c_isattyb      ::                 Ptr BFILE -> IO Int
+foreign import ccall unsafe "filesizeb"    c_filesizeb    ::                 Ptr BFILE -> IO Int64
+foreign import ccall unsafe "setfilesizeb" c_setfilesizeb :: Int64 ->        Ptr BFILE -> IO Int
 
 ----------------------------------------------------------
 
@@ -90,21 +93,21 @@ hClose h =
     hCloseReal h
 
 hCloseReal :: Handle -> IO ()
-hCloseReal h = do
-  m <- getHandleState h
-  case m of
-    HClosed -> return ()
-    HSemiClosed -> return ()
-    _ -> do
-      killHandle h
-      withHandleAny h c_closeb
-  setHandleState h HClosed
+hCloseReal h =
+  modifyHandleState h $ \ m -> do
+    case m of
+      HClosed -> return ()
+      HSemiClosed -> return ()
+      _ -> do
+        killHandle h
+        withHandleAny h c_closeb
+    return (HClosed, ())
 
 hFlush :: Handle -> IO ()
 hFlush h = withHandleWr h c_flushb
 
-hGetChar :: Handle -> IO Char
-hGetChar h = withHandleRd h $ \ p -> do
+hGetCharB :: Handle -> Ptr BFILE -> IO Char
+hGetCharB h p = do
   c <- c_getb p
   if c == (-1::Int) then
     ioErrH h EOF "hGetChar"
@@ -113,9 +116,12 @@ hGetChar h = withHandleRd h $ \ p -> do
   else
     return (chr c)
 
+hGetChar :: Handle -> IO Char
+hGetChar h = withHandleRd h $ hGetCharB h
+
 hLookAhead :: Handle -> IO Char
 hLookAhead h = withHandleRd h $ \ p -> do
-  c <- hGetChar h
+  c <- hGetCharB h p
   c_ungetb (ord c) p
   return c
 
@@ -165,22 +171,31 @@ hGetLine h = loop ""
 getLine :: IO String
 getLine = hGetLine stdin
 
+hPutCharRaw :: Handle -> Char -> IO ()
+hPutCharRaw h c
+  | i `primIntAnd` 0x1ff800 == 0xd800 = ioErrH h InvalidArgument "hPutChar: surrogate"
+  | otherwise = withHandleAny h $ c_putb i
+  where i = ord c
+
+hPutStrRaw :: Handle -> String -> IO ()
+hPutStrRaw h = mapM_ (hPutCharRaw h)
+
 writeFile :: FilePath -> String -> IO ()
 writeFile p s = do
   h <- openFile p WriteMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 writeBinaryFile :: FilePath -> String -> IO ()
 writeBinaryFile p s = do
   h <- openBinaryFile p WriteMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 appendFile :: FilePath -> String -> IO ()
 appendFile p s = do
   h <- openFile p AppendMode
-  hPutStr h s
+  hPutStrRaw h s
   hClose h
 
 {-
@@ -210,17 +225,28 @@ readBinaryFile p = do
 
 -- Lazy hGetContents
 hGetContents :: Handle -> IO String
-hGetContents h = withHandleRd h $ \ p -> do
-  c <- c_getb p
-  if c == (-1::Int) then do
-    hClose h                           -- EOF, so close the handle
-    setHandleState h HSemiClosed       -- but still allow a regular close
-    return ""
-  else if c `primIntAnd` 0x1ff800 == 0xd800 then
-    ioErrH h InvalidArgument "hGetContents: surrogate"
-  else do
-    cs <- unsafeInterleaveIO (hGetContents h)
-    return (chr c : cs)
+hGetContents h = do
+  modifyHandleState h $ \ m -> do
+    unless (m == HRead || m == HReadWrite) (error "Bad Handle mode")
+    return (HSemiClosed, ())
+  hGetContentsRaw h
+
+hGetContentsRaw :: Handle -> IO String
+hGetContentsRaw h =
+  withHandleAny h $ \ p -> do
+    c <- c_getb p
+    if c == (-1::Int) then do
+      -- EOF, so close the handle (unless stdin).
+      -- The handle state is already HSemiClosed.
+      unless (h == stdin) $ do
+        killHandle h
+        c_closeb p
+      return ""
+    else if c `primIntAnd` 0x1ff800 == 0xd800 then
+      ioErrH h InvalidArgument "hGetContents: surrogate"
+    else do
+      cs <- unsafeInterleaveIO (hGetContentsRaw h)
+      return (chr c : cs)
 
 getContents :: IO String
 getContents = hGetContents stdin
@@ -261,7 +287,7 @@ splitTmp tmpl =
 
 -- Create a temporary file, take a prefix and a suffix
 -- and returns a malloc()ed string.
-foreign import ccall "tmpname" c_tmpname :: CString -> CString -> IO CString
+foreign import ccall unsafe "tmpname" c_tmpname :: CString -> CString -> IO CString
 
 chkNull :: String -> CString -> CString
 chkNull s p | p == nullPtr = error s
@@ -325,9 +351,29 @@ hIsTerminalDevice h = do
     return (i /= 0)
 
 hFileSize :: Handle -> IO Integer
-hFileSize h = do
-  i <- withHandleAny h c_filesizeb
-  if i < 0 then
-    ioErrH h InvalidArgument "hFileSize"
-   else
-    return (toInteger i)
+hFileSize h =
+  withHandleLocked h $ \ st p ->
+    case st of
+      HClosed     -> ioError (mkIOError illegalOperationErrorType "hFileSize" (Just h) Nothing)
+      HSemiClosed -> ioError (mkIOError illegalOperationErrorType "hFileSize" (Just h) Nothing)
+      _ -> do
+        i <- c_filesizeb p
+        if i < 0 then
+          ioErrH h InvalidArgument "hFileSize"
+         else
+          return (toInteger i)
+
+hSetFileSize :: Handle -> Integer -> IO ()
+hSetFileSize h sz =
+  withHandleLocked h $ \ st p ->
+    case st of
+      HWrite     -> go p
+      HReadWrite -> go p
+      _          -> ioError (mkIOError illegalOperationErrorType "hSetFileSize" (Just h) Nothing)
+  where
+    go p = do
+      when (sz < 0 || sz > toInteger (maxBound :: Int64)) $
+        ioError (IOError (Just h) InvalidArgument "hSetFileSize" "size out of range" Nothing Nothing)
+      r <- c_setfilesizeb (fromInteger sz) p
+      when (r < 0) $
+        ioError (IOError (Just h) IllegalOperation "hSetFileSize" "cannot set file size" Nothing Nothing)

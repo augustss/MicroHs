@@ -79,6 +79,13 @@ addAll xs = map (expensive 5) xs
 addAll2 :: Int -> [Int] -> [Int]
 addAll2 k xs = map (expensive k) xs
 
+-- Shared partial applications compiled to B' and Z must also share (expensive k).
+useBB :: Int -> (Int -> Int) -> Int -> Int
+useBB k f x = expensive k (f x)
+
+useZ :: Int -> Int -> Int -> Int
+useZ k _ = expensive k
+
 main :: IO ()
 main = do
   check "monomorphic" $ do print (size (build [3,1,2])); print (size (build [5,4]))
@@ -87,3 +94,5 @@ main = do
   check "built dictionary" $ mapM_ (print . h) [1, 2, 3]
   check "constant" $ do print (addAll [1,2]); print (addAll [3])
   check "argument" $ do print (addAll2 10 [1,2,3]); print (addAll2 20 [4])
+  check "B'" $ let f = useBB 10 in do print (f (+ 1) 5); print (f (+ 2) 6); print (f (* 3) 7)
+  check "Z"  $ let f = useZ  10 in do print (f 1 5); print (f 2 6); print (f 3 7)

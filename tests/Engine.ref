@@ -1,0 +1,15 @@
+main: EngineId#1
+neg-heap: ok
+neg-stack: ok
+self-send: ok
+child-stdout
+ping-pong: ok
+pre-queued: ok
+args: worker|["a","b"] / <mhs_init>|[]
+from-bs: ok
+exit-with: ok
+child-errors: ok
+timeout-kill: ok
+deadlock: ok
+busy-receivers: aa bb cc
+workers: w1=1225 w2=1225 w3=1225 w4=1225 w5=1225 w6=1225 w7=1225 w8=1225

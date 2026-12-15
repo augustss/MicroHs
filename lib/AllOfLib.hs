@@ -133,12 +133,14 @@ import Foreign.C
 import Foreign.C.Error
 import Foreign.C.String
 import Foreign.C.Types
+import Foreign.Concurrent
 import Foreign.ForeignPtr
 import Foreign.ForeignPtr_Type
 import Foreign.Marshal
 import Foreign.Marshal.Alloc
 import Foreign.Marshal.Array
 import Foreign.Marshal.Error
+import Foreign.Marshal.Pool
 import Foreign.Marshal.Utils
 import Foreign.Ptr
 import Foreign.StablePtr
@@ -151,13 +153,15 @@ import Numeric.Natural
 import Mhs.Arr
 import Mhs.Array
 import Mhs.Builtin
+import Mhs.Compile
+import Mhs.Engine
 import Mhs.MutArr
 import Mhs.MutUArr
 import Mhs.UArr
 import Mhs.Print
 import Mhs.Reflect
 import Mhs.Extract
-import Mhs.IntMap
+import Mhs.WordMap
 import Mhs.Text.ParserComb
 import Mhs.Text.PrettyPrint.HughesPJLite
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
@@ -168,7 +172,9 @@ import System.Console.GetOpt
 --import System.Console.SimpleReadline
 import System.Directory
 import System.Environment
+import System.Environment.Blank
 import System.Exit
+import System.FilePath
 import System.IO
 import System.IO.Base
 import System.IO_Handle
@@ -189,6 +195,7 @@ import System.Timeout
 import Text.Printf
 import Text.Read
 import Text.Show
+-- import Text.Show.Functions  -- orphan Show (a -> b) breaks Error65 when cached
 import Unsafe.Coerce
 
 main :: IO ()

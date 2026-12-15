@@ -243,6 +243,7 @@ closedir(DIR *d)
 }
 
 #define MKDIR(s, m) mkdir(s)
+#define RMDIR(s) _rmdir(s)
 
 int
 setenv(const char *name, const char *value, int overwrite)
@@ -348,6 +349,28 @@ get_file_size(const char *path)
   return st.st_size;
 }
 
+char *
+canon_path(const char *path)
+{
+  size_t len = strlen(path) + 1024;
+  char *buf = malloc(len);
+  char *r;
+  if (buf == NULL)
+    return NULL;
+  r = _fullpath(buf, path, len);
+  if (r == NULL)
+    free(buf);
+  return r;
+}
+
+int
+rename_path(const char *old, const char *new, int replace)
+{
+  if (replace)
+    return MoveFileExA(old, new, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+  return rename(old, new);
+}
+
 int64_t
 get_fd_size(int fd)
 {
@@ -371,4 +394,99 @@ get_FILE_size(FILE *f)
 }
 #endif  /* WANT_STDIO */
 
+int
+set_fd_size(int fd, int64_t size)
+{
+  if (size < 0) {
+    return -1;
+  }
+  return _chsize_s(fd, size) == 0 ? 0 : -1;
+}
+
+#if WANT_STDIO
+int
+set_FILE_size(FILE *f, int64_t size)
+{
+  int fd = _fileno(f);
+  if (fd < 0) {
+    return -1;
+  }
+  return set_fd_size(fd, size);
+}
+#endif  /* WANT_STDIO */
+
 #endif  /* defined(WANT_DIR) */
+
+#if WANT_FILE_TIME
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <time.h>
+
+/* The time of the last modification of a file, -1 on error */
+time_t
+get_file_mtime(const char *path)
+{
+  struct _stat64 st;
+
+  if (_stat64(path, &st) < 0) {
+    return -1;
+  }
+  return (time_t)st.st_mtime;
+}
+
+/* The time of the last access of a file, -1 on error */
+time_t
+get_file_atime(const char *path)
+{
+  struct _stat64 st;
+
+  if (_stat64(path, &st) < 0) {
+    return -1;
+  }
+  return (time_t)st.st_atime;
+}
+#endif  /* WANT_FILE_TIME */
+
+#if WANT_THREADS
+/* Locks and condition variables are those of the C11 <threads.h>. */
+#include <threads.h>
+#include <process.h>
+
+struct thread_start {
+  void (*fun)(void *);
+  void *arg;
+};
+
+static unsigned __stdcall
+thread_main(void *p)
+{
+  struct thread_start ts = *(struct thread_start *)p;
+  free(p);
+  ts.fun(ts.arg);
+  return 0;
+}
+
+/*
+ * Start an OS thread that runs fun(arg), with a stack of stack_size bytes.
+ * The thread is detached: it ends when fun returns, and nobody waits for it.
+ * Returns 0 if the thread cannot be started.
+ * (This is not thrd_create() from <threads.h>, which cannot set the stack size.)
+ */
+int
+thread_create(void (*fun)(void *), void *arg, size_t stack_size)
+{
+  struct thread_start *ts = malloc(sizeof *ts);
+  if (!ts)
+    return 0;
+  ts->fun = fun;
+  ts->arg = arg;
+  uintptr_t h = _beginthreadex(NULL, (unsigned)stack_size, thread_main, ts,
+                               STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+  if (h == 0) {
+    free(ts);
+    return 0;
+  }
+  CloseHandle((HANDLE)h);       /* the thread goes on without its handle */
+  return 1;
+}
+#endif  /* WANT_THREADS */

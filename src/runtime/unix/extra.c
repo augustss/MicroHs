@@ -2,6 +2,8 @@
  * See LICENSE file for full license.
  */
 
+#include <limits.h>             /* ULONG_MAX, ULLONG_MAX for the FFS selection */
+
 /*
  * Find First Set
  * This macro should be defined.
@@ -21,8 +23,10 @@
 #define FFS ffsl
 
 #elif defined(__has_builtin)
-#if __has_builtin(__builtin__ffsl)
+#if UINTPTR_MAX == ULONG_MAX && __has_builtin(__builtin_ffsl)
 #define FFS __builtin_ffsl
+#elif UINTPTR_MAX == ULLONG_MAX && __has_builtin(__builtin_ffsll)
+#define FFS __builtin_ffsll
 #endif  /* __has_builtin(__builtin_ffsl) */
 #endif  /* if defined(...) */
 #endif  /* INTPTR_MAX == 0x7fffffff */
@@ -279,6 +283,9 @@ uint64_t end_kperf(void) { return 0; }
 #elif defined(__APPLE__) && defined(__MACH__)
 #include <mach-o/dyld.h>
 #include <limits.h>
+#elif defined(__FreeBSD__)
+#include <sys/auxv.h>
+#include <limits.h>
 #endif
 
 /* Return path to executable as a null-terminated UTF-8 string. */
@@ -303,6 +310,14 @@ get_executable_path(void)
     free(buf);
     return NULL;
 
+#elif defined(__FreeBSD__)
+    /* The path the program was started by, which the kernel passes in the
+       auxiliary vector, as it does for the run-time linker's $ORIGIN */
+    char buf[PATH_MAX];
+    if (elf_aux_info(AT_EXECPATH, buf, sizeof buf) != 0)
+      return NULL;
+    return realpath(buf, NULL);
+
 #else  /* Unsupported */
     return NULL;
 #endif
@@ -315,6 +330,9 @@ get_executable_path(void)
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#if WANT_THREADS
+#include <pthread.h>
+#endif
 
 /* Encoding shared with the Haskell side */
 #define PERM_SEARCH 8
@@ -374,8 +392,15 @@ set_permissions(const char *path, int perms)
     uperms |= S_IXUSR;
   }
   uperms |= (uperms >> 3) | (uperms >> 6); /* copy user permissions to all field */
+#if WANT_THREADS
+  static pthread_mutex_t umask_mtx = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&umask_mtx);
+#endif
   mask = umask(0);                         /* grab current umask */
   umask(mask);
+#if WANT_THREADS
+  pthread_mutex_unlock(&umask_mtx);
+#endif
   uperms &= ~mask;                         /* mask new permission according to umask */
 
   uperms |= st.st_mode & ~0777;            /* copy other mode bits */
@@ -394,6 +419,19 @@ get_file_size(const char *path)
     return -1;
   }
   return st.st_size;
+}
+
+char *
+canon_path(const char *path)
+{
+  return realpath(path, NULL);
+}
+
+int
+rename_path(const char *old, const char *new, int replace)
+{
+  (void)replace;
+  return rename(old, new);
 }
 
 int64_t
@@ -419,4 +457,136 @@ get_FILE_size(FILE *f)
 }
 #endif  /* WANT_STDIO */
 
+int
+set_fd_size(int fd, int64_t size)
+{
+  if (size < 0 || size != (off_t)size) {
+    return -1;
+  }
+  return ftruncate(fd, (off_t)size) == 0 ? 0 : -1;
+}
+
+#if WANT_STDIO
+int
+set_FILE_size(FILE *f, int64_t size)
+{
+  int fd = fileno(f);
+  if (fd < 0) {
+    return -1;
+  }
+  return set_fd_size(fd, size);
+}
+#endif  /* WANT_STDIO */
+
 #endif  /* WANT_DIR */
+
+#if WANT_FILE_TIME
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <time.h>
+
+/* The time of the last modification of a file, -1 on error */
+time_t
+get_file_mtime(const char *path)
+{
+  struct stat st;
+
+  if (stat(path, &st) < 0) {
+    return -1;
+  }
+  return st.st_mtime;
+}
+
+/* The time of the last access of a file, -1 on error */
+time_t
+get_file_atime(const char *path)
+{
+  struct stat st;
+
+  if (stat(path, &st) < 0) {
+    return -1;
+  }
+  return st.st_atime;
+}
+#endif  /* WANT_FILE_TIME */
+
+#if WANT_THREADS
+/*
+ * Locks and condition variables are those of the C11 <threads.h>.
+ * A C library without it (macOS, and glibc before 2.28) gets c11threads.h instead,
+ * which implements <threads.h> with pthreads.  The test is for the header and not
+ * for the platform, so the system's own <threads.h> is used wherever there is one.
+ */
+#if defined(__STDC_NO_THREADS__)
+#define USE_C11THREADS 1
+#elif defined(__has_include)
+#if !__has_include(<threads.h>)
+#define USE_C11THREADS 1
+#endif
+#endif
+#if defined(USE_C11THREADS)
+#include "c11threads.h"
+#else
+#include <threads.h>
+#endif
+#include <pthread.h>
+#include <signal.h>
+
+struct thread_start {
+  void (*fun)(void *);
+  void *arg;
+};
+
+static void *
+thread_main(void *p)
+{
+  struct thread_start ts = *(struct thread_start *)p;
+  free(p);
+  ts.fun(ts.arg);
+  return 0;
+}
+
+/*
+ * Start an OS thread that runs fun(arg), with a stack of stack_size bytes.
+ * The thread is detached: it ends when fun returns, and nobody waits for it.
+ * Returns 0 if the thread cannot be started.
+ * (This is not thrd_create() from <threads.h>, which cannot set the stack size.)
+ */
+int
+thread_create(void (*fun)(void *), void *arg, size_t stack_size)
+{
+  struct thread_start *ts;
+  pthread_attr_t attr;
+  pthread_t thr;
+  sigset_t sigs, old;
+  int r;
+
+  ts = malloc(sizeof *ts);
+  if (!ts)
+    return 0;
+  ts->fun = fun;
+  ts->arg = arg;
+  if (pthread_attr_init(&attr) != 0) {
+    free(ts);
+    return 0;
+  }
+  (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  (void)pthread_attr_setstacksize(&attr, stack_size); /* on failure the thread gets the default size */
+  /* The thread starts with the signal mask of its creator.  Block the signals
+   * meant for the process, so they are delivered to the thread that runs
+   * Haskell (SIGINT interrupts its poll()).  A fault stays with its thread. */
+  sigfillset(&sigs);
+  sigdelset(&sigs, SIGSEGV);
+  sigdelset(&sigs, SIGBUS);
+  sigdelset(&sigs, SIGFPE);
+  sigdelset(&sigs, SIGILL);
+  sigdelset(&sigs, SIGTRAP);
+  (void)pthread_sigmask(SIG_BLOCK, &sigs, &old);
+  r = pthread_create(&thr, &attr, thread_main, ts);
+  (void)pthread_sigmask(SIG_SETMASK, &old, 0);
+  (void)pthread_attr_destroy(&attr);
+  if (r != 0)
+    free(ts);
+  return r == 0;
+}
+#endif  /* WANT_THREADS */

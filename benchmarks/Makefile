@@ -6,6 +6,7 @@
 #   make clean          -- remove compiled executables (keeps .hs/.out/results)
 #   make compare REVS="v0.16.9.0 ."
 #                       -- compare versions with compare.sh, see README.md
+#   make jit            -- time the JIT compilers with jit.sh, see README.md
 #
 MHS      = bin/mhs
 MHSFLAGS = -ilib -ibenchmarks -CR
@@ -14,7 +15,7 @@ REVS     = .
 
 BENCHMARKS = NFib TightIntLoop NumericIntegration FibInteger FibInt FibTail PrimesSieve MergeSort ExprEval ForkJoin ListFusion
 
-.PHONY: build bench clean cachelib compare
+.PHONY: build bench clean cachelib compare jit
 
 # Each benchmark below is a separate mhs invocation, and every one of them
 # pulls in the base library. Priming ../.mhscache once up front
@@ -36,6 +37,9 @@ bench: build
 
 compare:
 	./compare.sh -n $(RUNS) $(REVS)
+
+jit:
+	./jit.sh -m $(MHS) -n $(RUNS)
 
 clean:
 	rm -f *.exe

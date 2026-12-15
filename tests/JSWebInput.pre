@@ -1,0 +1,5 @@
+// For testjswebinput: supply the input from the JavaScript event loop, as the page of web-mhs does.
+Module.onRuntimeInitialized = function () {
+  setTimeout(function () { Module._set_input_char(104); }, 50);
+  setTimeout(function () { Module._set_input_char(105); }, 100);
+};

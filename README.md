@@ -1,3 +1,5 @@
+<img src="doc/microhs-logo.jpg" alt="MicroHs" width="420">
+
 # Micro Haskell
 
 MicroHs (`mhs`) is a compiler for an extended subset of Haskell 2010, with many GHC extensions. It compiles to combinators that are executed by a small, portable runtime system written in C. The compiler can compile itself, and all you need to build it is a C compiler; no Haskell compiler is required. The runtime is small enough to run on micro-controllers.
@@ -11,7 +13,7 @@ git clone --depth=1 https://github.com/augustss/MicroHs.git
 cd MicroHs
 make install
 ```
-This installs `mhs`, `cpphs`, and `mcabal` (for installing packages) in `~/.mcabal/bin`, together with the compiled `base` package. Add `~/.mcabal/bin` to your `PATH`.
+This installs `mhs` and `mcabal` (for installing packages) in `~/.mcabal/bin`, together with the compiled `base` package. Add `~/.mcabal/bin` to your `PATH`. The C preprocessor that `mhs` uses, `cpphs`, is installed in `~/.mcabal/libexec`, where `mhs` finds it. It also installs `mhs-lsp`, a [language server](doc/MicroHs.md#language-server) that gives editors like VS Code error messages, types on hover, go to definition, and completion.
 
 On Windows, make sure `cl` is in the path and use `nmake -f Makefile.windows install`.
 

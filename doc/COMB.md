@@ -108,6 +108,7 @@ A `.combffi` file has two more sections after the end marker, which the runtime 
 memcpy = ImpStatic [] IFunc "memcpy" :: Ptr () -> Ptr () -> CSize -> IO ()
 ...
 ```
+An import of a C function that is not marked `unsafe` is written as `ImpThread (ImpStatic ...)`; in the combinator file its name has an `@` in front (`^@f`).
 The second one has the name of each definition, after its label:
 ```
 #####Names

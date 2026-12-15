@@ -60,6 +60,11 @@
 #define WANT_DIR 1
 
 /*
+ * Include file modification and access times
+ */
+#define WANT_FILE_TIME 1
+
+/*
  * Include time_t type
  */
 #define WANT_TIME 1
@@ -98,6 +103,20 @@
 #define WANT_SOCKET 1
 
 /*
+ * Call foreign imports that are marked safe on other OS threads,
+ * so the Haskell threads keep running while the C function does.
+ * This needs <threads.h> (or the replacement c11threads.h) and pthreads.
+ * Emscripten uses this configuration too, and has no threads by default.
+ */
+#if !defined(WANT_THREADS)
+#if defined(__EMSCRIPTEN__)
+#define WANT_THREADS 0
+#else
+#define WANT_THREADS 1
+#endif
+#endif
+
+/*
  * Use GMP for bignums
  */
 #if !defined(WANT_GMP)
@@ -117,6 +136,21 @@
 #endif
 
 /*
+ * Use assembly evaluator when available (e.g., ARM64, standard build config).
+ */
+#if !defined(WANT_ASM)
+#define WANT_ASM 1
+#endif
+
+/*
+ * Include the sampler for hot function nodes (+RTS -S).
+ * It costs nothing when it is not used.
+ */
+#if !defined(WANT_SAMPLE)
+#define WANT_SAMPLE 1
+#endif
+
+/*
  * Use CPU counters.
  * Only available on:
  *  - MacOS with M4 CPU
@@ -132,17 +166,20 @@
 
 
 /*
- * The ERR macro should report an error and exit.
- * If not defined, a generic one will be used.
+ * The ERR/FATAL macros should report an error and stop the engine / exit.
+ * If not defined, generic ones will be used.
  */
 /* #define ERR(s) */
 /* #define ERR1(s,a) */
+/* #define FATAL(s) */
+/* #define FATAL1(s,a) */
 
 #define GCRED    1              /* do some reductions during GC */
 #define INTTABLE 1              /* use fixed table of small INT nodes */
 #define SANITY   1              /* do some sanity checks */
 #define STACKOVL 1              /* check for stack overflow */
 
+#ifndef __ASSEMBLER__
 /******** Utility functions ********/
 
 #include <inttypes.h>
@@ -171,3 +208,4 @@
 #if defined(__linux__)
   #define ISLINUX 1
 #endif
+#endif  /* !__ASSEMBLER__ */

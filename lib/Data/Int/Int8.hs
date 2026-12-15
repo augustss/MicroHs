@@ -61,6 +61,7 @@ instance Num Int8 where
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i8 (_integerToInt i)
   _fromInt = i8
+  _fromWord = i8 . primWordToInt
 
 instance Integral Int8 where
   quot = bin8 primIntQuot

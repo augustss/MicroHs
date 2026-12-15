@@ -41,6 +41,8 @@ instance Num Float where
       EQ ->  0.0
       GT ->  1.0
   fromInteger = _integerToFloat
+  _fromInt = primFloatFromInt
+  _fromWord = primFloatFromWord
 
 instance Fractional Float where
   (/) = primFloatDiv
@@ -120,18 +122,18 @@ instance Floating Float where
   atan x = catan x
   (**) x y = cpow x y
 
-foreign import ccall "logf"  clog  :: Float -> Float
-foreign import ccall "expf"  cexp  :: Float -> Float
-foreign import ccall "sqrtf" csqrt :: Float -> Float
-foreign import ccall "sinf"  csin  :: Float -> Float
-foreign import ccall "cosf"  ccos  :: Float -> Float
-foreign import ccall "tanf"  ctan  :: Float -> Float
-foreign import ccall "asinf" casin :: Float -> Float
-foreign import ccall "acosf" cacos :: Float -> Float
-foreign import ccall "atanf" catan :: Float -> Float
-foreign import ccall "atan2f" catan2 :: Float -> Float -> Float
-foreign import ccall "scalbnf" cscalbn :: Float -> Int -> Float
-foreign import ccall "powf"  cpow  :: Float -> Float -> Float
+foreign import ccall unsafe "logf"  clog  :: Float -> Float
+foreign import ccall unsafe "expf"  cexp  :: Float -> Float
+foreign import ccall unsafe "sqrtf" csqrt :: Float -> Float
+foreign import ccall unsafe "sinf"  csin  :: Float -> Float
+foreign import ccall unsafe "cosf"  ccos  :: Float -> Float
+foreign import ccall unsafe "tanf"  ctan  :: Float -> Float
+foreign import ccall unsafe "asinf" casin :: Float -> Float
+foreign import ccall unsafe "acosf" cacos :: Float -> Float
+foreign import ccall unsafe "atanf" catan :: Float -> Float
+foreign import ccall unsafe "atan2f" catan2 :: Float -> Float -> Float
+foreign import ccall unsafe "scalbnf" cscalbn :: Float -> Int -> Float
+foreign import ccall unsafe "powf"  cpow  :: Float -> Float -> Float
 
 -- Assumes 32/64 bit floats
 instance RealFloat Float where

@@ -11,9 +11,9 @@ import Foreign.Storable
 import System.IO
 import System.IO.Internal
 
-foreign import ccall "openb_wr_mem"          c_openb_wr_mem          :: IO (Ptr BFILE)
-foreign import ccall "openb_rd_mem"          c_openb_rd_mem          :: CString -> Int -> IO (Ptr BFILE)
-foreign import ccall "get_mem"               c_get_mem               :: Ptr BFILE -> Ptr CString -> Ptr Int -> IO ()
+foreign import ccall unsafe "openb_wr_mem"          c_openb_wr_mem          :: IO (Ptr BFILE)
+foreign import ccall unsafe "openb_rd_mem"          c_openb_rd_mem          :: CString -> Int -> IO (Ptr BFILE)
+foreign import ccall unsafe "get_mem"               c_get_mem               :: Ptr BFILE -> Ptr CString -> Ptr Int -> IO ()
 
 -- Turn all writes to a Handle into a String.
 -- The action should flush, but not close not the handle.
@@ -24,7 +24,8 @@ handleWriteToString act = do
   act h
   with nullPtr $ \ bufp ->
     with 0 $ \ lenp -> do
-      c_get_mem bf bufp lenp                   -- get buffer and length
+      -- get buffer and length; h must be alive here, its finalizer closes bf
+      withHandleAny h $ \ bf' -> c_get_mem bf' bufp lenp
       buf <- peek bufp
       len <- peek lenp
       res <- peekCAStringLen (buf, len)        -- encode as a string
@@ -50,7 +51,8 @@ handleWriteToByteString act = do
   act h
   with nullPtr $ \ bufp ->
     with 0 $ \ lenp -> do
-      c_get_mem bf bufp lenp                   -- get buffer and length
+      -- get buffer and length; h must be alive here, its finalizer closes bf
+      withHandleAny h $ \ bf' -> c_get_mem bf' bufp lenp
       buf <- peek bufp
       len <- peek lenp
       res <- BS.primPackCStringLen buf len        -- create the bytestring

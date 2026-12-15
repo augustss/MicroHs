@@ -2,7 +2,7 @@
 # Use with nmake
 #
 HOME=$(USERPROFILE)
-CCEVAL=cl -nologo -F"obuild\\" -O2 -I$(RTS) -I$(RTS)/windows $(RTS)/main.c $(RTS)/eval.c
+CCEVAL=cl -nologo -std:c11 -F"obuild\\" -O2 -I$(RTS) -I$(RTS)/windows $(RTS)/main.c $(RTS)/eval.c
 MKDIR=md
 RTS=src/runtime
 RTSFILES=$(RTS)/*.c $(RTS)/*.h $(RTS)/windows/*
@@ -15,10 +15,11 @@ bin/mhs.exe: $(RTSFILES) generated/mhs.c
 	@-$(MKDIR) build
         $(CCEVAL) generated/mhs.c -Fe"bin\\mhs.exe"
 
-bin/cpphs.exe: $(RTSFILES) generated/cpphs.c
-	@-$(MKDIR) bin
+# cpphs is in libexec, next to bin, where mhs looks for it
+libexec/cpphs.exe: $(RTSFILES) generated/cpphs.c
+	@-$(MKDIR) libexec
 	@-$(MKDIR) build
-	$(CCEVAL) generated/cpphs.c $(CCLIBS) -Fe"bin\\cpphs.exe"
+	$(CCEVAL) generated/cpphs.c $(CCLIBS) -Fe"libexec\\cpphs.exe"
 
 bin/install.exe: $(RTSFILES) generated/install.c
 	@-$(MKDIR) bin
@@ -34,7 +35,7 @@ bin/mcabal.exe:  $(RTSFILES) generated/mcabal.c
 bin/mhseval.exe: $(RTSFILES) $(RTS)/comb.c
 	@-$(MKDIR) bin
 	@-$(MKDIR) build
-	cl -nologo -F"obuild\\" -O2 -I$(RTS) -I$(RTS)/windows $(RTS)/main.c $(RTS)/eval.c $(RTS)/comb.c -Fe"bin\\mhseval.exe"
+	cl -nologo -std:c11 -F"obuild\\" -O2 -I$(RTS) -I$(RTS)/windows $(RTS)/main.c $(RTS)/eval.c $(RTS)/comb.c -Fe"bin\\mhseval.exe"
 
 mhs.conf: mhs.conf.in
 	sed -e "s,%GMPFLAGS,$(MHSGMPCCFLAGS)," -e "s,%GMPLIBS,$(MHSGMPCCLIBS)," mhs.conf.in > mhs.conf

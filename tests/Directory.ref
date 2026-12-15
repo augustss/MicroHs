@@ -1,0 +1,26 @@
+renameFile: ok
+hello
+renamePath: ok
+renameDirectory: ok
+False
+True
+True
+True
+False
+True
+dirtest.tmp/f3
+dirtest.tmp/f3
+Just "dirtest.tmp/f3"
+Nothing
+["dirtest.tmp/f3"]
+Just "dirtest.tmp/g"
+Just "dirtest.tmp/exe.exe"
+Nothing
+["dirtest.tmp"]
+exeExtension: ok
+removeDirectory nonempty: error
+removeDirectoryRecursive: ok
+False
+removePathForcibly missing: ok
+removePathForcibly: ok
+False

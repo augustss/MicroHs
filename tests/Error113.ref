@@ -1,0 +1,5 @@
+./Error113.hs:10:5: error: no instance for (Coercible Bool Int)
+   |
+10 | p = coerce
+   |     ^
+

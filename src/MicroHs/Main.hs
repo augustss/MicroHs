@@ -16,7 +16,7 @@ import MicroHs.Config
 import MicroHs.Desugar(LDef)
 import MicroHs.EncodeData(encList)
 import MicroHs.Error
-import MicroHs.Exp(Exp(Var, Lit))
+import MicroHs.Exp(Exp(Var, Lit, App))
 import MicroHs.Expr(Lit(LInt, LForImp, LBStr))
 import MicroHs.ExpPrint
 import MicroHs.FFI
@@ -44,12 +44,13 @@ main :: IO ()
 main = do
   (mhsDir, srcs, mpkg) <- getPaths
   args <- getArgs
+  let cargs = takeWhile (/= "--") args   -- the arguments after -- are for the program we run, see decodeArgs
   case () of
-    _ | "-h" `elem` args -> putStrLn usage
-    _ | "-?" `elem` args -> putStrLn usage
-    _ | "--help" `elem` args -> putStrLn longUsage
-    _ | "--version" `elem` args -> putStrLn $ "MicroHs, version " ++ mhsVersion ++ ", combinator file version " ++ combVersion
-    _ | "--numeric-version" `elem` args -> putStrLn mhsVersion
+    _ | "-h" `elem` cargs -> putStrLn usage
+    _ | "-?" `elem` cargs -> putStrLn usage
+    _ | "--help" `elem` cargs -> putStrLn longUsage
+    _ | "--version" `elem` cargs -> putStrLn $ "MicroHs, version " ++ mhsVersion ++ ", combinator file version " ++ combVersion
+    _ | "--numeric-version" `elem` cargs -> putStrLn mhsVersion
     _ -> do
       -- Flag decoding happens twice, because we need to decode the flags to know
       -- how to read the config file, but we also need the config file for the
@@ -57,11 +58,12 @@ main = do
       let (cflags, cmdls, _) = decodeArgs defaultFlags{ mhsdir = mhsDir } [] args  -- decode flags so we can read the config file
           cflags' = if null cmdls && null (cArgs cflags) then cflags{interactive = True} else cflags
       conf <- readConfig cflags'
-      let paths = splitColonPath $ fromMaybe ('$':mHSPKG) $ lookup "mhs" conf >>= lookup "packageDbPath"
+      let paths = nub $ splitColonPath $ fromMaybe ('$':mHSPKG) $ lookup "mhs" conf >>= lookup "packageDbPath"
           (eflags, mdls, rargs) = decodeArgs dflags [] args  -- decode flags for real
             where dflags = defaultFlags{ pkgPaths = paths, srcPaths = srcs, mhsdir = mhsDir, interactive = interactive cflags' }
-      paths' <- nub . filter (not . null) . splitColonPath <$> expandPath mpkg (intercalate ":" $ pkgPaths eflags)
-      let flags = eflags{ config = conf, pkgPaths = paths'  }
+      paths' <- filter (not . null) . splitColonPath <$> expandPath mpkg (intercalate ":" $ pkgPaths eflags)
+      paths'' <- nub <$> mapM canonicalizePath paths'
+      let flags = eflags{ config = conf, pkgPaths = paths'' }
 
       when (verbosityGT flags 1) $
         putStrLn $ "flags = " ++ show flags
@@ -83,7 +85,7 @@ mHSPKG :: String
 mHSPKG = "MHSPKG"
 
 usage :: String
-usage = "Usage: mhs [-h|?] [--help] [--version] [--numeric-version] [-v] [-q] [-l] [-s] [-r] [-C[R|W][PATH]] [-XCPP] [-DDEF] [-IPATH] [-T] [-z] [-b64] [-iPATH] [-oFILE] [-a[PATH]] [-L[FILE|PKG]] [-PPKG] [-Q PKG [DIR]] [-pFILE] [-tTARGET] [-optc OPTION] [-optl OPTION] [--interactive] [-eEXPR] [-ECMD] [-ddump-PASS] [--embed-packages PKG:...] [--embed-ffis PKG:...] [MODULENAME...|FILE]"
+usage = "Usage: mhs [-h|?] [--help] [--version] [--numeric-version] [-v] [-q] [-l] [-s] [-r] [-C[R|W][PATH]] [-XCPP] [-DDEF] [-IPATH] [-T] [-z] [-b64] [-iPATH] [-oFILE] [-a[PATH]] [-L[FILE|PKG]] [-PPKG] [-Q PKG [DIR]] [-pFILE] [-tTARGET] [-optc OPTION] [-optl OPTION] [--interactive] [-eEXPR] [-ECMD] [-ddump-PASS] [--embed-packages PKG:...] [--embed-ffis PKG:...] [MODULENAME...|FILE] [-- ARG...]"
 
 longUsage :: String
 longUsage = usage ++ "\nOptions:\n" ++ details
@@ -137,6 +139,7 @@ longUsage = usage ++ "\nOptions:\n" ++ details
       \--version          Print the version\n\
       \-XCPP              Run cpphs on source files\n\
       \-z                 Compress the combinator code\n\
+      \-- ARG...          End of the mhs arguments, pass ARG... to the program being run (with -r)\n\
       \"
 
 decodeArgs :: Flags -> [String] -> [String] -> (Flags, [String], [String])
@@ -407,13 +410,17 @@ mainCompile flags mn = do
       h <- openBinaryFile outFile WriteMode
       h' <- if base64 flags then do addBase64 h else return h
       h'' <- if compress flags then do hPutChar h' 'z'; addLZMA h' else return h'
-      hPutStr h'' outData
+      BS.hPutStr h'' (BS.pack outData)
       when (outFile `hasTheExtension` ".combffi") $ do
         -- add FFI info
         hPutStrLn h'' "\n#####FFI"
-        let putFFI (_, Lit (LForImp _ i n t)) = hPutStrLn h'' $ n ++ " = " ++ show i ++ " :: " ++ prettyShow t
+        let putFFI (Lit (LForImp _ i n t)) = hPutStrLn h'' $ n ++ " = " ++ show i ++ " :: " ++ prettyShow t
             putFFI _ = return ()
-        mapM_ putFFI outDefs
+            -- As in MicroHs.FFI: the compiler wraps a pure import (in performIO), and an
+            -- asynchronous JavaScript import (which waits for its Promise).
+            unwrap (App _ a) = a
+            unwrap a = a
+        mapM_ (putFFI . unwrap . snd) outDefs
         -- add the names of the definitions, after their labels
         hPutStrLn h'' "#####Names"
         mapM_ (\ (l, i) -> hPutStrLn h'' $ l ++ " " ++ showIdent i) labelNames
@@ -451,6 +458,23 @@ mainCompileC flags pkgs infile = do
       cpps = concatMap (\ a -> "'" ++ a ++ "' ") (cppArgs flags)  -- Use all CPP args from the command line
       rtdir = dir ++ "/src/runtime"
   sect <- findSection flags
+  -- Installing compiles eval.c to eval.o, for the default target (see Tools/Install.hs).
+  -- Use it if it is not older than eval.c, and no flags could make it differ from compiling eval.c.
+  -- Same age counts, since the times are in seconds and installing with, e.g., ghcup copies
+  -- both files at the same time.
+  -- (cArgs also has the extra C files from the command line, they do not matter.)
+  let evalC = rtdir </> "eval.c"
+      evalO = rtdir </> "eval.o"
+      sameFlags = target flags == target defaultFlags && null (cppArgs flags) &&
+                  not (any ("-" `isPrefixOf`) (cArgs flags))
+  hasEvalO <- if sameFlags then doesFileExist evalO else return False
+  evalFile <-
+    if hasEvalO then do
+      tc <- getModificationTime evalC
+      to <- getModificationTime evalO
+      return $ if to >= tc then evalO else evalC
+    else
+      return evalC
   let vjs = getSectionKey sect "js" ""
       jsFs = pkgJs ++ jsFiles flags
       jsOpts = if null vjs then [] else concatMap (\ f -> [vjs, f]) jsFs
@@ -462,21 +486,24 @@ mainCompileC flags pkgs infile = do
       vcclibs  = getSectionKey sect "cclibs"  ""
       vconf    = getSectionKey sect "conf"    "unix"
       vcout    = getSectionKey sect "cout"    "-o"
+      useAsm   = hasASM && vconf /= "windows"
       cmd = unwords $ [vcc,
                        vccflags,
                        "-I" ++ rtdir,
                        "-I" ++ rtdir </> vconf,
                        incs,
-                       defs,
-                       cpps] ++
+                       defs] ++
+                       [ "-DWANT_ASM=0" | not useAsm ] ++
+                       [cpps] ++
                        cArgs flags ++
                        lArgs flags ++
                        optls ++
                        jsOpts ++
                        map (++ "/*.c") cDirs' ++
                       [ rtdir </> "main.c" | not (noLink flags) ] ++
-                      [ rtdir </> "eval.c",
-                        infile,
+                      [ evalFile ] ++
+                      [ rtdir </> "eval_asm.S" | useAsm ] ++
+                      [ infile,
                         vcclibs,
                         vcout ++ outFile
                       ]
@@ -520,12 +547,9 @@ findAllPackages flags = concat <$> mapM list (pkgPaths flags)
           if ok then do
             files <- getDirectoryContents pdir
             let pkgs = [ b | f <- files, Just b <- [stripSuffix packageSuffix f] ]
-            if null pkgs then
-              return []
-             else
-              return [(pdir, pkgs)]
+            return [(pdir, pkgs)]
            else
-            return []
+            return [(pdir, [])]
 
 mainListPackages :: Flags -> IO ()
 mainListPackages flags = mapM_ one =<< findAllPackages flags
@@ -570,7 +594,7 @@ expandPath :: Maybe FilePath -> FilePath -> IO FilePath
 expandPath = expandEnv . expandEnvLookup
 
 expandEnvLookup :: Maybe FilePath -> String -> IO String
-expandEnvLookup (Just s) mpkg = fromMaybe s <$> lookupEnv mpkg
+expandEnvLookup (Just s) mpkg | mpkg == mHSPKG = fromMaybe s <$> lookupEnv mpkg
 expandEnvLookup _ "VERSION" = return mhsVersion
 expandEnvLookup _ name = fromMaybe "" <$> lookupEnv name
 

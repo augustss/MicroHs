@@ -18,6 +18,8 @@ timeNFib n = do
 
 main :: IO ()
 main = do
+  -- Warm up memory so first-touch page faults don't skew the first timed round
+  seq (nfib 35) (return ())
   putStrLn "Before GC reductions"
   timeNFib 35
   performGCWithReduction

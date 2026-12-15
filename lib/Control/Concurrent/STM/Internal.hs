@@ -22,7 +22,8 @@ module Control.Concurrent.STM.Internal (
   readTVarWithLog,
   writeTVarWithLog,
   orElseWithLog,
-  orRetryWithLog
+  orRetryWithLog,
+  orCommitWithLog
   ) where
 
 import Prelude hiding(catch)
@@ -457,6 +458,7 @@ clearEntries ((TVarAny (_,tvany)):xs) =
   localmap <- takeMVar (localContent _tvany)
   putMVar (localContent _tvany) (Map.delete mid localmap)
   putMVar tvany _tvany
+  clearEntries xs
   
 -- ------------------------------------------------
 -- commit performs all the operations for committing
@@ -483,20 +485,14 @@ commit :: TLOG -- ^ the transaction logs
        -> IO () 
 commit (TLOG tlog) =
  do
-   mid <- myThreadId
---    yield 
-   writeStartWithLog (TLOG tlog)       -- writeStart 
---    yield 
-   writeClearWithLog (TLOG tlog)     -- clearWrite phase
---    yield 
-   sendRetryWithLog  (TLOG tlog) -- sendRetry phase
---    yield 
-   writeTVWithLog (TLOG tlog)   -- writeTV phase
---    yield   
-   writeTVnWithLog (TLOG tlog) -- writeTVn phase
---    yield    
-   writeEndWithLog (TLOG tlog) -- writeTVn phase
-   unlockTVWithLog (TLOG tlog) -- unlockTV phase
+   writeStartWithLog (TLOG tlog)       -- writeStart (interruptible while waiting on locks)
+   uninterruptibleMask_ $ do
+     writeClearWithLog (TLOG tlog)     -- clearWrite phase
+     sendRetryWithLog  (TLOG tlog)     -- sendRetry phase
+     writeTVWithLog    (TLOG tlog)     -- writeTV phase
+     writeTVnWithLog   (TLOG tlog)     -- writeTVn phase
+     writeEndWithLog   (TLOG tlog)     -- writeEnd phase
+     unlockTVWithLog   (TLOG tlog)     -- unlockTV phase
 
            
    
@@ -648,6 +644,35 @@ undoubleLocalTVars mid ((TVarAny (_,tvany)):xs) =
          putMVar tvany _tvany
          putMVar (localContent _tvany) localmap
          undoubleLocalTVars mid xs
+        Nothing -> do
+         putMVar tvany _tvany
+         putMVar (localContent _tvany) localmap
+         undoubleLocalTVars mid xs
+
+-- | 'orCommitWithLog' collapses the top orElse/catchSTM frame when the left
+--   branch succeeds, keeping its local values and discarding the saved snapshot.
+orCommitWithLog :: TLOG -> IO ()
+orCommitWithLog (TLOG tlog) =
+  uninterruptibleMask_ $ do
+    lg <- readIORef tlog
+    mid <- myThreadId
+    let (topFrame:(la0, _, _):xs) = tripelStack lg
+    collapseLocalTVars mid (Set.elems la0)
+    writeIORef tlog (lg{tripelStack = topFrame:xs})
+
+collapseLocalTVars _ [] = return ()
+collapseLocalTVars mid ((TVarAny (_, tvany)):xs) =
+  uninterruptibleMask_ $ do
+    _tvany <- takeMVar tvany
+    localmap <- takeMVar (localContent _tvany)
+    case Map.lookup mid localmap of
+      Just conp -> do
+        (top:_:rest) <- readIORef conp
+        writeIORef conp (top:rest)
+      Nothing -> return ()
+    putMVar (localContent _tvany) localmap
+    putMVar tvany _tvany
+    collapseLocalTVars mid xs
          
 -- *************************************************************************************           
 -- only for debugging: generate a global TVar quickly           

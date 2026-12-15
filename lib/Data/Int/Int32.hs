@@ -61,6 +61,7 @@ instance Num Int32 where
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i32 (_integerToInt i)
   _fromInt = i32
+  _fromWord = i32 . primWordToInt
 
 instance Integral Int32 where
   quot = bin32 primIntQuot

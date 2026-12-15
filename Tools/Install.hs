@@ -61,21 +61,25 @@ install flags = do
   time "checkPath" $ checkPath flags'
   time "pgo" $ optMhs flags'
 
+-- The programs go in bin, except cpphs, which goes in libexec next to it.
+-- It is mhs that runs cpphs, and it looks for it there, so cpphs does not
+-- have to be in the PATH.
 instBin :: Flags -> IO ()
 instBin flags = do
-  let mCabal = instDir flags
-      mcabalBin = mCabal </> "bin"
-      exes = ["mhs", "cpphs", "mcabal", "tester"]
-  mkdir flags "bin"
-  mapM_ (buildBin flags) exes
-  mkdir flags mcabalBin
-  mapM_ (cpbin flags mcabalBin) exes
+  let exes = [ ("bin", pgm) | pgm <- ["mhs", "mcabal", "tester", "mhs-lsp"] ] ++ [("libexec", "cpphs")]
+      dirs = nub (map fst exes)
+  mapM_ (mkdir flags) dirs
+  time "compileEval" $ compileEval flags
+  mapM_ (uncurry (buildBin flags)) exes
+  mapM_ (mkdir flags . (instDir flags </>)) dirs
+  mapM_ (uncurry (cpbin flags)) exes
 
+-- Copy a program from a directory here to the same directory of the installation.
 cpbin :: Flags -> FilePath -> String -> IO FilePath
-cpbin flags mcabalBin pgm = do
-  let exe = pgm <.> exeSuffix flags
-      dst = mcabalBin </> exe
-  copy flags ("bin" </> exe) dst
+cpbin flags dir pgm = do
+  let exe = dir </> pgm <.> exeSuffix flags
+      dst = instDir flags </> exe
+  copy flags exe dst
   return dst
 
 mkMachdep :: Flags -> IO ()
@@ -96,6 +100,38 @@ copyRTS flags = do
   time "mkdir eData" $ mkdir flags mData
   time "copy mhs.conf" $ copy flags "mhs.conf" (mData </> "mhs.conf")
   time "copyDir" $ copyDir flags rts (mData </> rts)
+  time "instEval" $ instEval flags (mData </> rts)
+
+-- The runtime, eval.c, compiled to an object file, see compileEval.
+evalObj :: FilePath
+evalObj = "bin" </> "eval.o"
+
+-- Compile the runtime, eval.c, to eval.o.  Compiling eval.c takes a while,
+-- so it is done once, here: the programs are linked with eval.o (see buildBin),
+-- and so are the programs that the installed mhs makes (see instEval).
+compileEval :: Flags -> IO ()
+compileEval flags = do
+  let ccf = cconf flags
+      rts = "src" </> "runtime"
+  cc flags ([get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf")] ++
+            asmFlags flags ++
+            ["-c", rts </> "eval.c", getD ccf "-o" "cobj" ++ evalObj])
+
+-- Install eval.o next to the installed eval.c.  mhs links with eval.o
+-- instead of compiling eval.c when eval.o is not older than eval.c, the
+-- target is the default one, and there are no extra C flags (see
+-- mainCompileC in MicroHs.Main).  So it is only installed for the default
+-- target.  It is copied after eval.c, so it is not the older one.
+-- An old eval.o is removed first, copyDir may have brought one.
+instEval :: Flags -> FilePath -> IO ()
+instEval flags rts = do
+  let evalO = rts </> "eval.o"
+  old <- doesFileExist evalO
+  when old $ do
+    msg flags $ "rm " ++ evalO
+    unless (dryRun flags) $ removeFile evalO
+  when (target flags == target defaultFlags) $
+    copy flags evalObj evalO
 
 copyBase :: Flags -> IO ()
 copyBase flags = do
@@ -183,16 +219,37 @@ checkPath flags = do
   unless (norm bin `elem` paths) $
     putStrLn $ "Please add " ++ bin ++ " to your PATH"
 
-buildBin :: Flags -> String -> IO ()
-buildBin flags pgm = do
+foreign import capi "has_asm" has_asm :: Int
+
+hasASM :: Bool
+hasASM = has_asm /= 0
+
+-- Use the assembly evaluator, eval_asm.S, for what is built here?
+useAsm :: Flags -> Bool
+useAsm flags = hasASM && get (cconf flags) "conf" /= "windows"
+
+-- The C flag that turns off the assembly evaluator, when it is not used.
+-- eval.c and the programs linked with it must agree on this.
+asmFlags :: Flags -> [String]
+asmFlags flags = ["-DWANT_ASM=0" | not (useAsm flags)]
+
+-- Build a program from its generated C file.  It is linked with the eval.o
+-- made by compileEval.  With extra flags, i.e., for PGO, eval.c has to be
+-- compiled with them, so then it is compiled here.
+buildBin :: Flags -> FilePath -> String -> IO ()
+buildBin flags dir pgm = do
   let src = "generated" </> pgm <.> ".c"
-      dst = "bin" </> pgm <.> exeSuffix flags
+      dst = dir </> pgm <.> exeSuffix flags
       ccf = cconf flags
       rts = "src" </> "runtime"
+      eval | null (xflags flags) = evalObj
+           | otherwise           = rts </> "eval.c"
   time ("buildBin " ++ pgm) $
-   cc flags [xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf"),
-             rts </> "main.c", rts </> "eval.c",
-             src, get ccf "cclibs", getD ccf "-o" "cout" ++ dst]
+   cc flags ([xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf")] ++
+             asmFlags flags ++
+             [rts </> "main.c", eval] ++
+             [rts </> "eval_asm.S" | useAsm flags] ++
+             [src, get ccf "cclibs", getD ccf "-o" "cout" ++ dst])
 
 mhsOut :: Flags -> [String] -> IO String
 mhsOut flags args = do
@@ -215,10 +272,10 @@ get cconf key = getD cconf (error $ "Cannot find " ++ key) key
 
 cc :: Flags -> [String] -> IO ()
 cc flags args = do
-  let c = get (cconf flags) "cc"
-  msg flags $ unwords (c : args)
+  let cmd = unwords (get (cconf flags) "cc" : args)
+  msg flags cmd
   unless (dryRun flags) $
-    callProcess c args
+    callCommand cmd
 
 msg :: Flags -> String -> IO ()
 msg flags s | not (quiet flags) = putStrLn s
@@ -267,7 +324,12 @@ copyDir flags src dst = do
   let one file = do
         d <- doesDirectoryExist (src </> file)
         (if d then copyDir else copy) flags' (src </> file) (dst </> file)
-  mapM_ one =<< listDirectory src
+  mapM_ one . filter (not . editorJunk) =<< listDirectory src
+
+-- Files that editors leave behind: Emacs backups (foo~), auto-saves (#foo#),
+-- and locks (.#foo, a link to nowhere).
+editorJunk :: FilePath -> Bool
+editorJunk f = "~" `isSuffixOf` f || ("#" `isPrefixOf` f && "#" `isSuffixOf` f) || ".#" `isPrefixOf` f
 
 splitOn :: String -> String -> [String]
 splitOn d = loop []
@@ -366,17 +428,15 @@ time s ioa = do
 optMhs :: Flags -> IO ()
 optMhs flags | not (pgo flags) = return ()
              | otherwise = do
-  let mCabal = instDir flags
-      mcabalBin = mCabal </> "bin"
   mpf <- pgoFlags flags
   case mpf of
     Nothing -> putStrLn "Not clang nor gcc, so no PGO"
     Just (genFlag, useFlag, merge) -> do
       putStrLn "*** Doing Profile Guided Optimization..."
       -- Build with flag to generate profile info
-      buildBin flags{xflags = genFlag} "mhs"
+      buildBin flags{xflags = genFlag} "bin" "mhs"
       -- Copy to target location
-      mhs <- cpbin flags mcabalBin "mhs"
+      mhs <- cpbin flags "bin" "mhs"
       -- Invoke mhs, compiling itself
       let mhsArgs = ["-i", "-imhs", "-isrc", "MicroHs.Main"]
       msg flags $ unwords (mhs : mhsArgs)
@@ -384,9 +444,9 @@ optMhs flags | not (pgo flags) = return ()
       -- Extra profile processing
       merge
       -- Compile again with profiling info
-      buildBin flags{xflags = useFlag} "mhs"
+      buildBin flags{xflags = useFlag} "bin" "mhs"
       -- And install it again
-      _ <- cpbin flags mcabalBin "mhs"
+      _ <- cpbin flags "bin" "mhs"
       return ()
 
 pgoFlags :: Flags -> IO (Maybe (String, String, IO ()))
@@ -394,10 +454,12 @@ pgoFlags flags = do
   -- figure out which C compiler this is
   let c = get (cconf flags) "cc"
   out <- readProcess c ["--version"] ""
-  if "gcc" `isInfixOf` out then
+  -- The first line has the name gcc was invoked by, e.g., "cc (Ubuntu 13.3.0) 13.3.0",
+  -- so look for the copyright line instead.
+  if "Free Software Foundation" `isInfixOf` out then
     return $ Just ("-fprofile-generate -flto=auto", "-fprofile-use -flto=auto", return ())
    else if "clang" `isInfixOf` out then
     return $ Just ("-fprofile-generate -flto=full", "-fprofile-use=mhs.profdata -flto=full",
-                   callProcess "llvm-profdata" ["merge", "-output=mhs.profdata", "*.profraw"])
+                   callCommand "llvm-profdata merge -output=mhs.profdata *.profraw")
    else
     return Nothing

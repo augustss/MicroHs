@@ -105,7 +105,12 @@ module Data.Text.Lazy(
   scanl1,
   scanr1,
   ) where
-import qualified Prelude(); import MiniPrelude hiding(head)
+import qualified Prelude(); import MiniPrelude hiding(
+  show, null, length, head, tail, replicate, words, unwords, foldr, concat,
+  lines, unlines, take, drop, takeWhile, dropWhile, map, all, any, concatMap,
+  foldl, filter, reverse, last, init, elem, zip, span, break, maximum, minimum,
+  scanl, scanr, splitAt, zipWith, foldl1, foldr1, scanl1, scanr1)
+import qualified MiniPrelude as MP(show)
 import Primitives
 import Control.DeepSeq.Class
 import Data.Bounded
@@ -250,7 +255,7 @@ toChunks :: Text -> [T.Text]
 toChunks = foldrChunks (:) []
 
 onChunks :: (T.Text -> T.Text) -> Text -> Text
-onChunks f = foldrChunks (Chunk . f) Empty
+onChunks f = foldrChunks (chunk . f) Empty
 
 toStrict :: Text -> T.Text
 toStrict t = T.concat (toChunks t)
@@ -342,7 +347,7 @@ compareLength t = compareLengthList (unpack t)
   where
     compareLengthList xs n
       | n < 0 = GT
-      | otherwise = foldr
+      | otherwise = L.foldr
         (\_ f m -> if m > 0 then f (m - 1) else GT)
         (\m -> if m > 0 then LT else EQ)
         xs
@@ -457,11 +462,74 @@ stripPrefix p t = pack <$> L.stripPrefix (unpack p) (unpack t)
 stripSuffix :: Text -> Text -> Maybe Text
 stripSuffix p t = pack <$> L.stripSuffix (unpack p) (unpack t)
 
+show :: Show a => a -> Text
+show = pack . MP.show
+
+words :: Text -> [Text]
+words = L.map pack . L.words . unpack
+
+unwords :: [Text] -> Text
+unwords = intercalate (singleton ' ')
+
+foldr :: (Char -> a -> a) -> a -> Text -> a
+foldr f = foldrChunks (flip (T.foldr f))
+
+lines :: Text -> [Text]
+lines = L.map pack . L.lines . unpack
+
+unlines :: [Text] -> Text
+unlines = L.foldr (\ l ls -> l `append` cons '\n' ls) empty
+
+all :: (Char -> Bool) -> Text -> Bool
+all p = foldrChunks (\ c acc -> T.all p c && acc) True
+
+any :: (Char -> Bool) -> Text -> Bool
+any p = foldrChunks (\ c acc -> T.any p c || acc) False
+
+concatMap :: (Char -> Text) -> Text -> Text
+concatMap f = foldr (\ c acc -> f c `append` acc) empty
+
+elem :: Char -> Text -> Bool
+elem c = foldrChunks (\ t acc -> T.elem c t || acc) False
+
+zip :: Text -> Text -> [(Char, Char)]
+zip a b = L.zip (unpack a) (unpack b)
+
+span :: (Char -> Bool) -> Text -> (Text, Text)
+span p = go
+  where
+    go Empty = (Empty, Empty)
+    go (Chunk t ts) =
+      case T.span p t of
+        (a, b) | T.null b  -> let (a', b') = go ts in (Chunk a a', b')
+               | otherwise -> (chunk a Empty, Chunk b ts)
+
+break :: (Char -> Bool) -> Text -> (Text, Text)
+break p = span (not . p)
+
 foldl :: (a -> Char -> a) -> a -> Text -> a
 foldl f z = L.foldl f z . unpack
 
 foldl' :: (a -> Char -> a) -> a -> Text -> a
 foldl' f z = L.foldl' f z . unpack
+
+foldl1 :: (Char -> Char -> Char) -> Text -> Char
+foldl1 _ Empty        = emptyError "foldl1"
+foldl1 f (Chunk t ts) = foldl f (T.foldl1 f t) ts
+
+foldr1 :: (Char -> Char -> Char) -> Text -> Char
+foldr1 _ Empty           = emptyError "foldr1"
+foldr1 f (Chunk t Empty) = T.foldr1 f t
+foldr1 f (Chunk t ts)    = T.foldr f (foldr1 f ts) t
+
+zipWith :: (Char -> Char -> Char) -> Text -> Text -> Text
+zipWith f a b = pack (L.zipWith f (unpack a) (unpack b))
+
+scanl1 :: (Char -> Char -> Char) -> Text -> Text
+scanl1 f = pack . L.scanl1 f . unpack
+
+scanr1 :: (Char -> Char -> Char) -> Text -> Text
+scanr1 f = pack . L.scanr1 f . unpack
 
 filter :: (Char -> Bool) -> Text -> Text
 filter p = onChunks (T.filter p)
@@ -479,8 +547,8 @@ breakOn p t = go [] (unpack t)
 takeWhileEnd :: (Char -> Bool) -> Text -> Text
 takeWhileEnd p = pack . L.reverse . L.takeWhile p . L.reverse . unpack
 
-count :: Text -> Text -> Int
-count p t = L.length (splitOn p t) - 1
+count :: Text -> Text -> Int64
+count p t = L.foldl' (\ n _ -> n + 1) (-1) (splitOn p t)
 
 index :: Text -> Int64 -> Char
 index t i = unpack t L.!! int64ToInt i
