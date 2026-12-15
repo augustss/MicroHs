@@ -145,6 +145,7 @@ enum jc_iop {
   JI_BCOND,                     /* jump to the label imm if the condition a holds */
   JI_TBZW, JI_TBNZW,            /* jump to the label imm if bit imm2 of low 32 bits of a is 0/1 */
   JI_BR, JI_BLR, JI_RET,        /* jump to, call, the address in a; return */
+  JI_JMP_ABS, JI_CALL_ABS,      /* direct jump/call to absolute address imm64 (rel32 if in range) */
   JI_MOV,                       /* a := b */
   JI_MOVW,                      /* a := the low 32 bits of b */
   JI_ADD, JI_SUB, JI_MUL, JI_SDIV, JI_UDIV, JI_SREM, JI_UREM, JI_AND, JI_OR, JI_XOR,
@@ -2423,8 +2424,14 @@ jc_li(int r, uint64_t v, const char *cmt)
 static void
 jc_x_call(int h)
 {
+#if defined(__x86_64__)
+  struct jc_insn *i = jc_insn(JI_CALL_ABS);
+  i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
+  i->cmt = jc_hname[h];
+#else
   jc_li(JR_R2, (uint64_t)(uintptr_t)evala_jit_helpers[h], jc_hname[h]);
   jc_i(JI_BLR, JR_R2, 0, 0, 0);
+#endif
 }
 
 /* Call L_jit_evala (which pushes a 48-byte struct jit_frame and branches into
@@ -2447,8 +2454,14 @@ jc_x_jit_evala(int resume_insn, int depth, int cpush, int flags)
 static void
 jc_x_jump(int h)
 {
+#if defined(__x86_64__)
+  struct jc_insn *i = jc_insn(JI_JMP_ABS);
+  i->imm64 = (uint64_t)(uintptr_t)evala_jit_helpers[h];
+  i->cmt = jc_hname[h];
+#else
   jc_li(JR_R2, (uint64_t)(uintptr_t)evala_jit_helpers[h], jc_hname[h]);
   jc_i(JI_BR, JR_R2, 0, 0, 0);
+#endif
 }
 
 /* R1 := a new cell. */
@@ -2969,8 +2982,16 @@ jc_expand(struct jc_block *b)
       jc_li(JR_R0, b->imm, "D_JIT");
     jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
     I_BCOND(JC_LE, b->l1);
+#if defined(__x86_64__)
+    {
+      struct jc_insn *ti = jc_insn(JI_JMP_ABS);
+      ti->imm64 = (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code;
+      ti->cmt = "jit_code";
+    }
+#else
     jc_li(JR_R2, (uint64_t)(uintptr_t)JIT((NODEPTR){ .node_bits = (tag_t)b->imm })->jd_code, "jit_code");
     jc_i(JI_BR, JR_R2, 0, 0, 0);
+#endif
     break;
   case JB_PUSH_SPINE:
     for (int i = 0; i < a - 1; i++) {

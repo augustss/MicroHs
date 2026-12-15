@@ -1931,13 +1931,12 @@ jit_code_finish_write(struct engine *eng)
 }
 #endif
 
-/* Copy the code to executable memory.  When batch_write is true (during
- * jit_compile_ex), non-Apple chunks mark only the touched pages RW and defer
- * flipping them back to RX until jit_code_finish_write() at the end of the
- * compilation batch (strict W^X, minimal mprotect syscalls and TLB flushes).
- * Returns NULL on failure (never calls ERR). */
+/* Ensure eng->jit_chunks has room for at least `bytes` (aligned to JIT_ALIGN)
+ * and return the target address where the next function will be placed.
+ * On x86-64 non-Apple, pass an mmap hint near evala_jit_helpers[0] so JIT code
+ * lands within +/-2 GB of runtime helpers and other JIT chunks for rel32 call/jmp. */
 static void *
-jit_code_alloc_copy_try(struct engine *eng, const void *code, size_t bytes, bool batch_write, const char **errp)
+jit_code_reserve_try(struct engine *eng, size_t bytes, const char **errp)
 {
   size_t n = (bytes + JIT_ALIGN - 1) / JIT_ALIGN * JIT_ALIGN;
   struct jit_chunk *k = eng->jit_chunks;
@@ -1948,8 +1947,15 @@ jit_code_alloc_copy_try(struct engine *eng, const void *code, size_t bytes, bool
     /* Memory that is writable or executable, by pthread_jit_write_protect_np. */
     void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
 #else
+    void *hint = NULL;
+#if defined(__x86_64__)
+    if (k)
+      hint = (void *)(((uintptr_t)k->jk_base + k->jk_size + pagesz - 1) & ~(pagesz - 1));
+    else
+      hint = (void *)(((uintptr_t)evala_jit_helpers[0] + 0x20000000ULL) & ~(pagesz - 1));
+#endif
     /* New chunk starts RW (no RW mprotect needed until first RX transition). */
-    void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void *mem = mmap(hint, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 #endif
     if (mem == MAP_FAILED) {
       if (errp) *errp = "mmap JIT failed";
@@ -1975,7 +1981,22 @@ jit_code_alloc_copy_try(struct engine *eng, const void *code, size_t bytes, bool
     eng->jit_chunks = k;
     eng->jit_code_alloc += sz;
   }
-  char *mem = k->jk_base + k->jk_used;
+  return k->jk_base + k->jk_used;
+}
+
+/* Copy the code to executable memory.  When batch_write is true (during
+ * jit_compile_ex), non-Apple chunks mark only the touched pages RW and defer
+ * flipping them back to RX until jit_code_finish_write() at the end of the
+ * compilation batch (strict W^X, minimal mprotect syscalls and TLB flushes).
+ * Returns NULL on failure (never calls ERR). */
+static void *
+jit_code_alloc_copy_try(struct engine *eng, const void *code, size_t bytes, bool batch_write, const char **errp)
+{
+  char *mem = jit_code_reserve_try(eng, bytes, errp);
+  if (!mem)
+    return NULL;
+  size_t n = (bytes + JIT_ALIGN - 1) / JIT_ALIGN * JIT_ALIGN;
+  struct jit_chunk *k = eng->jit_chunks;
 #if defined(__APPLE__)
   (void)batch_write;
   pthread_jit_write_protect_np(0);
@@ -1983,6 +2004,7 @@ jit_code_alloc_copy_try(struct engine *eng, const void *code, size_t bytes, bool
   pthread_jit_write_protect_np(1);
   sys_icache_invalidate(mem, bytes);
 #else
+  size_t pagesz = (size_t)sysconf(_SC_PAGESIZE);
   char *p0 = (char *)((uintptr_t)mem & ~(pagesz - 1));
   char *p1 = (char *)(((uintptr_t)mem + bytes + pagesz - 1) & ~(pagesz - 1));
   if (p0 < k->jk_rw_lo || p1 > k->jk_rw_hi) {

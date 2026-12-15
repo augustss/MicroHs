@@ -90,8 +90,9 @@ ja_regname(int r)
 }
 
 /* The state of the assembly of a function, which the listing and site table use. */
-static int *ja_offs;            /* byte offset of each jc_insn */
-static int *ja_labels;          /* byte offset of each label */
+static int      *ja_offs;       /* byte offset of each jc_insn */
+static int      *ja_labels;     /* byte offset of each label */
+static uintptr_t ja_base;       /* destination runtime address of assembled code */
 
 /* Listing buffer for one jc_insn. */
 struct xa_line {
@@ -574,6 +575,32 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     xa_end(b, "call %s", xa_r64[a]);
     return;
 
+  case JI_JMP_ABS:
+  case JI_CALL_ABS: {
+    bool is_call = (i->op == JI_CALL_ABS);
+    const char *mn = is_call ? "call" : "jmp";
+    const char *sep = i->cmt[0] ? " ; " : "";
+    int64_t rel = ja_base ? ((int64_t)(uintptr_t)i->imm64 - (int64_t)(ja_base + (uintptr_t)b->pc + 5)) : INT64_MAX;
+    if (ja_base && rel >= INT32_MIN && rel <= INT32_MAX) {
+      xa_begin(b);
+      xa_b(b, is_call ? 0xE8 : 0xE9);
+      xa_u32(b, (uint32_t)(int32_t)rel);
+      xa_end(b, "%s 0x%"PRIx64"%s%s", mn, i->imm64, sep, i->cmt);
+    } else {
+      /* Fallback when target is outside +/-2 GB: movabs rsi, imm64; call/jmp rsi. */
+      xa_begin(b);
+      xa_rex(b, true, 0, 0, XA_RSI);
+      xa_b(b, (uint8_t)(0xB8 | (XA_RSI & 7)));
+      xa_u64(b, i->imm64);
+      xa_end(b, "movabs rsi, 0x%"PRIx64"%s%s", i->imm64, sep, i->cmt);
+      xa_begin(b);
+      xa_b(b, 0xFF);
+      xa_modrm_reg(b, is_call ? 2 : 4, XA_RSI);
+      xa_end(b, "%s rsi", mn);
+    }
+    return;
+  }
+
   case JI_RET:
     xa_begin(b);
     xa_b(b, 0xC3);
@@ -945,7 +972,9 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
   }
 }
 
-/* Two-pass byte assembler.  Returns total code bytes in *code. */
+/* Two-pass byte assembler.  Returns total code bytes in *code.
+ * Pre-reserves the destination address in jc_eng->jit_chunks so JI_JMP_ABS /
+ * JI_CALL_ABS can emit direct 5-byte rel32 branches whenever within +/-2 GB. */
 static int
 ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
 {
@@ -954,7 +983,29 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   for (int l = 0; l < nlabels; l++)
     ja_labels[l] = -1;
 
-  /* Pass 1: compute byte offset of every instruction and label. */
+  /* Pre-reserve destination chunk before Pass 1 so ja_base is exact.
+   * Fast path: current chunk has >= n * JA_MAXBYTES free (O(1), >99% of calls). */
+  struct jit_chunk *cur = jc_eng->jit_chunks;
+  size_t need = (size_t)n * JA_MAXBYTES;
+  if (!cur || need > cur->jk_size - cur->jk_used) {
+    ja_base = 0;
+    int max_pc = 0;
+    for (int i = 0; i < n; i++) {
+      if (is[i].op != JI_LABEL) {
+        struct xa_buf b = { .out = NULL, .pc = max_pc, .len = 0, .pass2 = false, .lines = NULL };
+        xa_emit(&b, &is[i]);
+        max_pc += b.len;
+      }
+    }
+    need = (size_t)max_pc;
+  }
+  const char *err = "out of memory";
+  void *dest = jit_code_reserve_try(jc_eng, need, &err);
+  if (!dest)
+    jc_fail(err);
+  ja_base = (uintptr_t)dest;
+
+  /* Pass 1: compute exact byte offset of every instruction and label using ja_base. */
   int pc = 0;
   for (int i = 0; i < n; i++) {
     ja_offs[i] = pc;
