@@ -211,7 +211,13 @@ jx_visit(struct engine *eng, NODEPTR p)
   }
   /* Look through compiled code, at what it was compiled from.  The original
    * of explicitly compiled code is the node itself, which can have been
-   * compiled again by +RTS -j, and then it is an indirection to that code. */
+   * compiled again by +RTS -j, and then it is an indirection to that code.
+   *
+   * Note: we currently look through every D_JIT node unconditionally (and fall
+   * back to referencing the D_JIT node if its graph starts a cycle or hits the
+   * size cut).  An option to try is stopping at large D_JIT nodes and only
+   * looking through (inlining) a D_JIT node when its original graph is small,
+   * to avoid duplicating large already-compiled functions into callers. */
   NODEPTR ref = p;
   while (jx_through && !is_VIRT(p) && !is_AP(FUN(p)) && get_DATA_TAG(FUN(p)) == D_JIT &&
          JIT(p)->jd_arity > 0 && !is_NIL(JIT(p)->jd_orig))
