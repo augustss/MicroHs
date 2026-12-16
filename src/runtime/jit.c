@@ -40,6 +40,7 @@
  */
 #define JC_LIMIT      4000      /* the most application nodes of a function, see extract.c */
 #define JC_INLINE     10        /* a shared node with at most this many application nodes is not a definition */
+#define JC_MIN_WORK   5         /* fewer combinator reductions than this, and no recursion: too small for -j */
 #define JC_MAX_NODES  16384     /* the most nodes a compilation allocates: its functions, and the graphs of the lifted ones */
 #define JC_CHUNK      ((size_t)1 << 16)
 
@@ -55,6 +56,8 @@ static jmp_buf jc_failed;
 static const char *jc_why;      /* why the compilation failed */
 static int jc_nodes;            /* the number of nodes the compilation has allocated */
 static bool jc_no_ticks;        /* do not compile a function with ticks */
+static int jc_min_work;         /* skip non-recursive functions with fewer combinator reductions */
+static long jc_nred;            /* combinator reductions performed by jc_dec */
 
 static NORETURN void
 jc_fail(const char *why)
@@ -694,6 +697,7 @@ jc_dec(struct jc_exp *e)
 
     if (ar > 0 && n >= ar) {
       /* Reduce the combinator. */
+      jc_nred++;
       struct jc_exp *arg = as[ar - 1];
       if ((t == T_S || t == T_SS) && !jc_is_atom(arg)) {
         /* The rule uses its last argument twice, so bind it to a variable. */
@@ -707,6 +711,7 @@ jc_dec(struct jc_exp *e)
     }
     if (ar > 0) {
       /* Too few arguments, so eta expand. */
+      jc_nred++;
       int k = ar - n;
       int v = jc_fresh(k);
       int *vs = jc_alloc((size_t)k * sizeof(int));
@@ -3937,9 +3942,17 @@ jc_compile(void)
   struct jc_def *defs = jc_prog(&ndefs, &e, &env);
 
   jc_nfresh = 1;
+  jc_nred = 0;
   for (int i = 0; i < ndefs; i++)
     defs[i].exp = jc_dec(defs[i].exp);
   e = jc_dec(e);
+  /* For automatic JIT (+RTS -j), skip tiny non-recursive functions: a call
+   * would save about as much as entering and leaving compiled code costs, and
+   * callers inline them anyway when extracted. */
+  if (jc_min_work > 0 && jc_nred < jc_min_work &&
+      !(e->kind == JE_VAR && ndefs > 0 && defs[0].var == e->var) &&
+      e->kind != JE_LETREC && jc_peel_lams(e, &body) > 0)
+    jc_fail("too small");
   /* What is compiled, before the lambda lifting makes functions of its parts. */
   if (jit_debug)
     jc_pp_prog("decompiled", defs, ndefs, e);
@@ -4008,7 +4021,7 @@ jc_compile(void)
  * partial application, or cannot be compiled.
  * There must be JC_MAX_NODES free nodes. */
 static NODEPTR
-jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_why, counter_t *kind_counts)
+jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work, const char **out_why, counter_t *kind_counts)
 {
   NODEPTR res = NIL_NODEPTR;
   bool extracted;
@@ -4018,6 +4031,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_wh
   jc_eng = eng;
   jc_why = 0;
   jc_no_ticks = no_ticks;
+  jc_min_work = min_work;
   eng->jit_micros -= GETTIMEMICRO();
   extracted = jx_extract(eng, f, JC_LIMIT);
   if (extracted) {
@@ -4038,6 +4052,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_wh
   if (out_why)
     *out_why = jc_why;
   jc_no_ticks = false;
+  jc_min_work = 0;
   jc_eng = NULL;
 #if WANT_ENGINES
   mtx_unlock(&jit_mtx);
@@ -4054,7 +4069,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, const char **out_wh
 NODEPTR
 jit_compile(struct engine *eng, NODEPTR f)
 {
-  return jit_compile_ex(eng, f, false, NULL, NULL);
+  return jit_compile_ex(eng, f, false, 0, NULL, NULL);
 }
 
 #undef I_LABEL

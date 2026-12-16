@@ -9044,7 +9044,7 @@ jit_hot(struct engine *eng, struct sample_entry *e)
   NODEPTR orig = new_ap(eng, FUN(c), ARG(c));
   counter_t micros = eng->jit_micros;
   const char *why = 0;
-  NODEPTR res = jit_compile_ex(eng, c, true, &why, eng->num_jit_kind);
+  NODEPTR res = jit_compile_ex(eng, c, true, JC_MIN_WORK, &why, eng->num_jit_kind);
   eng->jit_hot_micros += eng->jit_micros - micros;
   if (res.node_bits == c.node_bits) {
     jit_not_compiled(eng, why ? why : "not a function");
