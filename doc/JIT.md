@@ -35,8 +35,11 @@ The key files in `src/runtime/`:
 | `jit_arm64.c` | ARM64 machine-code backend and `+RTS -dj` disassembler. |
 | `jit_x86_64.c` | Baseline x86-64 + SSE2 machine-code backend and `+RTS -dj` disassembler. |
 
-On the Haskell side, `Mhs.Compile` (`lib/Mhs/Compile.hs`) exposes `compile :: a -> a`
-and `compileIO :: a -> IO a`, backed by the `compile` primitive (`T_COMPILE`).
+On the Haskell side, `Mhs.Compile` (`lib/Mhs/Compile.hs`) exposes `compile :: a -> a`,
+`compileIO :: a -> IO a`, and `compileDebug :: Int -> a -> a` (which takes a debug
+output bitmask: `1` extracted, `2` decompiled, `4` commuting case, `8` lambda lift,
+`16` abstract assembly, `32` assembly + machine code), backed by the `compile`
+primitive (`T_COMPILE`).
 In runtimes without a JIT, `compile` is the identity function and `+RTS -j` is a
 no-op.
 

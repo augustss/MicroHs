@@ -5249,7 +5249,7 @@ struct {
   { "IO.setjitref", T_IO_SETJITREF, 3 },
   { "IO.ffinode", T_IO_FFINODE, 2 },
   { "IO.ptrtonode", T_IO_PTRTONODE, 2 },
-  { "compile", T_COMPILE, 1 },
+  { "compile", T_COMPILE, 2 },
   { "IO.engineid", T_IO_ENGINEID, 1 },
   { "IO.newengine", T_IO_NEWENGINE, 5 },
   { "IO.sendengine", T_IO_SENDENGINE, 3 },
@@ -7632,14 +7632,11 @@ printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool pr
       break;
     }
     if (prefix) {
-      putb('(', f);
-      putsb("compile", f);
-      putb(' ', f);
+      putsb("((compile #0) ", f);
       printrec(eng, f, pb, JIT(n)->jd_orig, prefix);
       putb(')', f);
     } else {
-      putsb("compile", f);
-      putb(' ', f);
+      putsb("compile #0 @", f);
       printrec(eng, f, pb, JIT(n)->jd_orig, prefix);
       putb('@', f);
     }
@@ -9024,7 +9021,7 @@ jit_hot(struct engine *eng, struct sample_entry *e)
   bool on_stack = false;
   bool waited = false;
   const char *why = 0;
-  NODEPTR res = jit_compile_ex(eng, c, true, JC_MIN_WORK, true, &root, &on_stack, &waited,
+  NODEPTR res = jit_compile_ex(eng, c, true, JC_MIN_WORK, true, 0, &root, &on_stack, &waited,
                                &why, eng->num_jit_kind);
   eng->jit_hot_micros += eng->jit_micros - micros;
   if (waited) {
@@ -10753,22 +10750,23 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_COMPILE:
 #if WANT_JIT
     {
-      /* compile f: f compiled to machine code, or just f if it cannot be compiled. */
-      CHECK(1);
-      (void)evali(eng, STKARG(0));
+      /* compile dbg f: f compiled to machine code, or just f if it cannot be compiled. */
+      CHECK(2);
+      int dbg = (int)evalint(eng, STKARG(0));
+      (void)evali(eng, STKARG(1));
       /* There must be no GC during the compilation, so make sure there is
        * room for the nodes it allocates. */
       if (JC_MAX_NODES >= eng->num_free)
         gc(eng);
-      x = STKARG(0);
+      x = STKARG(1);
       if (JC_MAX_NODES < eng->num_free)
-        x = jit_compile(eng, x);
-      POPN(1);
+        x = jit_compile(eng, x, dbg);
+      POPN(2);
       GOIND(x);
     }
 #else  /* WANT_JIT */
-    CHKARG1;
-    GOIND(x);
+    CHKARG2;
+    GOIND(y);
 #endif  /* WANT_JIT */
 
   default:
@@ -11472,7 +11470,7 @@ evali(struct engine *eng, NODEPTR an)
   case T_A:                CHKARG2; GOIND(y);                                             /* A x y = *y */
   case T_U:                CHKARG2; GOAP(y, x);                                           /* U x y = y x */
   case T_I:                CHKARG1; GOIND(x);                                             /* I x = *x */
-  case T_COMPILE:          CHKARG1; GOIND(x);                                             /* compile x = *x */
+  case T_COMPILE:          CHKARG2; GOIND(y);                                             /* compile d x = *x */
   case T_Y:                CHKARG1; GOAP(x, n);                                           /* n@(Y x) = x n */
   case T_B:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP(x, mk_ap_node(p0, y, z)); }                              /* B x y z = x (y z) */
   case T_BB:   if (!HASNARGS(4)) {
@@ -13115,8 +13113,16 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
         else if (strncmp(p, "-r", 2) == 0)
           mf->inname = &p[2];
 #if WANT_JIT
-        else if (strcmp(p, "-dj") == 0)
-          jit_debug = 1;
+        else if (strncmp(p, "-dj", 3) == 0) {
+          if (p[3] == 0)
+            jit_debug = JD_DEFAULT;
+          else {
+            char *q;
+            jit_debug = (int)strtol(&p[3], &q, 0);
+            if (*q)
+              FATAL("Usage: -dj[mask]");
+          }
+        }
 #endif  /* WANT_JIT */
 #if WANT_SAMPLE
         else if (strncmp(p, "-S", 2) == 0 || strncmp(p, "-j", 2) == 0) {
@@ -13143,7 +13149,7 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
           params->gcbell++;
 #endif  /* WANT_STDIO */
         else
-          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[interval[,threshold]]] [-dj] -RTS] arg ...");
+          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[interval[,threshold]]] [-dj[mask]] -RTS] arg ...");
       }
     } else {
       if (strcmp(p, "+RTS") == 0) {

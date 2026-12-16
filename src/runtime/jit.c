@@ -44,7 +44,15 @@
 #define JC_MAX_NODES  16384     /* the most nodes a compilation allocates: its functions, and the graphs of the lifted ones */
 #define JC_CHUNK      ((size_t)1 << 16)
 
-int jit_debug = 0;              /* +RTS -dj */
+#define JD_EXTRACT    1         /* extracted combinator graph */
+#define JD_DECOMPILE  2         /* decompiled lambda expression */
+#define JD_COMMUTE    4         /* after commuting case conversion */
+#define JD_LIFT       8         /* lambda-lifted functions */
+#define JD_ABSTR      16        /* abstract assembly */
+#define JD_ASM        32        /* assembly + machine code */
+#define JD_DEFAULT    (JD_DECOMPILE | JD_COMMUTE | JD_LIFT | JD_ABSTR | JD_ASM)
+
+int jit_debug = 0;              /* +RTS -dj[mask] */
 
 /*****************************************************************************/
 /* Memory, which is all freed after a compilation, and failure. */
@@ -57,6 +65,7 @@ static const char *jc_why;      /* why the compilation failed */
 static int jc_nodes;            /* the number of nodes the compilation has allocated */
 static bool jc_no_ticks;        /* do not compile a function with ticks */
 static int jc_min_work;         /* skip non-recursive functions with fewer combinator reductions */
+static int jc_debug;            /* debug output bit mask for current compilation */
 static long jc_nred;            /* combinator reductions performed by jc_dec */
 
 static NORETURN void
@@ -802,9 +811,33 @@ jc_pp_leaf(FILE *f, struct jc_exp *e)
     }
     }
     break;
-  case JE_PRIM:
-    fprintf(f, "%s", TAGNAME(jc_tag(e)) ? TAGNAME(jc_tag(e)) : "?");
+  case JE_PRIM: {
+    enum node_tag tag = jc_tag(e);
+    switch (tag) {
+    case V_CASED: {
+      struct case_arity *c = get_case_arity(jc_eng, e->node);
+      fprintf(f, "D");
+      for (uint32_t k = 0; k < c->m; k++)
+        fprintf(f, "_%u", (unsigned)c->arities[k]);
+      break;
+    }
+    case V_CASES:
+    case V_LOOKS: {
+      struct case_arity *c = get_case_arity(jc_eng, e->node);
+      fprintf(f, "%c", tag == V_CASES ? 'E' : 'M');
+      for (uint32_t j = 0; j < c->m; j++)
+        fprintf(f, "_%u_%u", (unsigned)c->tags[j], (unsigned)c->arities[j]);
+      break;
+    }
+    case V_LOOKD:
+      fprintf(f, "L_%u", (unsigned)get_CASE_size(e->node));
+      break;
+    default:
+      fprintf(f, "%s", TAGNAME(tag) ? TAGNAME(tag) : "?");
+      break;
+    }
     break;
+  }
   case JE_CON: {
     int k, n;
     get_CON_info(e->node, &k, &n);
@@ -3029,11 +3062,12 @@ jc_pp_block(FILE *f, struct jc_block *b)
   struct jc_exp lit = { .kind = JE_LIT, .ty = b->ty, .bits = b->imm };
   int k, n;
 
+  if (b->op == JB_LABEL) {
+    fprintf(f, "L%d:\n", b->l1);
+    return;
+  }
   fprintf(f, "; ");
   switch (b->op) {
-  case JB_LABEL:
-    fprintf(f, "L%d:", b->l1);
-    break;
   case JB_JUMP: case JB_SLICE_CHECK:
     fprintf(f, "%s L%d", name, b->l1);
     break;
@@ -3197,14 +3231,19 @@ jc_assemble(struct jc_block *blocks, uint8_t **code)
 static void
 jc_list(FILE *f, struct jc_block *blocks)
 {
+  bool show_blocks = (jc_debug & JD_ABSTR) != 0;
+  bool show_asm = (jc_debug & JD_ASM) != 0;
   for (struct jc_block *b = blocks; b; b = b->next) {
-    if (b->op != JB_LABEL)
+    if (show_blocks && (b->op != JB_LABEL || !show_asm))
       jc_pp_block(f, b);
-    int end = b->next ? b->next->first : jc_ninsns;
-    for (int i = b->first; i < end; i++)
-      ja_list_insn(f, jc_insns, i);
+    if (show_asm) {
+      int end = b->next ? b->next->first : jc_ninsns;
+      for (int i = b->first; i < end; i++)
+        ja_list_insn(f, jc_insns, i);
+    }
   }
-  ja_list_pool(f);
+  if (show_asm)
+    ja_list_pool(f);
 }
 
 /* Compile the function expr, which has no case, let, or lambda that is not
@@ -3284,11 +3323,13 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
 
   uint8_t *code;
   int nbytes = jc_assemble(all.head, &code);
-  if (jit_debug) {
+  if (jc_debug & (JD_LIFT | JD_ABSTR | JD_ASM)) {
     fprintf(stderr, "=== JIT%s%s arity=%d nbytes=%d nrefs=%d ===\n", name != JC_NOVAR ? " " : "",
             name != JC_NOVAR ? jc_varname(name) : "", arity, nbytes, jc_cg.nrefs);
-    jc_pp_tail(stderr, expr, 0);
-    jc_list(stderr, all.head);
+    if (jc_debug & JD_LIFT)
+      jc_pp_tail(stderr, expr, 0);
+    if (jc_debug & (JD_ABSTR | JD_ASM))
+      jc_list(stderr, all.head);
   }
   NODEPTR fn = jc_mkjit(code, nbytes, arity, jc_cg.nrefs, jc_cg.refs, orig);
   struct jit_desc *jd = JIT(fn);
@@ -3940,6 +3981,8 @@ jc_compile(void)
   struct jc_exp *e, *body;
   struct jc_env *env;
   struct jc_def *defs = jc_prog(&ndefs, &e, &env);
+  if (jc_debug & JD_EXTRACT)
+    jc_pp_prog("extracted", defs, ndefs, e);
 
   jc_nfresh = 1;
   jc_nred = 0;
@@ -3954,13 +3997,13 @@ jc_compile(void)
       e->kind != JE_LETREC && jc_peel_lams(e, &body) > 0)
     jc_fail("too small");
   /* What is compiled, before the lambda lifting makes functions of its parts. */
-  if (jit_debug)
+  if (jc_debug & JD_DECOMPILE)
     jc_pp_prog("decompiled", defs, ndefs, e);
   long ncc = jc_ncc;
   for (int i = 0; i < ndefs; i++)
     defs[i].exp = jc_cc(defs[i].exp);
   e = jc_cc(e);
-  if (jit_debug && jc_ncc != ncc)
+  if ((jc_debug & JD_COMMUTE) && (jc_ncc != ncc || !(jc_debug & JD_DECOMPILE)))
     jc_pp_prog("converted", defs, ndefs, e);
 
   /* The function to compile: the body, or the definition that is the body. */
@@ -4365,8 +4408,8 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
  * There must be JC_MAX_NODES free nodes. */
 static NODEPTR
 jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
-               bool find_root, NODEPTR *out_root, bool *out_on_stack, bool *out_waited,
-               const char **out_why, counter_t *kind_counts)
+               bool find_root, int debug, NODEPTR *out_root, bool *out_on_stack,
+               bool *out_waited, const char **out_why, counter_t *kind_counts)
 {
   NODEPTR res = NIL_NODEPTR;
   NODEPTR target = jx_skip_ind(f);
@@ -4380,6 +4423,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
   jc_why = 0;
   jc_no_ticks = no_ticks;
   jc_min_work = min_work;
+  jc_debug = debug | jit_debug;
   eng->jit_micros -= GETTIMEMICRO();
   extracted = jx_extract(eng, target, JC_LIMIT);
   if (extracted && find_root) {
@@ -4424,7 +4468,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
           kind_counts[jx[i].kind]++;
       }
     } else {
-      if (jit_debug)
+      if (jc_debug)
         fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
       res = NIL_NODEPTR;
     }
@@ -4440,6 +4484,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
     *out_why = jc_why;
   jc_no_ticks = false;
   jc_min_work = 0;
+  jc_debug = 0;
   jc_eng = NULL;
 #if WANT_ENGINES
   mtx_unlock(&jit_mtx);
@@ -4454,9 +4499,9 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
 }
 
 NODEPTR
-jit_compile(struct engine *eng, NODEPTR f)
+jit_compile(struct engine *eng, NODEPTR f, int debug)
 {
-  return jit_compile_ex(eng, f, false, 0, false, NULL, NULL, NULL, NULL, NULL);
+  return jit_compile_ex(eng, f, false, 0, false, debug, NULL, NULL, NULL, NULL, NULL);
 }
 
 #undef I_LABEL
