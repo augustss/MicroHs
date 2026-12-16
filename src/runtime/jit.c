@@ -4016,14 +4016,331 @@ jc_compile(void)
   return res;
 }
 
+/* Cost of a decompiled extraction, lower is simpler (see Mhs.Extract.codeCost):
+ *  - cycles: references to nodes that start cycles of their own;
+ *  - extra: definitions other than self + lambdas other than the root's parameters;
+ *  - params: number of parameters of the root;
+ *  - size: AST node count across all definitions and the body. */
+struct jc_cost {
+  int cycles;
+  int extra;
+  int params;
+  int size;
+};
+
+static bool
+jc_cost_less(struct jc_cost a, struct jc_cost b)
+{
+  if (a.cycles != b.cycles) return a.cycles < b.cycles;
+  if (a.extra != b.extra)   return a.extra < b.extra;
+  if (a.params != b.params) return a.params < b.params;
+  return a.size < b.size;
+}
+
+static int
+jc_lams_in(struct jc_exp *e)
+{
+  if (!e)
+    return 0;
+  switch (e->kind) {
+  case JE_LAM:    return 1 + jc_lams_in(e->a);
+  case JE_APP:    return jc_lams_in(e->a) + jc_lams_in(e->b);
+  case JE_LET1:
+  case JE_LETREC: return jc_lams_in(e->a) + jc_lams_in(e->b);
+  case JE_CASE: {
+    int n = jc_lams_in(e->a) + jc_lams_in(e->b);
+    for (int i = 0; i < e->narms; i++)
+      n += jc_lams_in(e->arms[i].rhs);
+    return n;
+  }
+  default:        return 0;
+  }
+}
+
+static int
+jc_exp_size(struct jc_exp *e)
+{
+  if (!e)
+    return 0;
+  switch (e->kind) {
+  case JE_LAM:    return 1 + jc_exp_size(e->a);
+  case JE_APP:    return 1 + jc_exp_size(e->a) + jc_exp_size(e->b);
+  case JE_LET1:
+  case JE_LETREC: return 1 + jc_exp_size(e->a) + jc_exp_size(e->b);
+  case JE_CASE: {
+    int n = 1 + jc_exp_size(e->a) + jc_exp_size(e->b);
+    for (int i = 0; i < e->narms; i++)
+      n += jc_exp_size(e->arms[i].rhs);
+    return n;
+  }
+  default:        return 1;
+  }
+}
+
+/* Compute the codeCost of the current jx[0..jx_n-1] extraction. */
+static struct jc_cost
+jc_code_cost(void)
+{
+  int ndefs;
+  struct jc_exp *e, *root_exp, *root_body;
+  struct jc_env *env;
+  struct jc_def *defs = jc_prog(&ndefs, &e, &env);
+
+  jc_nfresh = 1;
+  for (int i = 0; i < ndefs; i++)
+    defs[i].exp = jc_dec(defs[i].exp);
+  e = jc_dec(e);
+
+  int self = JC_NOVAR;
+  root_exp = e;
+  if (e->kind == JE_VAR) {
+    for (int i = 0; i < ndefs; i++) {
+      if (defs[i].var == e->var) {
+        self = e->var;
+        root_exp = defs[i].exp;
+        break;
+      }
+    }
+  } else if (e->kind == JE_LETREC) {
+    self = e->var;
+    root_exp = e->a;
+  }
+
+  int params = jc_peel_lams(root_exp, &root_body);
+  int others = 0;
+  int inner = jc_lams_in(root_body);
+  int size = jc_exp_size(e);
+  for (int i = 0; i < ndefs; i++) {
+    size += jc_exp_size(defs[i].exp);
+    if (defs[i].var != self) {
+      others++;
+      inner += jc_lams_in(defs[i].exp);
+    }
+  }
+  int cycles = 0;
+  for (int i = 0; i < jx_n; i++)
+    if (jx[i].kind == JX_CYCLE)
+      cycles++;
+
+  return (struct jc_cost){ cycles, others + inner, params, size };
+}
+
+/* Collect candidate roots from the current jx[0..jx_n-1] extraction:
+ * copied nodes (other than 0) that can reach the root 0 (i.e., nodes on a
+ * cycle through the root), plus nodes that started cycles of their own.
+ * Returns a malloc'd array of NODEPTRs (caller frees), or NULL on OOM/none. */
+static NODEPTR *
+jc_root_candidates(int *out_n)
+{
+  *out_n = 0;
+  if (jx_n <= 1)
+    return NULL;
+  /* Fast check with zero allocations: most hot nodes are non-cyclic and have
+   * neither a reference back to root 0 nor any JX_CYCLE entry. */
+  bool has_self = false, has_cycle = false;
+  for (int i = 0; i < jx_n; i++) {
+    if (jx[i].kind == JX_COPY) {
+      if (jx[i].fun.index == 0 || jx[i].arg.index == 0)
+        has_self = true;
+    } else if (jx[i].kind == JX_CYCLE) {
+      has_cycle = true;
+    }
+  }
+  if (!has_self && !has_cycle)
+    return NULL;
+
+#define JC_MAX_ROOT_CANDS 32
+  NODEPTR *cands = MALLOC(JC_MAX_ROOT_CANDS * sizeof(NODEPTR));
+  if (!cands)
+    return NULL;
+  int nc = 0;
+
+  if (has_self) {
+    /* Build reverse adjacency list for JX_COPY edges into jx[0..jx_n-1]. */
+    int *head = MALLOC((size_t)jx_n * sizeof(int));
+    int *edge_to = MALLOC((size_t)(2 * jx_n) * sizeof(int));
+    int *edge_next = MALLOC((size_t)(2 * jx_n) * sizeof(int));
+    bool *seen = CALLOC((size_t)jx_n, sizeof(bool));
+    int *queue = MALLOC((size_t)jx_n * sizeof(int));
+    if (!head || !edge_to || !edge_next || !seen || !queue) {
+      FREE(head); FREE(edge_to); FREE(edge_next);
+      FREE(seen); FREE(queue); FREE(cands);
+      return NULL;
+    }
+    for (int i = 0; i < jx_n; i++)
+      head[i] = -1;
+    int ne = 0;
+    for (int i = 0; i < jx_n; i++) {
+      if (jx[i].kind != JX_COPY)
+        continue;
+      int js[2] = { jx[i].fun.index, jx[i].arg.index };
+      for (int k = 0; k < 2; k++) {
+        int j = js[k];
+        if (j >= 0) {
+          edge_to[ne] = i;
+          edge_next[ne] = head[j];
+          head[j] = ne++;
+        }
+      }
+    }
+    /* Reverse BFS from root 0: every visited node can reach 0, so it is on a
+     * cycle through 0. */
+    int qh = 0, qt = 0;
+    queue[qt++] = 0;
+    seen[0] = true;
+    while (qh < qt) {
+      int j = queue[qh++];
+      for (int e = head[j]; e >= 0; e = edge_next[e]) {
+        int i = edge_to[e];
+        if (!seen[i]) {
+          seen[i] = true;
+          queue[qt++] = i;
+        }
+      }
+    }
+    /* Only consider nodes on cycles through the root (seen[i]) and nodes that
+     * start cycles of their own.  If there are too many candidates (e.g., a
+     * large mutually recursive function with hundreds of cycle nodes), skip
+     * the search rather than spending quadratic compile time re-extracting all
+     * of them. */
+    for (int i = 1; i < jx_n; i++) {
+      if (!((seen[i] && jx[i].kind == JX_COPY) || jx[i].kind == JX_CYCLE))
+        continue;
+      NODEPTR r = jx_skip_ind(jx[i].ref);
+      if (is_VIRT(r) || !is_AP(FUN(r)))
+        continue;
+      if (nc >= JC_MAX_ROOT_CANDS) {
+        nc = 0;
+        break;
+      }
+      cands[nc++] = r;
+    }
+    FREE(head); FREE(edge_to); FREE(edge_next);
+    FREE(seen); FREE(queue);
+  } else {
+    for (int i = 1; i < jx_n; i++) {
+      if (jx[i].kind != JX_CYCLE)
+        continue;
+      NODEPTR r = jx_skip_ind(jx[i].ref);
+      if (is_VIRT(r) || !is_AP(FUN(r)))
+        continue;
+      if (nc >= JC_MAX_ROOT_CANDS) {
+        nc = 0;
+        break;
+      }
+      cands[nc++] = r;
+    }
+  }
+  if (nc == 0) {
+    FREE(cands);
+    return NULL;
+  }
+  *out_n = nc;
+  return cands;
+}
+
+/* Does the current extraction copy node q (i.e., q is in extractionCode)? */
+static bool
+jc_extraction_has(NODEPTR q)
+{
+  for (int i = 0; i < jx_n; i++)
+    if (jx[i].kind == JX_COPY && jx[i].orig.node_bits == q.node_bits)
+      return true;
+  return false;
+}
+
+/* Given an already-extracted hot node best (with jx[0..jx_n-1] holding its
+ * extraction), find the simplest root node of the recursive function it
+ * belongs to (port of Mhs.Extract.extractFunction).  Every node on the cycle
+ * of a recursive function is a rotation of it, and any of them can get hot;
+ * the function as written has the lowest jc_code_cost.  Tries the other nodes
+ * on cycles through the root and nodes that start cycles of their own, taking
+ * the lowest-cost root whose extraction still includes the current node, until
+ * no simpler root is found.  On return, jx[0..jx_n-1] holds the extraction of
+ * the returned node (unless re-extraction fails, in which case *ok is false). */
+static NODEPTR
+jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
+{
+  *ok = true;
+  int nc = 0;
+  NODEPTR *cands = jc_root_candidates(&nc);
+  if (!cands)
+    return best;
+
+  struct jc_cost best_cost;
+  bool have_cost = false;
+  if (setjmp(jc_failed) == 0) {
+    best_cost = jc_code_cost();
+    have_cost = true;
+  }
+  jc_free_all();
+
+  NODEPTR last_extracted = best;
+  while (have_cost && cands) {
+    NODEPTR next_root = NIL_NODEPTR;
+    struct jc_cost next_cost = best_cost;
+    for (int i = 0; i < nc; i++) {
+      NODEPTR c = jx_skip_ind(cands[i]);
+      if (is_VIRT(c) || !is_AP(FUN(c)) || LABEL(c) < eng->heap_start)
+        continue;
+      last_extracted = NIL_NODEPTR;
+      if (!jx_extract(eng, c, JC_LIMIT))
+        continue;
+      last_extracted = c;
+      if (!jc_extraction_has(best))
+        continue;
+      struct jc_cost cost;
+      bool cok = false;
+      if (setjmp(jc_failed) == 0) {
+        cost = jc_code_cost();
+        cok = true;
+      }
+      jc_free_all();
+      if (cok && jc_cost_less(cost, next_cost)) {
+        next_cost = cost;
+        next_root = c;
+      }
+    }
+    FREE(cands);
+    cands = NULL;
+    if (is_NIL(next_root))
+      break;
+    best = next_root;
+    best_cost = next_cost;
+    if (last_extracted.node_bits != best.node_bits) {
+      if (!jx_extract(eng, best, JC_LIMIT)) {
+        *ok = false;
+        return best;
+      }
+      last_extracted = best;
+    }
+    cands = jc_root_candidates(&nc);
+  }
+  FREE(cands);
+  if (last_extracted.node_bits != best.node_bits) {
+    if (!jx_extract(eng, best, JC_LIMIT))
+      *ok = false;
+  }
+  return best;
+}
+
 /* Compile the function f, which must be evaluated, to machine code.
  * Returns the compiled function, or f if it is not a function, i.e., a
  * partial application, or cannot be compiled.
+ * When find_root is true (+RTS -j), searches for the simplest root on a
+ * recursive cycle, reports the chosen root in *out_root, checks whether it
+ * is on the eval stack (*out_on_stack), and defers (*out_waited) if a
+ * reschedule would disturb a callback or another compiled function.
  * There must be JC_MAX_NODES free nodes. */
 static NODEPTR
-jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work, const char **out_why, counter_t *kind_counts)
+jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
+               bool find_root, NODEPTR *out_root, bool *out_on_stack, bool *out_waited,
+               const char **out_why, counter_t *kind_counts)
 {
   NODEPTR res = NIL_NODEPTR;
+  NODEPTR target = jx_skip_ind(f);
+  bool on_stack = false;
+  bool waited = false;
   bool extracted;
 #if WANT_ENGINES
   mtx_lock(&jit_mtx);
@@ -4033,7 +4350,40 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work, const
   jc_no_ticks = no_ticks;
   jc_min_work = min_work;
   eng->jit_micros -= GETTIMEMICRO();
-  extracted = jx_extract(eng, f, JC_LIMIT);
+  extracted = jx_extract(eng, target, JC_LIMIT);
+  if (extracted && find_root) {
+    target = jc_find_best_root(eng, target, &extracted);
+    jc_why = 0;
+    if (extracted) {
+      if (is_VIRT(target) || !is_AP(FUN(target))) {
+        jc_why = "not a function";
+        extracted = false;
+      } else if (LABEL(target) < eng->heap_start) {
+        jc_why = "a permanent node of the runtime";
+        extracted = false;
+      } else {
+        for (NODEPTR *p = eng->stack_ptr; p < eng->stack_bot && !on_stack; p++)
+          on_stack = p->node_bits == target.node_bits;
+        if (on_stack) {
+          /* Cannot reschedule across an unsafe C callback frame. */
+          if (eng->in_direct_callback) {
+            waited = true;
+            extracted = false;
+          } else {
+            /* It needs a reschedule, which loses the work of the compiled
+             * functions that are on the stack (each has its node there). */
+            for (NODEPTR *p = eng->stack_ptr; p < eng->stack_bot; p++) {
+              if (!is_VIRT(*p) && !is_AP(FUN(*p)) && get_DATA_TAG(FUN(*p)) == D_JIT) {
+                waited = true;
+                extracted = false;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   if (extracted) {
     jc_nodes = 0;
     if (setjmp(jc_failed) == 0) {
@@ -4049,6 +4399,12 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work, const
     }
     jc_free_all();
   }
+  if (out_root)
+    *out_root = target;
+  if (out_on_stack)
+    *out_on_stack = on_stack;
+  if (out_waited)
+    *out_waited = waited;
   if (out_why)
     *out_why = jc_why;
   jc_no_ticks = false;
@@ -4069,7 +4425,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work, const
 NODEPTR
 jit_compile(struct engine *eng, NODEPTR f)
 {
-  return jit_compile_ex(eng, f, false, 0, NULL, NULL);
+  return jit_compile_ex(eng, f, false, 0, false, NULL, NULL, NULL, NULL, NULL);
 }
 
 #undef I_LABEL

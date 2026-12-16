@@ -9019,40 +9019,30 @@ jit_hot(struct engine *eng, struct sample_entry *e)
     eng->num_jit_deferred++;
     return;
   }
-  bool on_stack = false;
-  for (NODEPTR *p = eng->stack_ptr; p < eng->stack_bot && !on_stack; p++)
-    on_stack = p->node_bits == c.node_bits;
-  if (on_stack) {
-    /* Cannot reschedule across an unsafe C callback frame. */
-    if (eng->in_direct_callback) {
-      e->outer = sample_threshold - JIT_WAIT;
-      eng->num_jit_waited++;
-      return;
-    }
-    /* It needs a reschedule, which loses the work of the compiled functions
-     * that are on the stack (each has its node there).  Wait until there are
-     * none; the node gets hot again after JIT_WAIT more samples.  (The
-     * count can wrap around here; it is only compared for equality.) */
-    for (NODEPTR *p = eng->stack_ptr; p < eng->stack_bot; p++) {
-      if (!is_VIRT(*p) && !is_AP(FUN(*p)) && get_DATA_TAG(FUN(*p)) == D_JIT) {
-        e->outer = sample_threshold - JIT_WAIT;
-        eng->num_jit_waited++;
-        return;
-      }
-    }
-  }
-  NODEPTR orig = new_ap(eng, FUN(c), ARG(c));
   counter_t micros = eng->jit_micros;
+  NODEPTR root = c;
+  bool on_stack = false;
+  bool waited = false;
   const char *why = 0;
-  NODEPTR res = jit_compile_ex(eng, c, true, JC_MIN_WORK, &why, eng->num_jit_kind);
+  NODEPTR res = jit_compile_ex(eng, c, true, JC_MIN_WORK, true, &root, &on_stack, &waited,
+                               &why, eng->num_jit_kind);
   eng->jit_hot_micros += eng->jit_micros - micros;
+  if (waited) {
+    /* Wait until no compiled function is on the stack (or callback returns);
+     * the node gets hot again after JIT_WAIT more samples.  (The count can
+     * wrap around here; it is only compared for equality.) */
+    e->outer = sample_threshold - JIT_WAIT;
+    eng->num_jit_waited++;
+    return;
+  }
   if (res.node_bits == c.node_bits) {
     jit_not_compiled(eng, why ? why : "not a function");
     return;
   }
+  NODEPTR orig = new_ap(eng, FUN(root), ARG(root));
   eng->num_jit_done++;
   JIT(res)->jd_orig = orig;
-  set_IND(c, res);
+  set_IND(root, res);
   if (on_stack) {
     eng->must_resched = true;
     eng->num_jit_resched++;
