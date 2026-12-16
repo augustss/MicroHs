@@ -4267,6 +4267,16 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
   if (!cands)
     return best;
 
+  /* Save the initial extraction so that if no simpler root is found we restore
+   * it without re-running jx_extract. */
+#define JC_ROOT_PROBE_MAX 512
+  NODEPTR orig = best;
+  int saved_n = jx_n;
+  int saved_copies = jx_copies;
+  struct jx_entry *saved = MALLOC((size_t)saved_n * sizeof(struct jx_entry));
+  if (saved)
+    memcpy(saved, jx, (size_t)saved_n * sizeof(struct jx_entry));
+
   struct jc_cost best_cost;
   bool have_cost = false;
   if (setjmp(jc_failed) == 0) {
@@ -4275,18 +4285,30 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
   }
   jc_free_all();
 
+  /* Use a bounded extraction limit while probing candidates: a true cycle
+   * rotation has roughly the same number of copied nodes near the root,
+   * whereas using JC_LIMIT (4000, explore 16000) lets mutually-recursive
+   * callees burn millions of instructions per candidate.  Once the best root
+   * is chosen, we re-extract it at full JC_LIMIT. */
+  int cur_copies = saved_copies;
   NODEPTR last_extracted = best;
+  int last_limit = JC_LIMIT;
   while (have_cost && cands) {
+    int slim = cur_copies * 2;
+    if (slim < 128) slim = 128;
+    if (slim > JC_ROOT_PROBE_MAX) slim = JC_ROOT_PROBE_MAX;
     NODEPTR next_root = NIL_NODEPTR;
     struct jc_cost next_cost = best_cost;
+    int next_copies = cur_copies;
     for (int i = 0; i < nc; i++) {
       NODEPTR c = jx_skip_ind(cands[i]);
       if (is_VIRT(c) || !is_AP(FUN(c)) || LABEL(c) < eng->heap_start)
         continue;
       last_extracted = NIL_NODEPTR;
-      if (!jx_extract(eng, c, JC_LIMIT))
+      if (!jx_extract(eng, c, slim))
         continue;
       last_extracted = c;
+      last_limit = slim;
       if (!jc_extraction_has(best))
         continue;
       struct jc_cost cost;
@@ -4299,6 +4321,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
       if (cok && jc_cost_less(cost, next_cost)) {
         next_cost = cost;
         next_root = c;
+        next_copies = jx_copies;
       }
     }
     FREE(cands);
@@ -4307,20 +4330,28 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
       break;
     best = next_root;
     best_cost = next_cost;
+    cur_copies = next_copies;
     if (last_extracted.node_bits != best.node_bits) {
-      if (!jx_extract(eng, best, JC_LIMIT)) {
+      if (!jx_extract(eng, best, slim)) {
+        FREE(saved);
         *ok = false;
         return best;
       }
       last_extracted = best;
+      last_limit = slim;
     }
     cands = jc_root_candidates(&nc);
   }
   FREE(cands);
-  if (last_extracted.node_bits != best.node_bits) {
+  if (best.node_bits == orig.node_bits && saved) {
+    memcpy(jx, saved, (size_t)saved_n * sizeof(struct jx_entry));
+    jx_n = saved_n;
+    jx_copies = saved_copies;
+  } else if (last_extracted.node_bits != best.node_bits || last_limit < JC_LIMIT) {
     if (!jx_extract(eng, best, JC_LIMIT))
       *ok = false;
   }
+  FREE(saved);
   return best;
 }
 
