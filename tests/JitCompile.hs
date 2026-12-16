@@ -239,7 +239,9 @@ fromBitsF w = primWordToFloatRaw (w + 1) * 2
 
 -- The upper half of the payload of a Float value node is undefined,
 -- and primWordFromFloatRaw only uses the lower half.  testRaw makes
--- such Floats from Words with unsafeCoerce.
+-- such Floats from Words with unsafeCoerce; on big-endian machines the
+-- 32-bit float overlays the upper half of the Word payload, so compare
+-- against the interpreted rawF rather than printing fixed little-endian bits.
 rawF :: Float -> Word
 rawF f = primWordFromFloatRaw f + 1
 
@@ -247,7 +249,8 @@ testRaw :: (Double -> Word64) -> (Word64 -> Double) -> (Float -> Word) -> (Word 
 testRaw bD fD bF fF rF = do
   print (map bD [1.5, -1.5], map fD [0x3FEFFFFFFFFFFFFF, 0xBFF7FFFFFFFFFFFF])
   print (map bF [1.5, -1.5], map fF [0x3F7FFFFF, 0xFFFFFFFF3F7FFFFF])
-  print (map (rF . unsafeCoerce) [0x140400000 :: Word, 0x1C0400000])
+  print (map (rF . unsafeCoerce) [0x140400000 :: Word, 0x1C0400000] ==
+         map (rawF . unsafeCoerce) [0x140400000 :: Word, 0x1C0400000])
 
 -- A GC, when it is evaluated.
 gcNow :: Int -> Int
