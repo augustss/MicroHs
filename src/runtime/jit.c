@@ -40,7 +40,7 @@
  */
 #define JC_LIMIT      4000      /* the most application nodes of a function, see extract.c */
 #define JC_INLINE     10        /* a shared node with at most this many application nodes is not a definition */
-#define JC_MIN_WORK   5         /* fewer combinator reductions than this, and no recursion: too small for -j */
+#define JC_MIN_WORK   2         /* fewer combinator reductions than this, and no recursion: too small for -j */
 #define JC_MAX_NODES  16384     /* the most nodes a compilation allocates: its functions, and the graphs of the lifted ones */
 #define JC_CHUNK      ((size_t)1 << 16)
 
