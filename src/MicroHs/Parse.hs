@@ -445,7 +445,7 @@ pCallConv = (Cccall <$ pKeyword "ccall") <|> (Ccapi <$ pKeyword "capi") <|> (Cja
 pPatSyn :: P (LHS, EPat, Maybe [Eqn])
 pPatSyn = do
   lhs@(i, vs) <- pLHS
-  ( do equal;
+  ( do equal
        p <- pPat
        guard (isExp p)
        let eqn = eEqn (map (EVar . idKindIdent) vs) p
@@ -468,6 +468,7 @@ isExp (ETuple es) = all isExp es
 isExp (EApp e1 e2) = isExp e1 && isExp e2
 isExp (ELit _ _) = True
 isExp (EParen e) = isExp e
+isExp (ESign e _) = isExp e
 isExp _ = False
 
 pData :: P (LHS, [Constr])
