@@ -457,7 +457,7 @@ jc_bind_ref(struct jc_env *env, int v, NODEPTR ref)
 static int
 jc_entry_size(int i)
 {
-  if (i == 0)
+  if (i == 0 || (i > 0 && jx[i].kind == JX_COPY && jx[i].starts_cycle))
     return JC_INLINE + 1;
   if (i < 0 || jx[i].kind != JX_COPY)
     return 0;
@@ -474,7 +474,8 @@ jc_entry_size(int i)
 static bool
 jc_shared(int i)
 {
-  return i != 0 && jx[i].kind == JX_COPY && jc_uses[i] > 1 && jc_entry_size(i) > JC_INLINE;
+  return i != 0 && jx[i].kind == JX_COPY &&
+         (jx[i].starts_cycle || (jc_uses[i] > 1 && jc_entry_size(i) > JC_INLINE));
 }
 
 static int
@@ -1392,6 +1393,9 @@ jc_note_depth(int depth)
 static int
 jc_add_ref(NODEPTR v)
 {
+  for (int i = 0; i < jc_cg.nrefs; i++)
+    if (jc_cg.refs[i].node_bits == v.node_bits)
+      return i;
   if (jc_cg.nrefs >= jc_cg.maxrefs) {
     int max = jc_cg.maxrefs ? 2 * jc_cg.maxrefs : 16;
     NODEPTR *refs = jc_alloc((size_t)max * sizeof(NODEPTR));
@@ -2669,6 +2673,8 @@ jc_expand(struct jc_block *b)
     break;
   }
   case JB_FORWARD:
+    if (b->a)
+      I_LOAD(JR_R1, JR_R0, ARG_OFF);
     I_LOAD(JR_R0, JR_R1, (int)offsetof(struct jit_desc, jd_refs));
     if (b->a) {
       I_LOAD(JR_R1, JR_R0, ARG_OFF);
@@ -3951,6 +3957,72 @@ jc_lift_nontail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
   }
 }
 
+/* A function that is used before it is compiled, i.e., a definition, is a
+ * stub that enters its reference 0, which is set when it is compiled.
+ * When arity > 0 (the target has parameters and will never overwrite itself),
+ * jump straight to its JIT code (also callable via TAIL_JIT); otherwise (an
+ * arity-0 thunk that overwrites itself on first evaluation), enter via JH_TOP. */
+static NODEPTR
+jc_mkstub(int arity)
+{
+  memset(&jc_cg, 0, sizeof jc_cg);
+  jc_cg.yield_lbl = -1;
+  jc_emit_a(JB_FORWARD, arity > 0 ? 1 : 0);
+  if (arity == 0)
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+  uint8_t *code;
+  int nbytes = jc_assemble(jc_cg.code.head, &code);
+  NODEPTR init = combI;
+  return jc_mkjit(code, nbytes, arity, 1, &init, NIL_NODEPTR);
+}
+
+static bool
+jc_has_fv(struct jc_exp *e, int var)
+{
+  struct jc_vars outer = { 0, var };
+  struct jc_fvs fv = { 0, 0, 0, &outer };
+  jc_fv(&fv, 0, e);
+  return fv.n > 0;
+}
+
+/* Does any subexpression of e that jc_lift_tail/jc_lift_nontail will lift
+ * have var free? */
+static bool
+jc_lifted_uses(struct jc_exp *e, int var, bool tail)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  if (!tail) {
+    switch (e->kind) {
+    case JE_APP:
+      return jc_lifted_uses(e->a, var, false) || jc_lifted_uses(e->b, var, false);
+    case JE_LAM: case JE_CASE: case JE_LET1: case JE_LETREC:
+      return jc_has_fv(e, var);
+    default:
+      return false;
+    }
+  }
+  switch (e->kind) {
+  case JE_CASE:
+    if (jc_lifted_uses(e->a, var, false))
+      return true;
+    for (int j = 0; j < e->narms; j++)
+      if (jc_lifted_uses(e->arms[j].rhs, var, true))
+        return true;
+    return e->b && jc_lifted_uses(e->b, var, true);
+  case JE_LET1:
+    return jc_lifted_uses(e->a, var, false) || (e->var != var && jc_lifted_uses(e->b, var, true));
+  case JE_LAM:
+    return jc_has_fv(e, var);
+  case JE_APP:
+    if (jc_prim2(e, &op, &a, &b) && op == T_SEQ)
+      return jc_lifted_uses(a, var, false) || jc_lifted_uses(b, var, true);
+    return jc_lifted_uses(e, var, false);
+  default:
+    return jc_lifted_uses(e, var, false);
+  }
+}
+
 /* Lambda lift and compile a function.  next_id is the number of the next
  * lifted function.  orig is the node that the function was extracted from;
  * a lifted function has none, and gets a graph here. */
@@ -3966,12 +4038,24 @@ jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, str
     *b = (struct jc_vars){ bound, params[i] };
     bound = b;
   }
-  if (self != JC_NOVAR) {
-    struct jc_vars *b = jc_alloc(sizeof(struct jc_vars));
-    *b = (struct jc_vars){ bound, self };
-    bound = b;
-  }
   struct jc_lift st = { base_env, *next_id };
+  NODEPTR local_stub = NIL_NODEPTR;
+  if (self != JC_NOVAR) {
+    if (arity > 0) {
+      /* Give lifted helpers that call self a direct stub reference instead of
+       * passing self as a runtime parameter, so they can use TAIL_JIT and
+       * avoid an extra application cell per closure. */
+      struct jc_env *sb = jc_lookup(base_env, self);
+      if (!(sb && sb->kind == JN_REF) && jc_lifted_uses(body, self, true)) {
+        local_stub = jc_mkstub(arity);
+        st.env = jc_bind_ref(st.env, self, local_stub);
+      }
+    } else {
+      struct jc_vars *b = jc_alloc(sizeof(struct jc_vars));
+      *b = (struct jc_vars){ bound, self };
+      bound = b;
+    }
+  }
   body = jc_lift_tail(&st, bound, body);
   *next_id = st.n;
   expr = jc_lams(params, arity, body);
@@ -3983,32 +4067,17 @@ jc_lifted_fun(struct jc_env *base_env, int *next_id, int self, NODEPTR orig, str
      * it: at a threshold of 2 a compile of the compiler took 5% more
      * instructions in 5 of 8 runs, and with Y in 1 of 8, as without the
      * graphs.  Why is not known.) */
-    orig = jc_graph(st.env, self != JC_NOVAR ? jc_let(JE_LETREC, self, expr, 0) : expr);
+    orig = jc_graph(st.env, (self != JC_NOVAR && jc_has_fv(expr, self)) ?
+                            jc_let(JE_LETREC, self, expr, 0) : expr);
   }
-  return jc_fun(st.env, self, expr, orig, name);
+  NODEPTR fn = jc_fun(st.env, self, expr, orig, name);
+  if (!is_NIL(local_stub))
+    JIT(local_stub)->jd_refs[0] = JIT(local_stub)->jd_orig = fn;
+  return fn;
 }
 
 /*****************************************************************************/
 /* Compiling the extracted code. */
-
-/* A function that is used before it is compiled, i.e., a definition, is a
- * stub that enters its reference 0, which is set when it is compiled.
- * When direct is true (the target has arity > 0 and will never overwrite
- * itself), jump straight to its JIT code; otherwise (an arity-0 thunk that
- * overwrites itself on first evaluation), enter via JH_TOP. */
-static NODEPTR
-jc_mkstub(bool direct)
-{
-  memset(&jc_cg, 0, sizeof jc_cg);
-  jc_cg.yield_lbl = -1;
-  jc_emit_a(JB_FORWARD, direct ? 1 : 0);
-  if (!direct)
-    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
-  uint8_t *code;
-  int nbytes = jc_assemble(jc_cg.code.head, &code);
-  NODEPTR init = combI;
-  return jc_mkjit(code, nbytes, 0, 1, &init, NIL_NODEPTR);
-}
 
 /* Print the extracted code: the definitions and the expression. */
 static void
@@ -4070,7 +4139,8 @@ jc_compile(void)
     self = e->var;
     e = e->a;
   }
-  if (jc_peel_lams(e, &body) == 0)
+  int root_arity = jc_peel_lams(e, &body);
+  if (root_arity == 0)
     return NIL_NODEPTR;
 
   /* The other definitions can use each other, so first make a stub for each.
@@ -4083,23 +4153,35 @@ jc_compile(void)
       if (defs[i].var != self)
         jc_fv(&fv, 0, defs[i].exp);
     if (fv.n > 0) {
-      self_stub = jc_mkstub(true);
+      self_stub = jc_mkstub(root_arity);
       env = jc_bind_ref(env, self, self_stub);
     }
   }
   NODEPTR *stubs = jc_alloc((size_t)(ndefs + 1) * sizeof(NODEPTR));
-  for (int i = 0; i < ndefs; i++)
-    if (defs[i].var != self)
-      stubs[i] = jc_mkstub(jc_peel_lams(defs[i].exp, &body) > 0);
+  for (int i = 0; i < ndefs; i++) {
+    stubs[i] = NIL_NODEPTR;
+    if (defs[i].var == self)
+      continue;
+    /* Only need a forward stub if an earlier def references defs[i].var
+     * (later defs and the root see fun directly, and lifted helpers inside
+     * defs[i] get a local_stub on demand in jc_lifted_fun). */
+    bool need_stub = false;
+    for (int j = 0; j < i && !need_stub; j++)
+      if (defs[j].var != self && jc_has_fv(defs[j].exp, defs[i].var))
+        need_stub = true;
+    if (need_stub)
+      stubs[i] = jc_mkstub(jc_peel_lams(defs[i].exp, &body));
+  }
   for (int i = ndefs; i-- > 0; )
-    if (defs[i].var != self)
+    if (!is_NIL(stubs[i]))
       env = jc_bind_ref(env, defs[i].var, stubs[i]);
   for (int i = 0; i < ndefs; i++) {
     if (defs[i].var == self)
       continue;
     int id = 0;
     NODEPTR fun = jc_lifted_fun(env, &id, defs[i].var, defs[i].orig, defs[i].exp, defs[i].var);
-    JIT(stubs[i])->jd_refs[0] = JIT(stubs[i])->jd_orig = fun;
+    if (!is_NIL(stubs[i]))
+      JIT(stubs[i])->jd_refs[0] = JIT(stubs[i])->jd_orig = fun;
     env = jc_bind_ref(env, defs[i].var, fun);
   }
   int id = 0;
@@ -4398,7 +4480,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
       if (is_VIRT(c) || !is_AP(FUN(c)) || LABEL(c) < eng->heap_start)
         continue;
       last_extracted = NIL_NODEPTR;
-      if (!jx_extract(eng, c, slim))
+      if (!jx_extract(eng, c, slim, false))
         continue;
       last_extracted = c;
       last_limit = slim;
@@ -4425,7 +4507,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
     best_cost = next_cost;
     cur_copies = next_copies;
     if (last_extracted.node_bits != best.node_bits) {
-      if (!jx_extract(eng, best, slim)) {
+      if (!jx_extract(eng, best, slim, false)) {
         FREE(saved);
         *ok = false;
         return best;
@@ -4441,7 +4523,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
     jx_n = saved_n;
     jx_copies = saved_copies;
   } else if (last_extracted.node_bits != best.node_bits || last_limit < JC_LIMIT) {
-    if (!jx_extract(eng, best, JC_LIMIT))
+    if (!jx_extract(eng, best, JC_LIMIT, false))
       *ok = false;
   }
   FREE(saved);
@@ -4481,7 +4563,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
   jc_min_work = min_work;
   jc_debug = debug | jit_debug;
   eng->jit_micros -= GETTIMEMICRO();
-  extracted = jx_extract(eng, target, JC_LIMIT);
+  extracted = jx_extract(eng, target, JC_LIMIT, !find_root);
   if (extracted && find_root) {
     target = jc_find_best_root(eng, target, &extracted);
     jc_why = 0;

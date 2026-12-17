@@ -14,10 +14,11 @@
  *  - data: a value, or a constructor with its fields;
  *  - a redex, i.e., an application with as many arguments as its head needs;
  *    it can be shared, so the copy refers to it instead;
- *  - a node that starts a cycle, other than the root.  It is a function of
- *    its own, which can be extracted by itself.  That a node starts a cycle
- *    is only known when the traversal comes back to it, so it is copied
- *    first; when the traversal is done with it, its copy and everything
+ *  - a node that starts a cycle, other than the root (unless keep_cycles is
+ *    set and the node was not entered through already-compiled D_JIT code, in
+ *    which case the cycle is kept as a definition for the JIT to compile).
+ *    That a node starts a cycle is only known when the traversal comes back
+ *    to it, so it is copied first; when dropped, its copy and everything
  *    after it in the array is dropped, and it becomes a reference;
  *  - a node beyond the exploration limit: JX_EXPLORE times the size limit
  *    copies made, counting the ones that are dropped, so a graph with many
@@ -37,11 +38,10 @@
  * after all, since it starts a cycle or is cut, the reference is to the
  * compiled code, and not to the graph it was compiled from.
  * That goes for a function that the lambda lifting made too: its original is
- * the graph that jit.c makes for it.  Code without parameters is not a
- * value but a redex, and is not looked through: it is a stub for a function
- * that is used before it is compiled (see jit.c).  The root is not looked
- * through: a partial application of compiled code is not a function to
- * extract.
+ * the graph that jit.c makes for it.  Code without parameters (arity 0) is
+ * not a value but a redex, and is not looked through (e.g., an arity-0 thunk
+ * stub).  The root is not looked through: a partial application of compiled
+ * code is not a function to extract.
  *
  * Finding the cycles needs a depth first traversal, but cutting the copy at
  * the size limit in depth first order would spend it on whatever is first,
@@ -85,6 +85,7 @@ static int jx_limit;            /* the size limit: the most JX_COPY entries in t
 static int jx_made;             /* the number of copies made, also dropped ones */
 static int jx_max_limit;        /* the limit that jx and jx_table are allocated for */
 static bool jx_through;         /* in the traversal: look through compiled code */
+static bool jx_keep_cycles;     /* keep uncompiled non-root cycles as definitions */
 
 /* Skip indirections. */
 static NODEPTR
@@ -270,8 +271,10 @@ jx_visit(struct engine *eng, NODEPTR p)
   jx[i].fun = fo;
   jx[i].arg = ao;
   jx[i].active = false;
-  if (jx[i].starts_cycle) {
-    /* Drop the copy, and everything after it. */
+  if (jx[i].starts_cycle && (!jx_keep_cycles || ref.node_bits != p.node_bits)) {
+    /* Drop the copy, and everything after it.  When jx_keep_cycles is set,
+     * only drop cycles that were entered through already-compiled D_JIT code
+     * (ref != p), keeping uncompiled cycles so the JIT compiles them too. */
     for (int j = i; j < jx_n; j++)
       if (jx[j].kind == JX_COPY)
         jx_copies--;
@@ -351,7 +354,7 @@ jx_select(void)
  * jx[0..jx_n-1].  Return false if r is not a function, i.e., a partial
  * application (or on out-of-memory); r should be evaluated first. */
 bool
-jx_extract(struct engine *eng, NODEPTR r, int limit)
+jx_extract(struct engine *eng, NODEPTR r, int limit, bool keep_cycles)
 {
   r = jx_skip_ind(r);
   if (is_VIRT(r) || !is_AP(FUN(r)) || jx_classify(eng, r) != JX_COPY)
@@ -388,7 +391,9 @@ jx_extract(struct engine *eng, NODEPTR r, int limit)
   jx_copies = 0;
   jx_made = 0;
   jx_through = true;
+  jx_keep_cycles = keep_cycles;
   (void)jx_visit(eng, r);
+  jx_keep_cycles = false;
   jx_through = false;
   if (!jx_select())
     return false;
