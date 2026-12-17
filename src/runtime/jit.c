@@ -1278,6 +1278,7 @@ static struct {
   int             max_push;     /* the most entries pushed below the stack pointer at entry */
   int             depth_base;   /* entries below the entry stack pointer = depth + depth_base */
   int             yield_lbl;    /* shared L_evala_yield stub for TAIL_JIT, or -1 */
+  int             r0_var;       /* variable whose unboxed value is currently live in JR_R0, or JC_NOVAR */
   int             cpush;        /* current number of JB_SAVE unboxed words on C stack */
   bool            self_loop;    /* true if compiling a self-loop */
   struct jc_site_rec *sites;    /* call sites for on-demand resched() checkpointing */
@@ -1324,10 +1325,43 @@ jc_emit_to(struct jc_blist *l, int op)
   return b;
 }
 
+/* True if emitting block (op, reg) into the current straight-line stream is
+ * guaranteed not to modify JR_R0 (conservative whitelist; labels and unknown
+ * blocks invalidate jc_cg.r0_var). */
+static bool
+jc_block_preserves_r0(int op, int reg)
+{
+  switch (op) {
+  case JB_ARM_BOOL: case JB_ARM: case JB_CMP_OP: case JB_LET1_STRICT:
+  case JB_LET1: case JB_SELF_TAIL_CALL: case JB_CASE_SCRUT: case JB_SEQ_ARG:
+  case JB_CMP_IMM: case JB_CMP: case JB_BRANCH: case JB_SAVE:
+  case JB_ALLOC_BLOCK: case JB_STORE_AP: case JB_STORE_VALUE:
+  case JB_PUSH: case JB_PUSH_CON: case JB_PUSH_PRIM: case JB_BUMP:
+  case JB_BOX:
+    return true;
+  case JB_LOAD_DIRECT: case JB_LOAD_SLOT: case JB_LOAD_ARG: case JB_LOAD_REF:
+  case JB_LOAD_CON: case JB_LOAD_PRIM: case JB_CELL_ADDR: case JB_IMM:
+  case JB_UNBOX_EVALED_ARG: case JB_UNBOX_EVALED_SLOT: case JB_UNBOX_EVALED_DIRECT:
+    return reg != JR_R0;
+  default:
+    return false;
+  }
+}
+
+static struct jc_block *
+jc_emit_code(int op, int reg)
+{
+  if (!jc_block_preserves_r0(op, reg))
+    jc_cg.r0_var = JC_NOVAR;
+  struct jc_block *b = jc_emit_to(&jc_cg.code, op);
+  b->reg = (uint8_t)reg;
+  return b;
+}
+
 static struct jc_block *
 jc_emit(int op)
 {
-  return jc_emit_to(&jc_cg.code, op);
+  return jc_emit_code(op, JR_R0);
 }
 
 static struct jc_block *
@@ -1341,9 +1375,7 @@ jc_emit_a(int op, int a)
 static struct jc_block *
 jc_emit_r(int op, int reg)
 {
-  struct jc_block *b = jc_emit(op);
-  b->reg = (uint8_t)reg;
-  return b;
+  return jc_emit_code(op, reg);
 }
 
 static void
@@ -1499,6 +1531,73 @@ jc_unboxed_ty(struct jc_exp *e, int *ty)
   return false;
 }
 
+/* Strip integer identity operations (+ 0, - 0, * 1, | 0, ^ 0, & -1, shift 0,
+ * quot/uquot 1) for Int and Int64.  Returns true if at least one identity op
+ * was stripped, storing the inner expression and scalar type. */
+static bool
+jc_arith_identity(struct jc_exp *e, struct jc_exp **inner, int *ty)
+{
+  bool stripped = false;
+  int last_ty = JT_INT;
+  for (;;) {
+    enum node_tag op;
+    struct jc_exp *a, *b, *next = 0;
+    if (!jc_prim2(e, &op, &a, &b))
+      break;
+    struct jc_prim p = jc_prim(op);
+    if (p.ty != JT_INT && p.ty != JT_INT64)
+      break;
+    if (p.cls == JP_ARITH2) {
+      switch (p.code) {
+      case JI_ADD: case JI_OR: case JI_XOR:
+        if (a->kind == JE_LIT && a->bits == 0)      next = b;
+        else if (b->kind == JE_LIT && b->bits == 0) next = a;
+        break;
+      case JI_SUB: case JI_SHL: case JI_SHR: case JI_SAR:
+        if (b->kind == JE_LIT && b->bits == 0)      next = a;
+        break;
+      case JI_MUL:
+        if (a->kind == JE_LIT && a->bits == 1)      next = b;
+        else if (b->kind == JE_LIT && b->bits == 1) next = a;
+        break;
+      case JI_AND:
+        if (a->kind == JE_LIT && a->bits == ~(uint64_t)0)      next = b;
+        else if (b->kind == JE_LIT && b->bits == ~(uint64_t)0) next = a;
+        break;
+      default:
+        break;
+      }
+    } else if (p.cls == JP_DIV && (p.code == JD_SQUOT || p.code == JD_UQUOT)) {
+      if (b->kind == JE_LIT && b->bits == 1)
+        next = a;
+    }
+    if (!next)
+      break;
+    e = next;
+    last_ty = p.ty;
+    stripped = true;
+  }
+  if (stripped) {
+    *inner = e;
+    *ty = last_ty;
+  }
+  return stripped;
+}
+
+/* If e is an integer identity op on an already-boxed leaf (a literal or an
+ * evaluated variable), return that leaf directly so lazy graph building reuses
+ * the existing boxed node instead of unboxing and allocating a duplicate cell. */
+static struct jc_exp *
+jc_unwrap_boxed_id(struct jc_env *env, struct jc_exp *e)
+{
+  struct jc_exp *inner;
+  int ty;
+  if (jc_arith_identity(e, &inner, &ty) &&
+      (inner->kind == JE_LIT || (inner->kind == JE_VAR && jc_is_evaluated(env, inner->var))))
+    return inner;
+  return e;
+}
+
 /* True if the unboxed value of the expression can be computed without
  * evaluating anything: it is a literal, an evaluated variable, or arithmetic
  * on such.  Not division, which can fail, and so must not be computed before
@@ -1576,6 +1675,7 @@ jc_strict_in(int x, struct jc_exp *e)
 static int
 jc_count_apps(struct jc_env *env, struct jc_exp *e)
 {
+  e = jc_unwrap_boxed_id(env, e);
   if (jc_boxed_safe_arith(env, e))
     return 1;
   if (e->kind == JE_APP)
@@ -1824,18 +1924,25 @@ jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg)
     k->imm = e->bits;
     return;
   }
+  if (e->var == jc_cg.r0_var) {
+    if (reg != JR_R0)
+      jc_emit_r(JB_SAVE, reg);
+    return;
+  }
   struct jc_env *v = jc_lookup(env, e->var);
   static const int ops[3] = {
     [JN_PARAM]  = JB_UNBOX_EVALED_ARG,
     [JN_SLOT]   = JB_UNBOX_EVALED_SLOT,
     [JN_DIRECT] = JB_UNBOX_EVALED_DIRECT,
   };
-  struct jc_block *k = jc_emit_a(ops[v->kind], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
-  k->reg = (uint8_t)reg;
+  struct jc_block *k = jc_emit_r(ops[v->kind], reg);
+  k->a = v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix;
   k->b = v->ix;
   k->var = e->var;
   if (v->kind != JN_DIRECT)
     k->l1 = jc_fresh_lbl();
+  if (reg == JR_R0)
+    jc_cg.r0_var = e->var;
 }
 
 static void
@@ -1877,6 +1984,10 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
   struct jc_prim p;
   struct jc_block *k;
 
+  struct jc_exp *id_inner;
+  int id_ty;
+  if (jc_arith_identity(e, &id_inner, &id_ty))
+    return jc_unboxed_sd(arity, depth, env, id_inner, id_ty, save_depth);
   if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
     env = jc_seq_arg(arity, depth, env, a);
     return jc_unboxed_sd(arity, depth, env, b, ty, save_depth);
@@ -1903,6 +2014,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
       k->l2 = depth;
       k->l3 = jc_cg.cpush;
       k->var = e->var;
+      jc_cg.r0_var = e->var;
       return jc_mark_evaluated(e->var, env);
     }
     jc_to_r0(arity, depth, env, e);
@@ -1979,6 +2091,7 @@ static int
 jc_fast_app(int arity, int depth, struct jc_env *env, int idx, struct jc_exp *e)
 {
   int ty;
+  e = jc_unwrap_boxed_id(env, e);
   if (jc_boxed_safe_arith(env, e) && jc_unboxed_ty(e, &ty)) {
     (void)jc_unboxed(arity, depth, env, e, ty);
     jc_emit_a(JB_STORE_VALUE, idx)->ty = (uint8_t)ty;
@@ -1986,7 +2099,8 @@ jc_fast_app(int arity, int depth, struct jc_env *env, int idx, struct jc_exp *e)
   }
   if (e->kind != JE_APP)
     return idx;
-  struct jc_exp *f = e->a, *a = e->b;
+  struct jc_exp *f = jc_unwrap_boxed_id(env, e->a);
+  struct jc_exp *a = jc_unwrap_boxed_id(env, e->b);
   int next1 = f->kind == JE_APP ? jc_fast_app(arity, depth, env, idx + 1, f) : idx + 1;
   int next2 = a->kind == JE_APP ? jc_fast_app(arity, depth, env, next1, a) : next1;
   if (f->kind == JE_APP)
@@ -2004,10 +2118,13 @@ jc_fast_app(int arity, int depth, struct jc_env *env, int idx, struct jc_exp *e)
 /* Generate code with gen, and put it after the stubs. */
 #define JC_STUB(gen) do {                               \
     struct jc_blist saved_ = jc_cg.code;                \
+    int saved_r0_ = jc_cg.r0_var;                       \
     jc_cg.code = (struct jc_blist){ 0, 0 };             \
+    jc_cg.r0_var = JC_NOVAR;                            \
     gen;                                                \
     struct jc_blist stub_ = jc_cg.code;                 \
     jc_cg.code = saved_;                                \
+    jc_cg.r0_var = saved_r0_;                           \
     jc_append(&jc_cg.stubs, stub_);                     \
   } while (0)
 
@@ -2016,6 +2133,7 @@ jc_fast_app(int arity, int depth, struct jc_env *env, int idx, struct jc_exp *e)
 static void
 jc_to_r0(int arity, int depth, struct jc_env *env, struct jc_exp *e)
 {
+  e = jc_unwrap_boxed_id(env, e);
   int k = jc_count_apps(env, e);
   if (k == 0) {
     jc_load_leaf_to(JR_R0, depth, env, e);
@@ -2044,6 +2162,7 @@ static void
 jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e)
 {
   int ty;
+  e = jc_unwrap_boxed_id(env, e);
   jc_note_depth(depth + 1);
   switch (e->kind) {
   case JE_VAR:
@@ -2099,7 +2218,8 @@ static void
 jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
             enum jc_tail_kind tk, struct jc_exp *head, int tail_n, NODEPTR jit_fn)
 {
-  struct jc_exp *f = e->a, *a = e->b;
+  struct jc_exp *f = jc_unwrap_boxed_id(env, e->a);
+  struct jc_exp *a = jc_unwrap_boxed_id(env, e->b);
   int k = jc_count_apps(env, e) - 1; /* child cells only; the root overwrites the redex */
   int pop = depth + arity - 1;
   if (k > 255) {
@@ -2236,6 +2356,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
         k = jc_emit_r(JB_CMP, JR_R0);
         k->ty = p.ty;
       }
+      int cmp_r0 = jc_cg.r0_var;
       int ltrue = jc_fresh_lbl();
       k = jc_emit(JB_BRANCH);
       k->cond = cond;
@@ -2243,6 +2364,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_emit_a(JB_ARM_BOOL, 0);
       jc_tail(loop, arity, depth, env, rfalse);
       jc_emit_l(JB_LABEL, ltrue);
+      jc_cg.r0_var = cmp_r0;
       jc_emit_a(JB_ARM_BOOL, 1);
       jc_tail(loop, arity, depth, env, rtrue);
       return;
@@ -2305,12 +2427,49 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
 
   case JE_LET1:
     if (jc_unboxed_ty(e->a, &ty) && jc_strict_in(e->var, e->b)) {
+      /* If e->a is a literal or an integer identity op on a variable/literal,
+       * reuse the already-boxed scalar node instead of unboxing and allocating
+       * a fresh boxed cell. */
+      struct jc_exp *inner = e->a;
+      int id_ty = ty;
+      if (jc_arith_identity(e->a, &inner, &id_ty) && inner->kind == JE_VAR) {
+        struct jc_env *v = jc_lookup(env, inner->var);
+        if (v && v->kind != JN_REF) {
+          if (!v->ev) {
+            static const int ops[3] = {
+              [JN_PARAM]  = JB_EVAL_UNBOX_ARG,
+              [JN_SLOT]   = JB_EVAL_UNBOX_SLOT,
+              [JN_DIRECT] = JB_EVAL_UNBOX_DIRECT,
+            };
+            k = jc_emit_a(ops[v->kind], v->kind == JN_PARAM ? depth + v->ix : depth - 1 - v->ix);
+            k->b = v->ix;
+            k->ty = (uint8_t)id_ty;
+            k->l1 = 1;          /* evaluate & update only; keep boxed node */
+            k->l2 = depth;
+            k->l3 = jc_cg.cpush;
+            k->var = inner->var;
+            env = jc_mark_evaluated(inner->var, env);
+          } else if (jc_cg.r0_var == inner->var) {
+            jc_cg.r0_var = e->var;
+          }
+          jc_tail(loop, arity, depth, jc_bind(env, e->var, v->kind, v->ix, true), e->b);
+          return;
+        }
+      }
+      if (inner->kind == JE_LIT) {
+        jc_emit(JB_LET1)->var = e->var;
+        jc_load_leaf_to(JR_R0, depth, env, inner);
+        jc_emit_r(JB_PUSH, JR_R0);
+        jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, true), e->b);
+        return;
+      }
       /* The body evaluates the variable, so its value can be computed now. */
       k = jc_emit(JB_LET1_STRICT);
       k->ty = (uint8_t)ty;
       k->var = e->var;
       env = jc_unboxed(arity, depth, env, e->a, ty);
       jc_box_r0(ty);
+      jc_cg.r0_var = e->var;
       jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, true), e->b);
     } else {
       jc_emit(JB_LET1)->var = e->var;
@@ -2794,7 +2953,8 @@ jc_expand(struct jc_block *b)
     I_LOAD(JR_T1, JR_STK, a * WORD);
     I_STORE(JR_R0, JR_T1, ARG_OFF);
     I_LABEL(ldone);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    if (!b->l1)
+      I_LOAD(JR_R0, JR_R0, ARG_OFF);
     break;
   }
   case JB_UNBOX_EVALED_DIRECT:
@@ -2817,7 +2977,8 @@ jc_expand(struct jc_block *b)
     jc_x_jit_evala(r_insn, b->l2, b->l3, 0);
     I_STORE(JR_R0, JR_STK, a * WORD);
     I_LABEL(ldone);
-    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    if (!b->l1)
+      I_LOAD(JR_R0, JR_R0, ARG_OFF);
     break;
   }
   case JB_EVAL_UNBOX: {
@@ -3190,7 +3351,12 @@ jc_pp_block(FILE *f, struct jc_block *b)
     fprintf(f, "%s %s <- %s", name, reg, jc_varname(b->var));
     break;
   case JB_EVAL_UNBOX_ARG: case JB_EVAL_UNBOX_SLOT:
-  case JB_EVAL_UNBOX_DIRECT: case JB_SEQ_DIRECT:
+  case JB_EVAL_UNBOX_DIRECT:
+    fprintf(f, "%s%s %s", b->l1 ? "EVAL_BOXED_" : "",
+            b->l1 ? (b->op == JB_EVAL_UNBOX_ARG ? "ARG" : b->op == JB_EVAL_UNBOX_SLOT ? "SLOT" : "DIRECT") : name,
+            jc_varname(b->var));
+    break;
+  case JB_SEQ_DIRECT:
   case JB_LET1: case JB_SELF_TAIL_CALL:
     fprintf(f, "%s %s", name, jc_varname(b->var));
     break;
@@ -3315,6 +3481,7 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
 
   memset(&jc_cg, 0, sizeof jc_cg);
   jc_cg.yield_lbl = -1;
+  jc_cg.r0_var = JC_NOVAR;
   /* The self loop prologue pushes self and the arguments, 1 + arity words,
    * and then keeps the redex and self below the arguments,
    * so its depth 2 + arity is 2 words below the entry stack pointer. */
@@ -3967,6 +4134,7 @@ jc_mkstub(int arity)
 {
   memset(&jc_cg, 0, sizeof jc_cg);
   jc_cg.yield_lbl = -1;
+  jc_cg.r0_var = JC_NOVAR;
   jc_emit_a(JB_FORWARD, arity > 0 ? 1 : 0);
   if (arity == 0)
     jc_emit_a(JB_TAIL_JUMP, JH_TOP);
