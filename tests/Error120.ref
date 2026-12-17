@@ -1,0 +1,5 @@
+./Error120.hs:6:5: error: static: the expression is not closed, it uses a local variable or a constraint of the enclosing function
+  |
+6 | f = static show
+  |     ^
+

@@ -111,6 +111,7 @@ The following extensions are supported:
 * [ScopedTypeVariables](https://downloads.haskell.org/ghc/latest/docs/users_guide/exts/scoped_type_variables.html#extension-ScopedTypeVariables)
 * [StandaloneDeriving](https://downloads.haskell.org/ghc/latest/docs/users_guide/exts/standalone_deriving.html#extension-StandaloneDeriving)
 * [StandaloneKindSignatures](https://downloads.haskell.org/ghc/latest/docs/users_guide/exts/poly_kinds.html#extension-StandaloneKindSignatures)
+* [StaticPointers](#static-pointers) (with some differences)
 * [StringInterpolation](#string-interpolation)
 * [TupleSections](https://downloads.haskell.org/ghc/latest/docs/users_guide/exts/tuple_sections.html#extension-TupleSections) (only pairs right now)
 * [TypeApplications](https://downloads.haskell.org/ghc/latest/docs/users_guide/exts/type_applications.html#extension-TypeApplications)
@@ -215,6 +216,27 @@ instance Both Bool
 
 A string literal can be qualified with a module name, `M."..."`. This means `M.fromString "..."`, using whatever `fromString` is in scope as `M.fromString`. It gives a lightweight way to have string literals of different types without turning on `OverloadedStrings` for the whole module.
 
+### Static pointers
+
+When `e` is closed, `static e` has type `StaticPtr t` when `e` has type `t`. The compiler moves `e` to a top level definition of its own, and the pointer is identified by the name of that definition, e.g., `M.f$static0` for the first `static` in the definition of `f` in the module `M`. The name only depends on the source, so it can be sent to another instance of the same program (e.g., another JavaScript interpreter running the same code) and be looked up there:
+```haskell
+import Mhs.StaticPtr
+
+double :: StaticPtr (Int -> Int)
+double = static (* 2)
+
+-- staticPtrName double is "M.double$static0", and
+-- unsafeLookupStaticPtr "M.double$static0" :: Maybe (StaticPtr (Int -> Int)) is Just double
+```
+`Mhs.StaticPtr` exports `StaticPtr`, `deRefStaticPtr`, `staticPtrName`, `unsafeLookupStaticPtr :: String -> Maybe (StaticPtr a)` (it does not check the type), and `staticPtrNames`, the names of all the static pointers of the program. The table of static pointers is made when the program is linked, from the modules that the program imports, directly or indirectly. A module from a package is included when the program uses one of its definitions.
+
+The differences from GHC's [StaticPointers](https://downloads.haskell.org/ghc/latest/docs/users_guide/exts/static_pointers.html) are:
+* `static` is only a keyword when there is no `static` in scope, so programs that define their own `static` still work.
+* There is no `Typeable` constraint, so static pointers can be polymorphic, e.g., `static length :: StaticPtr ([a] -> Int)`.
+* As in GHC, `e` can use top level definitions and local variables that are bound to closed expressions (the expressions are copied into the static pointer), but not lambda bound variables or the class constraints of the enclosing function.
+* There is no `GHC.StaticPtr` (with `StaticKey`, `IsStatic`, and `StaticPtrInfo`). It can be written on top of `Mhs.StaticPtr`, with a fingerprint of the name as the `StaticKey`.
+* In interactive mode the table of static pointers is empty.
+
 ### String interpolation
 
 A string literal prefixed by `s` can contain interpolated expressions, written `${expr}`:
@@ -272,6 +294,7 @@ Besides the usual modules, `base` has some modules that are specific to MicroHs:
 * `Mhs.IntMap` is a simple map from `Int`s that are not negative, `Mhs.Text.ParserComb` a parser combinator library, and `Mhs.Text.PrettyPrint.HughesPJLite` a pretty printer, with the class `Pretty` in `Mhs.Text.PrettyPrint.HughesPJLiteClass`. The compiler uses them too, see `lib/libmhs`.
 * `Mhs.Compile` has `compile :: a -> a`, which compiles a function to machine code at run time (see [Compiling functions to machine code](#compiling-functions-to-machine-code)).
 * `Mhs.Reflect` turns a value, or a combinator file, back into lambda expressions. `Mhs.Extract` reads the graph directly (with the primitive `nodeAddr`), and extracts the code of a function, i.e., the partial applications in the graph of its value that make up the function.
+* `Mhs.StaticPtr` has the `StaticPtr` type, for [static pointers](#static-pointers).
 * `System.Compress` compresses and decompresses strings of bytes, e.g., `compressLZMA` and `decompressLZMA`.
 * `System.IO.MD5` computes MD5 checksums of strings, files, and handles.
 * `System.IO.Serialize` writes and reads values, see [below](#serialization).
