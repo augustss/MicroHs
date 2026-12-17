@@ -54,4 +54,4 @@ uname flag = unsafePerformIO $ do
   return $ map toLower $ filter (not . isSpace) res
 
 fullCompilerVersion :: Version
-fullCompilerVersion = makeVersion [0,18,0,1]
+fullCompilerVersion = makeVersion [0,18,1,0]
