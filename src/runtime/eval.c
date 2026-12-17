@@ -13126,17 +13126,29 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
 #endif  /* WANT_JIT */
 #if WANT_SAMPLE
         else if (strncmp(p, "-S", 2) == 0 || strncmp(p, "-j", 2) == 0) {
-          /* -S[interval[,threshold]] and -j[interval[,threshold]] */
+          /* -S[interval[,threshold]] and -j[j][interval[,threshold]] */
           char *q = &p[2];
+          int show_jit = 0;
+          if (p[1] == 'j' && *q == 'j') {
+            show_jit = 1;
+            q++;
+          }
           sample_interval = *q && *q != ',' ? (counter_t)strtol(q, &q, 10) : SAMPLE_INTERVAL;
           if (*q == ',')
             sample_threshold = (counter_t)strtol(q + 1, &q, 10);
           if (*q || sample_interval <= 0 || sample_threshold <= 0)
-            FATAL("Usage: -S[interval[,threshold]] -j[interval[,threshold]]");
+            FATAL("Usage: -S[interval[,threshold]] -j[j][interval[,threshold]]");
           if (p[1] == 'S')
             sample_report_on = 1;
-          else
+          else {
             jit_auto = 1;       /* without the JIT compiler the nodes that get hot are just not compiled */
+#if WANT_JIT
+            if (show_jit)
+              jit_show = 1;
+#else
+            (void)show_jit;
+#endif
+          }
         }
 #else  /* WANT_SAMPLE */
         else if (strncmp(p, "-j", 2) == 0)
@@ -13149,7 +13161,7 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
           params->gcbell++;
 #endif  /* WANT_STDIO */
         else
-          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[interval[,threshold]]] [-dj[mask]] -RTS] arg ...");
+          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[j][interval[,threshold]]] [-dj[mask]] -RTS] arg ...");
       }
     } else {
       if (strcmp(p, "+RTS") == 0) {

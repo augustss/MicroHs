@@ -53,6 +53,7 @@
 #define JD_DEFAULT    (JD_DECOMPILE | JD_COMMUTE | JD_LIFT | JD_ABSTR | JD_ASM)
 
 int jit_debug = 0;              /* +RTS -dj[mask] */
+int jit_show = 0;               /* +RTS -jj: flash *JIT* on stderr during compilation */
 
 /*****************************************************************************/
 /* Memory, which is all freed after a compilation, and failure. */
@@ -4468,6 +4469,12 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
 #if WANT_ENGINES
   mtx_lock(&jit_mtx);
 #endif
+#if WANT_STDIO
+  if (jit_show) {
+    fputs("*JIT*", stderr);
+    fflush(stderr);
+  }
+#endif
   jc_eng = eng;
   jc_why = 0;
   jc_no_ticks = no_ticks;
@@ -4535,6 +4542,12 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
   jc_min_work = 0;
   jc_debug = 0;
   jc_eng = NULL;
+#if WANT_STDIO
+  if (jit_show) {
+    fputs("\b\b\b\b\b     \b\b\b\b\b", stderr);
+    fflush(stderr);
+  }
+#endif
 #if WANT_ENGINES
   mtx_unlock(&jit_mtx);
 #endif

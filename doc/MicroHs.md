@@ -910,6 +910,7 @@ Programs compiled with MicroHs, including `mhs` itself, take runtime flags betwe
 * `-B` ring the bell on every garbage collection.
 * `-S[N[,T]]` sample the evaluation about every `N` reductions (default 1000), and print the hottest function nodes when the program exits; a node is hot when it has been the function in `T` samples (default 8). Only in a runtime compiled with `WANT_SAMPLE` (see [Sampling hot function nodes](#sampling-hot-function-nodes)).
 * `-j[N[,T]]` compile the function nodes that get hot to machine code while the program runs; `N` and `T` are as for `-S` (see [Compiling functions to machine code](#compiling-functions-to-machine-code)). In a runtime without the JIT compiler it does nothing.
+* `-jj[N[,T]]` like `-j`, and flashes `*JIT*` on `stderr` while each compilation is running.
 * `-dj[MASK]` print what the JIT compiler compiles, controlled by an optional bit mask (`1`: extracted, `2`: decompiled, `4`: commuting case, `8`: lambda lift, `16`: abstract assembly, `32`: assembly + machine code; default `62`; see [Compiling functions to machine code](#compiling-functions-to-machine-code)). Only in a runtime with the JIT compiler.
 * `-rFILE` read the combinators from `FILE` instead of `out.comb` (for `mhseval`).
 * `-oFILE` read the program, run a garbage collection, and write the resulting graph to `FILE`.
