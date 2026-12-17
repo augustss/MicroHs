@@ -703,6 +703,23 @@ cheap ae =
 --    Lit _ -> True  -- inlining all literals can reduce sharing
     _ -> False
 
+-- Count occurrences of i in b, treating any occurrence inside a lambda
+-- as >= 2 so non-cheap let-bindings are never substituted under a lambda
+-- (which would lose sharing across recursive loops and higher-order calls;
+-- see Note on Z/B'/C'B in MicroHs.Abstract). Stops early once count >= 2.
+occInExp :: Ident -> Exp -> Int
+occInExp i = go False 0
+  where
+    go _ n _ | n >= 2 = n
+    go ul n (Var j)   | i == j = if ul then 2 else n + 1
+    go _  n (Var _)   = n
+    go _  n (Lit _)   = n
+    go ul n (App f a) =
+      let n' = go ul n f
+      in if n' >= 2 then n' else go ul n' a
+    go _  n (Lam j e) | i == j    = n
+                      | otherwise = go True n e
+
 eLet :: Ident -> Exp -> Exp -> Exp
 eLet i e b | cheap e = substExp i e b    -- always inline variables and literals
 eLet i e b =
@@ -712,12 +729,11 @@ eLet i e b =
     case b of
       Var j | i == j -> e
       _ ->
-        case filter (== i) (allVarsExp b) of  -- allVarsExp is much faster than freeVars
-          []  -> b                -- no occurences, no need to bind
-          -- The single use substitution is essential for performance.
-          [_] -> substExp i e b   -- single occurrence, substitute  XXX could be worse if under lambda,
-                                  -- see the note on Z in MicroHs.Abstract
-          _   -> App (Lam i b) e  -- just use a beta redex
+        case occInExp i b of
+          0 -> b                -- no occurrences, no need to bind
+          -- Single occurrence outside any lambda: safe to substitute.
+          1 -> substExp i e b
+          _ -> App (Lam i b) e  -- keep as beta redex to preserve sharing
 
 -- Change from x to y inside e.
 substAlpha :: Ident -> Exp -> Exp -> Exp
