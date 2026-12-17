@@ -108,6 +108,12 @@ jx_classify(struct engine *eng, NODEPTR p)
   for (;;) {
     if (is_VIRT(n)) {
       int a = arity_virt(eng, n);
+      /* C'B's 4-arg rule (C'B x y z w = x z (y w)) never overwrites the 3-arg
+       * node, so 3-arg C'B applications stay unreduced in the heap forever and
+       * are treated as arity-4 partial applications during extraction (matching
+       * jc_comb_arity(T_CCB) == 4 in jit.c). */
+      if (get_VIRT_TAG(n) == T_CCB)
+        a = 4;
       return a < 0 ? JX_DATA : d < a ? JX_COPY : pap ? JX_DATA : JX_REDEX;
     }
     NODEPTR f = FUN(n);
