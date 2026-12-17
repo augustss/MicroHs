@@ -16,7 +16,7 @@
 module Data.Functor.Compose (
     Compose(..),
   ) where
-import Prelude hiding(foldr, foldl, null, length, elem, maximum, minimum, sum, product)
+import Prelude hiding(foldr, foldl, foldl', null, length, elem, maximum, minimum, sum, product)
 import Control.Applicative
 --import Data.Coerce (coerce)
 import Data.Data (Data)
