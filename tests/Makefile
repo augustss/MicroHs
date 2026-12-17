@@ -8,7 +8,7 @@ TESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
 .PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback testengine testprocess
 
-alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testengine testforexp testforimpexp testapplysp testpipenonblockio testprocess testpreprocessorpaths testcpphost testcacheinstance
+alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testengine testforexp testforimpexp testapplysp testpipenonblockio testprocess testpreprocessorpaths testcpphost testcacheinstance teststaticcache
 
 cache:
 	rm -f .mhscache
@@ -32,6 +32,9 @@ testcpphost:
 
 testcacheinstance:
 	sh cache-instance.sh $(TMHS)
+
+teststaticcache:
+	sh static-cache.sh $(TMHS)
 
 # The foreign imports listed in a .combffi file (the JavaScript imports get a number in their name).
 # The file is not text: in the C locale sed (on macOS) takes any bytes.

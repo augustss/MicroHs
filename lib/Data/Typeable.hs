@@ -47,6 +47,7 @@ import Data.Proxy
 import Data.Ratio
 import Data.Type.Equality
 import Data.Void
+import Mhs.StaticPtr(StaticPtr)
 import System.IO.MD5
 import Unsafe.Coerce
 
@@ -215,6 +216,7 @@ deriving instance Typeable Integer
 deriving instance Typeable []
 deriving instance Typeable Maybe
 deriving instance Typeable Ordering
+deriving instance Typeable StaticPtr
 
 prim :: forall a . String -> a -> TypeRep
 prim n = _mkTyCon "Primitives" n

@@ -4,6 +4,7 @@
 module MicroHs.Desugar(
   JSKind(..), jsKind, jsAsync, repType,
   desugar,
+  staticPtrsIdent,
   LDef, showLDefs,
   encodeInteger,
   ) where
@@ -32,7 +33,79 @@ type LDef = (Ident, Exp)
 
 desugar :: Flags -> TModule [EDef] -> TModule [LDef]
 desugar flags tm =
-  setBindings tm $ map lazier $ checkDup $ concat $ zipWith (dsDef flags (tModuleName tm)) [1..] (tBindingsOf tm)
+  let mn = tModuleName tm
+      (ds, sds) = liftStatics $ concat $ zipWith (dsDef flags mn) [1..] (tBindingsOf tm)
+      -- The static pointers of the module, see staticPtrsIdent.
+      tbl | null sds = []
+          | otherwise = [(staticPtrsIdent mn, encList [ Var i | (i, _) <- sds ])]
+  in  setBindings tm $ map lazier $ checkDup $ ds ++ sds ++ tbl
+
+-- StaticPointers (see lib/Mhs/StaticPtr.hs).
+-- Move every 'static e' in the definitions of a module to a top level definition
+--   f$staticN = _mkStaticPtr "M.f$staticN" e
+-- where f is the definition with the static form, and N numbers the forms of f
+-- in source order.  The name is how the pointer is found at runtime (the linker
+-- puts all of them in Mhs.StaticPtr._staticPtrTables), so it must not depend on
+-- anything but the source.
+-- The type checker and the desugarer can copy an expression (e.g., a record update
+-- of a type with several constructors, or the bindings an instance for several
+-- classes shares), so a form is identified by the location of its 'static':
+-- every copy is the same pointer, it belongs to the first definition it is in.
+-- As in GHC, e may use variables that are let bound to closed expressions,
+-- these expressions are substituted into e.
+-- Returns the new definitions and the static pointers.
+liftStatics :: [LDef] -> ([LDef], [LDef])
+liftStatics ds | null fls  = (ds, [])
+               | otherwise = (ds', nubBy ((==) `on` fst) $ concat sdss)
+  where
+    -- The locations of the static forms of each definition.
+    fls = [ (f, l) | (f, e) <- ds, hasStatic e, l <- nub [ getSLoc s | s <- allVarsExp e, s == identStatic ] ]
+    -- Most definitions have no static form, look for one without allocating.
+    hasStatic (Var i) = i == identStatic
+    hasStatic (App a b) = hasStatic a || hasStatic b
+    hasStatic (Lam _ e) = hasStatic e
+    hasStatic (Lit _) = False
+    owned = nubBy ((==) `on` snd) fls
+    names = [ (l, addIdentSuffix f (staticPtrSuffix ++ show n))
+            | f <- fs
+            , (n, l) <- zip [0::Int ..] $ sortBy (compare `on` lineCol) [ l | (f', l) <- owned, f' == f ] ]
+    lineCol (SLoc _ l c) = (l, c)
+    fs = nub (map fst fls)
+    (ds', sdss) = unzip [ if f `elem` fs then let (e', sds) = go [] [] e [] in ((f, e'), reverse sds) else (d, [])
+                        | d@(f, e) <- ds ]
+    -- cs are the local variables bound to closed expressions, with these expressions,
+    -- bs are the other local variables.
+    go :: [(Ident, Exp)] -> [Ident] -> Exp -> [LDef] -> (Exp, [LDef])
+    go cs bs (App (Var s) e) sds | s == identStatic =
+      if any (`elem` bs) (freeVars e) then
+        errorMessage (getSLoc s) "static: the expression is not closed, it uses a local variable or a constraint of the enclosing function"
+      else
+        let (e', sds') = go cs bs e sds
+            i = fromMaybe impossible $ lookup (getSLoc s) names
+            e'' = foldr (uncurry substExp) e' cs
+        in  (Var i, (i, app2 (Var (mkIdent "Mhs.StaticPtr._mkStaticPtr")) (Lit (LStr (unIdent i))) e'') : sds')
+    go _  _  (Var s) _ | s == identStatic = errorMessage (getSLoc s) "static: must be applied to an expression"
+    go cs bs (App (Lam x b) r) sds =     -- let x = r in b
+      let (r', sds') = go cs bs r sds
+          cs' = filter ((/= x) . fst) cs
+          (b', sds'') | any (`elem` bs) (freeVars r') = go cs' (x : bs) b sds'
+                      | otherwise = go ((x, foldr (uncurry substExp) r' cs) : cs') (filter (/= x) bs) b sds'
+      in  (App (Lam x b') r', sds'')
+    go cs bs (App a b) sds = let (a', sds') = go cs bs a sds; (b', sds'') = go cs bs b sds' in (App a' b', sds'')
+    go cs bs (Lam x e) sds = let (e', sds') = go (filter ((/= x) . fst) cs) (x : bs) e sds in (Lam x e', sds')
+    go _  _  e         sds = (e, sds)
+
+identStatic :: Ident
+identStatic = mkIdent "Mhs.StaticPtr._static"
+
+staticPtrSuffix :: String
+staticPtrSuffix = "$static"
+
+-- The definition M.$statics is the list of the static pointers of module M,
+-- it only exists when M has static pointers.
+-- No other definition can have this name.
+staticPtrsIdent :: IdentModule -> Ident
+staticPtrsIdent mn = qualIdent mn (mkIdent "$statics")
 
 dsDef :: Flags -> IdentModule -> Int -> EDef -> [LDef]
 dsDef flags mn ffiNo adef =

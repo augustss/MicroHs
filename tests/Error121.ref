@@ -1,0 +1,5 @@
+./Error121.hs:9:17: error: static: must be applied to an expression
+  |
+9 | main = print (f static)
+  |                 ^
+

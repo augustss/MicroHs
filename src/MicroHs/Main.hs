@@ -13,15 +13,16 @@ import System.Environment
 import MicroHs.Compile
 import MicroHs.CompileCache
 import MicroHs.Config
-import MicroHs.Desugar(LDef)
+import MicroHs.Desugar(LDef, staticPtrsIdent)
 import MicroHs.EncodeData(encList)
 import MicroHs.Error
-import MicroHs.Exp(Exp(Var, Lit, App))
+import MicroHs.Exp(Exp(Var, Lit, App), allVarsExp)
 import MicroHs.Expr(Lit(LInt, LForImp, LBStr))
 import MicroHs.ExpPrint
 import MicroHs.FFI
 import MicroHs.Flags
 import MicroHs.Ident
+import qualified MicroHs.IdentMap as M
 import MicroHs.Interactive
 import MicroHs.Lex(readInt)
 import MicroHs.List
@@ -359,7 +360,7 @@ mainCompile flags mn = do
     return (cash', rds)
 
   t1 <- getTimeMilli
-  allDefs <- addEmbedPkgs flags allDefs'
+  allDefs <- addStaticPtrs cash rmn <$> addEmbedPkgs flags allDefs'
   let
     mainName = qualIdent rmn (mkIdent "main")
     cmdl = (allDefs, if noLink flags then Lit (LInt 0) else Var mainName)
@@ -589,6 +590,32 @@ addEmbedPkgs flags ds | null (embedPkgs flags) = return ds
   when (verbosityGT flags 0) $
     putStrLn $ "Embedded " ++ show (embedPkgs flags)
   return $ map rep ds
+
+-- Make Mhs.StaticPtr._staticPtrTables the lists of static pointers
+-- (see MicroHs.Desugar.staticPtrsIdent) of the modules that the main module
+-- uses, directly or indirectly.  The cache can have other modules, they are not
+-- part of the program.
+-- A module uses the modules it imports and the modules whose definitions it refers to.
+-- A package module has no list of imports, so only the second kind counts for it.
+addStaticPtrs :: Cache -> Ident -> [LDef] -> [LDef]
+addStaticPtrs cash mn ds | null sms  = ds
+                         | otherwise = map rep ds
+  where
+    mdls = cachedModules cash
+    -- The modules with static pointers, M.keys gives them in a fixed order.
+    sms = M.keys $ M.fromList [ (m, ()) | tm <- mdls, let m = tModuleName tm, any ((== staticPtrsIdent m) . fst) (tBindingsOf tm) ]
+    imps = M.fromList (getImportDeps cash)
+    defMdl = M.fromList [ (i, tModuleName tm) | tm <- mdls, (i, _) <- tBindingsOf tm ]
+    bnds = M.fromList [ (tModuleName tm, tBindingsOf tm) | tm <- mdls ]
+    uses m = fromMaybe [] (M.lookup m imps) ++
+             maybe [] (concatMap (mapMaybe (`M.lookup` defMdl) . allVarsExp . snd)) (M.lookup m bnds)
+    reach seen [] = seen
+    reach seen (m:ms) | isJust (M.lookup m seen) = reach seen ms
+                      | otherwise = reach (M.insert m () seen) (uses m ++ ms)
+    used = reach M.empty [mn]
+    ps = encList [ Var (staticPtrsIdent m) | m <- sms, isJust (M.lookup m used) ]
+    rep ie@(i, _) | i == mkIdent "Mhs.StaticPtr._staticPtrTables" = (i, ps)
+                  | otherwise = ie
 
 expandPath :: Maybe FilePath -> FilePath -> IO FilePath
 expandPath = expandEnv . expandEnvLookup

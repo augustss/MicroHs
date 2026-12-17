@@ -165,6 +165,7 @@ import Mhs.WordMap
 import Mhs.Text.ParserComb
 import Mhs.Text.PrettyPrint.HughesPJLite
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
+import Mhs.StaticPtr
 import Prelude
 import Primitives
 import System.Compress
