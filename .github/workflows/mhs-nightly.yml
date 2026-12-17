@@ -33,6 +33,32 @@ jobs:
     - name: make everytestmhs
       run: make everytestmhs
 
+  build-freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - x86_64
+          - aarch64
+    steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+    - name: make install and everytestmhs (FreeBSD ${{ matrix.arch }})
+      uses: vmactions/freebsd-vm@v1
+      with:
+        release: "14"
+        arch: ${{ matrix.arch }}
+        cache-after-prepare: true
+        copyback: false
+        prepare: |
+          pkg install -y gmake
+        run: |
+          set -e
+          gmake install
+          gmake everytestmhs
+
   build-linux-x86_64-cabal:
     runs-on: ubuntu-latest
     steps:

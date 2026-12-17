@@ -129,8 +129,49 @@ jobs:
         path: dist/
         if-no-files-found: error
 
+  # FreeBSD distributions built in FreeBSD 14 VMs so the binaries run on
+  # FreeBSD 14.x and newer.
+  bindist-freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: x86_64-freebsd
+          - arch: aarch64
+            platform: aarch64-freebsd
+    env:
+      BINDIST_PLATFORM: ${{ matrix.platform }}
+    steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+
+    - name: make install, make tarball and test it (FreeBSD ${{ matrix.arch }})
+      uses: vmactions/freebsd-vm@v1
+      with:
+        release: "14"
+        arch: ${{ matrix.arch }}
+        envs: 'BINDIST_PLATFORM BINDIST_TAG'
+        cache-after-prepare: true
+        prepare: |
+          pkg install -y gmake
+        run: |
+          set -e
+          gmake install
+          sh .github/bindist.sh "$BINDIST_PLATFORM" "$BINDIST_TAG"
+          rm -rf bin libexec bindist-test mhs.conf
+
+    - name: upload tarball
+      uses: actions/upload-artifact@v4
+      with:
+        name: bindist-${{ matrix.platform }}
+        path: dist/
+        if-no-files-found: error
+
   release:
-    needs: [ bindist, bindist-container ]
+    needs: [ bindist, bindist-container, bindist-freebsd ]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:

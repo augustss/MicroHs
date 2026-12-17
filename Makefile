@@ -272,6 +272,11 @@ timemhscompile:
 	@git rev-parse HEAD
 	$(TIME) mhs +RTS -v -RTS -z -imhs -isrc $(MAINMODULE)
 
+timejmhscompile:
+	@date
+	@git rev-parse HEAD
+	$(TIME) mhs +RTS -j -v -RTS -z -imhs -isrc $(MAINMODULE)
+
 timegmhscompile:
 	@date
 	@git rev-parse HEAD

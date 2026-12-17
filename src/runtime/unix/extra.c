@@ -513,11 +513,11 @@ get_file_atime(const char *path)
 #if WANT_THREADS
 /*
  * Locks and condition variables are those of the C11 <threads.h>.
- * A C library without it (macOS, and glibc before 2.28) gets c11threads.h instead,
- * which implements <threads.h> with pthreads.  The test is for the header and not
- * for the platform, so the system's own <threads.h> is used wherever there is one.
+ * A C library without it (macOS, and glibc before 2.28), or where it lives
+ * in a separate library (FreeBSD's libstdthreads, not libc/libpthread), gets
+ * c11threads.h instead, which implements <threads.h> with pthreads.
  */
-#if defined(__STDC_NO_THREADS__)
+#if defined(__STDC_NO_THREADS__) || defined(__FreeBSD__)
 #define USE_C11THREADS 1
 #elif defined(__has_include)
 #if !__has_include(<threads.h>)

@@ -31,7 +31,7 @@ ghcupDownloads:
         viChangeLog: $changelog
         viPostInstall: |
           MicroHs compiles via C, so it needs a C compiler:
-          cc on Linux and macOS, and MSVC's cl in the PATH on Windows.
+          cc on Linux, macOS, and FreeBSD, and MSVC's cl in the PATH on Windows.
         viArch:
 EOF
 
@@ -66,11 +66,12 @@ for arch in A_64 A_32 A_ARM64; do
     A_ARM64) cpu=aarch64;;
   esac
   first=1
-  for platform in Linux_UnknownLinux Linux_Alpine Darwin Windows; do
+  for platform in Linux_UnknownLinux Linux_Alpine Darwin FreeBSD Windows; do
     case $platform in
       Linux_UnknownLinux) os=linux;;
       Linux_Alpine)       os=linux-musl;;
       Darwin)             os=darwin;;
+      FreeBSD)            os=freebsd;;
       Windows)            os=windows;;
     esac
     file="mhs-$version-$cpu-$os.tar.gz"

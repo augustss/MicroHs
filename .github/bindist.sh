@@ -27,8 +27,10 @@ tar -C "$mcabal" -czf "dist/$name.tar.gz" .
   cd dist
   if command -v sha256sum > /dev/null; then
     sha256sum "$name.tar.gz"
-  else
+  elif command -v shasum > /dev/null; then
     shasum -a 256 "$name.tar.gz"
+  else
+    printf '%s  %s\n' "$(sha256 -q "$name.tar.gz")" "$name.tar.gz"
   fi > "$name.tar.gz.sha256"
   cat "$name.tar.gz.sha256"
 )
