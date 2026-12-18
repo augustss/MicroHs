@@ -623,7 +623,9 @@ pImportSpec =
 pImportItem :: P ImportItem
 pImportItem =
       impType     <$> pUQIdentSym <*> pParens pConList
-  <|> ImpTypeSome <$> pUQIdentSym <*> pure []
+  -- A bare uppercase name is ImpTypeAbs, distinct from `C()`/`type C`
+  -- (ImpTypeSome), so hiding it can also hide a data constructor.
+  <|> ImpTypeAbs  <$> pUQIdentSym
   <|> ImpValue    <$> pLQIdentSym
   <|> ImpValue    <$> (pKeyword "pattern" *> pUQIdentSym)
   <|> impType     <$> (pKeyword "type" *> pLQIdentSymbol) <*> (pParens pConList <|> pure [])

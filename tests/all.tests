@@ -150,3 +150,7 @@ StaticPtrMore
 StaticPtrShare
 TestSharing
 ByteStringStrict
+GatherAssoc
+HideEQ
+HidePun
+ImportCtor
