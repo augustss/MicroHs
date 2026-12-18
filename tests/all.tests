@@ -148,3 +148,4 @@ StaticPtr
 StaticPtrPoly
 StaticPtrMore
 StaticPtrShare
+TestSharing
