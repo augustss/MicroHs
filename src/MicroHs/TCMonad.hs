@@ -8,7 +8,7 @@ import Data.Functor.Identity
 import Control.Applicative
 import Control.Monad.Fail
 import Data.Functor
-import Data.List(nub)
+import Data.List(nub, splitAt)
 import MicroHs.Expr
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
@@ -297,9 +297,18 @@ addConstraints :: [EConstraint] -> EType -> EType
 addConstraints []  t = t
 addConstraints cs  t = tupleConstraints cs `tImplies` t
 
+-- Tuples bigger than this are nested (see tupleConstraints).
+maxTuple :: Int
+maxTuple = 62
+
 tupleConstraints :: [EConstraint] -> EConstraint
 tupleConstraints [c] = c
-tupleConstraints cs  = tApps (tupleConstr noSLoc (length cs)) cs
+tupleConstraints cs =
+  case splitAt maxTuple cs of
+    (cs', []) -> tApps (tupleConstr noSLoc (length cs')) cs'
+    -- Constraint tuples bigger than maxTuple are nested; the solver
+    -- flattens nested tuples again (see getSuperClasses).
+    (a, b)    -> tupleConstraints [tupleConstraints a, tupleConstraints b]
 
 -----------------------------------------------
 

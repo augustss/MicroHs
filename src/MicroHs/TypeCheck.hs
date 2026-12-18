@@ -46,9 +46,6 @@ import Debug.Trace
 --primitiveKinds :: [String]
 --primitiveKinds = [nameType, nameConstraint, nameSymbol, nameNat]
 
-maxTuple :: Int
-maxTuple = 15
-
 deriveClassTypeable :: Bool
 deriveClassTypeable = True
 
@@ -71,7 +68,7 @@ emptyGlobTables = GlobTables { gSynTable = M.empty, gDataTable = M.fromList data
   -- XXX Could fill the initial symbol table from this
   where dataTuples :: [(Ident, EDef)]
         dataTuples = [ (con, Data (con, map (\ v -> IdKind v eDummy) vs) [Constr [] [] con False (Left $ map (\v-> (False, EVar v)) vs)] [])
-                     | n <- 0:[2..15]
+                     | n <- 0:[2..maxTuple]
                      , let con = tupleConstr noSLoc n
                      , let vs = map (mkIdent . ("a" ++) . show) [1 .. n] ]
 
