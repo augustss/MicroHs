@@ -469,6 +469,8 @@ isExp (EApp e1 e2) = isExp e1 && isExp e2
 isExp (ELit _ _) = True
 isExp (EParen e) = isExp e
 isExp (ESign e _) = isExp e
+isExp (EOper e ies) = isExp e && all (isExp . snd) ies
+isExp (ENegApp (ELit _ _)) = True
 isExp _ = False
 
 pData :: P (LHS, [Constr])
