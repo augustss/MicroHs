@@ -497,6 +497,9 @@ pragma loc cs =
         "SOURCE" -> TPragma loc p : skip
         -- hsc2hs generates LINE pragmas
         "LINE" | Just loc' <- lineDirective loc rest -> skipNest loc' 1 ('#':cs)
+        -- Keep the SCC token through layout so the pragma sets the
+        -- indentation of a block such as `let {-# SCC "..." #-} x = ...`.
+        "SCC" -> TPragma (addCol loc (-2)) "SCC" : skip
         _ -> skip
 
 -- Parse the arguments of a '#line 123 "file/name.hs"' directive or a LINE pragma.
@@ -558,6 +561,7 @@ layoutLS     (  (TSpec l '}') :  _)           _  _          = (TError l "layout 
 layoutLS     (t@(TSpec _ '{') : ts)          ms  _          = (                       t, LS $ layoutLS  ts  (0:ms))
 layoutLS     ts@(t@(TEnd _)   :  _)          []  _          = (                       t, LS $ layoutLS  ts     [] )  -- repeat the TEnd token
 layoutLS     ts@(TEnd l       :  _)     (_ : ms) _          = (TSpec l '>'             , LS $ layoutLS  ts     ms )  -- insert '>' and try again
+layoutLS     (TPragma _ "SCC" : ts)          ms  _          =                                 layoutLS  ts     ms  Next
 layoutLS     (t               : ts)          ms  _          = (                       t, LS $ layoutLS  ts     ms )
 layoutLS     []                               _  _          = error "layoutLS"
 
