@@ -1,5 +1,4 @@
-{-# OPTIONS_GHC -Wno-unused-imports #-}
--- Copyright 2023 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module MicroHs.Exp(
   Exp(..),
@@ -12,14 +11,13 @@ module MicroHs.Exp(
   ) where
 import qualified Prelude(); import MHSPrelude
 import Data.Char
-import Data.List
 import Data.Maybe(fromMaybe, isJust)
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
 import MicroHs.Expr(Lit(..), PrimOp(..), showLit, CType(..), lPrim)
 import MicroHs.List
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
-import Debug.Trace
+--import Debug.Trace
 
 data Exp
   = Var Ident
