@@ -1599,6 +1599,7 @@ struct engine {
   NODEPTR           *stack_limit;   /* PUSH fails when stack_ptr reaches this */
   int                glob_slice;    /* reductions left until slice_end() */
   counter_t          num_free;
+  counter_t          gc_free_floor; /* free-cell floor for the -g soft GC limit; 0 disables (checked by asm slow paths) */
   node              *cells;         /* All cells */
   bits_t            *free_map;      /* 1 bit per node, 0=free, 1=used */
   heapoffs_t         free_map_nwords;
@@ -1622,7 +1623,6 @@ struct engine {
 
   /* The heap */
   heapoffs_t      heap_start;       /* first location in heap that needs GC */
-  counter_t       gc_free_floor;    /* free-cell floor for the -g soft GC limit; 0 disables */
   int             gc_depth;         /* non-zero while a collection is running */
 
   /* The stack grows downwards, stack_ptr points to the top element.
@@ -11227,6 +11227,7 @@ _Static_assert(offsetof(struct engine, jit_frame_top) == ASM_ENG_JIT_FRAME_TOP, 
 _Static_assert(offsetof(struct engine, stack_limit) == ASM_ENG_STACK_LIMIT, "ASM_ENG_STACK_LIMIT (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, glob_slice) == ASM_ENG_GLOB_SLICE, "ASM_ENG_GLOB_SLICE (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, num_free) == ASM_ENG_NUM_FREE, "ASM_ENG_NUM_FREE (run make gen-asm-defs)");
+_Static_assert(offsetof(struct engine, gc_free_floor) == ASM_ENG_GC_FREE_FLOOR, "ASM_ENG_GC_FREE_FLOOR (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, cells) == ASM_ENG_CELLS, "ASM_ENG_CELLS (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, free_map) == ASM_ENG_FREE_MAP, "ASM_ENG_FREE_MAP (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, free_map_nwords) == ASM_ENG_FREE_MAP_NWORDS, "ASM_ENG_FREE_MAP_NWORDS (run make gen-asm-defs)");

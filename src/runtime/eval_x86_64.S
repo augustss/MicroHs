@@ -1926,8 +1926,11 @@ L_alloc1_slow:
     push r10
     sub  rsp, 8                                /* entry rsp % 16 == 8; +40 -> rsp % 16 == 0 */
     cmp  qword ptr [reng + ASM_ENG_NUM_FREE], 1
-    ja   1f
-    mov  edi, 1
+    jbe  2f
+    mov  rax, [reng + ASM_ENG_NUM_FREE]
+    cmp  rax, [reng + ASM_ENG_GC_FREE_FLOOR]    /* -g soft GC limit, cf. ev_alloc1 */
+    jae  1f
+2:  mov  edi, 1
     call L_gc_for_asm
 1:  call L_bump_refill_asm
     mov  rdi, rbump_ptr
@@ -1942,14 +1945,16 @@ L_alloc1_slow:
 /* L_alloc2_slow: rbump_end - rbump_ptr < 32. Returns p0 in rdi, p1 in rsi. */
 L_alloc2_slow:
     sub  rsp, 8                                /* align rsp % 16 == 0 */
-    mov  rax, [reng + ASM_ENG_NUM_FREE]
+    mov  rax, [reng + ASM_ENG_NUM_FREE]        /* bare num_free, for -g floor check */
     mov  rcx, rbump_end
     sub  rcx, rbump_ptr
     shr  rcx, 4
-    add  rax, rcx                              /* num_free + rem */
-    cmp  rax, 2
-    ja   1f
-    mov  edi, 2
+    add  rcx, rax                              /* rcx = num_free + rem */
+    cmp  rcx, 2
+    jbe  2f
+    cmp  rax, [reng + ASM_ENG_GC_FREE_FLOOR]    /* -g soft GC limit, cf. ev_alloc2 */
+    jae  1f
+2:  mov  edi, 2
     call L_gc_for_asm
 1:  cmp  rbump_ptr, rbump_end
     jb   2f
@@ -1968,14 +1973,16 @@ L_alloc2_slow:
 /* L_alloc3_slow: rbump_end - rbump_ptr < 48. Returns p0 in rdi, p1 in rsi, p2 in rdx. */
 L_alloc3_slow:
     sub  rsp, 8                                /* align rsp % 16 == 0 */
-    mov  rax, [reng + ASM_ENG_NUM_FREE]
+    mov  rax, [reng + ASM_ENG_NUM_FREE]        /* bare num_free, for -g floor check */
     mov  rcx, rbump_end
     sub  rcx, rbump_ptr
     shr  rcx, 4
-    add  rax, rcx
-    cmp  rax, 3
-    ja   1f
-    mov  edi, 3
+    add  rcx, rax                              /* rcx = num_free + rem */
+    cmp  rcx, 3
+    jbe  2f
+    cmp  rax, [reng + ASM_ENG_GC_FREE_FLOOR]    /* -g soft GC limit, cf. ev_alloc3 */
+    jae  1f
+2:  mov  edi, 3
     call L_gc_for_asm
 1:  cmp  rbump_ptr, rbump_end
     jb   2f

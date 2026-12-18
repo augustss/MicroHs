@@ -1759,8 +1759,11 @@ L_alloc1_slow:
     stp  x13, xzr, [sp, #32]
     ldr  x8, [reng, #ASM_ENG_NUM_FREE]
     cmp  x8, #1
-    b.hi 1f
-    mov  x0, #1
+    b.ls 2f
+    ldr  x9, [reng, #ASM_ENG_GC_FREE_FLOOR]   /* -g soft GC limit, cf. ev_alloc1 */
+    cmp  x8, x9
+    b.hs 1f
+2:  mov  x0, #1
     bl   L_gc_for_asm
 1:  bl   L_bump_refill_asm
     mov  x1, rbump_ptr
@@ -1775,10 +1778,13 @@ L_alloc2_slow:
     stp  x30, xzr, [sp, #-16]!
     ldr  x8, [reng, #ASM_ENG_NUM_FREE]
     sub  x9, rbump_end, rbump_ptr
-    add  x8, x8, x9, lsr #4            /* num_free + rem */
-    cmp  x8, #2
-    b.hi 1f
-    mov  x0, #2
+    add  x9, x8, x9, lsr #4            /* x9 = num_free + rem */
+    cmp  x9, #2
+    b.ls 2f
+    ldr  x10, [reng, #ASM_ENG_GC_FREE_FLOOR]  /* -g soft GC limit, cf. ev_alloc2 */
+    cmp  x8, x10
+    b.hs 1f
+2:  mov  x0, #2
     bl   L_gc_for_asm
 1:  cmp  rbump_ptr, rbump_end
     b.lo 2f
@@ -1799,10 +1805,13 @@ L_alloc3_slow:
     stp  x30, xzr, [sp, #-16]!
     ldr  x8, [reng, #ASM_ENG_NUM_FREE]
     sub  x9, rbump_end, rbump_ptr
-    add  x8, x8, x9, lsr #4
-    cmp  x8, #3
-    b.hi 1f
-    mov  x0, #3
+    add  x9, x8, x9, lsr #4            /* x9 = num_free + rem */
+    cmp  x9, #3
+    b.ls 2f
+    ldr  x10, [reng, #ASM_ENG_GC_FREE_FLOOR]  /* -g soft GC limit, cf. ev_alloc3 */
+    cmp  x8, x10
+    b.hs 1f
+2:  mov  x0, #3
     bl   L_gc_for_asm
 1:  cmp  rbump_ptr, rbump_end
     b.lo 2f

@@ -125,19 +125,20 @@
 #define ASM_ENG_STACK_LIMIT        40
 #define ASM_ENG_GLOB_SLICE         48
 #define ASM_ENG_NUM_FREE           56
-#define ASM_ENG_CELLS              64
-#define ASM_ENG_FREE_MAP           72
-#define ASM_ENG_FREE_MAP_NWORDS    80
-#define ASM_ENG_NEXT_SCAN_INDEX    88
-#define ASM_ENG_NUM_ALLOC          96
-#define ASM_ENG_HEAP_SIZE          104
-#define ASM_ENG_RED_BB             112
-#define ASM_ENG_RED_Z              120
-#define ASM_ENG_RED_R              128
-#define ASM_ENG_RED_K2             136
-#define ASM_ENG_RED_K3             144
-#define ASM_ENG_RED_K4             152
-#define ASM_ENG_RED_CCB            160
+#define ASM_ENG_GC_FREE_FLOOR      64
+#define ASM_ENG_CELLS              72
+#define ASM_ENG_FREE_MAP           80
+#define ASM_ENG_FREE_MAP_NWORDS    88
+#define ASM_ENG_NEXT_SCAN_INDEX    96
+#define ASM_ENG_NUM_ALLOC          104
+#define ASM_ENG_HEAP_SIZE          112
+#define ASM_ENG_RED_BB             120
+#define ASM_ENG_RED_Z              128
+#define ASM_ENG_RED_R              136
+#define ASM_ENG_RED_K2             144
+#define ASM_ENG_RED_K3             152
+#define ASM_ENG_RED_K4             160
+#define ASM_ENG_RED_CCB            168
 
 /* Struct layouts */
 #define ASM_NODE_SIZE              16
