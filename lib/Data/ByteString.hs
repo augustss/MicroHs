@@ -179,6 +179,7 @@ import qualified System.IO.Base as P
 import System.IO.Internal(BFILE, withHandleRd, withHandleWr)
 import qualified Text.Read.Lex as L
 import Text.Read
+import qualified Data.ByteString.Lazy.Internal as Lazy
 
 foreign import ccall unsafe "readb" c_readb :: CString -> Int -> Ptr BFILE -> IO Int
 foreign import ccall unsafe "writeb" c_writeb :: CString -> Int -> Ptr BFILE -> IO Int
@@ -188,11 +189,11 @@ bsUnimp s = P.error $ "Data.ByteString." P.++ s P.++ " unimplemented"
 
 -----------------------------------------
 
-fromStrict :: ByteString -> a
-fromStrict = bsUnimp "fromStrict"
+fromStrict :: ByteString -> Lazy.LazyByteString
+fromStrict = Lazy.fromStrict
 
-toStrict :: a -> ByteString
-toStrict = bsUnimp "toStrict"
+toStrict :: Lazy.LazyByteString -> ByteString
+toStrict = Lazy.toStrict
 
 fromFilePath :: FilePath -> IO ByteString
 fromFilePath = return . fromString

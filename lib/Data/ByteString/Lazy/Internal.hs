@@ -3,7 +3,7 @@ module Data.ByteString.Lazy.Internal where
 import Control.DeepSeq.Class
 import qualified Data.ByteString.Internal as S
 import qualified Data.ByteString.Unsafe as S
-import qualified Data.ByteString.Char8 as C
+import Data.Char (chr, ord)
 import Data.Word.Word8
 import Data.List.NonEmpty_Type
 
@@ -53,9 +53,10 @@ packBytes cs0 =
 packChars :: [Char] -> ByteString
 packChars cs0 = packChunks 32 cs0
   where
+    packC = S.pack . map (fromIntegral . ord)
     packChunks n cs = case splitAt n cs of
-      (bs, [])  -> chunk (C.pack bs) Empty
-      (bs, cs') -> Chunk (C.pack bs) (packChunks (min (n * 2) smallChunkSize) cs')
+      (bs, [])  -> chunk (packC bs) Empty
+      (bs, cs') -> Chunk (packC bs) (packChunks (min (n * 2) smallChunkSize) cs')
 
 unpackBytes :: ByteString -> [Word8]
 unpackBytes Empty        = []
@@ -63,7 +64,7 @@ unpackBytes (Chunk c cs) = S.unpack c ++ unpackBytes cs
 
 unpackChars :: ByteString -> [Char]
 unpackChars Empty        = []
-unpackChars (Chunk c cs) = C.unpack c ++ unpackChars cs
+unpackChars (Chunk c cs) = map (chr . fromIntegral) (S.unpack c) ++ unpackChars cs
 
 chunk :: S.StrictByteString -> ByteString -> ByteString
 chunk c cs
