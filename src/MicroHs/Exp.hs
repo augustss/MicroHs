@@ -3,7 +3,7 @@
 -- See LICENSE file for full license.
 module MicroHs.Exp(
   Exp(..),
-  substExp,
+  substExp, substExpMany,
   app2, app3,
   allVarsExp, freeVars,
   lams, apps,
@@ -13,9 +13,10 @@ module MicroHs.Exp(
 import qualified Prelude(); import MHSPrelude
 import Data.Char
 import Data.List
+import Data.Maybe(fromMaybe, isJust, isNothing)
 import MicroHs.Ident
+import qualified MicroHs.IdentMap as M
 import MicroHs.Expr(Lit(..), PrimOp(..), showLit, CType(..), lPrim)
-import MicroHs.Lex(readInt)
 import MicroHs.List
 import Mhs.Text.PrettyPrint.HughesPJLiteClass
 import Debug.Trace
@@ -59,25 +60,72 @@ ppExp ae =
     Lam i e -> parens $ text "\\" <> ppIdent i <> text "." <+> ppExp e
     Lit l -> text (showLit l)
 
+-- Index of an identifier of the form a<n>; -1 for any other name.
+-- The name a@(1 + maximum (map aIndex vs)) is therefore distinct
+-- from every name in vs: names a<n> in vs have n <= the maximum,
+-- and every other name differs from the a<n> form.  This replaces
+-- the former linear search over a0, a1, ... with repeated
+-- membership scans, which made capture-avoiding substitution
+-- cubic on terms with many a<n> variables (upstream 01ebc904).
+aIndex :: Ident -> Int
+aIndex v =
+  case unIdent v of
+    'a' : ds@(_:_) | all isDigit ds -> foldl (\ k c -> 10 * k + ord c - ord '0') 0 ds
+    _ -> -1 :: Int
+
 substExp :: Ident -> Exp -> Exp -> Exp
 substExp si se ae =
-  case ae of
-    Var i -> if i == si then se else ae
-    App f a -> App (substExp si se f) (substExp si se a)
-    Lam i e -> if si == i then
-                 ae
-               else if i `elem` freeVars se then
-                 let
-                   index v = case unIdent v of
-                               'a' : ds@(_:_) | all isDigit ds -> readInt ds
-                               _ -> -1 :: Int
-                   j = mkIdent ("a" ++ show (1 + maximum (map index (si : allVarsExp se ++ allVarsExp e))))
-                 in
-                   --trace ("substExp " ++ show [si, i, j]) $
-                   Lam j (substExp si se (substExp i (Var j) e))
-               else
-                   Lam i (substExp si se e)
-    Lit _ -> ae
+  go ae
+  where
+    -- Computed once and shared by the whole traversal, instead of
+    -- recomputing freeVars se and allVarsExp se at every binder.
+    fvse = freeVars se
+    seIdx = maximum (-1 : map aIndex (si : allVarsExp se))
+    go e =
+      case e of
+        Var i -> if i == si then se else e
+        App f a -> App (go f) (go a)
+        Lam i b -> if si == i then
+                     e
+                   else if i `elem` fvse then
+                     let j = mkIdent ("a" ++ show (1 + maximum (seIdx : map aIndex (allVarsExp b))))
+                     in
+                       --trace ("substExp " ++ show [si, i, j]) $
+                       Lam j (go (substExp i (Var j) b))
+                   else
+                       Lam i (go b)
+        Lit _ -> e
+
+-- Capture-avoiding simultaneous substitution of many variables.
+-- Traverses the expression once instead of once per variable.
+substExpMany :: M.Map Exp -> Exp -> Exp
+substExpMany mp ae
+  | M.null mp = ae
+  | otherwise = go mp ae
+  where
+    rngVars = M.fromList [ (v, ()) | e <- M.elems mp, v <- freeVars e ]
+    -- Maximum a<n> indices over the substitution domain and the
+    -- free variables of the replacements, computed once.  The
+    -- fresh name at a binder is a@(1 + max of these, the binder,
+    -- and the body), which is distinct from every domain key
+    -- (hence every key of the shrinking m'), every replacement
+    -- variable, and every body variable -- the same set the
+    -- former a0, a1, ... search scanned repeatedly.
+    rngIdx = maximum (-1 : map aIndex (M.keys rngVars))
+    domIdx = maximum (-1 : map aIndex (M.keys mp))
+    go m e =
+      case e of
+        Var i -> fromMaybe e (M.lookup i m)
+        App f a -> App (go m f) (go m a)
+        Lit _ -> e
+        Lam i b ->
+          let m' = M.delete i m
+          in  if M.null m' then e
+              else if isJust (M.lookup i rngVars) then
+                let j = mkIdent ("a" ++ show (1 + maximum (rngIdx : domIdx : aIndex i : map aIndex (allVarsExp b))))
+                in  Lam j (go m' (substExp i (Var j) b))
+              else
+                Lam i (go m' b)
 
 -- This naive freeVars seems to be the fastest.
 freeVars :: Exp -> [Ident]
