@@ -149,4 +149,5 @@ StaticPtrPoly
 StaticPtrMore
 StaticPtrShare
 TestSharing
+IntWrap
 ByteStringStrict

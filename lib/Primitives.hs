@@ -311,24 +311,6 @@ primFunPtrToPtr = _primitive "toPtr"
 primPtrToFunPtr :: forall a b . Ptr a -> FunPtr b
 primPtrToFunPtr = _primitive "toFunPtr"
 
--- Size in bits of Word/Int.
--- Will get constant folded on first use.
-_wordSize :: Int
-_wordSize = loop (primWordInv (0::Word)) (0::Int)
-  where
-    loop :: Word -> Int -> Int
-    loop w n = if w `primWordEQ` (0::Word) then n else loop (primWordShr w (1::Int)) (n `primIntAdd` (1::Int))
-
--- Is this Windows?
-foreign import ccall unsafe "iswindows" c_iswindows :: IO Int
-_isWindows :: Bool
-_isWindows = primPerformIO c_iswindows `primIntEQ` 1
-
--- Is this MacOS?
-foreign import ccall unsafe "ismacos" c_ismacos :: IO Int
-_isMacOS :: Bool
-_isMacOS = primPerformIO c_ismacos `primIntEQ` 1
-
 -- Is this Linux?
 foreign import ccall unsafe "islinux" c_islinux :: IO Int
 _isLinux :: Bool
@@ -543,3 +525,33 @@ primWordToWord64 :: Word -> Word64
 primWordToWord64 = _primitive "utoU"
 primWord64ToWord :: Word64 -> Word
 primWord64ToWord = _primitive "Utou"
+
+---------------------------------------
+
+-- So we can detect mhs vs ghc
+_usingMhs :: Bool
+_usingMhs = True
+
+-- Size in bits of Word/Int.
+-- Will get constant folded on first use.
+_wordSize :: Int
+_wordSize = loop (primWordInv (0::Word)) (0::Int)
+  where
+    loop :: Word -> Int -> Int
+    loop w n = if w `primWordEQ` (0::Word) then n else loop (primWordShr w (1::Int)) (n `primIntAdd` (1::Int))
+
+-- Is this Windows?
+foreign import ccall unsafe "iswindows" c_iswindows :: IO Int
+_isWindows :: Bool
+_isWindows = primPerformIO c_iswindows `primIntEQ` 1
+
+-- Is this MacOS?
+foreign import ccall unsafe "ismacos" c_ismacos :: IO Int
+_isMacOS :: Bool
+_isMacOS = primPerformIO c_ismacos `primIntEQ` 1
+
+-- Do we want overflow or wrap around?
+-- The Haskell report (sadly) says that we should wrap.
+foreign import ccall unsafe "wantOverflow" c_wantOverflow :: IO Int
+_wantOverflow :: Bool
+_wantOverflow = primPerformIO c_wantOverflow `primIntEQ` 1

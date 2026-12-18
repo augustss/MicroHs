@@ -31,7 +31,7 @@ unI32 (I32 x) = x
 -- Do sign extension by shifting, check for overflow/underflow
 i32 :: Int -> Int32
 i32 w = if n == 0 then I32 w else
-        if w' == w then I32 w' else _overflowError
+        if _wantOverflow && w' /= w then _overflowError else I32 w'
   where n = _wordSize `primIntSub` 32
         w' = (w `primIntShl` n) `primIntShr` n
 
@@ -57,7 +57,7 @@ instance Num Int32 where
   (+)  = bin32 primIntAdd
   (-)  = bin32 primIntSub
   (*)  = bin32 primIntMul
-  abs x = x
+  abs = i32 . abs . unI32
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i32 (_integerToInt i)
   _fromInt = i32

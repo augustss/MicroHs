@@ -143,6 +143,7 @@ stackptr_t ffe_exec(struct engine *);
 void       gc_check(struct engine *, size_t);
 
 void *     apply_sp(uvalue_t, void *);
+value_t    wantOverflow(void);
 
 /*
  * Foreign imports of C functions.

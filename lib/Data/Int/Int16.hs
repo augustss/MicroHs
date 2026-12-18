@@ -31,7 +31,7 @@ unI16 (I16 x) = x
 -- Do sign extension by shifting, check for overflow/underflow
 i16 :: Int -> Int16
 i16 w = if n == 0 then I16 w else
-        if w' == w then I16 w' else _overflowError
+        if _wantOverflow && w' /= w then _overflowError else I16 w'
   where n = _wordSize `primIntSub` 16
         w' = (w `primIntShl` n) `primIntShr` n
 
@@ -57,7 +57,7 @@ instance Num Int16 where
   (+)  = bin16 primIntAdd
   (-)  = bin16 primIntSub
   (*)  = bin16 primIntMul
-  abs x = x
+  abs = i16 . abs . unI16
   signum x = if x < 0 then -1 else if x > 0 then 1 else 0
   fromInteger i = i16 (_integerToInt i)
   _fromInt = i16

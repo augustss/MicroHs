@@ -756,6 +756,12 @@ islinux(void)
 #endif
 }
 
+value_t
+wantOverflow(void)
+{
+  return WANT_OVERFLOW;
+}
+
 /***************************************/
 
 /* Keep permanent nodes for LOW_INT <= i < HIGH_INT */
@@ -14090,6 +14096,7 @@ from_t mhs_iswindows(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0,
 from_t mhs_ismacos(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, ismacos()); }
 from_t mhs_islinux(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, islinux()); }
 from_t mhs_ismingw(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, ismingw()); }
+static from_t mhs_wantOverflow(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, wantOverflow()); }
 from_t mhs_malloc(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 1, MALLOC(mhs_to_CSize(eng, s, 0))); }
 from_t mhs_memcpy(struct engine *eng, int s) { memcpy(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_CSize(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_strlen(struct engine *eng, int s) { return mhs_from_CSize(eng, s, 1, strlen(mhs_to_Ptr(eng, s, 0))); }
@@ -14536,6 +14543,7 @@ const struct ffi_entry ffi_table[] = {
   { "ismacos", 0, mhs_ismacos},
   { "islinux", 0, mhs_islinux},
   { "ismingw", 0, mhs_ismingw},
+  { "wantOverflow", 0, mhs_wantOverflow},
   { "malloc", 1, mhs_malloc},
   { "memcpy", 3, mhs_memcpy},
   { "memmove", 3, mhs_memmove},
