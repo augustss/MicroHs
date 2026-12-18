@@ -5,5 +5,6 @@ module LetSCC(main) where
 import Prelude (IO, Int, (+), print)
 
 main :: IO ()
-main = print (let {-# SCC "foo" #-} x = 1
+main = print (let {-# SCC x "foo" #-}
+                  x = 1 :: Int
                   y = 2 in x + y)
