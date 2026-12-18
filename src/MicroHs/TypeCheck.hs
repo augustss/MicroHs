@@ -1128,13 +1128,11 @@ tcAddInfix _ = return ()
 tcDefsType :: HasCallStack => [EDef] -> T [EDef]
 tcDefsType ds = withTypeTable $ do
   kindSigs <- getKindSigns ds
-  mapM_ (addTypeKind kindSigs) ds              -- Add the kind of each type to the environment
-  dst <- mapM tcDefType ds                     -- Kind check all top level type expressions
+  iks <- catMaybes <$> mapM (addTypeKind kindSigs) ds  -- Add the kind of each type to the environment
+  dst <- mapM tcDefType ds                             -- Kind check all top level type expressions
 --  vars <- gets uvarSubst
 --  tcTrace $ show vars
-  vt <- gets valueTable
-  let ent (Entry i k) = Entry i <$> zonk k
-      zonk k = mapEType def <$> (derefUVar k >>= expandSyn)
+  let zonk k = mapEType def <$> (derefUVar k >>= expandSyn)
         where def (EUVar _) = kType    -- default kind variables to Type
               def t = t
       derefClass (Class ctx (n, vks) ct ms) = do
@@ -1142,8 +1140,8 @@ tcDefsType ds = withTypeTable $ do
 --        traceM("derefClass: " ++ show (n, vks, vks'))
         pure (Class ctx (n, vks') ct ms)
       derefClass d = pure d
-  vt' <- mapMSymTab ent vt
-  putValueTable vt'
+  -- Only the types added by this module can have unzonked kind variables.
+  mapM_ (\ (i, k) -> zonk k >>= extValQTop i) iks
   mapM derefClass dst    -- make class definition LHSs have correct kinds
 --  tcTrace $ "tcDefType value table:\n" ++ show vt'
 
@@ -1207,19 +1205,20 @@ guessIsKind t =
 
 -- Add symbol a table entry (with kind) for each top level typeish definition.
 -- If there is a kind signature, use it.  If not, use a kind variable.
-addTypeKind :: M.Map EKind -> EDef -> T ()
+addTypeKind :: M.Map EKind -> EDef -> T (Maybe (Ident, EKind))
 addTypeKind kdefs adef = do
   let
     addDef (i, _) = do
       k <- maybe newUVar return $ M.lookup i kdefs
       extValQTop i k
+      return (Just (i, k))
 
   case adef of
     Data    lhs _ _ -> addDef lhs
     Newtype lhs _ _ -> addDef lhs
     Type    lhs _   -> addDef lhs
     Class _ lhs _ _ -> addDef lhs
-    _               -> return ()
+    _               -> return Nothing
 
 -- Add symbols associated with a type.
 addAssocs :: HasCallStack => EDef -> T ()
