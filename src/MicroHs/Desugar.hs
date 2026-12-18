@@ -710,13 +710,11 @@ cheap ae =
 occInExp :: Ident -> Exp -> Int
 occInExp i = go False 0
   where
-    go _ n _ | n >= 2 = n
-    go ul n (Var j)   | i == j = if ul then 2 else n + 1
-    go _  n (Var _)   = n
-    go _  n (Lit _)   = n
-    go ul n (App f a) =
-      let n' = go ul n f
-      in if n' >= 2 then n' else go ul n' a
+    go _  n _         | n >= 2    = n
+    go ul n (Var j)   | i == j    = if ul then 2 else n + 1
+                      | otherwise = n
+    go _  n (Lit _)               = n
+    go ul n (App f a)             = go ul (go ul n f) a
     go _  n (Lam j e) | i == j    = n
                       | otherwise = go True n e
 
