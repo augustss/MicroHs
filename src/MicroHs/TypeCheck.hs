@@ -406,7 +406,7 @@ mergeInstInfo (InstInfo m1 l1 fds) (InstInfo m2 l2 _) =
       | i1 == i2  = e1
       | otherwise = errorMessage (getSLoc i1) $ "Multiple instances: " ++ showSLoc (getSLoc i2)
     mrg e1 _e2 = e1 -- XXX improve this
-    l = unionBy eqInstDict l1 l2
+    l = l1 ++ filter (\ d -> not (any (eqInstDict d) l1)) l2
   -- Evaluate the spine of the list.  Otherwise the unions of all the merges
   -- nest, each with a nubBy over the unevaluated list of the one before,
   -- and evaluating the list in the end needs a very deep stack.
