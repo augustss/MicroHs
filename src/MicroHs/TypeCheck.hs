@@ -3833,8 +3833,6 @@ solveMany ((di, ct) : cnss) uns sol imp | Just (_, (dd, _)) <- find (eqEType ct 
 solveMany (cns@(di, ct) : cnss) uns sol imp = do
 --  tcTrace ("solveMany: trying " ++ showEType ct)
   let loc = getSLoc di
-      (iCls, cts) = getApp ct
-      solver = head [ s | (p, s) <- solvers, p iCls ]
   ads <- gets argDicts
   -- Check if we have an exact match among the arguments dictionaries.
   -- This is important to find tupled dictionaries in recursive calls.
@@ -3842,12 +3840,19 @@ solveMany (cns@(di, ct) : cnss) uns sol imp = do
     ai : _ -> do
 --      tcTrace $ "solve with arg " ++ show ct
       solveMany cnss uns ((ct, (di, EVar ai)) : sol) imp
-    [] -> do
-      msol <- solver loc iCls cts
---      tcTrace ("solveMany msol=" ++ show msol)
-      case msol of
-        Nothing           -> solveMany        cnss  (cns : uns)                  sol         imp
-        Just (de, gs, is) -> solveMany (gs ++ cnss)        uns ((ct, (di, de)) : sol) (is ++ imp)
+    [] ->
+      -- A constraint headed by an unsolved unification variable (e.g. a
+      -- Constraint-kinded parameter like `c (Identity a)` before fundep
+      -- improvement resolves `c`) must stay unsolved until `c` is unified.
+      case getAppM ct of
+        Nothing -> solveMany cnss (cns : uns) sol imp
+        Just (iCls, cts) -> do
+          let solver = head [ s | (p, s) <- solvers, p iCls ]
+          msol <- solver loc iCls cts
+--          tcTrace ("solveMany msol=" ++ show msol)
+          case msol of
+            Nothing           -> solveMany        cnss  (cns : uns)                  sol         imp
+            Just (de, gs, is) -> solveMany (gs ++ cnss)        uns ((ct, (di, de)) : sol) (is ++ imp)
 
 solveInst :: SolveOne
 solveInst loc iCls cts = do
