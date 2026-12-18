@@ -150,3 +150,5 @@ StaticPtrMore
 StaticPtrShare
 TestSharing
 ByteStringStrict
+BigTuple
+NestedTuple
