@@ -13,7 +13,7 @@ module MicroHs.Exp(
 import qualified Prelude(); import MHSPrelude
 import Data.Char
 import Data.List
-import Data.Maybe(fromMaybe, isJust, isNothing)
+import Data.Maybe(fromMaybe, isJust)
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
 import MicroHs.Expr(Lit(..), PrimOp(..), showLit, CType(..), lPrim)
@@ -60,17 +60,15 @@ ppExp ae =
     Lam i e -> parens $ text "\\" <> ppIdent i <> text "." <+> ppExp e
     Lit l -> text (showLit l)
 
--- Index of an identifier of the form a<n>; -1 for any other name.
--- The name a@(1 + maximum (map aIndex vs)) is therefore distinct
--- from every name in vs: names a<n> in vs have n <= the maximum,
--- and every other name differs from the a<n> form.  This replaces
--- the former linear search over a0, a1, ... with repeated
--- membership scans, which made capture-avoiding substitution
--- cubic on terms with many a<n> variables (upstream 01ebc904).
-aIndex :: Ident -> Int
-aIndex v =
+-- Index of a compiler-generated fresh identifier of the form %<n>; -1 for any
+-- other name.  Using '%' ensures fresh names never collide with user
+-- identifiers.  The name %@(1 + maximum (map substIndex vs)) is distinct from
+-- every name in vs: names %<n> in vs have n <= the maximum, and every other
+-- name differs from the %<n> form.
+substIndex :: Ident -> Int
+substIndex v =
   case unIdent v of
-    'a' : ds@(_:_) | all isDigit ds -> foldl (\ k c -> 10 * k + ord c - ord '0') 0 ds
+    '%' : ds@(_:_) | all isDigit ds -> foldl (\ k c -> 10 * k + ord c - ord '0') 0 ds
     _ -> -1 :: Int
 
 substExp :: Ident -> Exp -> Exp -> Exp
@@ -80,7 +78,7 @@ substExp si se ae =
     -- Computed once and shared by the whole traversal, instead of
     -- recomputing freeVars se and allVarsExp se at every binder.
     fvse = freeVars se
-    seIdx = maximum (-1 : map aIndex (si : allVarsExp se))
+    seIdx = maximum (-1 : map substIndex (si : allVarsExp se))
     go e =
       case e of
         Var i -> if i == si then se else e
@@ -88,7 +86,7 @@ substExp si se ae =
         Lam i b -> if si == i then
                      e
                    else if i `elem` fvse then
-                     let j = mkIdent ("a" ++ show (1 + maximum (seIdx : map aIndex (allVarsExp b))))
+                     let j = mkIdent ('%' : show (1 + maximum (seIdx : map substIndex (allVarsExp b))))
                      in
                        --trace ("substExp " ++ show [si, i, j]) $
                        Lam j (go (substExp i (Var j) b))
@@ -104,15 +102,14 @@ substExpMany mp ae
   | otherwise = go mp ae
   where
     rngVars = M.fromList [ (v, ()) | e <- M.elems mp, v <- freeVars e ]
-    -- Maximum a<n> indices over the substitution domain and the
+    -- Maximum %<n> indices over the substitution domain and the
     -- free variables of the replacements, computed once.  The
-    -- fresh name at a binder is a@(1 + max of these, the binder,
+    -- fresh name at a binder is %@(1 + max of these, the binder,
     -- and the body), which is distinct from every domain key
     -- (hence every key of the shrinking m'), every replacement
-    -- variable, and every body variable -- the same set the
-    -- former a0, a1, ... search scanned repeatedly.
-    rngIdx = maximum (-1 : map aIndex (M.keys rngVars))
-    domIdx = maximum (-1 : map aIndex (M.keys mp))
+    -- variable, and every body variable.
+    rngIdx = maximum (-1 : map substIndex (M.keys rngVars))
+    domIdx = maximum (-1 : map substIndex (M.keys mp))
     go m e =
       case e of
         Var i -> fromMaybe e (M.lookup i m)
@@ -122,7 +119,7 @@ substExpMany mp ae
           let m' = M.delete i m
           in  if M.null m' then e
               else if isJust (M.lookup i rngVars) then
-                let j = mkIdent ("a" ++ show (1 + maximum (rngIdx : domIdx : aIndex i : map aIndex (allVarsExp b))))
+                let j = mkIdent ('%' : show (1 + maximum (rngIdx : domIdx : substIndex i : map substIndex (allVarsExp b))))
                 in  Lam j (go m' (substExp i (Var j) b))
               else
                 Lam i (go m' b)
