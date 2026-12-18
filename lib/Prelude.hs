@@ -66,7 +66,7 @@ import Data.Integer(Integer)
 import Data.Integral(Integral(quot, rem, div, mod, quotRem, divMod, toInteger),
                      fromIntegral, gcd, lcm, even, odd, (^))
 import Data.List([](..), map, (++), filter, head, last, tail, init, null, length, (!!),
-                 reverse, foldl, foldl', foldl1, foldr, foldr1, and, or, any, all,
+                 reverse, foldl, foldl1, foldr, foldr1, and, or, any, all,
                  sum, product, concat, concatMap, maximum, minimum,
                  scanl, scanl1, scanr, scanr1, iterate, repeat, replicate, cycle,
                  take, drop, splitAt, takeWhile, dropWhile, span, break,
