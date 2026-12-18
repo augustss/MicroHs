@@ -151,3 +151,4 @@ StaticPtrShare
 TestSharing
 IntWrap
 ByteStringStrict
+PolyFFI

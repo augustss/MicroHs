@@ -37,7 +37,7 @@ makeFFI _ forExps exclude dss =
       -- JavaScript imports are only compiled for emscripten, so other targets can still compile the code.
       jsGuard imp str = if isJS imp then "#if defined(__EMSCRIPTEN__)\n" ++ str ++ "\n#endif" else str
       jsincs   = if any isJS ffiImports then ["#if defined(__EMSCRIPTEN__)", "#include \"emscripten.h\"", "#endif"] else []
-      mkSig (_, i, CType t, js) = let (as, ior) = getArrows t in mkExportSig js i as ior ++ ";"
+      mkSig (_, i, CType t, js) = let (as, ior) = getArrows (dropForall t) in mkExportSig js i as ior ++ ";"
       header = unlines
         ["#include <stdint.h>",
          "#if !defined(MHS_HSFUNPTR_TYPEDEF)",
@@ -92,7 +92,7 @@ mkExport (i, _, _, _) = "  { \"" ++ unIdent i ++ "\", 0 },"
 
 mkExportWrapper :: Int -> (Ident, Ident, CType, IsJavascript) -> String
 mkExportWrapper no (_, n, CType t, js) = unlines $
-  let (as, ior) = getArrows t
+  let (as, ior) = getArrows (dropForall t)
       r = checkIO ior
       isIO = if eqEType r ior then "0" else "1"
       argNames = map (expTypeHsName js) as
@@ -166,9 +166,10 @@ mkCall safe f (as, r, call) =
 
 checkIO :: EType -> EType
 checkIO iot =
-  case dropApp identIO iot of
-    Nothing -> iot -- errorMessage (getSLoc iot) $ "foreign return type must be IO: " ++ showEType iot
+  case dropApp identIO iot' of
+    Nothing -> iot' -- errorMessage (getSLoc iot) $ "foreign return type must be IO: " ++ showEType iot
     Just t  -> t
+  where iot' = dropForall iot
 
 dropApp :: Ident -> EType -> Maybe EType
 dropApp i (EApp (EVar i') t) | i == i' = Just t
@@ -204,7 +205,7 @@ mkHdr (ImpThread (ImpStatic _ IFunc fn), f, t, _) = mkCall True f (staticCall fn
 mkHdr (ImpDynamic, f, t, _) = mkCall False f (dynamicCall t)
 mkHdr (ImpThread ImpDynamic, f, t, _) = mkCall True f (dynamicCall t)
 mkHdr (ImpStatic _ IValue val, f, t, _) =
-  let (as, ior) = getArrows t
+  let (as, ior) = getArrows (dropForall t)
       r = checkIO ior
       len = length as
       call = expandArgs t len (\ i -> mkArg (as !! i) i) val
@@ -217,12 +218,12 @@ mkHdr (ImpStatic _ IValue val, f, t, _) =
 mkHdr (ImpJS _ s, f, ty, _) | s == "wrapper" || s == "wrapper sync" =
   -- foreign import javascript "wrapper [sync]" mk :: (JSVal -> ... -> IO r) -> IO JSVal
   -- Creates a JavaScript function that calls the Haskell function.
-  let (as, ior) = getArrows ty
+  let (as, ior) = getArrows (dropForall ty)
       bad msg = errorMessage (getSLoc ty) $ "foreign import javascript \"" ++ s ++ "\": " ++ msg
       fty = case as of
               [t] -> t
               _   -> bad "expected one function argument"
-      (fas, fior) = getArrows fty
+      (fas, fior) = getArrows (dropForall fty)
       fr = checkIO fior
       ret = case jsKind fr of
               KUnit  -> "0"
@@ -247,7 +248,7 @@ mkHdr (ImpJS sf s, f, ty, _) =
   -- returns its Promise as a JSVal; the desugarer wraps the import so that the Haskell
   -- thread waits for the Promise (MicroHs.Desugar.jsAwait, the IO.jsawait primitive),
   -- which converts the result, or raises a JSException if the Promise is rejected.
-  let (as, ior) = getArrows ty
+  let (as, ior) = getArrows (dropForall ty)
       rt = checkIO ior
       rk = jsKind rt
       n = length as
@@ -328,18 +329,18 @@ mkHdr _ = undefined
 -- Call the C function fn.
 staticCall :: String -> EType -> CCall
 staticCall fn t =
-  let (as, ior) = getArrows t
+  let (as, ior) = getArrows (dropForall t)
   in  (as, checkIO ior, \ cas -> fn ++ "(" ++ intercalate ", " cas ++ ")")
 
 -- Call the function pointer in the first argument with the other arguments.
 -- The pointer is cast to the exact C type of the function.
 dynamicCall :: EType -> CCall
 dynamicCall t =
-  let (ats, ior) = getArrows t
+  let (ats, ior) = getArrows (dropForall t)
       (fpt, as) =
         case ats of
           fp : as' | Just ft <- dropApp identFunPtr fp
-                   , let (fas, fr) = getArrows ft
+                   , let (fas, fr) = getArrows (dropForall ft)
                    , length fas == length as' && and (zipWith eqEType fas as') && eqEType fr ior
                    -> (fp, as')
           _ -> errorMessage (getSLoc t) $ "foreign import dynamic must have type FunPtr ft -> ft: " ++ showEType t
@@ -462,7 +463,7 @@ cCallTypeName (EVar i) | Just (c, _) <- lookup (unIdent i) cNewtypes = c
 cCallTypeName t = cTypeName t
 
 arity :: EType -> Int
-arity = length . fst . getArrows
+arity = length . fst . getArrows . dropForall
 
 -- Use to construct 'foreign import/export ccall' wrapper.
 cTypeHsName :: HasCallStack => EType -> String
