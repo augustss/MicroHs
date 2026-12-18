@@ -2212,28 +2212,38 @@ tcExprR mt ae =
     EListish (LFromThen   e1 e2)    -> tcExpr mt (enumCall loc "FromThen" [e1,e2])
     EListish (LFromThenTo e1 e2 e3) -> tcExpr mt (enumCall loc "FromThenTo" [e1,e2,e3])
     ESign e t -> do
-{-
-      -- As a hack, translate 'e :: T' to 'let s$999 :: T; s$999 = e in s$999'
-      -- This will ensure that dictinaries are inserted in the right place.
-      i <- newIdent (getSLoc e) "s"
-      tcExpr mt $ ELet [Sign [i] t, Fcn i $ eEqns [] e] (EVar i)
--}
-      -- XXX wrong for kind signatures
-      t' <- withTypeTable $ tCheckTypeTImpl QImpl kType t >>= expandSyn
-      case splitContext t' of
-        -- No context, handle this without a 'let' to avoid bloat.
-        ([], [], _) -> do
-          e' <- instSigma loc e t' mt
-          tCheckExpr t' e'
+      tcm <- gets tcMode
+      case tcm of
+        TCType -> do
+          -- A kind signature `t :: k` at the type level (e.g. the empty
+          -- constraint `() :: Constraint`): check the kind, then the
+          -- type against it.
+          k' <- tcKind (Check sKind) t
+          e' <- tCheckTypeT k' e
+          munify loc mt k'
+          return (ESign e' k')
         _ -> do
-          -- We have a forall/context.  As a hack, translate 'e :: T' to
-          -- let s$999 :: T; s$999 = e in s$999
+{-
+          -- As a hack, translate 'e :: T' to 'let s$999 :: T; s$999 = e in s$999'
           -- This will ensure that dictinaries are inserted in the right place.
-          -- XXX Maybe it would be better to have this as part of the code above?
-          -- Or maybe do this rewrite all the time?
           i <- newIdent (getSLoc e) "s"
-          let et = ELet [Sign [i] t, Fcn i $ eEqns [] e] (EVar i)
-          tcExpr mt et
+          tcExpr mt $ ELet [Sign [i] t, Fcn i $ eEqns [] e] (EVar i)
+-}
+          t' <- withTypeTable $ tCheckTypeTImpl QImpl kType t >>= expandSyn
+          case splitContext t' of
+            -- No context, handle this without a 'let' to avoid bloat.
+            ([], [], _) -> do
+              e' <- instSigma loc e t' mt
+              tCheckExpr t' e'
+            _ -> do
+              -- We have a forall/context.  As a hack, translate 'e :: T' to
+              -- let s$999 :: T; s$999 = e in s$999
+              -- This will ensure that dictinaries are inserted in the right place.
+              -- XXX Maybe it would be better to have this as part of the code above?
+              -- Or maybe do this rewrite all the time?
+              i <- newIdent (getSLoc e) "s"
+              let et = ELet [Sign [i] t, Fcn i $ eEqns [] e] (EVar i)
+              tcExpr mt et
 
     -- Only happens in type&kind checking mode.
     EForall b vks t ->
