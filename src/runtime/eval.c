@@ -1753,6 +1753,8 @@ struct engine {
   uintptr_t       gc_scan_time;
   uintptr_t       run_time;
   uintptr_t       boot_time;
+  counter_t       num_system;       /* number of system() calls */
+  counter_t       sys_micros;       /* time spent in system(), in microseconds */
   uvalue_t        num_thread_create;
   counter_t       num_marked;
   counter_t       max_num_marked;
@@ -13246,6 +13248,12 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
         (double)eng->jit_micros / 1e6,
         eng->run_time ? (double)eng->jit_micros / 1e3 / (double)eng->run_time * 100 : 0.0);
 #endif  /* WANT_JIT */
+  if (eng->num_system > 0) {
+    PRINT("%15.2fs external tools expired time = %3.1f%% (%"PCOMMA""PRIcounter" call%s)\n",
+          (double)eng->sys_micros / 1e6,
+          eng->run_time ? (double)eng->sys_micros / 1e3 / (double)eng->run_time * 100 : 0.0,
+          eng->num_system, eng->num_system == 1 ? "" : "s");
+  }
 #if WANT_KPERF
   if (instrs > 0) {
     PRINT("%"PCOMMA"15"PRIcounter" instructions (%.1f instr/red)\n", instrs, (double)instrs / (double)eng->num_reductions);
@@ -14022,7 +14030,16 @@ from_t mhs_js_set_haskellCallback(struct engine *eng, int s) { EM_ASM({ globalTh
 from_t mhs_add_FILE(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 1, add_FILE(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_putchar(struct engine *eng, int s) { putchar(mhs_to_Int(eng, s, 0)); return mhs_from_Unit(eng, s, 1); } /* for debugging */
 from_t mhs_fopen(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 2, fopen(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1))); }
-from_t mhs_system(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, system(mhs_to_Ptr(eng, s, 0))); }
+from_t
+mhs_system(struct engine *eng, int s)
+{
+  char *cmd = mhs_to_Ptr(eng, s, 0);
+  eng->num_system++;
+  uvalue_t t0 = GETTIMEMICRO();
+  int r = system(cmd);
+  eng->sys_micros += (uvalue_t)(GETTIMEMICRO() - t0);
+  return mhs_from_Int(eng, s, 1, r);
+}
 from_t mhs_tmpname(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 2, TMPNAME(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1))); }
 from_t mhs_remove(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, remove(mhs_to_Ptr(eng, s, 0))); }
 #endif  /* WANT_STDIO */
