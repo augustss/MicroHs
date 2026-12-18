@@ -44,7 +44,7 @@ writeSerializedCompressed p s = do
   hPutChar h 'q'                               -- indicate compressed
   h' <- addTransducer c_add_lzma_compressor h
   hSerialize h' s
-  hFlush h'
+  hClose h'
 
 -- Read compressed or uncompressed
 readSerialized :: FilePath -> IO a
