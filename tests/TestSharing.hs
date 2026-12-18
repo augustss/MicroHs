@@ -7,7 +7,7 @@ import System.IO.Unsafe(unsafePerformIO)
 f :: Int -> Int
 f n =
   let a = unsafePerformIO (putStrLn "ARR" >> return (3 * n))
-      g = \() -> a
+      g () = a
   in sum [ g(), g(), g(), g(), g() ]
 
 main :: IO ()
