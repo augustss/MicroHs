@@ -68,7 +68,7 @@ checkModule flags0 cache0 file text = do
     Right (Right mdl@(EModule mn _ _)) -> do
       let root = sourceRoot file (unIdent mn)
           flags = flags0{ srcPaths = root : filter (/= root) (srcPaths flags0) }
-          amdl@(EModule _ _ defs) = addPreludeImport mdl
+          amdl@(EModule _ _ defs) = addPreludeImport (noImplicitPrelude flags) mdl
           imports = [ (it, m) | Import (ImportSpec it _ m _ _) <- defs ]
           -- A version of this module in the cache (compiled from disk because some other
           -- module imported it) is stale, and its instances would clash with the ones in the text.

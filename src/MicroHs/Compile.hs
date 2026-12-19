@@ -76,7 +76,7 @@ compileMany :: Flags -> [IdentModule] -> Cache -> IO Cache
 compileMany flags mns ach = do
   execStateIO (do mapM_ (loadPkg flags) (preload flags)
                   mapM_ (loadEmbedPkg flags) Embed.packages
-                  mapM_ (compileModuleCached flags ImpNormal) mns)
+                  mapM_ (compileModuleCachedTop True flags ImpNormal) mns)
               ach
 
 loadEmbedded :: Flags -> Cache -> IO Cache
@@ -124,7 +124,7 @@ compile flags nm ach = do
   let comp = do
         mapM_ (loadPkg flags) (preload flags)
         mapM_ (loadEmbedPkg flags) Embed.packages
-        res <- compileModuleCached flags ImpNormal nm
+        res <- compileModuleCachedTop True flags ImpNormal nm
         loadBoots flags
         loadDependencies flags
         return res
@@ -146,7 +146,15 @@ compileInteractive flags mdl = do
 -- If the module has not been compiled, first try to find a source file.
 -- If there is no source file, try loading a package.
 compileModuleCached :: Flags -> ImpType -> IdentModule -> CM (TModule [LDef], Symbols, Time)
-compileModuleCached flags impt mn = do
+compileModuleCached = compileModuleCachedTop False
+
+-- As compileModuleCached, but isTop marks a module named on the command
+-- line (as opposed to a transitive dependency).  Only top modules honor
+-- the CLI -XNoImplicitPrelude flag; dependencies are always compiled
+-- with the implicit Prelude, so a cold-cache build with the flag does
+-- not break lib modules that use Prelude names without importing them.
+compileModuleCachedTop :: Bool -> Flags -> ImpType -> IdentModule -> CM (TModule [LDef], Symbols, Time)
+compileModuleCachedTop isTop flags impt mn = do
   cash <- get
   case lookupCache mn cash of
     Nothing ->
@@ -179,7 +187,7 @@ compileModuleCached flags impt mn = do
                 putStrLn ""
               dumpIf flags Dpreproc $
                 liftIO $ putStrLn $ "preprocessed:\n" ++ file
-              compileModule flags ImpNormal mn pathfn file
+              compileModule isTop flags ImpNormal mn pathfn file
     Just tm -> do
       when (verbosityGT flags 1) $
         putStrLnInd $ "importing cached " ++ showIdent mn
@@ -208,10 +216,10 @@ compileBootModule flags mn = do
     Just (pathfn, file) -> do
       dumpIf flags Dpreproc $
         liftIO $ putStrLn $ "preprocessed:\n" ++ file
-      compileModule flags ImpBoot mn pathfn file
+      compileModule False flags ImpBoot mn pathfn file
 
-compileModule :: Flags -> ImpType -> IdentModule -> FilePath -> String -> CM (TModule [LDef], Symbols, Time)
-compileModule flags impt mn pathfn file = do
+compileModule :: Bool -> Flags -> ImpType -> IdentModule -> FilePath -> String -> CM (TModule [LDef], Symbols, Time)
+compileModule isTop flags impt mn pathfn file = do
   t1 <- liftIO getTimeMilli
   mchksum <- liftIO (md5File pathfn)  -- XXX there is a small gap between reading and computing the checksum.
   let chksum :: MD5CheckSum
@@ -228,7 +236,14 @@ compileModule flags impt mn pathfn file = do
     liftIO $ putStrLn $ "parsed:\n" ++ prettyShow pmdl
   when (isNothing (getFileName mn) && mn /= mnn) $
     mhsErrorLoc (getSLoc mnn) $ "module name does not agree with file name: " ++ showIdent mn ++ " " ++ showIdent mnn
-  ((dmdl, syms, imported, tTCDesug, tImp), _) <- compileModuleP flags impt (addPreludeImport pmdl)
+  -- Only honor CLI -XNoImplicitPrelude / -XImplicitPrelude here, and only
+  -- for top (command-line) modules; do not enable NoImplicitPrelude from
+  -- in-file LANGUAGE pragmas because Hackage ghc-compat (GHC.IO.Buffer)
+  -- carries {-# LANGUAGE CPP, NoImplicitPrelude #-} without importing
+  -- Prelude.  Dependencies always keep the implicit Prelude (see
+  -- compileModuleCachedTop).
+  let noImpPrel = isTop && noImplicitPrelude flags
+  ((dmdl, syms, imported, tTCDesug, tImp), _) <- compileModuleP flags impt (addPreludeImport noImpPrel pmdl)
 
   t4 <- liftIO getTimeMilli
   cmdl <- liftIO $ evaluate $ compileToCombinators dmdl
@@ -292,8 +307,8 @@ compileToCombinators dmdl =
 -- No implicitr imports are added when
 --   import qualified Prelude()
 -- is present.
-addPreludeImport :: EModule -> EModule
-addPreludeImport (EModule mn es ds) =
+addPreludeImport :: Bool -> EModule -> EModule
+addPreludeImport noImpPrel (EModule mn es ds) =
   EModule mn es ds'
   where ds' = ps' ++ nps
         (ps, nps) = partition isImportPrelude ds
@@ -303,8 +318,9 @@ addPreludeImport (EModule mn es ds) =
         iblt = Import $ ImportSpec ImpNormal True builtinMdlQ (Just builtinMdl) Nothing
         ps' =
           case ps of
-            [] -> [Import $ ImportSpec ImpNormal False idPrelude Nothing Nothing,      -- no Prelude imports, so add 'import Prelude'
-                   iblt]                                                               -- and 'import Mhs.Builtin as B@'
+            [] | noImpPrel -> [iblt]                                                     -- NoImplicitPrelude: only 'import Mhs.Builtin as B@'
+               | otherwise -> [Import $ ImportSpec ImpNormal False idPrelude Nothing Nothing,  -- no Prelude imports, so add 'import Prelude'
+                               iblt]                                                     -- and 'import Mhs.Builtin as B@'
             [Import (ImportSpec ImpNormal True _ Nothing (Just (False, [])))] -> []    -- exactly 'import qualified Prelude()', so import nothing
             _ -> iblt : ps                                                             -- keep the given Prelude imports, add Builtin
 
@@ -626,9 +642,7 @@ loadDependencies flags = do
   let deps = concatMap pkgDepends loadedPkgs
       loaded = map pkgName loadedPkgs
       deps' = [ pv | pv@(p, _v) <- deps, p `notElem` loaded ]
-  if null deps' then
-    return ()
-   else do
+  unless (null deps') $ do
     mapM_ (loadDeps flags) deps'
     loadDependencies flags  -- loadDeps can add new dependencies
 

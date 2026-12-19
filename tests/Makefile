@@ -7,9 +7,9 @@ EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
 XTESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
-.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback testengine testprocess testgcsoft
+.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback testengine testprocess testgcsoft testnoimppreludecold
 
-alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testengine testforexp testforimpexp testapplysp testpipenonblockio testprocess testpreprocessorpaths testcpphost testcacheinstance teststaticcache testgcsoft
+alltest: info cache test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testengine testforexp testforimpexp testapplysp testpipenonblockio testprocess testpreprocessorpaths testcpphost testcacheinstance teststaticcache testgcsoft testnoimppreludecold
 
 cache:
 	rm -f .mhscache
@@ -33,6 +33,9 @@ testcpphost:
 
 testcacheinstance:
 	sh cache-instance.sh $(TMHS)
+
+testnoimppreludecold:
+	sh noimpprelude-cold.sh $(TMHS)
 
 teststaticcache:
 	sh static-cache.sh $(TMHS)
