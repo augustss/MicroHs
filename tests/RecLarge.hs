@@ -1,5 +1,5 @@
 -- Regression test: updating a record with more than
--- largeRecordFieldLimit (128) fields.  Such records get no
+-- largeRecordFieldLimit (32) fields.  Such records get no
 -- generated SetField instances; the update must go through
 -- case desugaring (needDsCase/dsUpdateCase), and the untouched
 -- fields must be preserved.

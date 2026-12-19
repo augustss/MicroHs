@@ -277,6 +277,8 @@ Record updates can also update nested fields, e.g., `r{ a.b.c = e }`. This does 
 
 Record updates cannot change the type of polymorphic fields.
 
+To avoid quadratic code generation, `SetField` instances are not generated for records with a constructor that has more than 32 fields. Ordinary record updates on such records still work (when the record type is known) by desugaring directly to a `case` expression, but `setField`, overloaded updates of unknown type, and nested record updates (`r{ a.b = e }`) are not supported for them.
+
 ## Libraries
 
 The `Prelude` contains the functions from the Haskell Report and a few extensions. The `base` package contains most of what GHC has in `base`.

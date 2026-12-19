@@ -118,7 +118,7 @@ expandField def                                            = return [def]
 -- instances; record updates on them go through case desugaring instead
 -- (see needDsCase in MicroHs.TypeCheck, which uses the same limit).
 largeRecordFieldLimit :: Int
-largeRecordFieldLimit = 128
+largeRecordFieldLimit = 32
 
 genHasFields :: LHS -> [Constr] -> T [EDef]
 genHasFields lhs cs = do
@@ -128,10 +128,15 @@ genHasFields lhs cs = do
                                      , let evs = map idKindIdent evks  -- existential variables
                                      , (fld, (_, ty)) <- fs
                                      , null (freeTyVars [ty] `intersect` evs) ]
-  concat <$> mapM (genHasField lhs cs) fldtys
+      -- Large records skip the SetField instance: one instance per field,
+      -- each rebuilding the whole constructor, is quadratic in the number
+      -- of fields. Record updates on large records are desugared via case
+      -- (see needDsCase) instead.
+      largeRec = any (> largeRecordFieldLimit) [ length fs | Constr _ _ _ _ (Right fs) <- cs ]
+  concat <$> mapM (genHasField largeRec lhs cs) fldtys
 
-genHasField :: LHS -> [Constr] -> (Ident, EType) -> T [EDef]
-genHasField (tycon, iks) cs (fld, fldty) = do
+genHasField :: Bool -> LHS -> [Constr] -> (Ident, EType) -> T [EDef]
+genHasField largeRec (tycon, iks) cs (fld, fldty) = do
   mn <- gets moduleName
   let loc = getSLoc tycon
       qtycon = qualIdent mn tycon
@@ -165,12 +170,6 @@ genHasField (tycon, iks) cs (fld, fldty) = do
       -- XXX A hack, we can't handle forall yet.
       validType EForall{} = False
       validType _ = True
-
-      -- Large records skip the SetField instance: one instance per field,
-      -- each rebuilding the whole constructor, is quadratic in the number
-      -- of fields. Record updates on large records are desugared via case
-      -- (see needDsCase) instead.
-      largeRec = any (> largeRecordFieldLimit) [ length fs | Constr _ _ _ _ (Right fs) <- cs ]
 
   pure $ [ Sign [getName] $ eForall iks $ lhsToType (qtycon, iks) `tArrow` fldty
          , Fcn getName $ map conEqnGet cs ]
