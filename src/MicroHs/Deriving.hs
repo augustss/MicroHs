@@ -118,7 +118,7 @@ expandField def                                            = return [def]
 -- instances; record updates on them go through case desugaring instead
 -- (see needDsCase in MicroHs.TypeCheck, which uses the same limit).
 largeRecordFieldLimit :: Int
-largeRecordFieldLimit = 32
+largeRecordFieldLimit = 64
 
 genHasFields :: LHS -> [Constr] -> T [EDef]
 genHasFields lhs cs = do

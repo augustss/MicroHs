@@ -6,6 +6,7 @@ module JitCompile(main) where
 import Data.Bits
 import Data.Constraint
 import Data.Int(Int64)
+import Data.IORef(IORef, modifyIORef, newIORef, readIORef)
 import Data.Word
 import Foreign.Marshal.Array
 import Foreign.Ptr
@@ -344,6 +345,25 @@ shLarge x y = if x > y then (x - y) * (x + y) + x * y * 3 else (y - x) * (y + x)
 shBoth :: Int -> Int -> Int
 shBoth a b = shSmall (shSmall a) + shLarge (shLarge a b) (shSmall b)
 
+-- A let-bound thunk outside a recursive loop referenced once syntactically
+-- inside the loop must remain shared (and lazy) after JIT compilation.
+shareLoop :: IORef Int -> Int -> Int -> Int
+shareLoop ref x n = go n
+  where
+    shared = unsafePerformIO (modifyIORef ref (+ 1) >> return (x + 1))
+    go 0 = 0
+    go k = shared + go (k - 1)
+
+testShareLoop :: (IORef Int -> Int -> Int -> Int) -> IO (Int, Int, Int, Int)
+testShareLoop f = do
+  r0 <- newIORef 0
+  let s0 = f r0 10 0
+  c0 <- s0 `seq` readIORef r0
+  r1 <- newIORef 0
+  let s1 = f r1 10 50
+  c1 <- s1 `seq` readIORef r1
+  return (s0, c0, s1, c1)
+
 tryArith :: a -> IO (Either ArithException a)
 tryArith x = try (evaluate x)
 
@@ -525,6 +545,10 @@ main = do
   -- A node that is used in two places: it is code in both if it is small.
   let shBoth' = compile shBoth
   print (shBoth' 3 4, shBoth' 4 3, shBoth' (-5) 2)
+  -- A thunk outside a recursive loop stays shared (and lazy) across iterations.
+  testShareLoop shareLoop >>= print
+  shareLoop' <- compileIO shareLoop
+  testShareLoop shareLoop' >>= print
   -- An argument that is used again after a GC.  The GC replaces the node of a
   -- small Int by an indirection to the shared one, and it does not redirect
   -- every pointer to it.

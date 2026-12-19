@@ -682,6 +682,105 @@ jc_is_atom(struct jc_exp *e)
 }
 
 static struct jc_exp *jc_dec(struct jc_exp *e);
+static bool jc_has_fv(struct jc_exp *e, int var);
+
+struct jc_fl_let {
+  int var;
+  struct jc_exp *rhs;
+};
+
+struct jc_fl_lets {
+  struct jc_fl_let *items;
+  int n, cap;
+};
+
+static void
+jc_fl_push(struct jc_fl_lets *ls, int var, struct jc_exp *rhs)
+{
+  if (ls->n >= ls->cap) {
+    int cap = ls->cap ? 2 * ls->cap : 8;
+    struct jc_fl_let *ni = jc_alloc((size_t)cap * sizeof(struct jc_fl_let));
+    if (ls->n)
+      memcpy(ni, ls->items, (size_t)ls->n * sizeof(struct jc_fl_let));
+    ls->items = ni;
+    ls->cap = cap;
+  }
+  ls->items[ls->n++] = (struct jc_fl_let){ var, rhs };
+}
+
+static struct jc_exp *
+jc_fl_wrap(struct jc_fl_lets *ls, struct jc_exp *body)
+{
+  for (int i = ls->n; i-- > 0; ) {
+    if (jc_has_fv(body, ls->items[i].var))
+      body = jc_let(JE_LET1, ls->items[i].var, ls->items[i].rhs, body);
+  }
+  return body;
+}
+
+/* Float non-PAP redexes out of a combinator expression e before it enters Y,
+ * so thunks constructed outside a recursive loop keep the sharing they have
+ * in the combinator graph (even when referenced only once syntactically
+ * inside the loop, where bracket abstraction uses C/B/C' rather than S/S'). */
+static struct jc_exp *
+jc_float_redexes(struct jc_exp *e, struct jc_fl_lets *ls, bool bind_top)
+{
+  for (;;) {
+    int n;
+    struct jc_exp *h = jc_head(e, &n);
+    enum node_tag t = h->kind == JE_PRIM ? jc_tag(h) : D_NONE;
+    int ar = jc_comb_arity(t);
+    if (ar > 0 && n >= ar) {
+      struct jc_exp **as = jc_args(e, n, 0);
+      jc_nred++;
+      struct jc_exp *arg = as[ar - 1];
+      if ((t == T_S || t == T_SS) && !jc_is_atom(arg)) {
+        struct jc_exp *rhs = jc_dec(arg);
+        if (jc_is_atom(rhs)) {
+          as[ar - 1] = rhs;
+        } else {
+          int v = jc_fresh(1);
+          jc_fl_push(ls, v, rhs);
+          as[ar - 1] = jc_var(v);
+        }
+      }
+      e = jc_apps(jc_rule(t, as), as + ar, n - ar);
+      continue;
+    }
+    if (h->kind == JE_TICK && n >= 1) {
+      struct jc_exp **as = jc_args(e, n, 0);
+      e = jc_apps(as[0], as + 1, n - 1);
+      continue;
+    }
+    if (n == 0)
+      return e;
+    bool is_pap = false;
+    if (h->kind == JE_CON) {
+      is_pap = true;
+    } else if (h->kind == JE_PRIM) {
+      int a = arity_virt(jc_eng, h->node);
+      if (t == T_CCB)
+        a = 4;
+      is_pap = (a < 0 || n < a);
+    } else if (h->kind == JE_FFI) {
+      is_pap = n < FFI_IX(GETVALUE(h->node)).ffi_arity;
+    }
+    if (is_pap || !bind_top) {
+      struct jc_exp **as = jc_args(e, n, 0);
+      for (int i = 0; i < n; i++)
+        as[i] = jc_float_redexes(as[i], ls, true);
+      return jc_apps(h, as, n);
+    }
+    struct jc_exp *rhs = jc_dec(e);
+    if (jc_is_atom(rhs))
+      return rhs;
+    if (rhs->kind == JE_LAM)
+      return e;
+    int v = jc_fresh(1);
+    jc_fl_push(ls, v, rhs);
+    return jc_var(v);
+  }
+}
 
 /* An arm of a case, for constructor k with n fields: f applied to the fields. */
 static void
@@ -733,12 +832,14 @@ jc_dec(struct jc_exp *e)
       return jc_lams(vs, k, jc_dec(jc_rule(t, as)));
     }
     if (t == T_Y && n >= 1) {
-      /* Y f = let r = f r in r */
+      /* Y f = let r = f r in r.  Float redexes out of f so they stay shared across r. */
+      struct jc_fl_lets ls = { 0, 0, 0 };
+      struct jc_exp *f = jc_float_redexes(as[0], &ls, false);
       int v = jc_fresh(1);
-      struct jc_exp *r = jc_let(JE_LETREC, v, jc_dec(jc_app(as[0], jc_var(v))), 0);
+      struct jc_exp *r = jc_let(JE_LETREC, v, jc_dec(jc_app(f, jc_var(v))), 0);
       for (int i = 1; i < n; i++)
         r = jc_app(r, jc_dec(as[i]));
-      return r;
+      return jc_fl_wrap(&ls, r);
     }
     if (h->kind == JE_TICK && n >= 1) {
       e = jc_apps(as[0], as + 1, n - 1);
