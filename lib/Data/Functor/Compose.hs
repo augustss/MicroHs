@@ -31,14 +31,14 @@ import Text.Read.Internal(Read(..), ReadPrec, readListDefault, readListPrecDefau
 infixr 9 `Compose`
 
 newtype Compose f g a = Compose { getCompose :: f (g a) }
-{-
   deriving ( Data     -- ^ @since 4.9.0.0
+{-
            , Generic  -- ^ @since 4.9.0.0
            , Generic1 -- ^ @since 4.9.0.0
+-}
            , Semigroup -- ^ @since 4.16.0.0
            , Monoid    -- ^ @since 4.16.0.0
            )
--}
 deriving instance Eq (f (g a)) => Eq (Compose f g a)
 deriving instance Ord (f (g a)) => Ord (Compose f g a)
 
