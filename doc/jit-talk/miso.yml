@@ -1,0 +1,7 @@
+name: jit-talk
+version: 0.1.0
+main: Main
+source-dirs: [app, ../../../miso-slides/src]
+# browser: WebAssembly (needs emcc), browser_js: JavaScript, native: an executable
+target: browser
+dependencies: [miso]
