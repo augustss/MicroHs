@@ -85,6 +85,12 @@ liftReadPrecCompose rp = readData $ readUnaryWith rp "Compose" Compose
 liftShowsPrecCompose :: (Int -> f (g a) -> ShowS) -> Int -> Compose f g a -> ShowS
 liftShowsPrecCompose sp d (Compose x) = showsUnaryWith sp "Compose" d x
 
+instance Semigroup (f (g a)) => Semigroup (Compose f g a) where
+    Compose x <> Compose y = Compose (x <> y)
+
+instance Monoid (f (g a)) => Monoid (Compose f g a) where
+    mempty = Compose mempty
+
 instance (Functor f, Functor g) => Functor (Compose f g) where
     fmap f (Compose x) = Compose (fmap (fmap f) x)
     a <$ (Compose x) = Compose (fmap (a <$) x)
