@@ -2258,7 +2258,7 @@ tcExprR mt ae =
             -- traceM ("useCase " ++ show (ae, useCase))
             case useCase of
               Nothing -> tcExpr mt $ foldr eSetFields e ises
-              Just cs -> tcExpr mt $ dsUpdateCase cs e ies
+              Just qd -> tcExpr mt =<< dsUpdateCase qd e ies
            else
             tcExpr mt $ foldr eSetFields e ises
         Just c  -> tcExpr mt =<< dsRecCon unsetField c e ises
@@ -2279,18 +2279,18 @@ tcExprR mt ae =
 --  * expected type known and "bad"
 --  * type of scrutinee is "bad"
 --  * the updated labels are not unique and all construct a "bad" type
-needDsCase :: Expected -> [Ident] -> Expr -> T (Maybe [Constr])
+needDsCase :: Expected -> [Ident] -> Expr -> T (Maybe (Ident, EDef))
 needDsCase ex lbls ae =
   case ex of
     Infer _ -> need ae
     Check t -> liftA2 (<|>) (needT t) (need ae)
   where
-    need :: Expr -> T (Maybe [Constr])
+    need :: Expr -> T (Maybe (Ident, EDef))
     need e = liftA2 (<|>)
                ((needT . snd) =<< noEffect (tInferExpr e))   -- try figuring out the type
                (asum <$> mapM needL lbls)
     -- Does the type need a case ?
-    needT :: EType -> T (Maybe [Constr])
+    needT :: EType -> T (Maybe (Ident, EDef))
     needT at = do
       t <- expandSyn at
       case getAppM t of
@@ -2298,8 +2298,8 @@ needDsCase ex lbls ae =
         Just (i, ts) -> do
           dt <- gets dataTable
           case M.lookup i dt of
-            Just (Data _ cs _)   -> return $ if not (null ts) || any needC cs then Just cs  else Nothing
-            Just (Newtype _ c _) -> return $ if not (null ts) ||     needC c  then Just [c] else Nothing
+            Just d@(Data _ cs _)   -> return $ if not (null ts) || any needC cs then Just (i, d)  else Nothing
+            Just d@(Newtype _ c _) -> return $ if not (null ts) ||     needC c  then Just (i, d) else Nothing
             _ -> return Nothing        -- we don't know which type it is
     -- Does a constructor need a case?
     needC :: Constr -> Bool
@@ -2307,7 +2307,7 @@ needDsCase ex lbls ae =
     needC (Constr vs _ _ _ (Right fs)) = not (null vs) || any (isForall . snd . snd) fs
       where isForall (EForall _ _ _) = True
             isForall _ = False
-    needL :: Ident -> T (Maybe [Constr])
+    needL :: Ident -> T (Maybe (Ident, EDef))
     needL lbl = do
       vt <- gets valueTable
       case stLookupGlbUnqMany lbl vt of
@@ -2316,14 +2316,42 @@ needDsCase ex lbls ae =
         _ -> return Nothing
 
 -- Do a record update using case.
-dsUpdateCase :: [Constr] -> Expr -> [(Ident, Expr)] -> Expr
-dsUpdateCase cs e ies = chkUsed $ ECase e $ map mkArm cs
+-- The constructors are emitted fully qualified, together with their
+-- types, so updates typecheck even when the constructor itself is not
+-- in scope (e.g. the type was imported without its constructors).
+dsUpdateCase :: (Ident, EDef) -> Expr -> [(Ident, Expr)] -> T Expr
+dsUpdateCase (qi, ddef) e ies = chkUsed . ECase e <$> mapM mkArm cs
   where
     loc = getSLoc e
-    mkArm (Constr _ _ _ _ (Left _)) = (x, oneAlt x) where x = EVar $ mkIdentSLoc loc "x"
-    mkArm (Constr _ _ c _ (Right fs)) = (eApps (EVar c) xs, oneAlt $ eApps (EVar c) (zipWith fld xs fs))
-      where xs = [ EVar $ mkIdentSLoc loc $ "x$" ++ show i | i <- [1..length fs] ]
-            fld x (i, _) = fromMaybe x $ lookup i ies
+    defMn = qualOf qi
+    (vks, cs, isNew) =
+      case ddef of
+        Data (_, vks') cs' _   -> (vks', cs', False)
+        Newtype (_, vks') c' _ -> (vks', [c'], True)
+        _                      -> impossiblePP ddef
+    tret = tApps qi (map tVarK vks)
+    cti = [ (qualIdent defMn c, either length length ets + if null ctx then 0 else 1) | Constr _ ctx c _ ets <- cs ]
+    -- A constructor without all the updated fields has no result in the
+    -- updated type (it may differ from the input type), so as in Haskell
+    -- it is a run-time error rather than an identity arm.
+    updErr = eAppI (mkBuiltin loc "error")
+                   (ELit loc (LStr $ "No match in record update: " ++ unwords (map unIdent (nub (map fst ies)))))
+    mkArm (Constr evks ectx c _ ets) = do
+      let qc = qualIdent defMn c
+          fs = either (const []) (map fst) ets
+          ts = either id (map snd) ets
+          con | isNew     = ECon $ ConNew qc fs
+              | otherwise = ECon $ ConData cti qc fs
+          -- The constructor's polymorphic type, expanded as in extValETop,
+          -- so pattern checking needs no valueTable entry for it and any
+          -- type synonyms (e.g. String = [Char]) are already expanded.
+          cty = EForall QExpl vks $ EForall QExpl evks $ addConstraints ectx $ foldr (tArrow . snd) tret ts
+      cty' <- expandSyn cty
+      let qcon = EQVar con cty'
+          xs = [ EVar $ mkIdentSLoc loc $ "x$" ++ show i | i <- [1..length ts] ]
+          fld x i = fromMaybe x $ lookup i ies
+          hasAll = all ((`elem` fs) . fst) ies
+      return (eApps qcon xs, oneAlt $ if hasAll then eApps qcon (zipWith fld xs fs) else updErr)
     chkUsed a = case map fst ies \\ [ f | Constr _ _ _ _ (Right fs) <- cs, (f, _) <- fs ] of
                   [] -> a
                   f:_ -> errorMessage loc $ "Unknown field " ++ show f
@@ -2610,6 +2638,9 @@ dsEFields apat =
     EViewPat e p -> EViewPat e <$> dsEFields p
     ELazy z p -> ELazy z <$> dsEFields p
     ECon _ -> return apat
+    -- Record-update scrutinee patterns from dsUpdateCase carry their
+    -- constructor and type explicitly; nothing to expand.
+    EQVar _ _ -> return apat
     EUpdate c fs -> EUpdate c . concat <$> mapM (dsEField fs c) fs
     EParen p -> dsEFields p
     ENegApp _ -> return apat

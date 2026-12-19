@@ -527,6 +527,7 @@ patVars :: HasCallStack => EPat -> [Ident]
 patVars apat =
   case apat of
     EVar i -> add i []
+    EQVar e _ -> patVars e
     EApp p1 p2 -> patVars p1 ++ patVars p2
     EOper p1 ips -> patVars p1 ++ concatMap (\ (i, p2) -> i `add` patVars p2) ips
     ELit _ _ -> []

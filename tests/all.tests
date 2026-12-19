@@ -158,3 +158,5 @@ EmptyConstraint
 BigTuple
 NestedTuple
 PerfCapture
+RecUpdType
+RecUpdHidden
