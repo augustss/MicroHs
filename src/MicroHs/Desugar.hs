@@ -23,6 +23,7 @@ import MicroHs.Exp
 import MicroHs.Flags
 import MicroHs.Graph
 import MicroHs.Ident
+import qualified MicroHs.IdentMap as M
 import MicroHs.List
 import MicroHs.Names
 import MicroHs.State as S
@@ -613,11 +614,29 @@ dsMatrix dflt iis@(i:is) aarms@(aarm : _) =
     EVar _ -> do
       -- Find all variables, substitute with i, and proceed
       let (vars, nvars) = span (isPVar . leftMost) aarms
-          vars' = map (sub . unAt i) vars
-          sub (EVar x : ps, sb, rhs) = (ps, substAlpha x i . sb, rhs)
-          sub _ = impossible
-      letBind (dsMatrix dflt iis nvars) $ \ drest ->
-        dsMatrix drest is vars'
+          single = do
+            let vars' = map (sub . unAt i) vars
+                sub (EVar x : ps, sb, rhs) = (ps, substAlpha x i . sb, rhs)
+                sub _ = impossible
+            letBind (dsMatrix dflt iis nvars) $ \ drest ->
+              dsMatrix drest is vars'
+      if null nvars then do
+        -- Every arm starts with a variable: substitute a batch of leading
+        -- all-variable columns at once instead of one column at a time.
+        let maxK = length iis
+            isPlainVar (EVar _) = True
+            isPlainVar _        = False
+            k = min maxK $ minimum [ length (takeWhile isPlainVar ps) | (ps, _, _) <- aarms ]
+        if k >= 2 then do
+          let (isPref, isRest) = splitAt k iis
+              varsBatch = map (\(ps, sb, rhs) ->
+                let (pPref, psRest) = splitAt k ps
+                    mp = M.fromList [ (x, ex) | (EVar x, ex) <- zip pPref isPref, not (isDummyIdent x) ]
+                in  (psRest, (if M.null mp then id else substExpMany mp) . sb, rhs)) aarms
+          letBind (dsMatrix dflt iis []) $ \ drest ->
+            dsMatrix drest isRest varsBatch
+        else single
+      else single
     -- Collect identical transformations, do the transformation and proceed.
     EViewPat e _ -> do
       let e' = case unAt i aarm of (_, sub, _) -> sub (dsExpr e)
@@ -749,12 +768,14 @@ pConOf apat =
     _ -> impossiblePP apat
 
 pArgs :: EPat -> [EPat]
-pArgs apat =
-  case apat of
-    ECon _ -> []
-    EApp f a -> pArgs f ++ [a]
-    ELit _ _ -> []
-    _ -> impossible
+pArgs = go []
+  where
+    go acc apat =
+      case apat of
+        ECon _   -> acc
+        EApp f a -> go (a : acc) f
+        ELit _ _ -> acc
+        _        -> impossible
 
 getDups :: (Ord a) => [a] -> [[a]]
 getDups = filter ((> 1) . length) . groupSort
