@@ -14113,6 +14113,8 @@ from_t mhs_getmem(struct engine *eng, int s) { get_mem(mhs_to_Ptr(eng, s, 0), mh
 from_t mhs_readb(struct engine *eng, int s) { return mhs_from_Int(eng, s, 3, readb(mhs_to_Ptr(eng, s, 0), mhs_to_Int(eng, s, 1), mhs_to_Ptr(eng, s, 2))); }
 from_t mhs_writeb(struct engine *eng, int s) { return mhs_from_Int(eng, s, 3, writeb(mhs_to_Ptr(eng, s, 0), mhs_to_Int(eng, s, 1), mhs_to_Ptr(eng, s, 2))); }
 from_t mhs_isattyb(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, isattyb(mhs_to_Ptr(eng, s, 0))); }
+from_t mhs_bfile_fd(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, bfile_fd(mhs_to_Ptr(eng, s, 0))); }
+from_t mhs_bfile_is_text(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, bfile_is_text(mhs_to_Ptr(eng, s, 0))); }
 #if WANT_INT64
 from_t mhs_filesizeb(struct engine *eng, int s) { return mhs_from_Int64(eng, s, 1, filesizeb(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_setfilesizeb(struct engine *eng, int s) { return mhs_from_Int(eng, s, 2, setfilesizeb(mhs_to_Int64(eng, s, 0), mhs_to_Ptr(eng, s, 1))); }
@@ -14560,6 +14562,8 @@ const struct ffi_entry ffi_table[] = {
   { "readb", 3, mhs_readb},
   { "writeb", 3, mhs_writeb},
   { "isattyb", 1, mhs_isattyb},
+  { "bfile_fd", 1, mhs_bfile_fd},
+  { "bfile_is_text", 1, mhs_bfile_is_text},
 #if WANT_INT64
   { "filesizeb", 1, mhs_filesizeb},
   { "setfilesizeb", 2, mhs_setfilesizeb},

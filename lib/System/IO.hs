@@ -23,6 +23,8 @@ module System.IO(
   hGetEcho,
   hSetEcho,
   hReady,
+  hGetFd,
+  hIsTextMode,
 
   ) where
 import qualified Prelude()              -- do not import Prelude
@@ -33,6 +35,7 @@ import Control.Monad.Fix
 import Data.Bounded
 import Data.Int.Int64
 import Data.Integer_Type
+import Foreign.C.Types(CInt)
 import Foreign.Ptr
 import Mhs.Builtin
 import System.IO.Base
@@ -202,3 +205,23 @@ hSetEcho _ _ = return ()
 -- XXX This currently does nothing.
 hReady :: Handle -> IO Bool
 hReady _ = return False
+
+foreign import ccall unsafe "bfile_fd" c_bfile_fd :: Ptr BFILE -> IO CInt
+foreign import ccall unsafe "bfile_is_text" c_bfile_is_text :: Ptr BFILE -> IO Int
+
+-- | The OS file descriptor underlying a handle.
+-- Fails with 'IllegalOperation' if the handle has no descriptor
+-- (e.g. a memory handle). The descriptor is only valid while the
+-- handle is open; flush the handle first if buffered output matters.
+hGetFd :: Handle -> IO CInt
+hGetFd h = withOpenBFILE "hGetFd" h $ \ p -> do
+  fd <- c_bfile_fd p
+  when (fd < 0) $
+    ioError (IOError (Just h) IllegalOperation "hGetFd" "handle has no file descriptor" Nothing Nothing)
+  return fd
+
+-- | Whether the handle is in text mode, i.e. carries MicroHs'
+-- UTF-8 transducer layer, as handles from 'openFile' do.
+-- Handles from 'openBinaryFile' are not in text mode.
+hIsTextMode :: Handle -> IO Bool
+hIsTextMode h = withOpenBFILE "hIsTextMode" h $ fmap (/= 0) . c_bfile_is_text
