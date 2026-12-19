@@ -141,6 +141,7 @@ Directory
 FilePath
 IOEFileName
 Seek
+HandleFd
 RnfNoErr
 DerivingBuiltin  - - -
 -                itest.ref   -   itest.in   --stdin -q
