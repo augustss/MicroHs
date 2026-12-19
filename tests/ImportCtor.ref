@@ -1,0 +1,5 @@
+./ImportCtor.hs:5:20: error: not exported: Other
+  |
+5 | import HidePunAux (Other)
+  |                    ^
+

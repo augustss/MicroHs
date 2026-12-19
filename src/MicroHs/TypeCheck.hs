@@ -141,7 +141,7 @@ typeCheck flags globs impt aimps (EModule mn exps defs) =
            allMdls = thisMdl : impMdls
            (texps, vexps) =
              let tys = typeTable tcs; vals = valueTable tcs; ast = assocTable tcs in
-             unzip $ map (getTVExps impMap tys vals ast) (gatherAssoc tys ast exps)
+             unzip $ map (getTVExps impMap tys vals ast) (gatherAssoc tys vals ast exps)
              where impMap = M.fromListWith (++) [(i, [m]) | (i, m) <- allMdls]
            fexps = map (tFixDefs . snd) allMdls
            sexps = synTable tcs
@@ -186,12 +186,18 @@ filterImports it@(ImportSpec _ _ _ _ Nothing, _) = it
 filterImports (imp@(ImportSpec _ _ _ _ (Just (hide, is))), TModule mn fx ts vs ds a) =
   let
     keep x xs = elem x xs /= hide
-    ivs  = [ i | ImpValue i <- is ]
+    -- A bare uppercase `C` (ImpTypeAbs) names a type/class, and in a hiding
+    -- list also hides a data constructor or pattern synonym (matching GHC's
+    -- IEThingAbs). `C()` and `type C` (ImpTypeSome) name only the type/class.
+    iabs = [ i | ImpTypeAbs i <- is ]
+    ivs  = [ i | ImpValue i <- is ] ++ (if hide then iabs else [])
     vs'  = filter (\ (ValueExport i _) -> keep i ivs) vs ++
            if hide then []
            else [ ve | TypeExport _ _ ves <- ts, ve@(ValueExport i _) <- ves, i `elem` ivs ]
     aits = [ i | ImpTypeAll i <- is ]         -- all T(..) imports
-    its  = [ i | ImpTypeSome i _ <- is ] ++ aits
+    its  = [ i | ImpTypeSome i _ <- is ] ++ aits ++ iabs
+    -- A bare `C` acts like `C()` for the type/class itself.
+    tss  = [ (i, xs) | ImpTypeSome i xs <- is ] ++ [ (i, []) | i <- iabs ]
     -- Hide the type name, but not all it's parts.
     -- Processing the TypeExport to extract the constructors/fields/methods/defaultmethods
     -- is done later in mkTCState, so we can't remove the export.
@@ -202,11 +208,12 @@ filterImports (imp@(ImportSpec _ _ _ _ (Just (hide, is))), TModule mn fx ts vs d
       if hide then
         let ok xs (ValueExport i _) = i `notElem` ivs && i `notElem` xs in
         [ TypeExport i e (filter (ok []) ves) | TypeExport i e ves <- ts, i `notElem` its ] ++   -- no hiding of these types, but maybe fields
-        [ r | TypeExport i e ves <- ts, ImpTypeSome i' xs <- is, i == i', r <- mkTypeExport i e (filter (ok xs) ves) ]
+        [ r | TypeExport i e ves <- ts, i `notElem` aits, (i', xs) <- tss, i == i',
+              r <- mkTypeExport i e (filter (ok xs) ves) ]
       else
         let ok xs (ValueExport i _) = i `elem` ivs || i `elem` xs || isDefaultMethodId i in
         [ TypeExport i e                 ves  | TypeExport i e ves <- ts, i `elem` aits ] ++
-        [ TypeExport i e (filter (ok xs) ves) | TypeExport i e ves <- ts, ImpTypeSome i' xs <- is, i == i' ]
+        [ TypeExport i e (filter (ok xs) ves) | TypeExport i e ves <- ts, (i', xs) <- tss, i == i' ]
     allVs = map (\ (ValueExport i _) -> i) vs ++
             concatMap (\ (TypeExport _ _ xvs) -> map (\ (ValueExport i _) -> i) xvs) ts
     allTs = map (\ (TypeExport i _ _) -> i) ts
@@ -229,13 +236,15 @@ checkBad (i:_) _ =
 -- behaves the same as
 --   module M(T(a)) ...
 -- So for each type export item we gather up the associated selectors and add them.
-gatherAssoc :: TypeTable -> AssocTable -> [ExportItem] -> [ExportItem]
-gatherAssoc tys ast exps =
-  let vs = [ i | ExpValue i <- exps ]
+gatherAssoc :: TypeTable -> ValueTable -> AssocTable -> [ExportItem] -> [ExportItem]
+gatherAssoc tys vals ast exps =
+  let exported = [ (unQualIdent i, e) | ExpValue i <- exps
+                                      , Right e <- [stLookup "export" i vals] ]
       gather :: ExportItem -> ExportItem
       gather (ExpTypeSome ti is) | is /= [dotDotIdent] =
-        let assc = [ i | ValueExport i _ <- getAssocs ast $ tyQIdent $ expLookup ti tys ]
-            xs = (assc `intersect` vs) \\ is
+        let same (ValueExport i e) = any (\ (i', e') -> i == i' && e == e') exported
+            xs = [ i | ve@(ValueExport i _) <- getAssocs ast $ tyQIdent $ expLookup ti tys
+                     , same ve ] \\ is
         in  ExpTypeSome ti (xs ++ is)
       gather e = e
   in  map gather exps

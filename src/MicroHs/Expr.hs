@@ -155,12 +155,17 @@ instance NFData ImportSpec where
 data ImportItem
   = ImpTypeSome Ident [Ident]
   | ImpTypeAll Ident
+  -- A bare uppercase name in an import list, e.g. `hiding (C)`.
+  -- Unlike `C()`/`type C` (ImpTypeSome), in a hiding list it also hides
+  -- a data constructor or pattern synonym called `C`.
+  | ImpTypeAbs Ident
   | ImpValue Ident
   deriving (Show)
 
 instance NFData ImportItem where
   rnf (ImpTypeSome a b) = rnf a `seq` rnf b
   rnf (ImpTypeAll a) = rnf a
+  rnf (ImpTypeAbs a) = rnf a
   rnf (ImpValue a) = rnf a
 
 data Deriving = Deriving DerStrategy [(Int, EConstraint)] -- The Int is added by the type checker, it indicates how many arguments to keep
@@ -959,9 +964,10 @@ ppEBind = pPrint
 instance Pretty ImportItem where
   pPrintPrec l _ ae =
    case ae of
-    ImpTypeSome i [] -> pPrint0 l i
+    ImpTypeSome i [] -> text "type" <+> pPrint0 l i
     ImpTypeSome i is -> pPrint0 l i <> parens (ppCommaSep $ map (pPrint0 l) is)
     ImpTypeAll i -> pPrint0 l i <> text "(..)"
+    ImpTypeAbs i -> pPrint0 l i
     ImpValue i -> pPrint0 l i
 
 ppCommaSep :: [Doc] -> Doc
