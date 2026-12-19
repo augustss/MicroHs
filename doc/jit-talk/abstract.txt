@@ -1,0 +1,12 @@
+Combinators, Just in Time
+
+Compiling Haskell to combinators offers an interesting advantage:
+the compiler does not have to do any specialization of overloading.
+This happens automagically by the self-optimizing properties of full
+laziness.  But running combinators is slow compared to native code.
+So, this is an excellent case for just-in-time compilation; generate
+code at runtime after the self-optimization has happened.
+
+In this talk I will discuss some challanges and solutions of implementing
+a JIT for MicroHs.  There will be several detours discussing related
+subjects, like memory allocation.
