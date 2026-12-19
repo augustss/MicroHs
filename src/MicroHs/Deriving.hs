@@ -1,4 +1,4 @@
-module MicroHs.Deriving(deriveStrat, expandField, mkGetName, getPrefix, etaReduce, mkTypeableInst) where
+module MicroHs.Deriving(deriveStrat, expandField, mkGetName, getPrefix, etaReduce, mkTypeableInst, largeRecordFieldLimit) where
 import qualified Prelude(); import MHSPrelude
 import Control.Monad
 import Data.Char
@@ -114,6 +114,12 @@ expandField def@(Data    lhs cs ds) | not (doNotDerive ds) = (++ [def]) <$> genH
 expandField def@(Newtype lhs  c ds) | not (doNotDerive ds) = (++ [def]) <$> genHasFields lhs [c]
 expandField def                                            = return [def]
 
+-- Records with more fields than this skip the generated SetField
+-- instances; record updates on them go through case desugaring instead
+-- (see needDsCase in MicroHs.TypeCheck, which uses the same limit).
+largeRecordFieldLimit :: Int
+largeRecordFieldLimit = 128
+
 genHasFields :: LHS -> [Constr] -> T [EDef]
 genHasFields lhs cs = do
   let -- filter out fields with existential variables, the selector type makes no sense for there.
@@ -160,12 +166,18 @@ genHasField (tycon, iks) cs (fld, fldty) = do
       validType EForall{} = False
       validType _ = True
 
+      -- Large records skip the SetField instance: one instance per field,
+      -- each rebuilding the whole constructor, is quadratic in the number
+      -- of fields. Record updates on large records are desugared via case
+      -- (see needDsCase) instead.
+      largeRec = any (> largeRecordFieldLimit) [ length fs | Constr _ _ _ _ (Right fs) <- cs ]
+
   pure $ [ Sign [getName] $ eForall iks $ lhsToType (qtycon, iks) `tArrow` fldty
          , Fcn getName $ map conEqnGet cs ]
     ++ if not (validType fldty) then [] else
-         [ Instance hdrGet [Fcn igetField [eEqn [eDummy] $ EVar getName] ] []
-         , Instance hdrSet [Fcn isetField $ map conEqnSet cs] []
-         ]
+         Instance hdrGet [Fcn igetField [eEqn [eDummy] $ EVar getName] ] [] :
+           if largeRec then [] else
+             [ Instance hdrSet [Fcn isetField $ map conEqnSet cs] [] ]
 
 -- Given a (qualified) type name and a field name,
 -- return the name of the selector function.
