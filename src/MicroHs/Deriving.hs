@@ -158,13 +158,17 @@ genHasField largeRec (tycon, iks) cs (fld, fldty) = do
       conEqnGet (Constr _ _ c _ (Left ts))   = eEqn [eApps (EVar c) (map (const eDummy) ts)] undef
       conEqnGet (Constr _ _ c _ (Right fts)) = eEqn [conApp] $ if fld `elem` fs then rhs else undef
         where fs = map fst fts
-              conApp = eApps (EVar c) (map EVar fs)
+              -- Bind only the wanted field; dummies elsewhere keep
+              -- selector desugaring linear in the number of fields.
+              conApp = eApps (EVar c) [ if f == fld then eFld else eDummy | f <- fs ]
               rhs = eFld
       conEqnSet (Constr _ _ c _ (Left ts))   = eEqn [eDummy, eApps (EVar c) (map (const eDummy) ts)] undef
       conEqnSet (Constr _ _ c _ (Right fts)) = eEqn [eDummy, conApp] $ if fld `elem` fs then rhs else undef
         where fs = map fst fts
-              conApp = eApps (EVar c) (map EVar fs)
-              rhs = eLam [eFld] conApp
+              -- The updated field is shadowed by eLam below, so bind a
+              -- dummy for it in the pattern.
+              conApp = eApps (EVar c) [ if f == fld then eDummy else EVar f | f <- fs ]
+              rhs = eLam [eFld] (eApps (EVar c) (map EVar fs))
       getName = mkGetName tycon fld
 
       -- XXX A hack, we can't handle forall yet.
