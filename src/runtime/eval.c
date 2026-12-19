@@ -1515,6 +1515,7 @@ struct engine_params {
   int             gcbell;           /* ring the bell at every GC, -B */
   int             argc;             /* the program name and the program arguments, i.e., */
   char          **argv;             /*   without the +RTS flags.  argv must stay around. */
+  heapoffs_t      gc_soft_cells;    /* soft GC limit in cells, -g; 0 disables */
 };
 
 /*
@@ -1598,6 +1599,7 @@ struct engine {
   NODEPTR           *stack_limit;   /* PUSH fails when stack_ptr reaches this */
   int                glob_slice;    /* reductions left until slice_end() */
   counter_t          num_free;
+  counter_t          gc_free_floor; /* free-cell floor for the -g soft GC limit; 0 disables (checked by asm slow paths) */
   node              *cells;         /* All cells */
   bits_t            *free_map;      /* 1 bit per node, 0=free, 1=used */
   heapoffs_t         free_map_nwords;
@@ -1621,6 +1623,7 @@ struct engine {
 
   /* The heap */
   heapoffs_t      heap_start;       /* first location in heap that needs GC */
+  int             gc_depth;         /* non-zero while a collection is running */
 
   /* The stack grows downwards, stack_ptr points to the top element.
    * The empty stack has stack_ptr == stack_bot, just past the end of the stack area. */
@@ -1858,7 +1861,8 @@ const struct engine_params default_engine_params = {
   STACK_SIZE,                   /* stack_size */
   0,                            /* verbose */
   0,                            /* gcbell */
-  1, (char **)default_argv      /* argc, argv */
+  1, (char **)default_argv,     /* argc, argv */
+  0                             /* gc_soft_cells */
 };
 
 /* The first engine that was created, see new_engine().
@@ -2439,11 +2443,41 @@ gc_for(struct engine *eng, size_t k)
     ERR("heap exhausted");
 }
 
-/* Check that there are k nodes available, if not then GC. */
+/* Recompute gc_free_floor from the current num_free.  The soft
+ * threshold for cells in use (excluding the permanent heap_start
+ * cells) is max(gc_soft_cells, 1.5 * live), where live is the
+ * post-collection in-use count usable - num_free; backing off to
+ * 1.5x live stops a live set that already passes the soft limit
+ * from recollecting every few allocations.  If the threshold
+ * reaches the usable heap size the floor is 0, so the soft limit
+ * never fires early and collection happens only on exhaustion,
+ * as without -g.  Callers compare the global num_free (unclaimed
+ * cells) against gc_free_floor: it is reset wholesale by gc() and
+ * init_nodes(), the only places this is called, and between those
+ * points bump_refill only ever decreases it, so the comparison is
+ * conservative (it may fire while the current bump run still has
+ * spare cells, never late). */
+static void
+gc_update_free_floor(struct engine *eng)
+{
+  counter_t usable = (eng->params.heap_size > eng->heap_start) ? (counter_t)(eng->params.heap_size - eng->heap_start) : 0;
+  counter_t live   = (eng->num_free <= usable) ? (usable - eng->num_free) : eng->num_marked;
+  counter_t thr    = live + live / 2;
+  counter_t soft   = (counter_t)eng->params.gc_soft_cells;
+  if (thr < soft) thr = soft;
+  eng->gc_free_floor = (soft && thr < usable) ? (usable - thr) : 0;
+}
+
+/* Check that there are k nodes available, if not then GC.  The
+ * soft-limit trigger is suppressed while a collection is already
+ * running (gc_depth, e.g. a finalizer allocating): a nested soft
+ * gc() would be re-entrant, and the hard-exhaustion path below
+ * still collects when k cells really are unavailable. */
 static INLINE void
 eng_gc_check(struct engine *eng, size_t k)
 {
   if (k < eng->num_free
+      && (eng->gc_depth || eng->num_free >= eng->gc_free_floor)
 #if defined(__EMSCRIPTEN__)
       && eng->num_jsval_alloc < JSVAL_GC_LIMIT
 #endif
@@ -5485,6 +5519,7 @@ init_nodes(struct engine *eng)
   mark_all_free(eng);              /* also sets next_scan_index = heap_start */
 
   eng->num_free = eng->params.heap_size - eng->heap_start;
+  gc_update_free_floor(eng);
 }
 
 //counter_t mark_depth;
@@ -6167,6 +6202,7 @@ gc(struct engine *eng)
 #if WANT_ERRNO
   int saved_errno = errno;
 #endif
+  eng->gc_depth++;
   //printf("****** GC ********\n");
 
   // gc_tot += stack_ptr+1;
@@ -6439,6 +6475,8 @@ gc(struct engine *eng)
     closeb(err);
   }
 #endif
+  gc_update_free_floor(eng);
+  eng->gc_depth--;
 }
 
 static INLINE
@@ -11150,7 +11188,7 @@ mk_ap_node(struct node *p, NODEPTR f, NODEPTR a)
 ASM_EXTERN NOINLINE NODEPTR
 ev_constr_alloc(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *be, int fidx, int nn)
 {
-  if (UNLIKELY((size_t)(nn - 1) >= eng->num_free + (counter_t)(be - bp))) {
+  if (UNLIKELY((size_t)(nn - 1) >= eng->num_free + (counter_t)(be - bp) || (!eng->gc_depth && eng->num_free < eng->gc_free_floor))) {
     eng->stack_ptr = sp;
     eng->bump_ptr = bp;
     eng->bump_end = be;
@@ -11189,6 +11227,7 @@ _Static_assert(offsetof(struct engine, jit_frame_top) == ASM_ENG_JIT_FRAME_TOP, 
 _Static_assert(offsetof(struct engine, stack_limit) == ASM_ENG_STACK_LIMIT, "ASM_ENG_STACK_LIMIT (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, glob_slice) == ASM_ENG_GLOB_SLICE, "ASM_ENG_GLOB_SLICE (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, num_free) == ASM_ENG_NUM_FREE, "ASM_ENG_NUM_FREE (run make gen-asm-defs)");
+_Static_assert(offsetof(struct engine, gc_free_floor) == ASM_ENG_GC_FREE_FLOOR, "ASM_ENG_GC_FREE_FLOOR (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, cells) == ASM_ENG_CELLS, "ASM_ENG_CELLS (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, free_map) == ASM_ENG_FREE_MAP, "ASM_ENG_FREE_MAP (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, free_map_nwords) == ASM_ENG_FREE_MAP_NWORDS, "ASM_ENG_FREE_MAP_NWORDS (run make gen-asm-defs)");
@@ -11252,7 +11291,7 @@ struct node3 { struct node *p0, *p1, *p2; };
 static NOINLINE struct node *
 ev_alloc1(struct engine *eng, NODEPTR *sp)
 {
-  if (UNLIKELY(eng->num_free <= 1)) {
+  if (UNLIKELY(eng->num_free <= 1 || (!eng->gc_depth && eng->num_free < eng->gc_free_floor))) {
     eng->stack_ptr = sp;
     eng->bump_ptr = eng->bump_end = 0;
     gc_for(eng, 1);
@@ -11265,7 +11304,7 @@ static NOINLINE struct node2
 ev_alloc2(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *be)
 {
   struct node2 r;
-  if (UNLIKELY(2 >= eng->num_free + (counter_t)(be - bp))) {
+  if (UNLIKELY(2 >= eng->num_free + (counter_t)(be - bp) || (!eng->gc_depth && eng->num_free < eng->gc_free_floor))) {
     eng->stack_ptr = sp;
     eng->bump_ptr = bp;
     eng->bump_end = be;
@@ -11297,7 +11336,7 @@ static NOINLINE struct node3
 ev_alloc3(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *be)
 {
   struct node3 r;
-  if (UNLIKELY(3 >= eng->num_free + (counter_t)(be - bp))) {
+  if (UNLIKELY(3 >= eng->num_free + (counter_t)(be - bp) || (!eng->gc_depth && eng->num_free < eng->gc_free_floor))) {
     eng->stack_ptr = sp;
     eng->bump_ptr = bp;
     eng->bump_end = be;
@@ -11319,7 +11358,7 @@ ev_alloc3(struct engine *eng, NODEPTR *sp, struct node *bp, struct node *be)
 #define EV_LOAD() do { REG(stack_ptr) = eng->stack_ptr; REG(glob_slice) = eng->glob_slice; EV_LOAD_BUMP(); } while(0)
 
 #undef GCCHECK
-#define GCCHECK(k) do { if (!((k) < eng->num_free)) { EV_SAVE(); gc_for(eng, (k)); EV_LOAD(); } } while(0)
+#define GCCHECK(k) do { if (!((k) < eng->num_free) || (!eng->gc_depth && eng->num_free < eng->gc_free_floor)) { EV_SAVE(); gc_for(eng, (k)); EV_LOAD(); } } while(0)
 #define EV_RAISE(e) do { EV_SAVE(); raise_rts(eng, e); } while(0)
 
 #if defined(__EMSCRIPTEN__)
@@ -13116,6 +13155,8 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
 #endif
         else if (strncmp(p, "-H", 2) == 0)
           params->heap_size = memsize(&p[2]);
+        else if (strncmp(p, "-g", 2) == 0)
+          params->gc_soft_cells = memsize(&p[2]);
         else if (strncmp(p, "-K", 2) == 0)
           params->stack_size = memsize(&p[2]);
         else if (strncmp(p, "-r", 2) == 0)
@@ -13169,7 +13210,7 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
           params->gcbell++;
 #endif  /* WANT_STDIO */
         else
-          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[j][interval[,threshold]]] [-dj[mask]] -RTS] arg ...");
+          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-gsoft-limit] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[j][interval[,threshold]]] [-dj[mask]] -RTS] arg ...");
       }
     } else {
       if (strcmp(p, "+RTS") == 0) {

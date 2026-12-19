@@ -904,6 +904,7 @@ The JIT compiler is included in runtimes with the assembly evaluator: ARM64 and 
 Programs compiled with MicroHs, including `mhs` itself, take runtime flags between `+RTS` and `-RTS`. All other arguments are passed to the running program.
 
 * `-HSIZE` set the heap size to `SIZE` cells. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `50M`.
+* `-gSIZE` set a soft garbage-collection limit of `SIZE` cells (`k`, `M`, or `G` suffix). Triggers GC before the hard `-H` heap limit is reached, with hysteresis (`max(SIZE, 2 * live)` after GC) to avoid thrashing. Disabled by default (`0`).
 * `-KSIZE` set the stack size to `SIZE` entries. `SIZE` can be suffixed by `k`, `M`, or `G`. The default is `300k`.
 * `-v` print statistics when the program exits, e.g., the number of reductions, allocated cells, garbage collections, and functions compiled to machine code, with the time that the compiler took. Can be repeated for more output.
 * `-T` print how many times each function was called, for a program compiled with `-T` (see [Profiling](#profiling)).

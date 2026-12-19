@@ -158,6 +158,7 @@ emit_defs(FILE *out)
   DEF(ASM_ENG_STACK_LIMIT,     offsetof(struct engine, stack_limit));
   DEF(ASM_ENG_GLOB_SLICE,      offsetof(struct engine, glob_slice));
   DEF(ASM_ENG_NUM_FREE,        offsetof(struct engine, num_free));
+  DEF(ASM_ENG_GC_FREE_FLOOR,   offsetof(struct engine, gc_free_floor));
   DEF(ASM_ENG_CELLS,           offsetof(struct engine, cells));
   DEF(ASM_ENG_FREE_MAP,        offsetof(struct engine, free_map));
   DEF(ASM_ENG_FREE_MAP_NWORDS, offsetof(struct engine, free_map_nwords));
