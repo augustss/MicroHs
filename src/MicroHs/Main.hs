@@ -86,7 +86,7 @@ mHSPKG :: String
 mHSPKG = "MHSPKG"
 
 usage :: String
-usage = "Usage: mhs [-h|?] [--help] [--version] [--numeric-version] [-v] [-q] [-l] [-s] [-r] [-C[R|W][PATH]] [-XCPP] [-DDEF] [-IPATH] [-T] [-z] [-b64] [-iPATH] [-oFILE] [-a[PATH]] [-L[FILE|PKG]] [-PPKG] [-Q PKG [DIR]] [-pFILE] [-tTARGET] [-optc OPTION] [-optl OPTION] [--interactive] [-eEXPR] [-ECMD] [-ddump-PASS] [--embed-packages PKG:...] [--embed-ffis PKG:...] [MODULENAME...|FILE] [-- ARG...]"
+usage = "Usage: mhs [-h|?] [--help] [--version] [--numeric-version] [-v] [-q] [-l] [-s] [-r] [-C[R|W][PATH]] [-XCPP] [-XNoImplicitPrelude] [-DDEF] [-IPATH] [-T] [-z] [-b64] [-iPATH] [-oFILE] [-a[PATH]] [-L[FILE|PKG]] [-PPKG] [-Q PKG [DIR]] [-pFILE] [-tTARGET] [-optc OPTION] [-optl OPTION] [--interactive] [-eEXPR] [-ECMD] [-ddump-PASS] [--embed-packages PKG:...] [--embed-ffis PKG:...] [MODULENAME...|FILE] [-- ARG...]"
 
 longUsage :: String
 longUsage = usage ++ "\nOptions:\n" ++ details
@@ -139,6 +139,9 @@ longUsage = usage ++ "\nOptions:\n" ++ details
       \-v                 Increase verbosity (flag can be repeated)\n\
       \--version          Print the version\n\
       \-XCPP              Run cpphs on source files\n\
+      \-XNoCPP           Do not run cpphs on source files\n\
+      \-XNoImplicitPrelude  Do not add an implicit 'import Prelude'\n\
+      \-XImplicitPrelude  Add an implicit 'import Prelude' (default)\n\
       \-z                 Compress the combinator code\n\
       \-- ARG...          End of the mhs arguments, pass ARG... to the program being run (with -r)\n\
       \"
@@ -161,7 +164,7 @@ decodeArgs f mdls (arg:args) =
     '-':'C':'W':s@(_:_) -> decodeArgs f{writeCache = True, cacheName = s} mdls args
     '-':'C':s@(_:_)     -> decodeArgs f{readCache = True, writeCache = True, cacheName = s} mdls args
     "-T"        -> decodeArgs f{useTicks = True} mdls args
-    "-XCPP"     -> decodeArgs f{doCPP = True} mdls args
+    '-':'X':ext | Just f' <- applyXFlag f ext -> decodeArgs f' mdls args
     "-z"        -> decodeArgs f{compress = True} mdls args
     "-b64"      -> decodeArgs f{base64 = True} mdls args
     "-Q"        -> decodeArgs f{installPkg = True} mdls args

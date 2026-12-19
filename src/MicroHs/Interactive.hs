@@ -90,7 +90,7 @@ startIState flags mdls hist = do
     mhsError "The interactive system currently only works with mhs"
   ccash <- getCached flags
   cash <- loadEmbedded flags ccash
-  let startMdl = preamble ++ unlines (map ("import " ++) mdls)
+  let startMdl = preamble (noImplicitPrelude flags) ++ unlines (map ("import " ++) mdls)
 {-
   bootTime <- getBootTimeMicro
   now <- getTimeMicro
@@ -105,12 +105,15 @@ startIState flags mdls hist = do
 noSymbols :: Symbols
 noSymbols = (stEmpty, stEmpty)
 
-preamble :: String
-preamble = "module " ++ interactiveName ++ " where\n\
-           \import qualified System.IO.PrintOrRun\n\
-           \default Num (Integer, Double)\n\
-           \default IsString (String)\n\
-           \default Show (())\n"
+preamble :: Bool -> String
+preamble noImpPrel =
+  "module " ++ interactiveName ++ " where\n\
+  \import qualified System.IO.PrintOrRun\n" ++
+  (if noImpPrel then "" else
+   "\
+   \default Num (Integer, Double)\n\
+   \default IsString (String)\n\
+   \default Show (())\n")
 
 putStrLnI :: String -> I ()
 putStrLnI = liftIO . putStrLn
@@ -222,7 +225,8 @@ commands =
       return True
     )
   , ("clear       clear all definitions", const $ do
-      updateLines (const preamble)
+      flgs <- gets isFlags
+      updateLines (const (preamble (noImplicitPrelude flgs)))
       modify $ \ is -> is{ isCache = emptyCache, isSymbols = noSymbols }
       return True
     )
@@ -701,14 +705,12 @@ updateTCStateCache (EModule mn es ds) = do
   (oNImps, _, _) <- gets isCComp
   -- Imports can only be added and deleted, so if it's the same
   -- number of imports as before, then they must be identical.
-  if nImps == oNImps then
-    return ()
-   else do
+  unless (nImps == oNImps) $ do
     -- imports have changed, update TCState cache
     flgs <- gets isFlags
     cash <- gets isCache
 --    putStrLnI "*** update tcstate"
-    let mdl' = addPreludeImport mdl
+    let mdl' = addPreludeImport (noImplicitPrelude flgs) mdl
     ((_, syms, tcstate), ch) <- liftIO $ runStateIO (compileInteractive flgs mdl') cash
     let idmap = translateMap $ concatMap tBindingsOf $ cachedModules ch
 --    putStrLnI $ "*** update isFast " ++ show nImps
