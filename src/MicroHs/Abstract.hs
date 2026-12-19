@@ -4,6 +4,7 @@ module MicroHs.Abstract(
   ) where
 import qualified Prelude(); import MHSPrelude
 import MicroHs.Ident
+import qualified MicroHs.IdentMap as M
 import MicroHs.Exp
 import MicroHs.Expr(Lit(..), PrimOp(..))
 
@@ -76,12 +77,6 @@ isY ae =
     Lit (LPrim PY) -> True
     _ -> False
 
-isP :: Exp -> Bool
-isP ae =
-  case ae of
-    Lit (LPrim PP) -> True
-    _ -> False
-
 isZ :: Exp -> Bool
 isZ ae =
   case ae of
@@ -117,6 +112,79 @@ cC = Lit (LPrim PC)
 
 --------------------
 
+-- Annotated expression for innermost-first bracket abstraction.
+-- Each enclosing lambda gets a De Bruijn level d = 0, 1, ...;
+-- closed subexpressions (globals, literals, closed apps) stay plain Exp
+-- at level -1.  When abstracting level d, no level > d can remain, so
+-- variable d occurs free in a subtree iff its max level equals d.
+data AExp
+  = AClosed Exp
+  | AVar Int
+  | AApp Int AExp AExp
+
+lvlA :: AExp -> Int
+lvlA (AClosed _)  = -1
+lvlA (AVar k)     = k
+lvlA (AApp m _ _) = m
+
+acI, acK, acS, acB, acC, acP, acO, acS', acC' :: AExp
+acI  = AClosed cI
+acK  = AClosed cK
+acS  = AClosed cS
+acB  = AClosed (Lit (LPrim PB))
+acC  = AClosed cC
+acP  = AClosed cP
+acO  = AClosed (Lit (LPrim PO))
+acS' = AClosed (Lit (LPrim PS'))
+acC' = AClosed (Lit (LPrim PC'))
+
+aAppA :: AExp -> AExp -> AExp
+aAppA (AClosed f) (AClosed a) = AClosed (App f a)
+aAppA f@(AClosed _) a         = AApp (lvlA a) f a
+aAppA f a@(AClosed _)         = AApp (lvlA f) f a
+aAppA f a                     = AApp (max (lvlA f) (lvlA a)) f a
+
+aApp2A :: AExp -> AExp -> AExp -> AExp
+aApp2A c x y = aAppA (aAppA c x) y
+
+aApp3A :: AExp -> AExp -> AExp -> AExp -> AExp
+aApp3A c x y z = aAppA (aApp2A c x y) z
+
+aKA :: AExp -> AExp
+aKA (AClosed e) = AClosed (App cK e)
+aKA e           = AApp (lvlA e) acK e
+
+data MaybeAppA = NotAppA | IsAppA AExp AExp
+
+getAppA :: AExp -> MaybeAppA
+getAppA (AApp _ f a)        = IsAppA f a
+getAppA (AClosed (App f a)) = IsAppA (AClosed f) (AClosed a)
+getAppA _                   = NotAppA
+
+isKA :: AExp -> Bool
+isKA (AClosed (Lit (LPrim PK))) = True
+isKA _                          = False
+
+isIA :: AExp -> Bool
+isIA (AClosed (Lit (LPrim PI))) = True
+isIA _                          = False
+
+isBA :: AExp -> Bool
+isBA (AClosed (Lit (LPrim PB))) = True
+isBA _                          = False
+
+isCA :: AExp -> Bool
+isCA (AClosed (Lit (LPrim PC))) = True
+isCA _                          = False
+
+isYA :: AExp -> Bool
+isYA (AClosed (Lit (LPrim PY))) = True
+isYA _                          = False
+
+isPA :: AExp -> Bool
+isPA (AClosed (Lit (LPrim PP))) = True
+isPA _                          = False
+
 compileOpt :: Exp -> Exp
 compileOpt = improveT . compileExp
 
@@ -124,66 +192,100 @@ compileExp :: Exp -> Exp
 compileExp ae =
   case ae of
     App f a -> App (compileExp f) (compileExp a)
-    Lam x a -> abstract x a
+    Lam x a ->
+      case abstractA 0 (compileExpA 0 (M.singleton x 0) a) of
+        AClosed e -> e
+        _         -> error $ "MicroHs.Abstract.compileExp: unabstracted variable in " ++ showIdent x
     _       -> ae
 
-abstract :: Ident -> Exp -> Exp
-abstract x ae =
+compileExpA :: Int -> M.Map Int -> Exp -> AExp
+compileExpA d env ae =
   case ae of
-    Var y  -> if x == y then cI else aK (Var y)
-    App f a -> aS (abstract x f) (abstract x a)
-    Lam y e -> abstract x $ abstract y e
-    Lit _ -> aK ae
+    Var y ->
+      case M.lookup y env of
+        Nothing -> AClosed ae
+        Just k  -> AVar k
+    App f a -> aAppA (compileExpA d env f) (compileExpA d env a)
+    Lam x a ->
+      let d' = d + 1
+      in  abstractA d' (compileExpA d' (M.insert x d' env) a)
+    Lit _ -> AClosed ae
 
-aK :: Exp -> Exp
-aK e  = App cK e
+abstractA :: Int -> AExp -> AExp
+abstractA d ae =
+  case ae of
+    AClosed e -> AClosed (App cK e)
+    AVar k    -> if k == d then acI else AApp k acK ae
+    AApp m f a
+      | m < d      -> AApp m acK ae
+      | lvlA f < d -> aSKL f (abstractA d a)
+      | lvlA a < d -> aSKR (abstractA d f) a
+      | otherwise  -> aSA (abstractA d f) (abstractA d a)
 
-aS :: Exp -> Exp -> Exp
-aS a1 a2 =
- if isK a1 then cI else
+-- aSKL e1 a2 == aSA (aKA e1) a2
+aSKL :: AExp -> AExp -> AExp
+aSKL e1 a2 =
+  case getAppA a2 of
+    IsAppA k2 e2 ->
+      if isKA k2 then
+        aKA (aAppA e1 e2)
+      else
+        aBA e1 a2
+    NotAppA ->
+      if isIA a2 then
+        e1
+      else
+        aBA e1 a2
+
+-- aSKR a1 e2 == aSA a1 (aKA e2)
+aSKR :: AExp -> AExp -> AExp
+aSKR a1 e2 =
+  if isKA a1 then acI else
+    case getAppA a1 of
+      IsAppA k1 e1 ->
+        if isKA k1 then
+          aKA (aAppA e1 e2)
+        else
+          aCA a1 e2
+      NotAppA -> aCA a1 e2
+
+aSA :: AExp -> AExp -> AExp
+aSA a1 a2 =
+ if isKA a1 then acI else
   let
-    r = aS2 a1 a2
+    r = aS2A a1 a2
   in
-    case getApp a1 of
-      NotApp -> r
-      IsApp k1 e1 ->
-        if isK k1 then
-          case getApp a2 of
-            IsApp k2 e2 ->
-              if isK k2 then
-                aK (App e1 e2)
-              else
-                aB e1 a2
-            NotApp ->
-              if isI a2 then
-                e1
-              else
-                aB e1 a2
+    case getAppA a1 of
+      NotAppA -> r
+      IsAppA k1 e1 ->
+        if isKA k1 then
+          aSKL e1 a2
         else
           r
-aS2 :: Exp -> Exp -> Exp
-aS2 a1 a2 =
-  case getApp a2 of
-    NotApp -> aS3 a1 a2
-    IsApp k2 e2 ->
-      if isK k2 then
-        aC a1 e2
-      else
-        aS3 a1 a2
 
-aS3 :: Exp -> Exp -> Exp
-aS3 a1 a2 =
+aS2A :: AExp -> AExp -> AExp
+aS2A a1 a2 =
+  case getAppA a2 of
+    NotAppA -> aS3A a1 a2
+    IsAppA k2 e2 ->
+      if isKA k2 then
+        aCA a1 e2
+      else
+        aS3A a1 a2
+
+aS3A :: AExp -> AExp -> AExp
+aS3A a1 a2 =
   let
-    r = app2 cS a1 a2
+    r = aApp2A acS a1 a2
   in
-    case getApp a1 of
-      NotApp -> r
-      IsApp be1 e2 ->
-        case getApp be1 of
-          NotApp -> r
-          IsApp b1 e1 ->
-            if isB b1 then
-              aS' e1 e2 a2
+    case getAppA a1 of
+      NotAppA -> r
+      IsAppA be1 e2 ->
+        case getAppA be1 of
+          NotAppA -> r
+          IsAppA b1 e1 ->
+            if isBA b1 then
+              aS'A e1 e2 a2
             else
               r
 
@@ -198,28 +300,28 @@ aS (App (App CB e1) e2) e3     = aS' e1 e2 e3      -- S (B e1 e2) e3  = S' e1 e2
 aS e1 e2                       = App2 CS e1 e2
 -}
 
-aC :: Exp -> Exp -> Exp
-aC a1 e3 =
+aCA :: AExp -> AExp -> AExp
+aCA a1 e3 =
   let
-    r = aC2 a1 e3
+    r = aC2A a1 e3
   in
-    case getApp a1 of
-      NotApp -> r
-      IsApp x1 e2 ->
-        case getApp x1 of
-          NotApp -> r
-          IsApp bc e1 ->
-            if isB bc then
-              aC' e1 e2 e3
-            else if isC bc && isI e1 then
-              app2 cP e2 e3
+    case getAppA a1 of
+      NotAppA -> r
+      IsAppA x1 e2 ->
+        case getAppA x1 of
+          NotAppA -> r
+          IsAppA bc e1 ->
+            if isBA bc then
+              aC'A e1 e2 e3
+            else if isCA bc && isIA e1 then
+              aApp2A acP e2 e3
 --            else if isC bc && isC e1 then
 --              app2 cR e2 e3
             else
               r
 
-aC2 :: Exp -> Exp -> Exp
-aC2 a1 a2 = app2 cC a1 a2
+aC2A :: AExp -> AExp -> AExp
+aC2A a1 a2 = aApp2A acC a1 a2
 
 {-
 aC (App (App CB e1) e2) e3          = aC' e1 e2 e3      -- C (B e1 e2) e3  = C' e1 e2 e3
@@ -229,45 +331,45 @@ aC (App (App C' C') e2) e3          = app2 CR e2 e3
 aC e1                   e2          = app2 C' e1 e2
 -}
 
-aB :: Exp -> Exp -> Exp
-aB a1 a2 =
+aBA :: AExp -> AExp -> AExp
+aBA a1 a2 =
   let
-    r = aB2 a1 a2
+    r = aB2A a1 a2
   in
-    case getApp a1 of
-      NotApp -> r
-      IsApp cb ck ->
-        if isB cb && isK ck && isP a2 then
-          Lit (LPrim PO)
+    case getAppA a1 of
+      NotAppA -> r
+      IsAppA cb ck ->
+        if isBA cb && isKA ck && isPA a2 then
+          acO
         else
           r
 
-aB2 :: Exp -> Exp -> Exp
-aB2 a1 a2 =
+aB2A :: AExp -> AExp -> AExp
+aB2A a1 a2 =
   let
-    r = aB3 a1 a2
+    r = aB3A a1 a2
   in
-    case getApp a2 of
-      IsApp x1 x2 ->
-        case getApp x1 of
-          IsApp cb ck ->
-            if isY a1 && isB cb && isK ck then
+    case getAppA a2 of
+      IsAppA x1 x2 ->
+        case getAppA x1 of
+          IsAppA cb ck ->
+            if isYA a1 && isBA cb && isKA ck then
               x2
             else
               r
-          NotApp ->
-            if isC a1 && isC x1 && isI x2 then
-              cP
+          NotAppA ->
+            if isCA a1 && isCA x1 && isIA x2 then
+              acP
             else
               r
-      NotApp -> r
+      NotAppA -> r
 
-aB3 :: Exp -> Exp -> Exp
-aB3 a1 a2 =
-  if isI a1 then
+aB3A :: AExp -> AExp -> AExp
+aB3A a1 a2 =
+  if isIA a1 then
     a2
   else
-    app2 (Lit (LPrim PB)) a1 a2
+    aApp2A acB a1 a2
 
 {-
 aB (App CB CK) CP             = CO -- Cons
@@ -277,11 +379,11 @@ aB CI          e              = e  -- B I e = e
 aB e1          e2             = app2 CB e1 e2
 -}
 
-aS' :: Exp -> Exp -> Exp -> Exp
-aS' e1 e2 e3 = app3 (Lit (LPrim PS')) e1 e2 e3
+aS'A :: AExp -> AExp -> AExp -> AExp
+aS'A e1 e2 e3 = aApp3A acS' e1 e2 e3
 
-aC' :: Exp -> Exp -> Exp -> Exp
-aC' e1 e2 e3 = app3 (Lit (LPrim PC')) e1 e2 e3
+aC'A :: AExp -> AExp -> AExp -> AExp
+aC'A e1 e2 e3 = aApp3A acC' e1 e2 e3
 
 -- Note: C'B still loses some full laziness.
 -- B' (B B x y = B (x y)) and Z (B K x y = K (x y)) preserve full laziness
