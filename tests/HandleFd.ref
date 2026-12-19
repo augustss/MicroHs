@@ -1,18 +1,22 @@
+Just UTF-8
 True
 True
-True
-False
-True
+Nothing
 True
 True
+Just UTF-8
+Just UTF-8
+Just UTF-8
 True
+Just UTF-8
 True
+Nothing
 True
+Just UTF-8
 True
+Nothing
 True
-False
-True
-False
+Nothing
 mem fd: illegal=True
-closed text: illegal=True
+closed enc: illegal=True
 closed fd: illegal=True

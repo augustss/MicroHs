@@ -2036,60 +2036,6 @@ add_buf(BFILE *file, int bufsize)
 }
 #endif  /* WANT_BUF */
 
-/* Representation-independent queries backing System.IO.hGetFd and
- * System.IO.hIsTextMode: callers learn the underlying OS descriptor
- * and the text/binary mode without ever seeing a BFILE pointer.
- * Wrapping layers that only transform the stream (UTF-8,
- * buffering) are unwrapped. */
-int
-bfile_is_text(BFILE *p)
-{
-  for (;;) {
-    if (!p)
-      return 0;
-    if (p->getb == getb_utf8)
-      return 1;
-#if WANT_BUF
-    if (p->getb != getb_buf)
-      return 0;
-    p = ((struct BFILE_buf *)p)->bfile;
-#else
-    return 0;
-#endif
-  }
-}
-
-int
-bfile_fd(BFILE *p)
-{
-  for (;;) {
-    if (!p)
-      return -1;
-    if (p->getb == getb_utf8)
-      p = ((struct BFILE_utf8 *)p)->bfile;
-#if WANT_BUF
-    else if (p->getb == getb_buf)
-      p = ((struct BFILE_buf *)p)->bfile;
-#endif
-    else
-      break;
-  }
-#if WANT_STDIO
-  if (p->getb == getb_file) {
-#if defined(_WIN32)
-    return _fileno(((struct BFILE_file *)p)->file);
-#else
-    return fileno(((struct BFILE_file *)p)->file);
-#endif
-  }
-#endif
-#if WANT_FD
-  if (p->getb == getb_fd)
-    return ((struct BFILE_fd *)p)->fd;
-#endif
-  return -1;
-}
-
 /***************** BFILE that adds CR *******************/
 
 #if WANT_CRLF
@@ -2201,6 +2147,70 @@ add_crlf(BFILE *file)
   return (BFILE*)p;
 }
 #endif  /* WANT_CRLF */
+
+/* Representation-independent queries backing System.IO.hGetFd and
+ * System.IO.hGetEncoding: callers learn the underlying OS descriptor
+ * and the text/binary mode without ever seeing a BFILE pointer.
+ * Wrapping layers that only transform the stream (UTF-8, buffering,
+ * CRLF) are unwrapped. */
+int
+bfile_is_text(BFILE *p)
+{
+  for (;;) {
+    if (!p)
+      return 0;
+    if (p->getb == getb_utf8)
+      return 1;
+#if WANT_BUF
+    if (p->getb == getb_buf) {
+      p = ((struct BFILE_buf *)p)->bfile;
+      continue;
+    }
+#endif
+#if WANT_CRLF
+    if (p->getb == getb_crlf) {
+      p = ((struct BFILE_crlf *)p)->bfile;
+      continue;
+    }
+#endif
+    return 0;
+  }
+}
+
+int
+bfile_fd(BFILE *p)
+{
+  for (;;) {
+    if (!p)
+      return -1;
+    if (p->getb == getb_utf8)
+      p = ((struct BFILE_utf8 *)p)->bfile;
+#if WANT_BUF
+    else if (p->getb == getb_buf)
+      p = ((struct BFILE_buf *)p)->bfile;
+#endif
+#if WANT_CRLF
+    else if (p->getb == getb_crlf)
+      p = ((struct BFILE_crlf *)p)->bfile;
+#endif
+    else
+      break;
+  }
+#if WANT_STDIO
+  if (p->getb == getb_file) {
+#if defined(_WIN32)
+    return _fileno(((struct BFILE_file *)p)->file);
+#else
+    return fileno(((struct BFILE_file *)p)->file);
+#endif
+  }
+#endif
+#if WANT_FD
+  if (p->getb == getb_fd)
+    return ((struct BFILE_fd *)p)->fd;
+#endif
+  return -1;
+}
 
 #if WANT_BASE64
 /***************** Base64 encode/decode *******************/

@@ -24,7 +24,6 @@ module System.IO(
   hSetEcho,
   hReady,
   hGetFd,
-  hIsTextMode,
 
   ) where
 import qualified Prelude()              -- do not import Prelude
@@ -103,12 +102,16 @@ mkTextEncoding :: String -> IO TextEncoding
 mkTextEncoding "UTF-8//ROUNDTRIP" = return UTF8
 mkTextEncoding _ = error "unknown text encoding"
 
--- XXX Always in UTF8 mode
+-- XXX Always in UTF8 mode when in text mode
 hSetEncoding :: Handle -> TextEncoding -> IO ()
 hSetEncoding _ _ = return ()
 
+-- | Return the current 'TextEncoding' for the handle, or 'Nothing' if
+-- the handle is in binary mode (i.e. has no UTF-8 transducer layer).
 hGetEncoding :: Handle -> IO (Maybe TextEncoding)
-hGetEncoding _ = return (Just UTF8)
+hGetEncoding h = withOpenBFILE "hGetEncoding" h $ \ p -> do
+  t <- c_bfile_is_text p
+  return $ if t /= 0 then Just UTF8 else Nothing
 
 latin1, utf8, utf8_bom, utf16, utf16le, utf16be, utf32, utf32le, utf32be, localeEncoding, char8 :: TextEncoding
 latin1 = UTF8
@@ -219,9 +222,3 @@ hGetFd h = withOpenBFILE "hGetFd" h $ \ p -> do
   when (fd < 0) $
     ioError (IOError (Just h) IllegalOperation "hGetFd" "handle has no file descriptor" Nothing Nothing)
   return fd
-
--- | Whether the handle is in text mode, i.e. carries MicroHs'
--- UTF-8 transducer layer, as handles from 'openFile' do.
--- Handles from 'openBinaryFile' are not in text mode.
-hIsTextMode :: Handle -> IO Bool
-hIsTextMode h = withOpenBFILE "hIsTextMode" h $ fmap (/= 0) . c_bfile_is_text

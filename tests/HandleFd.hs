@@ -2,12 +2,12 @@ module HandleFd(main) where
 
 import Control.Exception(finally)
 import qualified Data.ByteString as BS
-import Data.Char(chr, ord)
+import Data.Char(ord)
 import System.Directory(removePathForcibly)
 import System.IO
 import System.IO.Error(tryIOError, isIllegalOperation)
 import System.IO.StringHandle(withByteStringHandle)
-import System.IO.Transducers(addBuffer, addUTF8)
+import System.IO.Transducers(addBuffer, addCRLF, addUTF8)
 
 expectIllegal :: String -> IO a -> IO ()
 expectIllegal label act = do
@@ -31,23 +31,23 @@ runTests :: FilePath -> FilePath -> IO ()
 runTests fn fn2 = do
   -- Text file handle: UTF-8 transducer over a FILE.
   ht <- openFile fn WriteMode
-  print =<< hIsTextMode ht
+  print =<< hGetEncoding ht
   fdT <- hGetFd ht
   print (fdT >= 0)
   print . (fdT ==) =<< hGetFd ht
 
   -- Binary file handle: raw FILE layer, a different descriptor.
   hb <- openBinaryFile fn2 WriteMode
-  print =<< hIsTextMode hb
+  print =<< hGetEncoding hb
   fdB <- hGetFd hb
   print (fdB >= 0)
   print (fdB /= fdT)
   hClose hb
 
   -- Standard handles are text handles with distinct descriptors.
-  print =<< hIsTextMode stdout
-  print =<< hIsTextMode stderr
-  print =<< hIsTextMode stdin
+  print =<< hGetEncoding stdout
+  print =<< hGetEncoding stderr
+  print =<< hGetEncoding stdin
   fdOut <- hGetFd stdout
   fdErr <- hGetFd stderr
   print (fdOut >= 0 && fdErr >= 0 && fdOut /= fdErr)
@@ -57,26 +57,42 @@ runTests fn fn2 = do
   hu0 <- openBinaryFile fn2 ReadWriteMode
   fdU0 <- hGetFd hu0
   hu <- addUTF8 hu0
-  print =<< hIsTextMode hu
+  print =<< hGetEncoding hu
   print . (== fdU0) =<< hGetFd hu
   hClose hu
 
   -- Buffering transducer over a binary handle stays binary.
   hw0 <- openBinaryFile fn2 ReadWriteMode
   hw <- addBuffer (BlockBuffering Nothing) hw0
-  print =<< hIsTextMode hw
+  print =<< hGetEncoding hw
   print . (>= 0) =<< hGetFd hw
   hClose hw
+
+  -- CRLF transducer over a text handle stays text and keeps its fd.
+  hcrlf0 <- openFile fn2 ReadWriteMode
+  fdC0 <- hGetFd hcrlf0
+  hcrlf <- addCRLF hcrlf0
+  print =<< hGetEncoding hcrlf
+  print . (== fdC0) =<< hGetFd hcrlf
+  hClose hcrlf
+
+  -- CRLF transducer over a binary handle stays binary and keeps its fd.
+  hbc0 <- openBinaryFile fn2 ReadWriteMode
+  fdBC0 <- hGetFd hbc0
+  hbc <- addCRLF hbc0
+  print =<< hGetEncoding hbc
+  print . (== fdBC0) =<< hGetFd hbc
+  hClose hbc
 
   hClose ht
 
   -- Memory handles have no file descriptor and are not text handles.
   withByteStringHandle (bsFromStr "abc") $ \ hm -> do
-    print =<< hIsTextMode hm
+    print =<< hGetEncoding hm
     expectIllegal "mem fd" (hGetFd hm)
 
   -- Closed handles are rejected by both queries.
   hc <- openFile fn ReadMode
   hClose hc
-  expectIllegal "closed text" (hIsTextMode hc)
+  expectIllegal "closed enc" (hGetEncoding hc)
   expectIllegal "closed fd" (hGetFd hc)
