@@ -13,7 +13,7 @@ import Data.Floating
 import Data.Fractional
 import Data.Function
 import Data.Integer
-import Data.Integer.Internal(_integerToDouble, _wordToInteger)
+import Data.Integer.Internal(_integerToDouble, _wordToInteger, log2I)
 import Data.Integral
 import Data.List
 import Data.Ord
@@ -48,22 +48,29 @@ instance Num Double where
 
 instance Fractional Double where
   (/) = primDoubleDiv
-  fromRational x =
-    let n = numerator x
-        d = denominator x
-        maxVal = 2 ^ (1023::Int)  -- actually bigger, but this converts correctly
-    in  if abs n <= maxVal && d < maxVal then
-          fromInteger n / fromInteger d
-        else
-          let (ne, nm) = scaleToMax maxVal n
-              (de, dm) = scaleToMax maxVal d
-          in  scaleFloat64 (ne - de) (fromInteger nm / fromInteger dm)
-
--- XXX Very inefficient scaling
--- If we get here the number has > 1023 bits, so shifting by 512 is fine.
-scaleToMax :: Integer -> Integer -> (Int, Integer)
-scaleToMax m = f 0
-  where f e x = if abs x < m then (e, x) else f (e+512) (x `shiftR` 512)
+  fromRational x
+    | d <= 0    = fromInteger n / fromInteger d   -- Infinity, NaN, -0.0
+    | n < 0     = - toNearest (negate n)
+    | n == 0    = 0
+    | otherwise = toNearest n
+    where
+      n = numerator x
+      d = denominator x
+      -- a/d rounded to nearest, ties to even (a, d > 0).  Pick e so that
+      -- the quotient a/(d*2^e) has 53 bits (fewer for subnormals), divide
+      -- exactly, and round on the remainder.
+      toNearest a =
+        let ratio k = if k < 0 then (a `shiftL` negate k, d) else (a, d `shiftL` k)
+            big k = case ratio k of (a', d') -> a' >= d' `shiftL` 52
+            e0 = log2I a - log2I d - 52       -- quotient is in (2^51, 2^53)
+            e = max (-1074) (if big e0 then e0 else e0 - 1)
+            (a', d') = ratio e
+            (q, r) = quotRem a' d'
+            q' = case compare (2*r) d' of
+                   LT -> q
+                   GT -> q + 1
+                   EQ -> if even q then q else q + 1
+        in  scaleFloat64 e (fromInteger q')
 
 instance Eq Double where
   (==) = primDoubleEQ
