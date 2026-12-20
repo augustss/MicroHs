@@ -57,7 +57,7 @@ main = do
   print (read "-6.111447E-22" :: Double)
   print (read "-0.0" :: Double)
   print (isNegativeZero (read "-0.0" :: Double))
-  print (isNegativeZero (fromRational (-(1 / 2^(2000::Int))( :: Double))
+  print (isNegativeZero (fromRational (-(1 / 2^(2000::Int))) :: Double))
   print (read "2.225073858507201e-308" :: Double)
   print (read "5e-324" :: Double)
   print (read "3e-324" :: Double)

@@ -142,9 +142,9 @@ bin/gmhs:	src/*/*.hs ghc/*.hs ghc/*/*.hs ghc/*/*/*.hs $(LIBMHS)
 	$(GHC) $(GHCFLAGS) $(RTSINC) $(MAINMODULE) -o bin/gmhs
 
 # Compile mhs with ghc, with code coverage
-bin/cmhs:	src/*/*.hs ghc/*.hs ghc/*/*.hs $(LIBMHS)
+bin/covmhs:	src/*/*.hs ghc/*.hs ghc/*/*.hs $(LIBMHS)
 	@mkdir -p bin
-	$(GHC) $(GHCFLAGS) $(RTSINC) -fhpc $(MAINMODULE) -o bin/cmhs
+	$(GHC) $(GHCFLAGS) $(RTSINC) -fhpc $(MAINMODULE) -o bin/covmhs
 
 # Generate distribution C file
 generated/mhs.c:	bin/mhs src/*/*.hs $(LIBMHS)
