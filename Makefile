@@ -73,6 +73,9 @@ newmhsz:	newmhs
 sanitizemhs:	ghcgen mhs.conf
 	$(CCEVAL) $(CCSANITIZE) generated/mhs.c $(CCLIBS) -o bin/mhssane
 
+bin/cmhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h mhs.conf #generated/mhs.c
+	$(CCEVAL) generated/mhs.c $(CCLIBS) -DWANT_ASM=0 -o bin/mhs
+
 # Compile mhs from distribution, with C compiler
 bin/mhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h mhs.conf #generated/mhs.c
 	@mkdir -p bin
@@ -276,6 +279,12 @@ timejmhscompile:
 	@date
 	@git rev-parse HEAD
 	$(TIME) mhs +RTS -j -v -RTS -z -imhs -isrc $(MAINMODULE)
+
+timecmhscompile: bin/cmhs
+	@date
+	@git rev-parse HEAD
+	@cp bin/cmhs $(MCABALBIN)
+	$(TIME) cmhs +RTS -v -RTS -z -imhs -isrc $(MAINMODULE)
 
 timegmhscompile:
 	@date
