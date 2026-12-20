@@ -27,6 +27,7 @@ Misc
 Case
 Arith
 Arith64
+FromRational
 Guard
 Newtype
 HashOper
