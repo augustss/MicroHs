@@ -85,5 +85,9 @@ main = do
   print $ toInteger (maxBound :: Word32) == iMaxU32
 --  print (toInteger (maxBound :: Int))
 --  print (fromInteger (2 ^ 40 + 7) :: Int)
+  -- single-digit divisor with a remainder >= 2^31 (wrong on 32-bit long)
+  print (quotRem (10000000000 :: Integer) 3340013649)
+  print (divMod (-10000000000 :: Integer) 3340013649)
+  print (gcd (3340013649 :: Integer) (10^(10::Int)))
   print (1.5 :: Double)   -- Conversion to Int64 in show
   print (2.0 ^ 40 :: Double)
