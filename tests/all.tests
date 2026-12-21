@@ -35,6 +35,7 @@ RecordBind
 LitMatch
 Word
 Integer
+IntegerChain
 FromIntegral
 Enum
 MutRec
