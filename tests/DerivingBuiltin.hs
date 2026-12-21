@@ -1,6 +1,6 @@
 module DerivingBuiltin (main) where
 
-import Prelude (Bounded, Enum, Eq, Foldable, Functor, Ord, Int, Read, Show, Traversable)
+import Prelude (Bounded, Enum, Eq, Foldable, Functor, Ord, Int, Read, Show, Traversable, IO, return)
 import Data.Data (Data)
 import Data.Ix (Ix)
 import Data.Typeable (Typeable)
@@ -26,4 +26,6 @@ data These1 f g a
     | These1 (f a) (g a)
   deriving (Functor, Foldable, Traversable, Typeable, Data)
 
-main = main
+-- This test is only to make sure it compiles. so no output.
+main :: IO ()
+main = return ()

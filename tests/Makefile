@@ -5,6 +5,7 @@ CACHEMHS=$(MHS)
 TMHS=$(MHS) $(MHSTARGET) $(MHSOUTPUT)
 EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
+XTESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
 .PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback testengine testprocess testgcsoft
 
@@ -18,7 +19,7 @@ info:
 	MHSDIR=.. $(TMHS) -r Info
 
 test:	cache
-	MHSDIR=.. $(TESTER) all.tests
+	MHSDIR=.. $(XTESTER) all.tests
 
 errtest: cache
 	MHSDIR=.. $(TESTER) err.tests

@@ -8,20 +8,25 @@ import System.Exit
 import System.IO
 import System.Process
 
+data Executor = XMhs | XCC | XEmscripten | XTCC
+  deriving (Eq, Show)
+
 main :: IO ()
 main = do
   args <- getArgs
-  let (args', ems) =
+  let (args', exec) =
         case args of
-          "-temscripten":r -> (r, True)
-          _ -> (args, False)
+          "-temscripten":r -> (r, XEmscripten)
+          "-ttcc":r -> (r, XTCC)
+          "-tcc":r -> (r, XCC)
+          _ -> (args, XMhs)
   file <- case args' of
     [f] -> return f
-    _   -> error "Usage: tester [-temscripten] FILE"
+    _   -> error "Usage: tester [-t{emscripten,tcc}] FILE"
   tmhs <- fromMaybe "../bin/mhs +RTS -H10M -RTS -CR" <$> lookupEnv "TMHS"
   content <- readFile file
   let specs = parseTests (lines content)
-  mapM_ (runOne tmhs ems) specs
+  mapM_ (runOne tmhs exec) specs
   removeFileM tmpIn
   removeFileM tmpOut
   removeFileM tmpErr
@@ -62,11 +67,16 @@ readRef :: FilePath -> IO String
 readRef "-" = return ""
 readRef fn  = readFileClean fn
 
-runOne :: String -> Bool -> TestSpec -> IO ()
-runOne tmhs ems (prog, inRef, outRef, errRef, flags) = do
-  let emsflags | ems = filter (/= "-r") flags ++ ["-temscripten", "-oout.js", "&&", "node", "out.js"]
-               | otherwise = flags
-      cmd = [tmhs, prog, "-a"] ++ emsflags
+runOne :: String -> Executor -> TestSpec -> IO ()
+runOne _ exec ("", _, _, _, _) | exec /= XMhs = return ()   -- No program means interactive, don't run with emscripten
+runOne tmhs exec (prog, inRef, outRef, errRef, flags) = do
+  let xflags =
+        case exec of
+          XMhs        -> flags
+          XEmscripten -> filter (/= "-r") flags ++ ["-temscripten", "-oout.js",  "&&", "node", "out.js"]
+          XCC         -> filter (/= "-r") flags ++ [                "-oout.exe", "&&", "out.exe"]
+          XTCC        -> filter (/= "-r") flags ++ ["-ttcc",        "-oout.exe", "&&", "out.exe"]
+      cmd = [tmhs, prog, "-a"] ++ xflags
       cmd' = unwords $ cmd ++ ["<", tmpIn, ">", tmpOut, "2>", tmpErr]
   infile <- readRef inRef
   writeFile tmpIn infile
