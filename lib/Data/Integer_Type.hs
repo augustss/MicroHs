@@ -25,7 +25,9 @@ withForeignPtr fp io =
 
 data MPZ
 
-newtype Integer = I (ForeignPtr MPZ)
+-- Not a newtype: matching on I evaluates the Integer in Haskell, so a long
+-- chain of lazy operations uses the evaluator's stack instead of the C stack.
+data Integer = I (ForeignPtr MPZ)
 
 foreign import capi unsafe "new_mpz"         new_mpz         :: IO (Ptr MPZ)  -- it really returns a ForeignPtr
 foreign import capi unsafe "mpz_init_set_si" mpz_init_set_si :: Ptr MPZ -> Int -> IO ()
