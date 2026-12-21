@@ -131,7 +131,7 @@ Pat
 Logarithms
 Builder
 Unboxed
-LazyST
+LazyST = LazyST.err - -r
 Errno
 QualString
 MD5
@@ -143,6 +143,7 @@ Directory
 FilePath
 IOEFileName
 Seek
+PutStr
 HandleFd
 RnfNoErr
 DerivingBuiltin  - - -

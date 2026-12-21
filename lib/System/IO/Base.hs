@@ -39,7 +39,7 @@ import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
 import Control.Error
-import Control.Exception.Internal(bracket)
+import Control.Exception.Internal(bracket, onException)
 import Control.Monad
 import Control.Monad.Fail
 import Data.Bool
@@ -66,6 +66,7 @@ import Foreign.Ptr
 import System.IO.Error
 import System.IO.Internal
 import System.IO.Open
+import System.IO_Handle(Handle(..))
 import System.IO.Unsafe
 
 -- BFILE stuff
@@ -150,8 +151,35 @@ print a = putStrLn (show a)
 putStr :: String -> IO ()
 putStr = hPutStr stdout
 
+-- Take the handle's lock once per chunk instead of once per character.
+-- The chunk is evaluated before the lock is taken, so that evaluating the
+-- string may itself do I/O on the handle without holding the lock.
+-- A chunk ends after a newline, so a line is written as soon as it has
+-- been evaluated; a program like 'interact' still answers line by line.
+-- If evaluating the chunk throws, write it one character at a time, as
+-- before, so that the characters before the failing one are still written.
+-- stderr is not buffered, as in GHC: write it one character at a time.
 hPutStr :: Handle -> String -> IO ()
-hPutStr h = mapM_ (hPutChar h)
+hPutStr h@(StdHandle 2 _ _ _) cs = mapM_ (hPutChar h) cs
+hPutStr _ [] = return ()
+hPutStr h cs = do
+  let (ds, es) = splitLine 512 cs
+  primSeq (foldr primSeq () ds) (return ()) `onException` mapM_ (hPutChar h) ds
+  withHandleWr h $ \ p -> mapM_ (hPutCharB h p) ds
+  hPutStr h es
+
+-- Split off at most n characters, ending after the first newline.
+splitLine :: Int -> String -> (String, String)
+splitLine _ [] = ([], [])
+splitLine n (c:cs)
+  | n <= 1 || c == '\n' = ([c], cs)
+  | otherwise = let (ds, es) = splitLine (n - 1) cs in (c:ds, es)
+
+hPutCharB :: Handle -> Ptr BFILE -> Char -> IO ()
+hPutCharB h p c
+  | i `primIntAnd` 0x1ff800 == 0xd800 = ioErrH h InvalidArgument "hPutChar: surrogate"
+  | otherwise = c_putb i p
+  where i = ord c
 
 putStrLn :: String -> IO ()
 putStrLn = hPutStrLn stdout

@@ -5,15 +5,15 @@ import Control.Monad.ST.Lazy as L
 import Control.Monad.ST as S
 import qualified Data.STRef as S
 import Data.Function (fix)
---import System.IO (hPutStrLn, stderr)
+import System.IO (hPutStrLn, stderr)
 --import Debug.Trace (trace)
 import System.IO.Unsafe(unsafePerformIO)
 
--- Make a trace that prints on stdout, otherwise example5
--- mixes printing on stderr and stdout.
+-- Make a trace that prints on stderr with hPutStrLn, so that it is
+-- interleaved with example5's output, which also goes to stderr, as in GHC.
 trace :: String -> a -> a
 trace s a = unsafePerformIO $ do
-  putStrLn s
+  hPutStrLn stderr s
   return a
 
 -- The following implements `fix` using lazy `ST`. It is based on code
@@ -115,7 +115,7 @@ main = do
   print $ take 5 example2
   print $ take 10 (L.runST example3)
   print $ take 10 (L.runST example4)
-  print $ take 5 (L.runST example5)
+  hPutStrLn stderr $ show (take 5 (L.runST example5))
 
   print $ S.runST $ do
     ref <- lazyToStrictST $ newSTRef 0
