@@ -1,6 +1,8 @@
 module PutStr(main) where
+import Control.Concurrent
 import Control.Exception
 import System.IO
+import System.IO.Unsafe(unsafePerformIO)
 
 -- Check that hPutStr writes the same characters, and throws the same
 -- exception, as writing the string one character at a time, around the
@@ -95,7 +97,27 @@ random = take 300 (go (next 42))
             | otherwise = "ab \955\128512" !! (r' `rem` 5)
       in  c : chars r' (n - 1) dens
 
+-- An async exception while evaluating a chunk must propagate immediately
+-- without falling back to writing the string one character at a time.
+checkAsyncKill :: IO ()
+checkAsyncKill = do
+  started <- newEmptyMVar
+  never <- newEmptyMVar
+  done <- newEmptyMVar
+  let badChar = unsafePerformIO (putMVar started () >> takeMVar never >> return 'b')
+  tid <- forkIO $
+    catch (withFile fn WriteMode $ \ h -> hSetBuffering h LineBuffering >> hPutStr h ('a' : badChar : repeat 'c'))
+          (\ (e :: SomeException) -> putMVar done (fromException e == Just ThreadKilled))
+  takeMVar started
+  killThread tid
+  killed <- takeMVar done
+  out <- withFile fn ReadMode $ \ h -> do
+    s <- hGetContents h
+    length s `seq` return s
+  putStrLn ("async kill: killed=" ++ show killed ++ ", written=" ++ show (length out))
+
 main :: IO ()
 main = do
   check "structured" structured
   check "random" random
+  checkAsyncKill

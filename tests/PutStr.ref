@@ -1,2 +1,3 @@
 structured: 500 cases, 0 mismatches
 random: 300 cases, 0 mismatches
+async kill: killed=True, written=0

@@ -39,7 +39,7 @@ import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
 import Control.Error
-import Control.Exception.Internal(bracket, catch, evaluate, SomeException, throwIO)
+import Control.Exception.Internal(Exception(..), SomeAsyncException, SomeException, bracket, catch, evaluate, throwIO)
 import Control.Monad
 import Control.Monad.Fail
 import Data.Bool
@@ -157,8 +157,9 @@ putStr = hPutStr stdout
 -- string may itself do I/O on the handle without holding the lock.
 -- A chunk ends after a newline, so a line is written as soon as it has
 -- been evaluated; a program like 'interact' still answers line by line.
--- If evaluating the chunk throws, write it one character at a time, as
--- before, so that the characters before the failing one are still written.
+-- If evaluating the chunk throws a synchronous exception, write the chunk
+-- one character at a time, as before, so that the characters before the
+-- failing one are still written.
 hPutStr :: Handle -> String -> IO ()
 hPutStr h cs = do
   (_, b) <- getHandleMVar h
@@ -171,7 +172,10 @@ hPutStrLB _ [] = return ()
 hPutStrLB h cs = do
   m <- catch (fmap Right (evaluate $ splitLine cs 512)) (return . Left)
   case m of
-    Left e -> mapM_ (hPutChar h) cs >> throwIO (e :: SomeException)
+    Left e ->
+      case fromException (e :: SomeException) of
+        Just (_ :: SomeAsyncException) -> throwIO e
+        Nothing -> mapM_ (hPutChar h) (take 512 cs) >> throwIO e
     Right (ds, es) -> do
       withHandleWr h $ \ p -> mapM_ (chkOrd h (\ i -> c_putb i p)) ds
       hPutStrLB h es
