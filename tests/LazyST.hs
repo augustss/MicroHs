@@ -5,7 +5,7 @@ import Control.Monad.ST.Lazy as L
 import Control.Monad.ST as S
 import qualified Data.STRef as S
 import Data.Function (fix)
-import System.IO (hPutStrLn, stderr)
+import System.IO (hPrint, hPutStrLn, stderr)
 --import Debug.Trace (trace)
 import System.IO.Unsafe(unsafePerformIO)
 
@@ -115,7 +115,7 @@ main = do
   print $ take 5 example2
   print $ take 10 (L.runST example3)
   print $ take 10 (L.runST example4)
-  hPutStrLn stderr $ show (take 5 (L.runST example5))
+  hPrint stderr (take 5 (L.runST example5))
 
   print $ S.runST $ do
     ref <- lazyToStrictST $ newSTRef 0

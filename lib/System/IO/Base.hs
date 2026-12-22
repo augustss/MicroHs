@@ -12,7 +12,7 @@ module System.IO.Base(
   openBinaryFile, openBinaryFileM,
   hPutStr, hPutStrLn,
   putStr, putStrLn,
-  print,
+  print, hPrint,
   hGetContents, getContents,
   hGetLine, getLine,
   interact,
@@ -145,6 +145,9 @@ getChar = hGetChar stdin
 
 print :: forall a . (Show a) => a -> IO ()
 print a = putStrLn (show a)
+
+hPrint :: forall a . (Show a) => Handle -> a -> IO ()
+hPrint h a = hPutStrLn h (show a)
 
 putStr :: String -> IO ()
 putStr = hPutStr stdout
