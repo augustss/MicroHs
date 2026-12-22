@@ -161,24 +161,30 @@ putStr = hPutStr stdout
 -- one character at a time, as before, so that the characters before the
 -- failing one are still written.
 hPutStr :: Handle -> String -> IO ()
-hPutStr h cs = do
+hPutStr h = hPutStr' h False
+
+hPutStrLn :: Handle -> String -> IO ()
+hPutStrLn h = hPutStr' h True
+
+hPutStr' :: Handle -> Bool -> String -> IO ()
+hPutStr' h nl cs = do
   (_, b) <- getHandleMVar h
   case b of
-    NoBuffering -> mapM_ (hPutChar h) cs
-    _ -> hPutStrLB h cs
+    NoBuffering -> mapM_ (hPutChar h) cs >> when nl (hPutChar h '\n')
+    _ -> hPutStrLB h nl cs
 
-hPutStrLB :: Handle -> String -> IO ()
-hPutStrLB _ [] = return ()
-hPutStrLB h cs = do
-  m <- catch (fmap Right (evaluate $ splitLine cs 512)) (return . Left)
+hPutStrLB :: Handle -> Bool -> String -> IO ()
+hPutStrLB h nl [] = when nl (hPutChar h '\n')
+hPutStrLB h nl cs = do
+  m <- catch (fmap Right (evaluate $ splitLine cs 512 nl)) (return . Left)
   case m of
     Left e ->
       case fromException (e :: SomeException) of
         Just (_ :: SomeAsyncException) -> throwIO e
         Nothing -> mapM_ (hPutChar h) (take 512 cs) >> throwIO e
-    Right (ds, es) -> do
+    Right (ds, es, nl') -> do
       withHandleWr h $ \ p -> mapM_ (chkOrd h (\ i -> c_putb i p)) ds
-      hPutStrLB h es
+      hPutStrLB h nl' es
 
 chkOrd :: Handle -> (Int -> IO ()) -> Char -> IO ()
 chkOrd h put c
@@ -187,20 +193,20 @@ chkOrd h put c
   where i = ord c
 
 -- Split off at most n characters, ending after the first newline.
+-- If nl is True and the string ends within the chunk, append '\n' to the
+-- chunk and return False so hPutStrLn writes the line and its newline
+-- under a single lock.
 -- All characters in the first component will have been evaluated.
 -- NOTE: The string comes first so that a partial application to just
 -- the count does not reduce; primRnfNoErr would unfold that forever.
-splitLine :: String -> Int -> (String, String)
-splitLine [] _ = ([], [])
-splitLine (c:cs) n
-  | c == '\n' || n <= 1 = ([c], cs)
-  | otherwise = case splitLine cs (n - 1) of (ds, es) -> (c:ds, es)
+splitLine :: String -> Int -> Bool -> (String, String, Bool)
+splitLine [] _ nl = if nl then ("\n", [], False) else ([], [], False)
+splitLine (c:cs) n nl
+  | c == '\n' || n <= 1 = ([c], cs, nl)
+  | otherwise = case splitLine cs (n - 1) nl of (ds, es, nl') -> (c:ds, es, nl')
 
 putStrLn :: String -> IO ()
 putStrLn = hPutStrLn stdout
-
-hPutStrLn :: Handle -> String -> IO ()
-hPutStrLn h s = hPutStr h s >> hPutChar h '\n'
 
 hGetLine :: Handle -> IO String
 hGetLine h = loop ""
@@ -368,11 +374,11 @@ openBinaryTempFile = openTempFile' openBinaryFile
 deriving instance Ord BufferMode
 deriving instance Show BufferMode
 
--- XXX The mode is only recorded, it does not affect the buffering yet.
+-- XXX Only controls chunking in hPutStr/hPutStrLn; does not reconfigure the underlying BFILE buffering yet.
 hSetBuffering :: Handle -> BufferMode -> IO ()
 hSetBuffering h b = modifyHandleMVar h $ \ (s, _) -> return ((s, b), ())
 
--- XXX Returns the recorded mode, which does not affect the buffering yet.
+-- XXX Returns the recorded mode (underlying BFILE buffering is not reconfigured yet).
 hGetBuffering :: Handle -> IO BufferMode
 hGetBuffering h = snd <$> getHandleMVar h
 

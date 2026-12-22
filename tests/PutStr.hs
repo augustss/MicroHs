@@ -40,16 +40,19 @@ run put mk = do
 refPutStr :: Handle -> String -> IO ()
 refPutStr h = mapM_ (hPutChar h)
 
+refPutStrLn :: Handle -> String -> IO ()
+refPutStrLn h s = refPutStr h s >> hPutChar h '\n'
+
 -- Run all cases, print the mismatches and return how many there were.
-check :: String -> [(String, () -> String)] -> IO ()
-check name cases = do
+check :: String -> (Handle -> String -> IO ()) -> (Handle -> String -> IO ()) -> [(String, () -> String)] -> IO ()
+check name ref put cases = do
   bad <- mapM one cases
   let n = length (filter not bad)
   putStrLn (name ++ ": " ++ show (length cases) ++ " cases, " ++ show n ++ " mismatches")
   where
     one (d, mk) = do
-      a <- run refPutStr mk
-      b <- run hPutStr mk
+      a <- run ref mk
+      b <- run put mk
       if a == b then return True else do
         putStrLn ("mismatch: " ++ d)
         putStrLn ("  expected: " ++ show (length (fst a)) ++ " chars, " ++ show (snd a))
@@ -116,8 +119,29 @@ checkAsyncKill = do
     length s `seq` return s
   putStrLn ("async kill: killed=" ++ show killed ++ ", written=" ++ show (length out))
 
+-- Concurrent hPutStrLn on a buffered handle must keep each short line and
+-- its trailing newline together under one lock.
+checkConcurrentLines :: IO ()
+checkConcurrentLines = do
+  let lineA = replicate 40 'a'
+      lineB = replicate 40 'b'
+      n = 50
+  d1 <- newEmptyMVar
+  d2 <- newEmptyMVar
+  withFile fn WriteMode $ \ h -> do
+    _ <- forkIO $ mapM_ (\ _ -> hPutStrLn h lineA >> yield) [1 .. n :: Int] >> putMVar d1 ()
+    _ <- forkIO $ mapM_ (\ _ -> hPutStrLn h lineB >> yield) [1 .. n :: Int] >> putMVar d2 ()
+    takeMVar d1
+    takeMVar d2
+  ls <- lines <$> readFile fn
+  let ok = length ls == 2 * n && all (\ l -> l == lineA || l == lineB) ls
+  putStrLn ("concurrent lines: " ++ show ok)
+
 main :: IO ()
 main = do
-  check "structured" structured
-  check "random" random
+  check "structured" refPutStr hPutStr structured
+  check "random" refPutStr hPutStr random
+  check "structured ln" refPutStrLn hPutStrLn structured
+  check "random ln" refPutStrLn hPutStrLn random
   checkAsyncKill
+  checkConcurrentLines
