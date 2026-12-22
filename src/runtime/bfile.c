@@ -117,7 +117,7 @@ typedef struct BFILE {
   void (*closeb)(struct BFILE*);
   size_t (*readb)(uint8_t *, size_t, struct BFILE*); /* optional block read */
   size_t (*writeb)(const uint8_t *, size_t, struct BFILE*); /* optional block write */
-  int (*isattyb)(struct BFILE*);                            /* optional tty test */
+  int (*filenob)(struct BFILE*);                            /* optional file descriptor */
   int64_t (*filesizeb)(struct BFILE*);                      /* optional file size */
   int (*setfilesizeb)(int64_t, struct BFILE*);              /* optional set file size */
   int64_t (*seekb)(int64_t, int, struct BFILE*);            /* optional seek */
@@ -153,15 +153,18 @@ flushb(BFILE *p)
   p->flushb(p);
 }
 
-/* Is the BFILE connected to a terminal? */
+/* The file descriptor underlying the BFILE, or -1 if there is none. */
 static INLINE int
-isattyb(BFILE *p)
+filenob(BFILE *p)
 {
-  if (p->isattyb)
-    return p->isattyb(p);
+  if (p->filenob)
+    return p->filenob(p);
   else
-    return 0;                   /* no method, so not a terminal */
+    return -1;                  /* no method, so no file descriptor */
 }
+
+/* Is the BFILE connected to a terminal? */
+int isattyb(BFILE *p);
 
 static INLINE int64_t
 filesizeb(BFILE *p)
@@ -497,7 +500,7 @@ openb_rd_mem(const uint8_t *buf, size_t len)
   p->mets.closeb = closeb_rd_mem;
   p->mets.readb = readb_mem;
   p->mets.writeb = 0;
-  p->mets.isattyb = 0;
+  p->mets.filenob = 0;
   p->mets.filesizeb = filesizeb_mem;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = seekb_mem;
@@ -521,7 +524,7 @@ openb_wr_mem(void)
   p->mets.closeb = closeb_wr_mem;
   p->mets.readb = 0;
   p->mets.writeb = writeb_mem;
-  p->mets.isattyb = 0;
+  p->mets.filenob = 0;
   p->mets.filesizeb = filesizeb_mem;
   p->mets.setfilesizeb = setfilesizeb_mem;
   p->mets.seekb = seekb_mem;
@@ -602,14 +605,14 @@ closeb_file(BFILE *bp)
 }
 
 int
-isattyb_file(BFILE *bp)
+filenob_file(BFILE *bp)
 {
   struct BFILE_file *p = (struct BFILE_file *)bp;
   CHECKBFILE(bp, getb_file);
 #if defined(_WIN32)
-  return _isatty(_fileno(p->file));
+  return _fileno(p->file);
 #else
-  return isatty(fileno(p->file));
+  return fileno(p->file);
 #endif
 }
 
@@ -726,7 +729,7 @@ add_FILE(FILE *f)
   p->mets.closeb = closeb_file;
   p->mets.readb  = readb_file;
   p->mets.writeb = writeb_file;
-  p->mets.isattyb = isattyb_file;
+  p->mets.filenob = filenob_file;
   p->mets.filesizeb = filesizeb_file;
   p->mets.setfilesizeb = setfilesizeb_file;
   p->mets.seekb = seekb_file;
@@ -795,11 +798,11 @@ closeb_fd(BFILE *bp)
 }
 
 int
-isattyb_fd(BFILE *bp)
+filenob_fd(BFILE *bp)
 {
   struct BFILE_fd *p = (struct BFILE_fd *)bp;
   CHECKBFILE(bp, getb_fd);
-  return isatty(p->fd);
+  return p->fd;
 }
 
 int64_t
@@ -899,7 +902,7 @@ add_fd(int fd)
   p->mets.closeb = closeb_fd;
   p->mets.readb  = readb_fd;
   p->mets.writeb = writeb_fd;
-  p->mets.isattyb = isattyb_fd;
+  p->mets.filenob = filenob_fd;
   p->mets.filesizeb = filesizeb_fd;
   p->mets.setfilesizeb = setfilesizeb_fd;
   p->mets.seekb = seekb_fd;
@@ -985,12 +988,12 @@ closeb_lz77(BFILE *bp)
 }
 
 int
-isattyb_lz77(BFILE *bp)
+filenob_lz77(BFILE *bp)
 {
   struct BFILE_lz77 *p = (struct BFILE_lz77*)bp;
   CHECKBFILE(bp, getb_lz77);
 
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 size_t
@@ -1026,7 +1029,7 @@ add_lz77_decompressor(BFILE *file)
   p->mets.closeb = closeb_lz77;
   p->mets.readb = readb_lz77;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_lz77;
+  p->mets.filenob = filenob_lz77;
   p->mets.filesizeb = 0;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = 0;
@@ -1066,7 +1069,7 @@ add_lz77_compressor(BFILE *file)
   p->mets.closeb = closeb_lz77;
   p->mets.readb = 0;
   p->mets.writeb = writeb_lz77;
-  p->mets.isattyb = isattyb_lz77;
+  p->mets.filenob = filenob_lz77;
   p->mets.filesizeb = 0;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = 0;
@@ -1211,12 +1214,12 @@ closeb_rle(BFILE *bp)
 }
 
 int
-isattyb_rle(BFILE *bp)
+filenob_rle(BFILE *bp)
 {
   struct BFILE_rle *p = (struct BFILE_rle*)bp;
   CHECKBFILE(bp, getb_rle);
 
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 void
@@ -1245,7 +1248,7 @@ add_rle_decompressor(BFILE *file)
   p->mets.closeb = closeb_rle;
   p->mets.readb = 0;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_rle;
+  p->mets.filenob = filenob_rle;
   p->mets.filesizeb = 0;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = 0;
@@ -1271,7 +1274,7 @@ add_rle_compressor(BFILE *file)
   p->mets.closeb = closeb_rle;
   p->mets.readb = 0;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_rle;
+  p->mets.filenob = filenob_rle;
   p->mets.filesizeb = 0;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = 0;
@@ -1338,12 +1341,12 @@ closeb_bwt(BFILE *bp)
 }
 
 int
-isattyb_bwt(BFILE *bp)
+filenob_bwt(BFILE *bp)
 {
   struct BFILE_bwt *p = (struct BFILE_bwt*)bp;
   CHECKBFILE(bp, getb_bwt);
 
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 size_t
@@ -1524,7 +1527,7 @@ add_bwt_decompressor(BFILE *file)
   p->mets.closeb = closeb_bwt;
   p->mets.readb = readb_bwt;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_bwt;
+  p->mets.filenob = filenob_bwt;
   p->mets.filesizeb = 0;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = 0;
@@ -1566,7 +1569,7 @@ add_bwt_compressor(BFILE *file)
   p->mets.closeb = closeb_bwt;
   p->mets.readb = 0;
   p->mets.writeb = writeb_bwt;
-  p->mets.isattyb = isattyb_bwt;
+  p->mets.filenob = filenob_bwt;
   p->mets.filesizeb = 0;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = 0;
@@ -1755,12 +1758,12 @@ closeb_utf8(BFILE *bp)
 }
 
 int
-isattyb_utf8(BFILE *bp)
+filenob_utf8(BFILE *bp)
 {
   struct BFILE_utf8 *p = (struct BFILE_utf8*)bp;
   CHECKBFILE(bp, getb_utf8);
 
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 int64_t
@@ -1799,7 +1802,7 @@ add_utf8(BFILE *file)
   p->mets.closeb = closeb_utf8;
   p->mets.readb = 0;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_utf8;
+  p->mets.filenob = filenob_utf8;
   p->mets.filesizeb = filesizeb_utf8;
   p->mets.setfilesizeb = setfilesizeb_utf8;
   p->mets.seekb = 0;
@@ -1910,12 +1913,12 @@ closeb_buf(BFILE *bp)
 }
 
 int
-isattyb_buf(BFILE *bp)
+filenob_buf(BFILE *bp)
 {
   struct BFILE_buf *p = (struct BFILE_buf*)bp;
   CHECKBFILE(bp, getb_buf);
 
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 int64_t
@@ -2009,7 +2012,7 @@ add_buf(BFILE *file, int bufsize)
   p->mets.closeb = closeb_buf;
   p->mets.readb = 0;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_buf;
+  p->mets.filenob = filenob_buf;
   p->mets.filesizeb = filesizeb_buf;
   p->mets.setfilesizeb = setfilesizeb_buf;
   p->mets.seekb = seekb_buf;
@@ -2099,12 +2102,12 @@ closeb_crlf(BFILE *bp)
 }
 
 int
-isattyb_crlf(BFILE *bp)
+filenob_crlf(BFILE *bp)
 {
   struct BFILE_crlf *p = (struct BFILE_crlf*)bp;
   CHECKBFILE(bp, getb_crlf);
 
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 int64_t
@@ -2139,7 +2142,7 @@ add_crlf(BFILE *file)
   p->mets.closeb = closeb_crlf;
   p->mets.readb = 0;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_crlf;
+  p->mets.filenob = filenob_crlf;
   p->mets.filesizeb = filesizeb_crlf;
   p->mets.setfilesizeb = setfilesizeb_crlf;
   p->mets.seekb = 0;
@@ -2177,39 +2180,22 @@ bfile_is_text(BFILE *p)
   }
 }
 
+/* Is the BFILE connected to a terminal? */
 int
-bfile_fd(BFILE *p)
+isattyb(BFILE *p)
 {
-  for (;;) {
-    if (!p)
-      return -1;
-    if (p->getb == getb_utf8)
-      p = ((struct BFILE_utf8 *)p)->bfile;
-#if WANT_BUF
-    else if (p->getb == getb_buf)
-      p = ((struct BFILE_buf *)p)->bfile;
-#endif
-#if WANT_CRLF
-    else if (p->getb == getb_crlf)
-      p = ((struct BFILE_crlf *)p)->bfile;
-#endif
-    else
-      break;
-  }
-#if WANT_STDIO
-  if (p->getb == getb_file) {
+#if WANT_STDIO || WANT_FD
+  int fd = filenob(p);
+  if (fd < 0)
+    return 0;                   /* no file descriptor, so not a terminal */
 #if defined(_WIN32)
-    return _fileno(((struct BFILE_file *)p)->file);
+  return _isatty(fd);
 #else
-    return fileno(((struct BFILE_file *)p)->file);
+  return isatty(fd);
 #endif
-  }
-#endif
-#if WANT_FD
-  if (p->getb == getb_fd)
-    return ((struct BFILE_fd *)p)->fd;
-#endif
-  return -1;
+#else  /* WANT_STDIO || WANT_FD */
+  return 0;
+#endif  /* WANT_STDIO || WANT_FD */
 }
 
 #if WANT_BASE64
@@ -2404,11 +2390,11 @@ closeb_b64(BFILE *bp) {
 }
 
 static int
-isattyb_b64(BFILE *bp) {
+filenob_b64(BFILE *bp) {
   struct BFILE_b64 *p = (struct BFILE_b64*)bp;
   CHECKBFILE(bp, getb_b64);
 
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 static int64_t
@@ -2432,7 +2418,7 @@ add_base64_encoder(BFILE *file) {
   p->mets.closeb = closeb_b64;
   p->mets.readb  = 0;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_b64;
+  p->mets.filenob = filenob_b64;
   p->mets.filesizeb = filesizeb_b64;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = 0;
@@ -2463,7 +2449,7 @@ add_base64_decoder(BFILE *file) {
   p->mets.closeb = closeb_b64;
   p->mets.readb  = 0;
   p->mets.writeb = 0;
-  p->mets.isattyb = isattyb_b64;
+  p->mets.filenob = filenob_b64;
   p->mets.filesizeb = filesizeb_b64;
   p->mets.setfilesizeb = 0;
   p->mets.seekb = 0;
@@ -2649,11 +2635,11 @@ closeb_lzma_dec(BFILE *bp)
 }
 
 static int
-isattyb_lzma_dec(BFILE *bp)
+filenob_lzma_dec(BFILE *bp)
 {
   struct BFILE_lzma_dec *p = (struct BFILE_lzma_dec *)bp;
   CHECKBFILE(bp, getb_lzma_dec);
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 /* ---- streaming compressor ---- */
@@ -2753,11 +2739,11 @@ closeb_lzma_enc(BFILE *bp)
 }
 
 static int
-isattyb_lzma_enc(BFILE *bp)
+filenob_lzma_enc(BFILE *bp)
 {
   struct BFILE_lzma_enc *p = (struct BFILE_lzma_enc *)bp;
   CHECKBFILE(bp, getb_lzma_enc);
-  return isattyb(p->bfile);
+  return filenob(p->bfile);
 }
 
 /* ---- public constructors ---- */
@@ -2777,7 +2763,7 @@ add_lzma_decompressor(BFILE *file)
   p->mets.closeb  = closeb_lzma_dec;
   p->mets.readb   = readb_lzma_dec;
   p->mets.writeb  = 0;
-  p->mets.isattyb = isattyb_lzma_dec;
+  p->mets.filenob = filenob_lzma_dec;
   p->mets.filesizeb = 0;
   p->mets.setfilesizeb = 0;
   p->mets.seekb   = 0;
@@ -2821,7 +2807,7 @@ add_lzma_compressor(BFILE *file)
   p->mets.closeb  = closeb_lzma_enc;
   p->mets.readb   = 0;
   p->mets.writeb  = writeb_lzma_enc;
-  p->mets.isattyb = isattyb_lzma_enc;
+  p->mets.filenob = filenob_lzma_enc;
   p->mets.filesizeb = 0;
   p->mets.setfilesizeb = 0;
   p->mets.seekb   = 0;
