@@ -12,9 +12,7 @@ import {-# SOURCE #-} Data.Typeable
 data BFILE  -- tag used for C pointers to BFILE structs
   deriving ()
 
-data Handle
-  = Handle (ForeignPtr BFILE) (MVar HandleState) [Char]
-  | StdHandle Int (ForeignPtr BFILE) HandleState [Char]
+data Handle = Handle (ForeignPtr BFILE) (MVar HandleState) [Char]
 
 data HandleState = HRead | HWrite | HReadWrite | HSemiClosed | HClosed
   deriving (Eq)

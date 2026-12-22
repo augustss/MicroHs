@@ -1647,6 +1647,8 @@ struct engine {
   struct mvar    *mailbox;
   /* Per-engine state MVars for stdin/stdout/stderr (created lazily on first IO.stdmvar). */
   struct mvar    *std_mvar[3];
+  /* Their initial contents, valid when std_mvar[i] exists.  Used when serializing the MVar. */
+  NODEPTR         std_mvar_init[3];
 
   /* Things outside the heap */
   enum gc_red     want_gc_red;      /* do reductions during GC */
@@ -6295,8 +6297,10 @@ gc(struct engine *eng)
   if (eng->mailbox)
     mark_mvar(eng, eng->mailbox);
   for (int i = 0; i < 3; i++) {
-    if (eng->std_mvar[i])
+    if (eng->std_mvar[i]) {
       mark_mvar(eng, eng->std_mvar[i]);
+      mark(eng, &eng->std_mvar_init[i]);
+    }
   }
 
   /* Mark used stable pointers */
@@ -7501,6 +7505,17 @@ putdblb(flt64_t x, BFILE *p)
 
 void printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool prefix);
 
+/* Is this the MVar of a standard handle?  Returns the index, or -1. */
+static int
+std_mvar_index(struct engine *eng, struct mvar *mv)
+{
+  for (int i = 0; i < 3; i++) {
+    if (mv == eng->std_mvar[i])
+      return i;
+  }
+  return -1;
+}
+
 /* Mark all reachable nodes, when a marked node is reached, mark it as shared. */
 void
 find_sharing(struct engine *eng, counter_t *num_sharedp, struct print_bits *pb, NODEPTR n)
@@ -7544,6 +7559,16 @@ find_sharing(struct engine *eng, counter_t *num_sharedp, struct print_bits *pb, 
         if (!is_NIL(JIT(n)->jd_orig)) {
           n = JIT(n)->jd_orig;
           goto top;
+        }
+        break;
+      case D_MVAR:
+        {
+          /* The MVar of a standard handle is serialized with its initial contents, see printrec(). */
+          int i = std_mvar_index(eng, MVAR(n));
+          if (i >= 0) {
+            n = eng->std_mvar_init[i];
+            goto top;
+          }
         }
         break;
       default:
@@ -7708,7 +7733,30 @@ printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool pr
     }
     break;
   case D_MVAR:
-    SER_ERR("cannot serialize MVAR");
+    {
+      /*
+       * An MVar cannot be serialized in general, but the per-engine MVars of the
+       * standard handles can.  They serialize as
+       *   IO.performIO (IO.stdmvar #i init)
+       * which evaluates to the corresponding MVar of the engine that evaluates it.
+       */
+      int i = std_mvar_index(eng, MVAR(n));
+      if (i < 0)
+        SER_ERR("cannot serialize MVAR");
+      if (prefix) {
+        putsb("(IO.performIO ((IO.stdmvar #", f);
+        putdecb((value_t)i, f);
+        putsb(") ", f);
+        printrec(eng, f, pb, eng->std_mvar_init[i], prefix);
+        putsb("))", f);
+      } else {
+        putsb("IO.performIO IO.stdmvar #", f);
+        putdecb((value_t)i, f);
+        putsb(" @", f);
+        printrec(eng, f, pb, eng->std_mvar_init[i], prefix);
+        putsb("@@", f);
+      }
+    }
     break;
   case D_PTR:
     if(PTR(n) == NULL) {
@@ -10706,6 +10754,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
         struct mvar *mv = new_mvar(eng);
         mv->mv_data = STKARG(1);
         eng->std_mvar[idx] = mv;
+        eng->std_mvar_init[idx] = STKARG(1);
       }
       NODEPTR res = alloc_node(eng, D_MVAR);
       MVAR(res) = eng->std_mvar[idx];
