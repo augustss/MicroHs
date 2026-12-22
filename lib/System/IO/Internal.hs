@@ -5,7 +5,7 @@ module System.IO.Internal(
   IOMode(..), ioModeToHMode,
   mkHandle, unsafeHandle, stdHandle,
   withHandleRd, withHandleWr, withHandleAny, withHandleLocked,
-  getHandleState, modifyHandleState,
+  getHandleState, getHandleMVar, modifyHandleMVar,
   killHandle,
   addTransducer) where
 import qualified Prelude()
@@ -81,10 +81,10 @@ primStdMVar = _primitive "IO.stdmvar"
 -- The standard handles (0=stdin, 1=stdout, 2=stderr) use the per-engine MVar
 -- from IO.stdmvar.  The runtime knows about these MVars and can serialize them,
 -- which it cannot do with an ordinary MVar.
-stdHandle :: Int -> ForeignPtr BFILE -> HandleState -> String -> Handle
+stdHandle :: Int -> ForeignPtr BFILE -> (HandleState, BufferMode) -> String -> Handle
 stdHandle idx fp m desc = Handle fp (unsafePerformIO (primStdMVar idx m)) desc
 
-unsafeHandle :: ForeignPtr BFILE -> HandleState -> String -> Handle
+unsafeHandle :: ForeignPtr BFILE -> (HandleState, BufferMode) -> String -> Handle
 unsafeHandle fp m desc = unsafePerformIO $ do
   st <- newMVarH m
   return (Handle fp st desc)
@@ -96,7 +96,7 @@ withHandle (Handle fp _ _) io = do
 
 withHandleM :: [HandleState] -> Handle -> (Ptr BFILE -> IO a) -> IO a
 withHandleM ms h@(Handle _ st _) io =
-  withMVarH st $ \ m -> do
+  withMVarH st $ \ (m,_) -> do
     unless (m `elem` ms) (error "Bad Handle mode")
     withHandle h io
 
@@ -111,14 +111,17 @@ withHandleAny = withHandle
 
 withHandleLocked :: Handle -> (HandleState -> Ptr BFILE -> IO a) -> IO a
 withHandleLocked h@(Handle _ st _) io =
-  withMVarH st $ \ m ->
+  withMVarH st $ \ (m,_) ->
     withHandle h (io m)
 
-getHandleState :: Handle -> IO HandleState
-getHandleState (Handle _ st _) = primReadMVar st
+getHandleMVar :: Handle -> IO (HandleState, BufferMode)
+getHandleMVar (Handle _ st _) = primReadMVar st
 
-modifyHandleState :: Handle -> (HandleState -> IO (HandleState, a)) -> IO a
-modifyHandleState (Handle _ st _) = modifyMVarH st
+getHandleState :: Handle -> IO HandleState
+getHandleState h = fst <$> getHandleMVar h
+
+modifyHandleMVar :: Handle -> ((HandleState, BufferMode) -> IO ((HandleState, BufferMode), a)) -> IO a
+modifyHandleMVar (Handle _ st _) = modifyMVarH st
 
 foreign import ccall "&closeb" c_close :: FunPtr (Ptr BFILE -> IO ())
 
@@ -128,7 +131,7 @@ primSetDesc = _primitive "fpstr"
 -}
 
 -- Create a Handle with the appropriate finalizer.
-mkHandle :: [Char] -> Ptr BFILE -> HandleState -> IO Handle
+mkHandle :: [Char] -> Ptr BFILE -> (HandleState, BufferMode) -> IO Handle
 mkHandle desc p mode = do
   fp <- primNewForeignPtr p
   primAddFinalizer c_close fp

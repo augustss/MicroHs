@@ -20,7 +20,7 @@ foreign import ccall unsafe "get_mem"               c_get_mem               :: P
 handleWriteToString :: (Handle -> IO ()) -> IO String
 handleWriteToString act = do
   bf <- c_openb_wr_mem                         -- create a buffer
-  h <- mkHandle "handleToString" bf HWrite
+  h <- mkHandle "handleToString" bf (HWrite, LineBuffering)
   act h
   with nullPtr $ \ bufp ->
     with 0 $ \ lenp -> do
@@ -40,14 +40,14 @@ stringToHandle :: String -> IO Handle
 stringToHandle file = do
   (ptr, len) <- newCAStringLen file            -- make memory buffer
   bf <- c_openb_rd_mem ptr len                 -- open it for reading
-  mkHandle "stringToHandle" bf HRead           -- and make a handle
+  mkHandle "stringToHandle" bf (HRead, LineBuffering)  -- and make a handle
 
 -- Turn all writes to a Handle into a ByteString.
 -- The action should flush, but not close not the handle.
 handleWriteToByteString :: (Handle -> IO ()) -> IO BS.ByteString
 handleWriteToByteString act = do
   bf <- c_openb_wr_mem                         -- create a buffer
-  h <- mkHandle "handleToByteString" bf HWrite
+  h <- mkHandle "handleToByteString" bf (HWrite, LineBuffering)
   act h
   with nullPtr $ \ bufp ->
     with 0 $ \ lenp -> do
@@ -66,5 +66,5 @@ withByteStringHandle bs act = do
   let fp = BS.primBS2FPtr bs
   withForeignPtr fp $ \ p -> do
     bf <- c_openb_rd_mem p (BS.primBSlength bs)
-    h <- mkHandle "withByteStringHandle" bf HRead
+    h <- mkHandle "withByteStringHandle" bf (HRead, LineBuffering)
     act h

@@ -67,6 +67,7 @@ import System.IO.Error
 import System.IO.Internal
 import System.IO.Open
 import System.IO.Unsafe
+import System.IO_Handle(BufferMode(..))
 
 -- BFILE stuff
 foreign import ccall unsafe "closeb"       c_closeb       ::                 Ptr BFILE -> IO ()
@@ -94,14 +95,14 @@ hClose h =
 
 hCloseReal :: Handle -> IO ()
 hCloseReal h =
-  modifyHandleState h $ \ m -> do
+  modifyHandleMVar h $ \ (m, b) -> do
     case m of
       HClosed -> return ()
       HSemiClosed -> return ()
       _ -> do
         killHandle h
         withHandleAny h c_closeb
-    return (HClosed, ())
+    return ((HClosed, b), ())
 
 hFlush :: Handle -> IO ()
 hFlush h = withHandleWr h c_flushb
@@ -226,9 +227,9 @@ readBinaryFile p = do
 -- Lazy hGetContents
 hGetContents :: Handle -> IO String
 hGetContents h = do
-  modifyHandleState h $ \ m -> do
+  modifyHandleMVar h $ \ (m, b) -> do
     unless (m == HRead || m == HReadWrite) (error "Bad Handle mode")
-    return (HSemiClosed, ())
+    return ((HSemiClosed, b), ())
   hGetContentsRaw h
 
 hGetContentsRaw :: Handle -> IO String
@@ -325,16 +326,16 @@ openTempFile = openTempFile' openFile
 openBinaryTempFile :: FilePath -> String -> IO (String, Handle)
 openBinaryTempFile = openTempFile' openBinaryFile
 
-data BufferMode = NoBuffering | LineBuffering | BlockBuffering (Maybe Int)
-  deriving (Eq, Ord, Show)
+deriving instance Ord BufferMode
+deriving instance Show BufferMode
 
--- XXX This currently does nothing.
+-- XXX The mode is only recorded, it does not affect the buffering yet.
 hSetBuffering :: Handle -> BufferMode -> IO ()
-hSetBuffering _ _ = return ()
+hSetBuffering h b = modifyHandleMVar h $ \ (s, _) -> return ((s, b), ())
 
--- XXX This currently does nothing.
+-- XXX Returns the recorded mode, which does not affect the buffering yet.
 hGetBuffering :: Handle -> IO BufferMode
-hGetBuffering _ = return NoBuffering
+hGetBuffering h = snd <$> getHandleMVar h
 
 hPutBuf :: Handle -> Ptr a -> Int -> IO ()
 hPutBuf h p n = do withHandleWr h $ c_writeb p n; return ()

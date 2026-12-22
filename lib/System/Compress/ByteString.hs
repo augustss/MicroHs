@@ -31,7 +31,7 @@ withGetTransducerBS trans bs = unsafePerformIO $ do
   BS.unsafeUseAsCStringLen bs $ \ (ptr, len) -> do
   bf <- c_openb_rd_mem ptr len                 -- open it for reading
   cbf <- trans bf                              -- and add transducer (e.g., decompressor)
-  h <- mkHandle "withGetTransducer" cbf HRead
+  h <- mkHandle "withGetTransducer" cbf (HRead, LineBuffering)
   seq bs (return ())
   BS.hGetContents h
 

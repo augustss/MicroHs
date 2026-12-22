@@ -15,6 +15,7 @@ import Foreign.C.String
 import Foreign.Ptr
 import Mhs.Builtin
 import System.IO.Internal
+import System.IO_Handle(BufferMode(..))
 
 -- Functions returning Handles
 -- These can be based on FILE or file descriptors.
@@ -34,11 +35,11 @@ foreign import ccall unsafe "add_FILE"     c_add_FILE     :: Ptr FILE           
 foreign import ccall unsafe "add_utf8"     c_add_utf8     :: Ptr BFILE          -> IO (Ptr BFILE)
 
 stdin  :: Handle
-stdin  = stdHandle (0::Int) primStdin  HRead  "stdin"
+stdin  = stdHandle (0::Int) primStdin  (HRead, LineBuffering)  "stdin"
 stdout :: Handle
-stdout = stdHandle (1::Int) primStdout HWrite "stdout"
+stdout = stdHandle (1::Int) primStdout (HWrite, LineBuffering) "stdout"
 stderr :: Handle
-stderr = stdHandle (2::Int) primStderr HWrite "stderr"
+stderr = stdHandle (2::Int) primStderr (HWrite, NoBuffering)   "stderr"
 
 openFILEM :: FilePath -> IOMode -> Bool -> IO (Maybe (Ptr FILE))
 openFILEM p m bin = do
@@ -62,11 +63,11 @@ openFileM fn m = do
   mf <- openFILEM fn m False
   case mf of
     Nothing -> return Nothing
-    Just p -> do { q <- c_add_utf8 =<< c_add_FILE p; Just <$> mkHandle fn q (ioModeToHMode m) }
+    Just p -> do { q <- c_add_utf8 =<< c_add_FILE p; Just <$> mkHandle fn q (ioModeToHMode m, LineBuffering) }
 
 openBinaryFileM :: String -> IOMode -> IO (Maybe Handle)
 openBinaryFileM fn m = do
   mf <- openFILEM fn m True
   case mf of
     Nothing -> return Nothing
-    Just p -> do { q <- c_add_FILE p; Just <$> mkHandle fn q (ioModeToHMode m) }
+    Just p -> do { q <- c_add_FILE p; Just <$> mkHandle fn q (ioModeToHMode m, LineBuffering) }

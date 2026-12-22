@@ -59,7 +59,7 @@ withGetTransducer trans file = unsafePerformIO $ do
   (ptr, len) <- newCAStringLen file            -- make memory buffer
   bf <- c_openb_rd_mem ptr len                 -- open it for reading
   cbf <- trans bf                              -- and add transducer (e.g., decompressor)
-  h <- mkHandle "withGetTransducer" cbf HRead
+  h <- mkHandle "withGetTransducer" cbf (HRead, LineBuffering)
   cs <- hGetContents h                         -- get contents
   seq (length cs) (return ())                  -- force it all so ptr is no longer in use
   hClose h  -- XXX why?
