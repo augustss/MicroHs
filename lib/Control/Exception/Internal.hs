@@ -4,6 +4,7 @@ module Control.Exception.Internal(
   throw, catch,
   mask,
   onException, throwIO, bracket,
+  evaluate,
   Exception(..),
   SomeException(..),
   PatternMatchFail, NoMethodError, RecSelError, RecConError(..),
@@ -98,6 +99,10 @@ bracket before after thing =
     after a `primThen`
     primReturn r
     )))
+
+-- Evaluate a when executed, not when evaluated
+evaluate :: a -> IO a
+evaluate a = primSeq a (primReturn ()) `primThen` primReturn a
 
 ------------------
 

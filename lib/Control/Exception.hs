@@ -100,10 +100,6 @@ mapException f v =
   unsafePerformIO (catch (evaluate v)
                          (throwIO . f))
 
--- Evaluate a when executed, not when evaluated
-evaluate :: a -> IO a
-evaluate a = seq a (return ()) >> return a
-
 try :: forall e a . Exception e => IO a -> IO (Either e a)
 try ioa = catch (fmap Right ioa) (return . Left)
 

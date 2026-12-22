@@ -39,12 +39,13 @@ import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
 import Control.Error
-import Control.Exception.Internal(bracket)
+import Control.Exception.Internal(bracket, catch, evaluate, SomeException, throwIO)
 import Control.Monad
 import Control.Monad.Fail
 import Data.Bool
 import Data.Bounded
 import Data.Char
+import Data.Either
 import Data.Eq
 import Data.Function
 import Data.Functor
@@ -64,10 +65,10 @@ import Foreign.C.String
 import Foreign.Marshal.Alloc
 import Foreign.Ptr
 import System.IO.Error
+import System.IO_Handle(BufferMode(..))
 import System.IO.Internal
 import System.IO.Open
 import System.IO.Unsafe
-import System.IO_Handle(BufferMode(..))
 
 -- BFILE stuff
 foreign import ccall unsafe "closeb"       c_closeb       ::                 Ptr BFILE -> IO ()
@@ -127,10 +128,7 @@ hLookAhead h = withHandleRd h $ \ p -> do
   return c
 
 hPutChar :: Handle -> Char -> IO ()
-hPutChar h c
-  | i `primIntAnd` 0x1ff800 == 0xd800 = ioErrH h InvalidArgument "hPutChar: surrogate"
-  | otherwise = withHandleWr h $ c_putb i
-  where i = ord c
+hPutChar h c = chkOrd h (withHandleWr h . c_putb) c
 
 openFile :: String -> IOMode -> IO Handle
 openFile p m = do
@@ -151,8 +149,45 @@ print a = putStrLn (show a)
 putStr :: String -> IO ()
 putStr = hPutStr stdout
 
+-- Take the handle's lock once per chunk instead of once per character.
+-- The chunk is evaluated before the lock is taken, so that evaluating the
+-- string may itself do I/O on the handle without holding the lock.
+-- A chunk ends after a newline, so a line is written as soon as it has
+-- been evaluated; a program like 'interact' still answers line by line.
+-- If evaluating the chunk throws, write it one character at a time, as
+-- before, so that the characters before the failing one are still written.
 hPutStr :: Handle -> String -> IO ()
-hPutStr h = mapM_ (hPutChar h)
+hPutStr h cs = do
+  (_, b) <- getHandleMVar h
+  case b of
+    NoBuffering -> mapM_ (hPutChar h) cs
+    _ -> hPutStrLB h cs
+
+hPutStrLB :: Handle -> String -> IO ()
+hPutStrLB _ [] = return ()
+hPutStrLB h cs = do
+  m <- catch (fmap Right (evaluate $ splitLine cs 512)) (return . Left)
+  case m of
+    Left e -> mapM_ (hPutChar h) cs >> throwIO (e :: SomeException)
+    Right (ds, es) -> do
+      withHandleWr h $ \ p -> mapM_ (chkOrd h (\ i -> c_putb i p)) ds
+      hPutStrLB h es
+
+chkOrd :: Handle -> (Int -> IO ()) -> Char -> IO ()
+chkOrd h put c
+  | i `primIntAnd` 0x1ff800 == 0xd800 = ioErrH h InvalidArgument "hPutChar: surrogate"
+  | otherwise = put i
+  where i = ord c
+
+-- Split off at most n characters, ending after the first newline.
+-- All characters in the first component will have been evaluated.
+-- NOTE: The string comes first so that a partial application to just
+-- the count does not reduce; primRnfNoErr would unfold that forever.
+splitLine :: String -> Int -> (String, String)
+splitLine [] _ = ([], [])
+splitLine (c:cs) n
+  | c == '\n' || n <= 1 = ([c], cs)
+  | otherwise = case splitLine cs (n - 1) of (ds, es) -> (c:ds, es)
 
 putStrLn :: String -> IO ()
 putStrLn = hPutStrLn stdout
@@ -173,10 +208,7 @@ getLine :: IO String
 getLine = hGetLine stdin
 
 hPutCharRaw :: Handle -> Char -> IO ()
-hPutCharRaw h c
-  | i `primIntAnd` 0x1ff800 == 0xd800 = ioErrH h InvalidArgument "hPutChar: surrogate"
-  | otherwise = withHandleAny h $ c_putb i
-  where i = ord c
+hPutCharRaw h c = chkOrd h (withHandleAny h . c_putb) c
 
 hPutStrRaw :: Handle -> String -> IO ()
 hPutStrRaw h = mapM_ (hPutCharRaw h)
