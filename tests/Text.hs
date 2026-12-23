@@ -1,5 +1,7 @@
 module Text where
 import Data.Int(Int64)
+import Data.IORef
+import qualified Data.List.NonEmpty as NE
 import Data.Text as T
 import Data.Text.Encoding
 import qualified Data.Text.Lazy as TL
@@ -81,4 +83,27 @@ main = do
     , TL.scanr1 max (TL.pack "bacd") == TL.pack "dddd"
     , (TL.count (TL.pack "ab") (TL.pack "ababab") :: Int64) == 3
     , TL.compareLength mc 6 == EQ && TL.compareLength mc 5 == GT && TL.compareLength mc 7 == LT
+    , TL.isAscii mc && TL.isAscii (TL.pack "a\0b") && not (TL.isAscii (TL.pack "a\955"))
+    , TL.foldl1' max mc == 'f'
+    , TL.foldlM' (\ acc c -> Just (c : acc)) "" mc == Just "fedcba"
+    , TL.take 7 (TL.repeat 'z') == TL.pack "zzzzzzz"
+    , TL.take 7 (TL.cycle (TL.pack "ab")) == TL.pack "abababa"
+    , TL.take 5 (TL.iterate succ 'a') == TL.pack "abcde"
+    , NE.toList (TL.initsNE mc) == TL.inits mc
+    , NE.toList (TL.tailsNE mc) == TL.tails mc
+    , TL.commonPrefixes (TL.pack "foobar") (TL.pack "fooquux") == Just (TL.pack "foo", TL.pack "bar", TL.pack "quux")
+    , TL.commonPrefixes (TL.pack "abc") (TL.pack "xyz") == Nothing
+    , TL.breakOnAll (TL.pack "/") (TL.pack "a/b/c/") == [(TL.pack "a", TL.pack "/b/c/"), (TL.pack "a/b", TL.pack "/c/"), (TL.pack "a/b/c", TL.pack "/")]
+    , TL.breakOnAll (TL.pack "aa") (TL.pack "aaa") == [(TL.empty, TL.pack "aaa")]
+    , TL.spanM (Just . (< 'd')) mc == Just (TL.pack "abc", TL.pack "def")
+    , TL.spanEndM (Just . (> 'c')) mc == Just (TL.pack "abc", TL.pack "def")
+    , fmap (TL.take 3 . fst) (TL.spanM (Just . (< 'd')) (TL.iterate succ 'a')) == Just (TL.pack "abc")
     ]
+  -- Lazy spanM / spanEndM evaluation order across chunk boundaries
+  refL1 <- newIORef ""
+  rl1 <- TL.spanM (\ c -> modifyIORef' refL1 (c :) >> return (c < 'd')) mc
+  vl1 <- readIORef refL1
+  refL2 <- newIORef ""
+  rl2 <- TL.spanEndM (\ c -> modifyIORef' refL2 (c :) >> return (c > 'c')) mc
+  vl2 <- readIORef refL2
+  print (rl1 == (TL.pack "abc", TL.pack "def"), Prelude.reverse vl1 == "abcd", rl2 == (TL.pack "abc", TL.pack "def"), Prelude.reverse vl2 == "fedc")

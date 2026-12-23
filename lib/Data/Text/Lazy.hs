@@ -25,7 +25,10 @@ module Data.Text.Lazy(
   cons,
   snoc,
   uncons,
+  repeat,
   replicate,
+  cycle,
+  iterate,
   splitOn,
   words,
   unwords,
@@ -34,6 +37,7 @@ module Data.Text.Lazy(
   toUpper,
   toCaseFold,
   foldr,
+  foldlM',
   concat,
   lines,
   unlines,
@@ -46,6 +50,7 @@ module Data.Text.Lazy(
   isPrefixOf,
   isSuffixOf,
   isInfixOf,
+  isAscii,
   replace,
   map,
   dropAround,
@@ -54,6 +59,7 @@ module Data.Text.Lazy(
   stripEnd,
   stripPrefix,
   stripSuffix,
+  commonPrefixes,
   all,
   any,
   concatMap,
@@ -66,8 +72,11 @@ module Data.Text.Lazy(
   elem,
   zip,
   span,
+  spanM,
+  spanEndM,
   break,
   breakOn,
+  breakOnAll,
   takeWhileEnd,
   count,
   index,
@@ -81,7 +90,9 @@ module Data.Text.Lazy(
   group,
   groupBy,
   inits,
+  initsNE,
   tails,
+  tailsNE,
   intersperse,
   justifyLeft,
   justifyRight,
@@ -101,12 +112,13 @@ module Data.Text.Lazy(
   unsnoc,
   zipWith,
   foldl1,
+  foldl1',
   foldr1,
   scanl1,
   scanr1,
   ) where
 import qualified Prelude(); import MiniPrelude hiding(
-  show, null, length, head, tail, replicate, words, unwords, foldr, concat,
+  show, null, length, head, tail, repeat, replicate, cycle, iterate, words, unwords, foldr, concat,
   lines, unlines, take, drop, takeWhile, dropWhile, map, all, any, concatMap,
   foldl, filter, reverse, last, init, elem, zip, span, break, maximum, minimum,
   scanl, scanr, splitAt, zipWith, foldl1, foldr1, scanl1, scanr1)
@@ -121,6 +133,7 @@ import qualified Data.ByteString.Unsafe as BS
 import Data.Data
 import Data.Int.Int64
 import qualified Data.List as L
+import Data.List.NonEmpty_Type(NonEmpty(..))
 import Data.String
 import qualified Data.Text as T
 import Data.Text.Internal
@@ -353,12 +366,22 @@ compareLength t = compareLengthList (unpack t)
         xs
         n
 
+repeat :: Char -> Text
+repeat c = cycle (Chunk (T.replicate defaultChunkSize (T.singleton c)) Empty)
+
 replicate :: Int64 -> Text -> Text
 replicate n
   | n <= 0 = const Empty
   | otherwise = \case
     Empty -> Empty
     t -> concat (L.genericReplicate n t)
+
+cycle :: Text -> Text
+cycle Empty = emptyError "cycle"
+cycle t     = let t' = append t t' in t'
+
+iterate :: (Char -> Char) -> Char -> Text
+iterate f c = pack (L.iterate f c)
 
 splitOn :: Text -> Text -> [Text]
 splitOn pat src = L.map pack $ splitOnList (unpack pat) (unpack src)
@@ -462,6 +485,16 @@ stripPrefix p t = pack <$> L.stripPrefix (unpack p) (unpack t)
 stripSuffix :: Text -> Text -> Maybe Text
 stripSuffix p t = pack <$> L.stripSuffix (unpack p) (unpack t)
 
+commonPrefixes :: Text -> Text -> Maybe (Text, Text, Text)
+commonPrefixes a b = go [] (unpack a) (unpack b)
+  where
+    go acc (x:xs) (y:ys) | x == y = go (x : acc) xs ys
+    go []  _      _               = Nothing
+    go acc xs     ys              = Just (pack (L.reverse acc), pack xs, pack ys)
+
+isAscii :: Text -> Bool
+isAscii = foldrChunks (\ c acc -> T.isAscii c && acc) True
+
 show :: Show a => a -> Text
 show = pack . MP.show
 
@@ -504,6 +537,29 @@ span p = go
         (a, b) | T.null b  -> let (a', b') = go ts in (Chunk a a', b')
                | otherwise -> (chunk a Empty, Chunk b ts)
 
+spanM :: Monad m => (Char -> m Bool) -> Text -> m (Text, Text)
+spanM p = go
+  where
+    go Empty = return (Empty, Empty)
+    go (Chunk t ts) = do
+      (a, b) <- T.spanM p t
+      if T.null b then do
+        (a', b') <- go ts
+        return (Chunk a a', b')
+      else
+        return (chunk a Empty, Chunk b ts)
+
+spanEndM :: Monad m => (Char -> m Bool) -> Text -> m (Text, Text)
+spanEndM p = go Empty . L.reverse . toChunks
+  where
+    go suf [] = return (Empty, suf)
+    go suf (c : cs) = do
+      (a, b) <- T.spanEndM p c
+      if T.null a then
+        go (Chunk b suf) cs
+      else
+        return (fromChunks (L.reverse (a : cs)), chunk b suf)
+
 break :: (Char -> Bool) -> Text -> (Text, Text)
 break p = span (not . p)
 
@@ -516,6 +572,18 @@ foldl' f z = L.foldl' f z . unpack
 foldl1 :: (Char -> Char -> Char) -> Text -> Char
 foldl1 _ Empty        = emptyError "foldl1"
 foldl1 f (Chunk t ts) = foldl f (T.foldl1 f t) ts
+
+foldl1' :: (Char -> Char -> Char) -> Text -> Char
+foldl1' _ Empty        = emptyError "foldl1'"
+foldl1' f (Chunk t ts) = foldl' f (T.foldl1' f t) ts
+
+foldlM' :: Monad m => (a -> Char -> m a) -> a -> Text -> m a
+foldlM' f = go
+  where
+    go !acc Empty        = return acc
+    go !acc (Chunk t ts) = do
+      acc' <- T.foldlM' f acc t
+      go acc' ts
 
 foldr1 :: (Char -> Char -> Char) -> Text -> Char
 foldr1 _ Empty           = emptyError "foldr1"
@@ -543,6 +611,18 @@ breakOn p t = go [] (unpack t)
         go acc s@(c:cs) | ps `L.isPrefixOf` s = (pack (L.reverse acc), pack s)
                         | otherwise = go (c:acc) cs
         go acc [] = (pack (L.reverse acc), empty)
+
+breakOnAll :: Text -> Text -> [(Text, Text)]
+breakOnAll p t
+  | null p    = emptyError "breakOnAll"
+  | otherwise = go [] (unpack t)
+  where
+    ps = unpack p
+    go _ [] = []
+    go acc s@(c:cs)
+      | Just rest <- L.stripPrefix ps s =
+          (pack (L.reverse acc), pack s) : go (L.reverse ps ++ acc) rest
+      | otherwise = go (c : acc) cs
 
 takeWhileEnd :: (Char -> Bool) -> Text -> Text
 takeWhileEnd p = pack . L.reverse . L.takeWhile p . L.reverse . unpack
@@ -602,8 +682,18 @@ groupBy f = L.map pack . L.groupBy f . unpack
 inits :: Text -> [Text]
 inits = L.map pack . L.inits . unpack
 
+initsNE :: Text -> NonEmpty Text
+initsNE t = case inits t of
+  x : xs -> x :| xs
+  []     -> empty :| []
+
 tails :: Text -> [Text]
 tails = L.map pack . L.tails . unpack
+
+tailsNE :: Text -> NonEmpty Text
+tailsNE t = case tails t of
+  x : xs -> x :| xs
+  []     -> empty :| []
 
 intersperse :: Char -> Text -> Text
 intersperse c = pack . L.intersperse c . unpack

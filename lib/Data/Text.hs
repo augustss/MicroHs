@@ -20,7 +20,6 @@ module Data.Text(
   uncons,
   replicate,
   splitOn,
-  dropWhileEnd,
   words,
   unwords,
   toLower,
@@ -28,6 +27,8 @@ module Data.Text(
   toUpper,
   toCaseFold,
   foldr,
+  foldr',
+  foldlM',
   concat,
   lines,
   unlines,
@@ -40,6 +41,7 @@ module Data.Text(
   isPrefixOf,
   isSuffixOf,
   isInfixOf,
+  isAscii,
   replace,
   map,
   dropAround,
@@ -48,6 +50,7 @@ module Data.Text(
   stripEnd,
   stripPrefix,
   stripSuffix,
+  commonPrefixes,
   all,
   any,
   concatMap,
@@ -60,8 +63,11 @@ module Data.Text(
   elem,
   zip,
   span,
+  spanM,
+  spanEndM,
   break,
   breakOn,
+  breakOnAll,
   takeWhileEnd,
   count,
   index,
@@ -75,7 +81,9 @@ module Data.Text(
   group,
   groupBy,
   inits,
+  initsNE,
   tails,
+  tailsNE,
   intersperse,
   justifyLeft,
   justifyRight,
@@ -95,10 +103,12 @@ module Data.Text(
   unsnoc,
   zipWith,
   foldl1,
+  foldl1',
   foldr1,
   scanl1,
   scanr1,
   copy,
+  measureOff,
   ) where
 import qualified Prelude(); import MiniPrelude hiding(head, tail, null, length, words, unwords, map,
   concatMap, foldl, any, all, filter, reverse, last, init, elem, zip, span, break,
@@ -106,6 +116,7 @@ import qualified Prelude(); import MiniPrelude hiding(head, tail, null, length, 
 import Control.DeepSeq.Class
 import qualified Data.Char as C
 import qualified Data.Char.Unicode as U
+import Data.Data
 import qualified Data.List as L
 import Data.List.NonEmpty_Type(NonEmpty(..))
 import Data.String
@@ -169,6 +180,20 @@ instance Monoid Text where
 
 instance NFData Text where
   rnf (T bs) = seq bs ()
+
+instance Data Text where
+  gfoldl f z txt = z pack `f` unpack txt
+  toConstr _     = packConstr
+  gunfold k z c  = case constrIndex c of
+    1 -> k (z pack)
+    _ -> error "Data.Text.Text.gunfold"
+  dataTypeOf _   = textDataType
+
+packConstr :: Constr
+packConstr = mkConstr textDataType "pack" [] Prefix
+
+textDataType :: DataType
+textDataType = mkDataType "Data.Text.Text" [packConstr]
 
 empty :: Text
 empty = pack []
@@ -267,6 +292,25 @@ toCaseFold t@(T b)
 foldr :: (Char -> a -> a) -> a -> Text -> a
 foldr f z = L.foldr f z . unpack
 
+foldr' :: (Char -> a -> a) -> a -> Text -> a
+foldr' f z t@(T b) = go z (bytes t)
+  where
+    go !acc i
+      | i <= 0    = acc
+      | otherwise = case BS.primUTF8decodeEnd b i of
+          r -> go (f (charOf r) acc) (i - widthOf r)
+
+foldlM' :: Monad m => (a -> Char -> m a) -> a -> Text -> m a
+foldlM' f z t@(T b) = go z 0
+  where
+    n = bytes t
+    go !acc i
+      | i >= n    = return acc
+      | otherwise = case BS.primUTF8decode b i of
+          r -> do
+            acc' <- f acc (charOf r)
+            go acc' (i + widthOf r)
+
 concat :: [Text] -> Text
 concat []  = empty
 concat [t] = t
@@ -338,6 +382,24 @@ stripSuffix p t
   | p `isSuffixOf` t = Just (slice 0 (bytes t - bytes p) t)
   | otherwise      = Nothing
 
+commonPrefixes :: Text -> Text -> Maybe (Text, Text, Text)
+commonPrefixes a@(T ab) b@(T bb) = go 0
+  where
+    na = bytes a
+    nb = bytes b
+    go i
+      | i < na && i < nb =
+          case BS.primUTF8decode ab i of
+            ra -> case BS.primUTF8decode bb i of
+              rb | ra == rb  -> go (i + widthOf ra)
+                 | otherwise -> done i
+      | otherwise = done i
+    done 0 = Nothing
+    done i = Just (slice 0 i a, slice i na a, slice i nb b)
+
+isAscii :: Text -> Bool
+isAscii t = isAsciiText t || all C.isAscii t
+
 all :: (Char -> Bool) -> Text -> Bool
 all p (T b) = L.all (L.all p) (chunksFrom b)
 
@@ -380,6 +442,30 @@ zip a b = L.zip (unpack a) (unpack b)
 span :: (Char -> Bool) -> Text -> (Text, Text)
 span p t@(T b) = case prefixEnd p b 0 of i -> (slice 0 i t, slice i (bytes t) t)
 
+spanM :: Monad m => (Char -> m Bool) -> Text -> m (Text, Text)
+spanM p t@(T b) = go 0
+  where
+    n = bytes t
+    go i
+      | i >= n    = return (t, empty)
+      | otherwise = case BS.primUTF8decode b i of
+          r -> do
+            ok <- p (charOf r)
+            if ok then go (i + widthOf r)
+                  else return (slice 0 i t, slice i n t)
+
+spanEndM :: Monad m => (Char -> m Bool) -> Text -> m (Text, Text)
+spanEndM p t@(T b) = go (bytes t)
+  where
+    n = bytes t
+    go i
+      | i <= 0    = return (empty, t)
+      | otherwise = case BS.primUTF8decodeEnd b i of
+          r -> do
+            ok <- p (charOf r)
+            if ok then go (i - widthOf r)
+                  else return (slice 0 i t, slice i n t)
+
 break :: (Char -> Bool) -> Text -> (Text, Text)
 break p = span (not . p)
 
@@ -391,6 +477,18 @@ breakOn p'@(T p) t@(T b)
       case BS.primBSfind p b 0 of
         i | i < 0     -> (t, empty)
           | otherwise -> (slice 0 i t, slice i (bytes t) t)
+
+-- | Find all non-overlapping instances of the needle in the haystack.
+breakOnAll :: Text -> Text -> [(Text, Text)]
+breakOnAll p@(T pb) t@(T tb)
+  | null p    = error "Data.Text.breakOnAll: empty input"
+  | otherwise = go 0
+  where
+    n = bytes t
+    m = bytes p
+    go i = case BS.primBSfind pb tb i of
+             j | j < 0     -> []
+               | otherwise -> (slice 0 j t, slice j n t) : go (j + m)
 
 takeWhileEnd :: (Char -> Bool) -> Text -> Text
 takeWhileEnd p t@(T b) = slice (suffixStart p b) (bytes t) t
@@ -484,8 +582,18 @@ groupBy f = L.map pack . L.groupBy f . unpack
 inits :: Text -> [Text]
 inits t = L.map (\ i -> slice 0 i t) (boundaries t)
 
+initsNE :: Text -> NonEmpty Text
+initsNE t = case inits t of
+  x : xs -> x :| xs
+  []     -> empty :| []
+
 tails :: Text -> [Text]
 tails t = L.map (\ i -> slice i (bytes t) t) (boundaries t)
+
+tailsNE :: Text -> NonEmpty Text
+tailsNE t = case tails t of
+  x : xs -> x :| xs
+  []     -> empty :| []
 
 intersperse :: Char -> Text -> Text
 intersperse c = pack . L.intersperse c . unpack
@@ -539,6 +647,11 @@ zipWith f a b = pack (L.zipWith f (unpack a) (unpack b))
 
 foldl1 :: (Char -> Char -> Char) -> Text -> Char
 foldl1 f = L.foldl1 f . unpack
+
+foldl1' :: (Char -> Char -> Char) -> Text -> Char
+foldl1' f t
+  | null t    = error "Data.Text.foldl1': empty input"
+  | otherwise = foldl' f (head t) (tail t)
 
 foldr1 :: (Char -> Char -> Char) -> Text -> Char
 foldr1 f = L.foldr1 f . unpack
@@ -666,3 +779,12 @@ newlineBS = case newline of T b -> b
 -- Force the text to be copied.
 copy :: Text -> Text
 copy (T t) = T (BS.concatBS [t])
+
+-- | If @t@ contains at least @n@ characters, return the byte offset of
+-- the @n@-th character; otherwise return the negated character length of @t@.
+measureOff :: Int -> Text -> Int
+measureOff n t@(T b)
+  | n <= 0 || null t = 0
+  | o < bytes t      = o
+  | otherwise        = let len = length t in if len == n then bytes t else negate len
+  where o = BS.primUTF8offset b n

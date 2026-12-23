@@ -7,7 +7,9 @@ import qualified Data.ByteString as B
 import Data.Bifunctor (first)
 import qualified Data.Char as C
 import qualified Data.Char.Unicode as U
+import Data.IORef (newIORef, modifyIORef', readIORef)
 import qualified Data.List as L
+import qualified Data.List.NonEmpty as NE
 import Data.Text (Text, pack, unpack)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
@@ -82,6 +84,21 @@ refChunksOf :: Int -> String -> [String]
 refChunksOf n s | n <= 0 || L.null s = []
                 | otherwise = L.take n s : refChunksOf n (L.drop n s)
 
+refBreakOnAll :: String -> String -> [(String, String)]
+refBreakOnAll p = go []
+  where
+    go _ [] = []
+    go acc s@(c:cs)
+      | Just rest <- L.stripPrefix p s = (L.reverse acc, s) : go (L.reverse p ++ acc) rest
+      | otherwise = go (c : acc) cs
+
+refCommonPrefixes :: String -> String -> Maybe (String, String, String)
+refCommonPrefixes a b = go [] a b
+  where
+    go acc (x:xs) (y:ys) | x == y = go (x : acc) xs ys
+    go []  _      _               = Nothing
+    go acc xs     ys              = Just (L.reverse acc, xs, ys)
+
 main :: IO ()
 main = do
   let ints = [-1 .. 14]
@@ -107,8 +124,26 @@ main = do
                         (\ s -> if L.null s then Nothing else Just (L.init s, L.last s))
   check "chunksOf" withInt (\ (n, s) -> us (T.chunksOf n (pack s))) (uncurry refChunksOf)
   check "inits" inputs (us . T.inits . pack) L.inits
+  check "initsNE" inputs (us . NE.toList . T.initsNE . pack) L.inits
   check "tails" inputs (us . T.tails . pack) L.tails
+  check "tailsNE" inputs (us . NE.toList . T.tailsNE . pack) L.tails
   check "reverse" inputs (u . T.reverse . pack) L.reverse
+  check "isAscii" inputs (T.isAscii . pack) (L.all C.isAscii)
+  check "foldr'" inputs (T.foldr' (:) [] . pack) id
+  check "foldl1'" nonEmpty (T.foldl1' max . pack) (L.foldl1 max)
+  check "foldlM'" inputs (\ s -> T.foldlM' (\ acc c -> Just (c : acc)) [] (pack s)) (\ s -> Just (L.reverse s))
+  check "commonPrefixes" [ (a, b) | a <- L.take 40 inputs, b <- L.take 40 inputs ]
+    (\ (a, b) -> fmap (\ (p', r1, r2) -> (u p', u r1, u r2)) (T.commonPrefixes (pack a) (pack b)))
+    (uncurry refCommonPrefixes)
+  check "breakOnAll" withNeedle
+    (\ (q, s) -> L.map (\ (a, b) -> (u a, u b)) (T.breakOnAll (pack q) (pack s)))
+    (uncurry refBreakOnAll)
+  check "measureOff" withInt
+    (\ (n, s) -> let t = pack s; r = T.measureOff n t in (r, if n <= 0 || L.null s then 0 else if n <= L.length s then T.length (T.take n t) else -r))
+    (\ (n, s) -> let len = L.length s; t = pack s in
+      if n <= 0 || len == 0 then (0, 0)
+      else if n <= len then (B.length (encodeUtf8 (T.take n t)) + T.count (pack "\0") (T.take n t), n)
+      else (negate len, len))
 
   check "isPrefixOf" withNeedle (\ (q, s) -> T.isPrefixOf (pack q) (pack s)) (uncurry L.isPrefixOf)
   check "isSuffixOf" withNeedle (\ (q, s) -> T.isSuffixOf (pack q) (pack s)) (uncurry L.isSuffixOf)
@@ -150,6 +185,21 @@ main = do
   check "dropAround" withPred (\ (i, s) -> u (T.dropAround (p i) (pack s)))
                               (\ (i, s) -> L.dropWhile (p i) (L.dropWhileEnd (p i) s))
   check "span" withPred (\ (i, s) -> case T.span (p i) (pack s) of (a, b) -> (u a, u b)) (\ (i, s) -> L.span (p i) s)
+  check "spanM" withPred
+    (\ (i, s) -> fmap (\ (a, b) -> (u a, u b)) (T.spanM (Just . p i) (pack s)))
+    (\ (i, s) -> Just (L.span (p i) s))
+  check "spanEndM" withPred
+    (\ (i, s) -> fmap (\ (a, b) -> (u a, u b)) (T.spanEndM (Just . p i) (pack s)))
+    (\ (i, s) -> Just (L.dropWhileEnd (p i) s, L.reverse (L.takeWhile (p i) (L.reverse s))))
+  -- Verify spanM / spanEndM stop on first False and visit chars in order
+  do
+    ref1 <- newIORef ""
+    r1 <- T.spanM (\ c -> modifyIORef' ref1 (c :) >> return (c < 'd')) (pack "abcdef")
+    v1 <- readIORef ref1
+    ref2 <- newIORef ""
+    r2 <- T.spanEndM (\ c -> modifyIORef' ref2 (c :) >> return (c > 'c')) (pack "abcdef")
+    v2 <- readIORef ref2
+    print (r1 == (pack "abc", pack "def"), L.reverse v1 == "abcd", r2 == (pack "abc", pack "def"), L.reverse v2 == "fedc")
   check "break" withPred (\ (i, s) -> case T.break (p i) (pack s) of (a, b) -> (u a, u b)) (\ (i, s) -> L.break (p i) s)
   check "all" withPred (\ (i, s) -> T.all (p i) (pack s)) (\ (i, s) -> L.all (p i) s)
   check "any" withPred (\ (i, s) -> T.any (p i) (pack s)) (\ (i, s) -> L.any (p i) s)

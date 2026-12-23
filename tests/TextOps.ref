@@ -11,8 +11,17 @@ init ok
 unsnoc ok
 chunksOf ok
 inits ok
+initsNE ok
 tails ok
+tailsNE ok
 reverse ok
+isAscii ok
+foldr' ok
+foldl1' ok
+foldlM' ok
+commonPrefixes ok
+breakOnAll ok
+measureOff ok
 isPrefixOf ok
 isSuffixOf ok
 isInfixOf ok
@@ -43,6 +52,9 @@ takeWhileEnd ok
 dropWhileEnd ok
 dropAround ok
 span ok
+spanM ok
+spanEndM ok
+(True,True,True,True)
 break ok
 all ok
 any ok
