@@ -5,6 +5,9 @@ import qualified Data.List.NonEmpty as NE
 import Data.Text as T
 import Data.Text.Encoding
 import qualified Data.Text.Lazy as TL
+import qualified Data.Text.Lazy.IO as TLIO
+import System.Directory(removePathForcibly)
+import System.IO(IOMode(..), withFile)
 
 bs1 :: Text
 bs1 = pack "abc"
@@ -107,3 +110,18 @@ main = do
   rl2 <- TL.spanEndM (\ c -> modifyIORef' refL2 (c :) >> return (c > 'c')) mc
   vl2 <- readIORef refL2
   print (rl1 == (TL.pack "abc", TL.pack "def"), Prelude.reverse vl1 == "abcd", rl2 == (TL.pack "abc", TL.pack "def"), Prelude.reverse vl2 == "fedc")
+
+  -- Data.Text.Lazy.IO
+  let _ = (TLIO.interact, TLIO.getContents, TLIO.getLine, TLIO.putStr, TLIO.putStrLn)
+      fn = "textlazyio.tmp"
+  TLIO.writeFile fn (TL.fromChunks [T.pack "hello ", T.pack "\955\n"])
+  TLIO.appendFile fn (TL.pack "world\n")
+  cAll <- TLIO.readFile fn
+  (l1, l2) <- withFile fn ReadMode $ \ h -> do
+    a <- TLIO.hGetLine h
+    b <- TLIO.hGetLine h
+    return (a, b)
+  withFile fn WriteMode $ \ h -> TLIO.hPutStrLn h (TL.fromChunks [T.pack "line", T.pack "1"])
+  okLn <- withFile fn ReadMode $ \ h -> (== TL.pack "line1\n") <$> TLIO.hGetContents h
+  removePathForcibly fn
+  print (cAll == TL.pack "hello \955\nworld\n", l1 == TL.pack "hello \955", l2 == TL.pack "world", okLn)
