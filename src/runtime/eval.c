@@ -2278,9 +2278,21 @@ static void mbox_wait(struct engine *eng, int64_t usecs);
 static const counter_t slice = SLICE;     /* normal time slice;
                                            * on an M4 Mac this is about 0.3ms */
 #if WANT_SAMPLE
-counter_t sample_interval = 0;      /* reductions per sample (+RTS -S, -j); 0 means no sampling */
+#if !defined(SAMPLE_INTERVAL)
+#define SAMPLE_INTERVAL   1000  /* the default number of reductions per sample */
+#endif
+#if !defined(SAMPLE_THRESHOLD)
+#define SAMPLE_THRESHOLD  8     /* the default number of samples as the outermost node before a node is hot */
+#endif
+/* For testing the JIT: with -DJIT_DEFAULT=1 a runtime has +RTS -j on from the
+ * start, so a test suite runs with it; add, e.g., -DSAMPLE_INTERVAL=10
+ * -DSAMPLE_THRESHOLD=2 to have nearly everything compiled. */
+#if !defined(JIT_DEFAULT)
+#define JIT_DEFAULT 0
+#endif
+counter_t sample_interval = JIT_DEFAULT ? SAMPLE_INTERVAL : 0; /* reductions per sample (+RTS -S, -j); 0 means no sampling */
 int sample_report_on = 0;           /* +RTS -S: report the hottest nodes at exit */
-int jit_auto = 0;                   /* +RTS -j: compile the nodes that get hot */
+int jit_auto = JIT_DEFAULT;         /* +RTS -j / -nj: compile the nodes that get hot */
 /* What glob_slice counts down from: a time slice, or a sample interval when sampling. */
 #define SLICE_LEN (sample_interval ? sample_interval : slice)
 #else
@@ -4361,18 +4373,6 @@ static INLINE int is_marked_used(struct engine *eng, NODEPTR n)
  * is a sample interval instead, and a slice is as many of them as fit in
  * it, see slice_end.
  */
-#if !defined(SAMPLE_INTERVAL)
-#define SAMPLE_INTERVAL   1000  /* the default number of reductions per sample */
-#endif
-#if !defined(SAMPLE_THRESHOLD)
-#define SAMPLE_THRESHOLD  8     /* the default number of samples as the outermost node before a node is hot */
-#endif
-/* For testing the JIT: with -DJIT_DEFAULT=1 a runtime has +RTS -j on from the
- * start, so a test suite runs with it; add, e.g., -DSAMPLE_INTERVAL=10
- * -DSAMPLE_THRESHOLD=2 to have nearly everything compiled. */
-#if !defined(JIT_DEFAULT)
-#define JIT_DEFAULT 0
-#endif
 #define SAMPLE_CELLS      256   /* cells per entry of the table */
 #define SAMPLE_MIN_BITS   10    /* the smallest table */
 #define SAMPLE_MAX_DEPTH  32    /* how far down a spine to look */
@@ -12250,13 +12250,6 @@ init_runtime_once_body(void)
   main_setup(); /* Do platform specific start-up. */
 #endif
 
-#if WANT_SAMPLE
-  if (JIT_DEFAULT) {
-    jit_auto = 1;
-    sample_interval = SAMPLE_INTERVAL;
-  }
-#endif  /* WANT_SAMPLE */
-
 #ifdef CLOCK_INIT
   CLOCK_INIT();
 #endif
@@ -13223,6 +13216,14 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
         }
 #endif  /* WANT_JIT */
 #if WANT_SAMPLE
+        else if (strcmp(p, "-nj") == 0) {
+          jit_auto = 0;
+#if WANT_JIT
+          jit_show = 0;
+#endif
+          if (!sample_report_on)
+            sample_interval = 0;
+        }
         else if (strncmp(p, "-S", 2) == 0 || strncmp(p, "-j", 2) == 0) {
           /* -S[interval[,threshold]] and -j[j][interval[,threshold]] */
           char *q = &p[2];
@@ -13249,7 +13250,7 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
           }
         }
 #else  /* WANT_SAMPLE */
-        else if (strncmp(p, "-j", 2) == 0)
+        else if (strncmp(p, "-j", 2) == 0 || strcmp(p, "-nj") == 0)
           ;                     /* no JIT; like compile, it then does nothing */
 #endif  /* WANT_SAMPLE */
 #if WANT_STDIO
@@ -13259,7 +13260,7 @@ decode_args(int argc, char **argv, struct engine_params *params, struct main_fla
           params->gcbell++;
 #endif  /* WANT_STDIO */
         else
-          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-gsoft-limit] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[j][interval[,threshold]]] [-dj[mask]] -RTS] arg ...");
+          FATAL("Usage: eval [+RTS [-v] [-B] [-T] [-Hheap-size] [-gsoft-limit] [-Kstack-size] [-rFILE] [-oFILE] [-S[interval[,threshold]]] [-j[j][interval[,threshold]]] [-nj] [-dj[mask]] -RTS] arg ...");
       }
     } else {
       if (strcmp(p, "+RTS") == 0) {
