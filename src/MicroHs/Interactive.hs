@@ -8,7 +8,7 @@ import MicroHs.CompileCache
 import MicroHs.Desugar(LDef)
 import MicroHs.Error(mhsError, errLoc, formatMhsError)
 import MicroHs.Exp(Exp(Var))
-import MicroHs.Expr(showEType, EModule(..), EDef(..), Expr(EVar, EForall, EApp), EType, EConstraint, Constr(..), IdKind(..), idKindIdent, ImpType(..), getImplies)
+import MicroHs.Expr(showEType, EModule(..), EDef(..), Expr(EVar, EForall, EApp), QForm(..), EType, EConstraint, Constr(..), IdKind(..), idKindIdent, ImpType(..), getImplies)
 import MicroHs.Flags
 import MicroHs.Ident(mkIdent, Ident, unIdent, isIdentChar, {-SLoc(..),-} slocIdent, isNoSLoc, unQualString, showIdent, unQualIdent, isOperChar, dummyIdent)
 import qualified MicroHs.IdentMap as M
@@ -235,7 +235,7 @@ commands =
       return True
     )
   , ("type EXPR   show type of EXPR", \ line -> do
-      showType line
+      showType (dropWhileEnd isSpace line) line
       return True
     )
   , ("kind TYPE   show kind of TYPE", \ line -> do
@@ -519,18 +519,17 @@ evalExpr ln cmdl = do
         Left  e -> err e
         Right _ -> do
           typ <- gets isType
-          when typ $ do
-            liftIO $ putStr " :: "
-            showType ln
+          when typ $
+            showType "" ln
 
-showType :: String -> I ()
-showType line = do
+showType :: String -> String -> I ()
+showType prefix line = do
   ls <- gets isLines
   res <- tryCompile (ls ++ "\n" ++ mkIt line)
   case res of
     Right (_, tcs) -> do
       case stLookup "" (mkIdent itName) (valueTable tcs) of
-        Right (Entry _ t) -> putStrLnI $ showEType t
+        Right (Entry _ t) -> putStrLnI $ prefix ++ " :: " ++ showEType (plainType t)
         _ -> error "showType"
     Left  e -> err e
 
@@ -647,7 +646,8 @@ browseModule g tm =
 plainType :: EType -> EType
 plainType = noKinds . strip
   where
-    strip (EForall _ _ t) = strip t
+    strip (EForall QImpl _ t) = strip t
+    strip (EForall QExpl _ t) = strip t
     strip t@(EApp f t') | Just _ <- getImplies t = EApp f (strip t')
     strip t = t
     noKinds (EForall q vks t) = EForall q [ IdKind i (EVar dummyIdent) | IdKind i _ <- vks ] (noKinds t)
