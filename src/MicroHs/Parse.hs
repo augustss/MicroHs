@@ -200,14 +200,14 @@ isKeyword s =
                     GT -> s == "instance" || s == "let" || s == "mdo" || s == "module"
             GT -> case compare s "then" of
                     EQ -> True
-                    LT -> s == "of" || s == "pattern"
+                    LT -> s == "of"
                     GT -> s == "type" || s == "where"
 
 keywords :: [String]
 keywords =
   ["_primitive", "case", "class", "data", "default", "deriving", "do", "else", "forall", "foreign", "if",
    "import", "in", "infix", "infixl", "infixr", "instance",
-   "let", "module", "newtype", "of", "pattern", "then", "type", "where"]
+   "let", "module", "newtype", "of", "then", "type", "where"]
 
 pSpec :: Char -> P ()
 pSpec c = void (satisfy (showToken $ TSpec (SLoc "" 0 0) c) is)
@@ -361,8 +361,8 @@ pExportItem =
       ExpModule   <$> (pKeyword "module" *> pUQIdent)
   <|> ExpTypeSome <$> pUQIdentSym <*> pParens pConList
   <|> ExpTypeSome <$> pUQIdentSym <*> pure []
-  <|> ExpValue    <$> pLQIdentSym
   <|> ExpValue    <$> (pKeyword "pattern" *> pUQIdentSym)
+  <|> ExpValue    <$> pLQIdentSym
   <|> ExpTypeSome <$> (pKeyword "type" *> (pUQIdentSym <|> pLQIdentSymbol)) <*> (pParens pConList <|> pure [])
   <|> ExpDefault  <$> (pKeyword "default" *> (pUQIdentSym <|> pLQIdentSymbol))
 
@@ -407,7 +407,8 @@ pBlock p = pBraces body
 
 pDef :: P EDef
 pDef =
-      pBind        -- Fcn, Sign, PatBind, Infix
+      (pKeyword "pattern" *> (mkPattern <$> pPatSyn <|> Sign <$> (sepEndBy1 pUIdentSym comma <* dcolon) <*> pType))
+  <|> pBind        -- Fcn, Sign, PatBind, Infix
   <|> uncurry Data <$> (pKeyword "data"     *> pData) <*> pDerivings
   <|> Newtype      <$> (pKeyword "newtype"  *> pLHS) <*> (equal *> (Constr [] [] <$> pUIdentSym <*> pure False <*> pField)) <*> pDerivings
   <|> Type         <$> (pKeyword "type"     *> pLHS) <*> (equal *> pType)
@@ -420,8 +421,6 @@ pDef =
   <|> Instance <$> (pKeyword "instance" *> pType) <*> pWhere pInstBind <*> (pWhere pInstBind <|> pure [])
   <|> Default      <$> (pKeyword "default"  *> optional clsSym) <*> pParens (sepSEBy pType comma)
   <|> KindSign     <$> (pKeyword "type"     *> pTypeIdentSym) <*> (dcolon *> pKind)
-  <|> mkPattern    <$> (pKeyword "pattern"  *> pPatSyn)
-  <|> Sign         <$> (pKeyword "pattern"  *> sepEndBy1 pUIdentSym comma <* dcolon) <*> pType
   <|> StandDeriving<$> (pKeyword "deriving" *> pStrat) <*> pure 0 <*> (pKeyword "instance" *> pType)
   <|> roleInstance <$> (pKeyword "type"     *> pKeyword "role" *> pTypeIdentSym) <*> some pRole
   where
@@ -444,7 +443,7 @@ pCallConv = (Cccall <$ pKeyword "ccall") <|> (Ccapi <$ pKeyword "capi") <|> (Cja
 
 pPatSyn :: P (LHS, EPat, Maybe [Eqn])
 pPatSyn = do
-  lhs@(i, vs) <- pLHS
+  lhs@(i, vs) <- pPatSynLHS
   ( do equal
        p <- pPat
        guard (isExp p)
@@ -456,6 +455,11 @@ pPatSyn = do
        meqns <- optional (pKeyword "where" *> pBraces (pEqnsU i))
        pure (lhs, p, fmap snd meqns)
    )
+
+pPatSynLHS :: P LHS
+pPatSynLHS =
+      (,)                       <$> pUIdentSym <*> many pIdKind
+  <|> (\ a c b -> (c, [a, b]))  <$> pIdKind <*> pUSymOper <*> pIdKind
 
 dcolon :: P ()
 dcolon = pSymbol "::" <|> pSymbol "\x2237"
@@ -628,8 +632,8 @@ pImportItem =
   -- A bare uppercase name is ImpTypeAbs, distinct from `C()`/`type C`
   -- (ImpTypeSome), so hiding it can also hide a data constructor.
   <|> ImpTypeAbs  <$> pUQIdentSym
-  <|> ImpValue    <$> pLQIdentSym
   <|> ImpValue    <$> (pKeyword "pattern" *> pUQIdentSym)
+  <|> ImpValue    <$> pLQIdentSym
   <|> impType     <$> (pKeyword "type" *> (pUQIdentSym <|> pLQIdentSymbol)) <*> (pParens pConList <|> pure [])
   where impType i [d] | d == dotDotIdent = ImpTypeAll  i
         impType i is                     = ImpTypeSome i is

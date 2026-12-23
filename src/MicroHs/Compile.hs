@@ -404,19 +404,40 @@ readModulePath flags suf mn = do
           return (Just (fn, file''))
 
 -- Check if the file contains {-# LANGUAGE ... CPP ... #-}
--- XXX This is pretty hacky and not really correct.
 hasLangCPP :: FilePath -> IO Bool
 hasLangCPP fn = do
-  let scanFor _ [] = False
-      scanFor s ('{':'-':'#':cs) = scanFor' s cs
-      scanFor _ ('m':'o':'d':'u':'l':'e':_) = False
-      scanFor s ('-':'-':cs) = scanFor s (dropWhile (/= '\n') cs)
-      scanFor s (_:cs) = scanFor s cs
-      scanFor' _ [] = False
-      scanFor' s ('#':'-':'}':cs) = scanFor s cs
-      scanFor' s (c:cs) | (c == ' ' || c == ',') && s `isPrefixOf` cs = True
-      scanFor' s (_:cs) = scanFor' s cs
-  scanFor "cpp" . map toLower <$> readFile fn
+  let isIdChar c = isAlphaNum c || c == '_'
+      atEnd [] = True
+      atEnd (c:_) = not (isIdChar c)
+      skipSpace = dropWhile isSpace
+      skipBlock :: Int -> String -> String
+      skipBlock _ []           = []
+      skipBlock n ('{':'-':cs) = skipBlock (n + 1) cs
+      skipBlock 1 ('-':'}':cs) = cs
+      skipBlock n ('-':'}':cs) = skipBlock (n - 1) cs
+      skipBlock n (_:cs)       = skipBlock n cs
+      skipPragma []               = []
+      skipPragma ('#':'-':'}':cs) = cs
+      skipPragma (_:cs)           = skipPragma cs
+      scanPragma [] = False
+      scanPragma ('#':'-':'}':cs) = scanTop cs
+      scanPragma (c:cs)
+        | isSpace c || c == ',' =
+            case dropWhile (\ x -> isSpace x || x == ',') cs of
+              'c':'p':'p':rest | atEnd rest -> True
+              rest -> scanPragma rest
+        | otherwise = scanPragma cs
+      scanTop [] = False
+      scanTop ('{':'-':'#':cs) =
+        case skipSpace cs of
+          'l':'a':'n':'g':'u':'a':'g':'e':rest@(c':_) | isSpace c' -> scanPragma rest
+          rest -> scanTop (skipPragma rest)
+      scanTop ('{':'-':cs) = scanTop (skipBlock 1 cs)
+      scanTop ('-':'-':cs) = scanTop (dropWhile (/= '\n') cs)
+      scanTop (c:cs)
+        | isSpace c = scanTop cs
+        | otherwise = False
+  scanTop . map toLower <$> readFile fn
 
 moduleToFile :: IdentModule -> FilePath
 moduleToFile mn = map (\ c -> if c == '.' then pathSeparator else c) (unIdent mn)

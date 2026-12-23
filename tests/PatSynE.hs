@@ -1,4 +1,4 @@
-module PatSynE(pattern Sing, pattern Sings, pattern Swap, pattern One, T(..,AA)) where
+module PatSynE(pattern, pattern Sing, pattern Sings, pattern Swap, pattern One, T(..,AA)) where
 
 pattern Sing :: a -> [a]
 pattern Sing a = [a]
@@ -15,3 +15,6 @@ pattern One = 1
 data T = A deriving (Show)
 pattern AA :: T
 pattern AA = A
+
+pattern :: Int -> Int
+pattern x = x + 1

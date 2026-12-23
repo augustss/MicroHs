@@ -1,5 +1,5 @@
 module PatSyn where
-import PatSynE
+import PatSynE (pattern, pattern Sing, pattern Sings, pattern Swap, pattern One, T(..))
 
 f1 :: [a] -> (a, [a])
 f1 (Sings a as) = (a, as)
@@ -78,3 +78,6 @@ main = do
   print (ft1 z, ft2 z)
   print AA
   case A of AA -> print 42
+  print $ pattern 10
+  print $ (\ pattern -> case Just pattern of Just p -> p + 1; Nothing -> 0) 20
+  print $ case Right (30 :: Int) of Right pattern -> pattern; Left (_ :: Int) -> 0
