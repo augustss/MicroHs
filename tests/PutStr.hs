@@ -4,9 +4,10 @@ import Control.Exception
 import System.IO
 import System.IO.Unsafe(unsafePerformIO)
 
--- Check that hPutStr writes the same characters, and throws the same
--- exception, as writing the string one character at a time, around the
--- chunk boundaries and for random strings.
+-- Check that hPutStr/hPutStrLn write the expected characters and throw
+-- the same exception as writing one character at a time.  For buffered
+-- handles, as in GHC, uncommitted characters in a chunk that throws a
+-- pure exception are discarded; with NoBuffering they are still written.
 
 -- What can go wrong in the string, and at which position.
 data Bad = None | Err Int | Spine Int | Surr Int
@@ -43,16 +44,31 @@ refPutStr h = mapM_ (hPutChar h)
 refPutStrLn :: Handle -> String -> IO ()
 refPutStrLn h s = refPutStr h s >> hPutChar h '\n'
 
+-- The prefix of complete chunks (up to 512 chars, ending after '\n').
+completeChunks :: String -> String
+completeChunks = go (512 :: Int) []
+  where
+    go _ _   [] = []
+    go n acc (c:cs)
+      | c == '\n' || n <= 1 = reverse (c:acc) ++ go 512 [] cs
+      | otherwise           = go (n - 1) (c:acc) cs
+
+isPureErr :: Bad -> Bool
+isPureErr (Err _)   = True
+isPureErr (Spine _) = True
+isPureErr _         = False
+
 -- Run all cases, print the mismatches and return how many there were.
-check :: String -> (Handle -> String -> IO ()) -> (Handle -> String -> IO ()) -> [(String, () -> String)] -> IO ()
-check name ref put cases = do
+check :: String -> Bool -> (Handle -> String -> IO ()) -> (Handle -> String -> IO ()) -> [(String, Bad, () -> String)] -> IO ()
+check name buffered ref put cases = do
   bad <- mapM one cases
   let n = length (filter not bad)
   putStrLn (name ++ ": " ++ show (length cases) ++ " cases, " ++ show n ++ " mismatches")
   where
-    one (d, mk) = do
-      a <- run ref mk
+    one (d, kind, mk) = do
+      (ea, errA) <- run ref mk
       b <- run put mk
+      let a = (if buffered && isPureErr kind then completeChunks ea else ea, errA)
       if a == b then return True else do
         putStrLn ("mismatch: " ++ d)
         putStrLn ("  expected: " ++ show (length (fst a)) ++ " chars, " ++ show (snd a))
@@ -60,7 +76,7 @@ check name ref put cases = do
         return False
 
 -- Lengths and positions around the chunk size, 512.
-structured :: [(String, () -> String)]
+structured :: [(String, Bad, () -> String)]
 structured =
   [ mk len nls bad | len <- lens, nls <- nlOpts len, bad <- [None] ] ++
   [ mk len nls bad | len <- lens, nls <- [[], every80 len, [511]], bad <- badOpts len ]
@@ -70,7 +86,7 @@ structured =
     every80 len = [79, 159 .. len - 1]
     nlOpts len = [] : every80 len : [ [p] | p <- poss len ]
     badOpts len = [ k p | k <- [Err, Spine, Surr], p <- poss len ]
-    mk len nls bad = (show (len, nls, bad), \ _ -> mkString len nls bad)
+    mk len nls bad = (show (len, nls, bad), bad, \ _ -> mkString len nls bad)
 
 -- A random number generator that does not overflow a 32-bit Int
 -- (Park and Miller, with Schrage's method).
@@ -81,7 +97,7 @@ next x = if t > 0 then t else t + 2147483647
 
 -- Random strings: any length up to 1600, with few or many newlines,
 -- and sometimes an error or a surrogate at a random position.
-random :: [(String, () -> String)]
+random :: [(String, Bad, () -> String)]
 random = take 300 (go (next 42))
   where
     go r0 =
@@ -92,7 +108,7 @@ random = take 300 (go (next 42))
           bad | len == 0 = None
               | otherwise = [None, None, None, Err pos, Spine pos, Surr pos] !! (r3 `rem` 6)
           d = show (r0, len, dens, bad)
-      in  (d, \ _ -> spoil bad (chars r4 len dens)) : go r4
+      in  (d, bad, \ _ -> spoil bad (chars r4 len dens)) : go r4
     chars _ 0 _ = []
     chars r n dens =
       let r' = next r
@@ -139,9 +155,10 @@ checkConcurrentLines = do
 
 main :: IO ()
 main = do
-  check "structured" refPutStr hPutStr structured
-  check "random" refPutStr hPutStr random
-  check "structured ln" refPutStrLn hPutStrLn structured
-  check "random ln" refPutStrLn hPutStrLn random
+  check "structured" True refPutStr hPutStr structured
+  check "random" True refPutStr hPutStr random
+  check "structured ln" True refPutStrLn hPutStrLn structured
+  check "random ln" True refPutStrLn hPutStrLn random
+  check "unbuffered" False refPutStr (\ h s -> hSetBuffering h NoBuffering >> hPutStr h s) (take 40 random)
   checkAsyncKill
   checkConcurrentLines

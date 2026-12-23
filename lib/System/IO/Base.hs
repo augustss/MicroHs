@@ -39,7 +39,7 @@ import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
 import Control.Error
-import Control.Exception.Internal(Exception(..), SomeAsyncException, SomeException, bracket, catch, evaluate, throwIO)
+import Control.Exception.Internal(bracket)
 import Control.Monad
 import Control.Monad.Fail
 import Data.Bool
@@ -152,47 +152,30 @@ hPrint h a = hPutStrLn h (show a)
 putStr :: String -> IO ()
 putStr = hPutStr stdout
 
+hPutStrLn :: Handle -> String -> IO ()
+hPutStrLn h s = hPutStr h s >> hPutChar h '\n'
+
+hPutStr :: Handle -> String -> IO ()
+hPutStr h cs = do
+  (_, b) <- getHandleMVar h
+  case b of
+    NoBuffering -> mapM_ (hPutChar h) cs
+    _ -> hPutStrLB h cs
+
 -- Take the handle's lock once per chunk instead of once per character.
 -- The chunk is evaluated before the lock is taken, so that evaluating the
 -- string may itself do I/O on the handle without holding the lock.
 -- A chunk ends after a newline, so a line is written as soon as it has
 -- been evaluated; a program like 'interact' still answers line by line.
--- If evaluating the chunk throws a synchronous exception, write the chunk
--- one character at a time, as before, so that the characters before the
--- failing one are still written.
-hPutStr :: Handle -> String -> IO ()
-hPutStr h = hPutStr' h False
-
-hPutStrLn :: Handle -> String -> IO ()
-hPutStrLn h = hPutStr' h True
-
-hPutStr' :: Handle -> Bool -> String -> IO ()
-hPutStr' h nl cs = do
-  (_, b) <- getHandleMVar h
-  case b of
-    NoBuffering -> mapM_ (hPutChar h) cs >> when nl (hPutChar h '\n')
-    _ -> hPutStrLB h nl cs
-
-hPutStrLB :: Handle -> Bool -> String -> IO ()
-hPutStrLB h nl [] = when nl (hPutChar h '\n')
-hPutStrLB h nl cs = do
-  m <- catch (fmap Right (evaluate $ splitLine cs 512 nl)) (return . Left)
-  case m of
-    Left e ->
-      case fromException (e :: SomeException) of
-        Just (_ :: SomeAsyncException) -> throwIO e
-        Nothing -> hPutStrChunk h cs 512 >> throwIO e
-    Right (ds, es, nl') -> do
+-- As in GHC, if evaluating a chunk throws an exception, the uncommitted
+-- characters in that chunk are discarded.
+hPutStrLB :: Handle -> String -> IO ()
+hPutStrLB h [] = return ()
+hPutStrLB h cs =
+  case splitLine cs 512 of
+    (ds, es) -> do
       withHandleWr h $ \ p -> mapM_ (chkOrd h (\ i -> c_putb i p)) ds
-      hPutStrLB h nl' es
-
--- Write at most n characters one by one (synchronous exception fallback).
--- The string comes before the count so primRnfNoErr cannot unfold the count.
-hPutStrChunk :: Handle -> String -> Int -> IO ()
-hPutStrChunk _ [] _ = return ()
-hPutStrChunk h (c:cs) n = do
-  hPutChar h c
-  when (n > 1) $ hPutStrChunk h cs (n - 1)
+      hPutStrLB h es
 
 chkOrd :: Handle -> (Int -> IO ()) -> Char -> IO ()
 chkOrd h put c
@@ -201,17 +184,14 @@ chkOrd h put c
   where i = ord c
 
 -- Split off at most n characters, ending after the first newline.
--- If nl is True and the string ends within the chunk, append '\n' to the
--- chunk and return False so hPutStrLn writes the line and its newline
--- under a single lock.
 -- All characters in the first component will have been evaluated.
 -- NOTE: The string comes first so that a partial application to just
 -- the count does not reduce; primRnfNoErr would unfold that forever.
-splitLine :: String -> Int -> Bool -> (String, String, Bool)
-splitLine [] _ nl = if nl then ("\n", [], False) else ([], [], False)
-splitLine (c:cs) n nl
-  | c == '\n' || n <= 1 = ([c], cs, nl)
-  | otherwise = case splitLine cs (n - 1) nl of (ds, es, nl') -> (c:ds, es, nl')
+splitLine :: String -> Int -> (String, String)
+splitLine [] _ = ([], [])
+splitLine (c:cs) n
+  | c == '\n' || n <= 1 = ([c], cs)
+  | otherwise = case splitLine cs (n - 1) of (ds, es) -> (c:ds, es)
 
 putStrLn :: String -> IO ()
 putStrLn = hPutStrLn stdout

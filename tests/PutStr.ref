@@ -2,5 +2,6 @@ structured: 500 cases, 0 mismatches
 random: 300 cases, 0 mismatches
 structured ln: 500 cases, 0 mismatches
 random ln: 300 cases, 0 mismatches
+unbuffered: 40 cases, 0 mismatches
 async kill: killed=True, written=0
 concurrent lines: True
