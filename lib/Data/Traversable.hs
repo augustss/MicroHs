@@ -31,7 +31,7 @@ import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
 import Control.Error
-import Control.Monad(Monad(..), MonadPlus(..), liftM)
+import Control.Monad.Internal(Monad(..), MonadPlus(..), liftM)
 --import Data.Coerce
 import Data.Either
 import Data.Foldable
@@ -41,7 +41,7 @@ import Data.Functor
 import Data.Functor.Const
 import Data.Functor.Identity
 import Data.List_Type
-import qualified Data.List as List
+import qualified Data.OldList as List
 import Data.Maybe
 import Data.Monoid.Internal
 import Data.Ord (Down(..))

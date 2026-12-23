@@ -4,7 +4,7 @@ module Data.Functor.Identity(Identity(..)) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
-import Control.Monad
+import Control.Monad.Internal
 import Data.Bool
 import Data.Coerce
 import Data.Enum

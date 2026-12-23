@@ -45,7 +45,7 @@ import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative(Applicative(..), Alternative(..))
 import Control.Error
-import Control.Monad
+import Control.Monad.Internal
 import Data.Bool
 import Data.Coerce
 import Data.Either
@@ -55,7 +55,7 @@ import Data.Function
 import Data.Functor.Const
 import Data.Functor.Identity
 import Data.List_Type hiding (concatMap)
-import qualified Data.List as List
+import qualified Data.OldList as List
 import Data.Maybe
 import Data.Monoid
 import Data.Monoid.Internal hiding (Max(..), Min(..))
@@ -358,7 +358,7 @@ sequence_ = foldr c (return ())
 asum :: forall (t :: Type -> Type) (f :: Type -> Type) a . (Foldable t, Alternative f) => t (f a) -> f a
 asum = foldr (<|>) empty
 
-msum :: forall (t :: Type -> Type) (m :: Type -> Type) a . (Foldable t, Alternative m, MonadPlus m) => t (m a) -> m a
+msum :: forall (t :: Type -> Type) (m :: Type -> Type) a . (Foldable t, MonadPlus m) => t (m a) -> m a
 msum = asum
 
 concat :: forall (t :: Type -> Type) a . Foldable t => t [a] -> [a]

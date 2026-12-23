@@ -16,6 +16,7 @@ import Data.Data
 import Data.Typeable
 import Foreign.Ptr
 import Foreign.Storable
+import Numeric(log1p, expm1)
 import Text.ParserCombinators.ReadPrec
 import Text.Read.Internal
 import qualified Text.Read.Lex as L

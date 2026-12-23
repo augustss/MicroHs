@@ -17,9 +17,9 @@
 - ignore: {name: Use error, within: [Control.Error]}
 - ignore: {name: Use fst, within: [Data.Functor]}
 - ignore: {name: Use snd, within: [Data.Functor]}
-- ignore: {name: Use unless, within: [Control.Applicative,Control.Monad]}
-- ignore: {name: "Use >>", within: [Control.Monad]}
-- ignore: {name: "Use <$>", within: [Control.Monad]}
+- ignore: {name: Use unless, within: [Control.Applicative,Control.Monad.Internal]}
+- ignore: {name: "Use >>", within: [Control.Monad.Internal]}
+- ignore: {name: "Use <$>", within: [Control.Monad.Internal]}
 - ignore: {name: Use id, within: [Control.Exception.Internal]}
 - ignore: {name: Use bimap, within: [Data.Bifunctor]}
 - ignore: {name: Use first, within: [Data.Bifunctor,Numeric.Natural,Text.ParserCombinators.ReadP,Text.Read.Internal]}
@@ -31,9 +31,9 @@
 - ignore: {name: Use tan, within: [Data.Floating]}
 - ignore: {name: Use fold, within: [Data.Foldable]}
 - ignore: {name: Use elem, within: [Data.Foldable]}
-- ignore: {name: Use elemIndex, within: [Data.List]}
-- ignore: {name: Use elemIndices, within: [Data.List]}
-- ignore: {name: Use insert, within: [Data.List]}
+- ignore: {name: Use elemIndex, within: [Data.OldList]}
+- ignore: {name: Use elemIndices, within: [Data.OldList]}
+- ignore: {name: Use insert, within: [Data.OldList]}
 - ignore: {name: Use negate, within: [Data.Num]}
 - ignore: {name: Use -, within: [Data.Num]}
 - ignore: {name: Use min, within: [Data.Ord]}

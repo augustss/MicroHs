@@ -22,7 +22,7 @@ import Data.Fractional
 import Data.Function
 import Data.Functor
 import Data.Int.Int
-import Data.List
+import Data.OldList
 import Data.Num
 import Data.Ord
 import Data.Tuple

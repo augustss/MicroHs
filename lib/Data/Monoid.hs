@@ -13,7 +13,7 @@ module Data.Monoid(
   ) where
 import qualified Prelude()
 import Control.Applicative
-import Control.Monad
+import Control.Monad.Internal
 import Control.Monad.Fail
 import Data.Bounded
 import Data.Coerce -- needed for deriving

@@ -212,7 +212,7 @@ lexPunc =
 
 -- | The @special@ character class as defined in the Haskell Report.
 isPuncChar :: Char -> Bool
-isPuncChar c = c `elem` ",;()[]{}`"
+isPuncChar c = c `elem` (",;()[]{}`" :: String)
 
 -- ----------------------------------------------------------------------
 -- Symbols
@@ -252,7 +252,7 @@ lexId = do c <- satisfy isIdsChar
   where
           -- Identifiers can start with a '_'
     isIdsChar c = isAlpha c || c == '_'
-    isIdfChar c = isAlphaNum c || c `elem` "_'"
+    isIdfChar c = isAlphaNum c || c `elem` ("_'" :: String)
 
 -- ---------------------------------------------------------------------------
 -- Lexing character literals

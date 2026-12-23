@@ -13,14 +13,14 @@ import Primitives
 import Control.Applicative
 import Control.Error
 import Control.Exception.Internal(mask, onException)
-import Control.Monad
+import Control.Monad.Internal
 import Control.Monad.Fail
 import Data.Bool
 import Data.Char
 import Data.Enum
 import Data.Eq
 import Data.Function
-import Data.List
+import Data.OldList
 import Data.Ord
 import Data.Tuple
 import {-# SOURCE #-} Data.Typeable
