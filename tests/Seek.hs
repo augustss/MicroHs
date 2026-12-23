@@ -381,3 +381,71 @@ runTests fn = do
   hlz <- addLZ77 hlz0
   expectIllegal "setsize lz77" (hSetFileSize hlz 0)
   hClose hlz
+
+  putStrLn "=== hIsEOF ==="
+  let _ = isEOF :: IO Bool
+  -- Empty file
+  writeFile fn ""
+  he0 <- openFile fn ReadMode
+  print =<< hIsEOF he0
+  print =<< hIsEOF he0
+  hClose he0
+
+  -- Text file with ASCII + multi-byte UTF-8, repeated hIsEOF & hLookAhead
+  writeFile fn "a\955"
+  he1 <- openFile fn ReadMode
+  print =<< hIsEOF he1
+  print =<< hIsEOF he1
+  print =<< hLookAhead he1
+  print =<< hIsEOF he1
+  print =<< hGetChar he1
+  print =<< hIsEOF he1
+  print =<< hIsEOF he1
+  print =<< hGetChar he1
+  print =<< hIsEOF he1
+  print =<< hIsEOF he1
+  hClose he1
+
+  -- Binary file: hIsEOF must preserve hTell position
+  writeBinaryFile fn "xy"
+  he2 <- openBinaryFile fn ReadMode
+  print =<< hIsEOF he2
+  print =<< hTell he2
+  print =<< hGetChar he2
+  print =<< hIsEOF he2
+  print =<< hTell he2
+  print =<< hGetChar he2
+  print =<< hIsEOF he2
+  print =<< hTell he2
+  hClose he2
+
+  -- Buffered handle
+  he30 <- openBinaryFile fn ReadMode
+  he3 <- addBuffer (BlockBuffering (Just 4)) he30
+  print =<< hIsEOF he3
+  print =<< readN he3 2
+  print =<< hIsEOF he3
+  hClose he3
+
+  -- Memory handle (empty and non-empty)
+  withByteStringHandle (bsFromStr "") $ \ hm ->
+    print =<< hIsEOF hm
+  withByteStringHandle (bsFromStr "z") $ \ hm -> do
+    print =<< hIsEOF hm
+    print =<< hGetChar hm
+    print =<< hIsEOF hm
+
+  -- Error cases: closed, semi-closed, WriteMode, AppendMode, stdout, stderr
+  expectIllegal "eof closed" (hIsEOF he0)
+  hesc <- openFile fn ReadMode
+  cs_eof <- hGetContents hesc
+  expectIllegal "eof semiclosed" (hIsEOF hesc)
+  print (length cs_eof)
+  hew <- openFile fn WriteMode
+  expectIllegal "eof writemode" (hIsEOF hew)
+  hClose hew
+  hea <- openFile fn AppendMode
+  expectIllegal "eof appendmode" (hIsEOF hea)
+  hClose hea
+  expectIllegal "eof stdout" (hIsEOF stdout)
+  expectIllegal "eof stderr" (hIsEOF stderr)

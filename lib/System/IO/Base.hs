@@ -6,6 +6,7 @@ module System.IO.Base(
   stdin, stdout, stderr,
   hGetChar, hPutChar,
   hLookAhead,
+  hIsEOF, isEOF,
   putChar, getChar,
   hClose, hFlush,
   openFile, openFileM,
@@ -126,6 +127,25 @@ hLookAhead h = withHandleRd h $ \ p -> do
   c <- hGetCharB h p
   c_ungetb (ord c) p
   return c
+
+hIsEOF :: Handle -> IO Bool
+hIsEOF h =
+  withHandleLocked h $ \ st p ->
+    case st of
+      HRead      -> go p
+      HReadWrite -> go p
+      _          -> ioError (mkIOError illegalOperationErrorType "hIsEOF" (Just h) Nothing)
+  where
+    go p = do
+      c <- c_getb p
+      if c == (-1::Int) then
+        return True
+      else do
+        c_ungetb c p
+        return False
+
+isEOF :: IO Bool
+isEOF = hIsEOF stdin
 
 hPutChar :: Handle -> Char -> IO ()
 hPutChar h c = chkOrd h (withHandleWr h . c_putb) c

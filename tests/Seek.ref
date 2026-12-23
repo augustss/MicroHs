@@ -195,3 +195,38 @@ setsize mem rd: illegal=True
 setsize neg: err=True
 setsize huge: err=True
 setsize lz77: illegal=True
+=== hIsEOF ===
+True
+True
+False
+False
+'a'
+False
+'a'
+False
+False
+'\955'
+True
+True
+False
+0
+'x'
+False
+1
+'y'
+True
+2
+False
+"xy"
+True
+True
+False
+'z'
+True
+eof closed: illegal=True
+eof semiclosed: illegal=True
+2
+eof writemode: illegal=True
+eof appendmode: illegal=True
+eof stdout: illegal=True
+eof stderr: illegal=True

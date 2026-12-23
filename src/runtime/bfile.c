@@ -878,7 +878,18 @@ readb_fd(uint8_t *buf, size_t size, BFILE *bp)
 {
   struct BFILE_fd *p = (struct BFILE_fd *)bp;
   CHECKBFILE(bp, getb_fd);
-  return read(p->fd, buf, size);
+  if (size == 0)
+    return 0;
+  if (p->unget >= 0) {
+    buf[0] = (uint8_t)p->unget;
+    p->unget = -1;
+    if (size == 1)
+      return 1;
+    ssize_t n = read(p->fd, buf + 1, size - 1);
+    return n > 0 ? 1 + (size_t)n : 1;
+  }
+  ssize_t n = read(p->fd, buf, size);
+  return n > 0 ? (size_t)n : 0;
 }
 
 size_t
