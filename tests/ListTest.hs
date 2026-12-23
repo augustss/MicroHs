@@ -15,6 +15,21 @@ oldElem = OldList.elem
 oldMapAccumL :: (s -> a -> (s, b)) -> s -> [a] -> (s, [b])
 oldMapAccumL = OldList.mapAccumL
 
+-- Unannotated top-level and local where-bindings with Foldable + OverloadedStrings
+topElem c = c `elem` "abc"
+
+whereElem :: String -> Bool
+whereElem (c:s) = isSym c && all isSym s
+  where isSym x = x `elem` "abc"
+whereElem [] = True
+
+nestedElem (c:s) = isSym c && all isSym s
+  where isSym x = x `elem` "abc"
+nestedElem [] = True
+
+-- Unannotated polymorphic Foldable binding must stay polymorphic (not default to [])
+polyLen x = length x
+
 main :: IO ()
 main = do
   print $ sum [1, 2, 3 :: Int]
@@ -75,3 +90,8 @@ main = do
   -- Defaulting of Foldable/Traversable with OverloadedStrings on mapM_/mapM
   mapM_ print "hi"
   putStrLn =<< mapM return "ok"
+  -- Unannotated top-level and local bindings with Foldable defaulting
+  print (topElem 'a', topElem 'z')
+  print (whereElem "ab", whereElem "az")
+  print (nestedElem "ab", nestedElem "az")
+  print (polyLen [1, 2, 3 :: Int], polyLen (Just (1 :: Int)))
