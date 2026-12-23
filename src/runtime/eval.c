@@ -865,6 +865,7 @@ enum node_tag { D_NONE,
                 T_IO_MKJITSTUB, T_IO_SETJITREF, T_IO_FFINODE, T_IO_PTRTONODE,
                 T_COMPILE,
                 T_IO_ENGINEID, T_IO_NEWENGINE, T_IO_SENDENGINE, T_IO_MAILBOX, T_IO_STDMVAR,
+                T_FPFINENV, T_FPFINALIZE,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -1385,6 +1386,13 @@ enum fptype {
  * The scan phase will traverse the struct final chain and run
  * the finalizer, and free associated structs.
  */
+struct cfinal {
+  struct cfinal *next;
+  HsFunPtr       final;
+  void          *env;
+  bool           has_env;
+};
+
 struct final {
   struct final  *next;      /* the next finalizer */
   HsFunPtr       final;     /* function to call to release resource */
@@ -1394,6 +1402,7 @@ struct final {
   struct forptr *back;      /* back pointer to the first forptr */
   short          marked;    /* mark bit for GC */
   enum fptype    fptype;    /* what kind of foreign pointer */
+  struct cfinal *extra_finals; /* additional C / env finalizers, run LIFO before 'final' */
 };
 
 /*
@@ -5181,6 +5190,8 @@ struct {
   { "fp2p", T_FP2P, 1 },
   { "fpnew", T_FPNEW, 2 },
   { "fpfin", T_FPFIN, 3 },
+  { "fpfinenv", T_FPFINENV, 4 },
+  { "fpfinalize", T_FPFINALIZE, 2 },
   //  { "fpstr", T_FPSTR },
   { "fp2bs", T_FP2BS, 2 },
   { "bs2fp", T_BS2FP, 1 },
@@ -6187,6 +6198,61 @@ mark(struct engine *eng, NODEPTR *np)
   eng->num_marked += marked;
 }
 
+static void
+clear_c_finalizers(struct final *fin)
+{
+  struct cfinal *cf = fin->extra_finals;
+  fin->extra_finals = 0;
+  fin->final = 0;
+  while (cf) {
+    struct cfinal *next = cf->next;
+    FREE(cf);
+    cf = next;
+  }
+}
+
+static void
+add_c_finalizer(struct final *fin, HsFunPtr f, void *env, bool has_env)
+{
+  if (!has_env && fin->final == 0 && fin->extra_finals == 0) {
+    fin->final = f;
+  } else {
+    struct cfinal *cf = mmalloc(sizeof(struct cfinal));
+    cf->next = fin->extra_finals;
+    cf->final = f;
+    cf->env = env;
+    cf->has_env = has_env;
+    fin->extra_finals = cf;
+  }
+}
+
+static void
+run_c_finalizers(struct final *fin)
+{
+  struct cfinal *cf = fin->extra_finals;
+  HsFunPtr f0 = fin->final;
+  fin->extra_finals = 0;
+  fin->final = 0;
+  while (cf) {
+    struct cfinal *next = cf->next;
+    if (cf->final) {
+      if (cf->has_env) {
+        void (*fe)(void *, void *) = (void (*)(void *, void *))cf->final;
+        (*fe)(cf->env, fin->arg);
+      } else {
+        void (*f)(void *) = (void (*)(void *))cf->final;
+        (*f)(fin->arg);
+      }
+    }
+    FREE(cf);
+    cf = next;
+  }
+  if (f0) {
+    void (*f)(void *) = (void (*)(void *))f0;
+    (*f)(fin->arg);
+  }
+}
+
 /* Perform a garbage collection:
    - Mark nodes from the stack
    - Mark permanent arrays
@@ -6390,13 +6456,7 @@ gc(struct engine *eng)
         if (eng->num_bs_alloc - eng->num_bs_free > eng->num_bs_alloc_max)
           eng->num_bs_alloc_max = eng->num_bs_alloc - eng->num_bs_free;
       }
-      void (*f)(void *) = (void (*)(void *))fin->final;
-      //printf("forptr free fin=%p, f=%p", fin, f);
-      //fflush(stdout);
-      if (f) {
-        //printf("finalizer fin=%p final=%p\n", fin, f);
-        (*f)(fin->arg);
-      }
+      run_c_finalizers(fin);
       for (struct forptr *p = fin->back; p; ) {
         struct forptr *q = p->next;
         //printf("free fp=%p\n", p);
@@ -6794,6 +6854,56 @@ void
 poke_size_t(size_t *p, value_t w)
 {
   *p = (size_t)w;
+}
+
+static INLINE
+value_t
+peek_wchar(wchar_t *p)
+{
+  return (value_t)*p;
+}
+
+static INLINE
+void
+poke_wchar(wchar_t *p, value_t w)
+{
+  *p = (wchar_t)w;
+}
+
+#if !defined(_WIN32) && defined(WANT_TIME) && WANT_TIME
+typedef useconds_t mhs_useconds_t;
+typedef suseconds_t mhs_suseconds_t;
+#else
+typedef unsigned int mhs_useconds_t;
+typedef long mhs_suseconds_t;
+#endif
+
+static INLINE
+uvalue_t
+peek_useconds(mhs_useconds_t *p)
+{
+  return (uvalue_t)*p;
+}
+
+static INLINE
+void
+poke_useconds(mhs_useconds_t *p, uvalue_t w)
+{
+  *p = (mhs_useconds_t)w;
+}
+
+static INLINE
+value_t
+peek_suseconds(mhs_suseconds_t *p)
+{
+  return (value_t)*p;
+}
+
+static INLINE
+void
+poke_suseconds(mhs_suseconds_t *p, value_t w)
+{
+  *p = (mhs_suseconds_t)w;
 }
 
 #if WANT_FLOAT32
@@ -10291,8 +10401,47 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       //printf("T_FPFIN xfp=%p\n", xfp);
       HsFunPtr xp = evalfunptr(eng, STKARG(0));
       //printf("T_FPFIN yp=%p\n", yp);
-      xfp->finalizer->final = xp;
+      if (xp == 0) {
+        clear_c_finalizers(xfp->finalizer);
+      } else {
+        add_c_finalizer(xfp->finalizer, xp, 0, false);
+      }
       POPN(3);
+      GOPAIRUNIT;
+    }
+  case T_FPFINENV:
+    {
+      CHECK(4);
+      struct forptr *xfp = evalforptr(eng, STKARG(2));
+      void *envp = evalptr(eng, STKARG(1));
+      HsFunPtr xp = evalfunptr(eng, STKARG(0));
+      if (xp != 0)
+        add_c_finalizer(xfp->finalizer, xp, envp, true);
+      POPN(4);
+      GOPAIRUNIT;
+    }
+  case T_FPFINALIZE:
+    {
+      CHECK(2);
+      struct forptr *xfp = evalforptr(eng, STKARG(0));
+      struct final *fin = xfp->finalizer;
+      bool found;
+      do {
+        found = false;
+        for (struct weak_ptr *wp = eng->allweaks; wp; wp = wp->next) {
+          if (is_NIL(wp->key))
+            continue;
+          NODEPTR k = indir(&wp->key);
+          if (get_XTAG(k) == D_FORPTR && FORPTR(k)->finalizer == fin &&
+              !is_NIL(wp->finalize)) {
+            finalize_weak_ptr(eng, wp);
+            found = true;
+            break;
+          }
+        }
+      } while (found);
+      run_c_finalizers(fin);
+      POPN(2);
       GOPAIRUNIT;
     }
   case T_IO_GC:
@@ -12853,15 +13002,20 @@ free_engine_ex(struct engine *eng, bool clean)
    * memory even on ERR teardown so ByteStrings/Integers do not leak. */
   for (struct final *fin = eng->final_root; fin; ) {
     struct final *next = fin->next;
-    if (clean ||
-        (fin->fptype == FP_BSTR && fin->final == (HsFunPtr)FREE)
+    if (clean) {
+      run_c_finalizers(fin);
+    } else if ((fin->fptype == FP_BSTR && fin->final == (HsFunPtr)FREE)
 #if WANT_GMP || WANT_IMATH
         || (fin->fptype == FP_MPZ && fin->final == (HsFunPtr)free_mpz)
 #endif
        ) {
-      void (*f)(void *) = (void (*)(void *))fin->final;
+      HsFunPtr f0 = fin->final;
+      clear_c_finalizers(fin);
+      void (*f)(void *) = (void (*)(void *))f0;
       if (f)
         (*f)(fin->arg);
+    } else {
+      clear_c_finalizers(fin);
     }
     for (struct forptr *p = fin->back; p; ) {
       struct forptr *q = p->next;
@@ -14212,6 +14366,7 @@ from_t mhs_memcpy(struct engine *eng, int s) { memcpy(mhs_to_Ptr(eng, s, 0), mhs
 from_t mhs_strlen(struct engine *eng, int s) { return mhs_from_CSize(eng, s, 1, strlen(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_strcpy(struct engine *eng, int s) { strcpy(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
 from_t mhs_memmove(struct engine *eng, int s) { memmove(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_CSize(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
+from_t mhs_memset(struct engine *eng, int s) { memset(mhs_to_Ptr(eng, s, 0), mhs_to_CInt(eng, s, 1), mhs_to_CSize(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_peekPtr(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 1, peekPtr(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_peekWord(struct engine *eng, int s) { return mhs_from_Word(eng, s, 1, peekWord(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_pokePtr(struct engine *eng, int s) { pokePtr(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
@@ -14262,6 +14417,12 @@ from_t mhs_peek_ullong(struct engine *eng, int s) { return mhs_from_CULLong(eng,
 from_t mhs_poke_ullong(struct engine *eng, int s) { poke_ullong(mhs_to_Ptr(eng, s, 0), mhs_to_CULLong(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
 from_t mhs_peek_size_t(struct engine *eng, int s) { return mhs_from_CSize(eng, s, 1, peek_size_t(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_poke_size_t(struct engine *eng, int s) { poke_size_t(mhs_to_Ptr(eng, s, 0), mhs_to_CSize(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
+from_t mhs_peek_wchar(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, peek_wchar(mhs_to_Ptr(eng, s, 0))); }
+from_t mhs_poke_wchar(struct engine *eng, int s) { poke_wchar(mhs_to_Ptr(eng, s, 0), mhs_to_Int(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
+from_t mhs_peek_useconds(struct engine *eng, int s) { return mhs_from_Word(eng, s, 1, peek_useconds(mhs_to_Ptr(eng, s, 0))); }
+from_t mhs_poke_useconds(struct engine *eng, int s) { poke_useconds(mhs_to_Ptr(eng, s, 0), mhs_to_Word(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
+from_t mhs_peek_suseconds(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, peek_suseconds(mhs_to_Ptr(eng, s, 0))); }
+from_t mhs_poke_suseconds(struct engine *eng, int s) { poke_suseconds(mhs_to_Ptr(eng, s, 0), mhs_to_Int(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
 #if WANT_FLOAT32
 from_t mhs_peek_flt32(struct engine *eng, int s) { return mhs_from_Float(eng, s, 1, peek_flt32(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_poke_flt32(struct engine *eng, int s) { poke_flt32(mhs_to_Ptr(eng, s, 0), mhs_to_Float(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
@@ -14276,6 +14437,9 @@ from_t mhs_sizeof_int(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0
 from_t mhs_sizeof_llong(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, sizeof(long long)); }
 from_t mhs_sizeof_long(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, sizeof(long)); }
 from_t mhs_sizeof_size_t(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, sizeof(size_t)); }
+from_t mhs_sizeof_wchar(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, sizeof(wchar_t)); }
+from_t mhs_sizeof_useconds(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, sizeof(mhs_useconds_t)); }
+from_t mhs_sizeof_suseconds(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, sizeof(mhs_suseconds_t)); }
 #if WANT_DIR
 from_t mhs_closedir(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, closedir(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_opendir(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 1, opendir(mhs_to_Ptr(eng, s, 0))); }
@@ -14659,6 +14823,7 @@ const struct ffi_entry ffi_table[] = {
   { "malloc", 1, mhs_malloc},
   { "memcpy", 3, mhs_memcpy},
   { "memmove", 3, mhs_memmove},
+  { "memset", 3, mhs_memset},
   { "strlen", 1, mhs_strlen},
   { "strcpy", 2, mhs_strcpy},
   { "peekPtr", 1, mhs_peekPtr},
@@ -14711,12 +14876,21 @@ const struct ffi_entry ffi_table[] = {
   { "poke_ullong", 2, mhs_poke_ullong},
   { "poke_ulong", 2, mhs_poke_ulong},
   { "poke_size_t", 2, mhs_poke_size_t},
+  { "peek_wchar", 1, mhs_peek_wchar},
+  { "poke_wchar", 2, mhs_poke_wchar},
+  { "peek_useconds", 1, mhs_peek_useconds},
+  { "poke_useconds", 2, mhs_poke_useconds},
+  { "peek_suseconds", 1, mhs_peek_suseconds},
+  { "poke_suseconds", 2, mhs_poke_suseconds},
   { "sizeof_char", 0, mhs_sizeof_char},
   { "sizeof_short", 0, mhs_sizeof_short},
   { "sizeof_int", 0, mhs_sizeof_int},
   { "sizeof_llong", 0, mhs_sizeof_llong},
   { "sizeof_long", 0, mhs_sizeof_long},
   { "sizeof_size_t", 0, mhs_sizeof_size_t},
+  { "sizeof_wchar", 0, mhs_sizeof_wchar},
+  { "sizeof_useconds", 0, mhs_sizeof_useconds},
+  { "sizeof_suseconds", 0, mhs_sizeof_suseconds},
 #if WANT_DIR
   { "c_d_name", 1, mhs_c_d_name},
   { "closedir", 1, mhs_closedir},

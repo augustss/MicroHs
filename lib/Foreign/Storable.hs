@@ -301,6 +301,9 @@ foreign import ccall unsafe "sizeof_int" c_sizeof_int :: IO Int
 foreign import ccall unsafe "sizeof_long" c_sizeof_long :: IO Int
 foreign import ccall unsafe "sizeof_llong" c_sizeof_llong :: IO Int
 foreign import ccall unsafe "sizeof_size_t" c_sizeof_size_t :: IO Int
+foreign import ccall unsafe "sizeof_wchar" c_sizeof_wchar :: IO Int
+foreign import ccall unsafe "sizeof_useconds" c_sizeof_useconds :: IO Int
+foreign import ccall unsafe "sizeof_suseconds" c_sizeof_suseconds :: IO Int
 charSize :: Int
 charSize = primPerformIO c_sizeof_char
 shortSize :: Int
@@ -313,8 +316,48 @@ llongSize :: Int
 llongSize = primPerformIO c_sizeof_llong
 sizeTSize :: Int
 sizeTSize = primPerformIO c_sizeof_size_t
+wcharSize :: Int
+wcharSize = primPerformIO c_sizeof_wchar
+usecondsSize :: Int
+usecondsSize = primPerformIO c_sizeof_useconds
+susecondsSize :: Int
+susecondsSize = primPerformIO c_sizeof_suseconds
+
+foreign import ccall unsafe "peek_wchar" c_peek_wchar :: Ptr () -> IO Int
+foreign import ccall unsafe "poke_wchar" c_poke_wchar :: Ptr () -> Int -> IO ()
+
+instance Storable CWchar where
+  sizeOf    _ = wcharSize
+  alignment _ = wcharSize
+  peek p      = c_peek_wchar (castPtr p) `primBind` \ w -> primReturn (CWchar w)
+  poke p (CWchar w) = c_poke_wchar (castPtr p) w
+
+foreign import ccall unsafe "peek_useconds" c_peek_useconds :: Ptr () -> IO Word
+foreign import ccall unsafe "poke_useconds" c_poke_useconds :: Ptr () -> Word -> IO ()
+
+instance Storable CUSeconds where
+  sizeOf    _ = usecondsSize
+  alignment _ = usecondsSize
+  peek p      = c_peek_useconds (castPtr p) `primBind` \ w -> primReturn (CUSeconds w)
+  poke p (CUSeconds w) = c_poke_useconds (castPtr p) w
+
+foreign import ccall unsafe "peek_suseconds" c_peek_suseconds :: Ptr () -> IO Int
+foreign import ccall unsafe "poke_suseconds" c_poke_suseconds :: Ptr () -> Int -> IO ()
+
+instance Storable CSUSeconds where
+  sizeOf    _ = susecondsSize
+  alignment _ = susecondsSize
+  peek p      = c_peek_suseconds (castPtr p) `primBind` \ w -> primReturn (CSUSeconds w)
+  poke p (CSUSeconds w) = c_poke_suseconds (castPtr p) w
 
 deriving newtype instance Storable IntPtr
 deriving newtype instance Storable WordPtr
 deriving newtype instance Storable CBool
 deriving newtype instance Storable CClock
+deriving newtype instance Storable CPtrdiff
+deriving newtype instance Storable CSSize
+deriving newtype instance Storable CIntPtr
+deriving newtype instance Storable CUIntPtr
+deriving newtype instance Storable CIntMax
+deriving newtype instance Storable CUIntMax
+deriving newtype instance Storable CSigAtomic

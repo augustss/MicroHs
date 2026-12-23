@@ -540,7 +540,7 @@ cString str = '"' : concatMap esc str ++ "\""
 -- a threaded wrapper.
 runtimeStdC :: [String]
 runtimeStdC =
-  [ "calloc", "fopen", "free", "getenv", "malloc", "memcpy", "memmove",
+  [ "calloc", "fopen", "free", "getenv", "malloc", "memcpy", "memmove", "memset",
     "putchar", "realloc", "remove", "strcpy", "strlen", "system" ]
 
 -- These are already in the runtime (matching ffi_table in eval.c)
@@ -549,7 +549,7 @@ runtimeFFI = [
   "GETRAW", "GETTIMEMICRO", "GETBOOTTIMEMICRO", "acos", "add_FILE", "add_fd", "open", "add_utf8", "add_buf", "add_crlf",
   "asin", "atan", "atan2", "calloc", "closeb", "&closeb",
   "cos", "exp", "flushb", "fopen", "free", "&free", "getb", "getenv", "isattyb", "filesizeb", "setfilesizeb", "seekb", "bfile_fd", "bfile_is_text", "islinux", "ismacos", "ismingw", "iswindows", "wantOverflow", "log", "malloc",
-  "md5Array", "md5BFILE", "md5String", "memcpy", "memmove", "realloc", "strlen", "strcpy",
+  "md5Array", "md5BFILE", "md5String", "memcpy", "memmove", "memset", "realloc", "strlen", "strcpy",
   "putb", "putchar", "sin", "sqrt", "system", "tan", "tmpname", "ungetb", "remove",
   "acosf", "asinf", "atanf", "atan2f", "cosf", "expf", "logf", "sinf", "sqrtf", "tanf",
   "scalbn", "scalbnf", "pow", "powf",
@@ -569,9 +569,11 @@ runtimeFFI = [
   "peek_ulong", "poke_ulong", "peek_long", "poke_long",
   "peek_ullong", "poke_ullong", "peek_llong", "poke_llong",
   "peek_size_t", "poke_size_t",
+  "peek_wchar", "poke_wchar", "peek_useconds", "poke_useconds", "peek_suseconds", "poke_suseconds",
   "peek_flt32", "poke_flt32",
   "peek_flt64", "poke_flt64",
   "sizeof_char", "sizeof_short", "sizeof_int", "sizeof_long", "sizeof_llong", "sizeof_size_t",
+  "sizeof_wchar", "sizeof_useconds", "sizeof_suseconds",
   "opendir", "closedir", "readdir", "c_d_name", "chdir", "mkdir", "getcwd",
   "getcpu",
   "get_mem", "openb_rd_mem", "openb_wr_mem",

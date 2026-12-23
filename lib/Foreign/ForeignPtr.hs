@@ -1,11 +1,15 @@
 module Foreign.ForeignPtr (
   ForeignPtr,
   FinalizerPtr,
+  FinalizerEnvPtr,
   newForeignPtr,
   newForeignPtr_,
   addForeignPtrFinalizer,
+  newForeignPtrEnv,
+  addForeignPtrFinalizerEnv,
+  addForeignPtrConcFinalizer,
   withForeignPtr,
-  -- finalizeForeignPtr,
+  finalizeForeignPtr,
   touchForeignPtr,
   castForeignPtr,
   plusForeignPtr,
@@ -22,6 +26,7 @@ import Foreign.Ptr
 import Foreign.Storable
 import Foreign.Marshal.Alloc
 import Foreign.Marshal.Array
+import System.Mem.Weak(addFinalizer)
 
 instance Eq (ForeignPtr a) where
     p == q  =  unsafeForeignPtrToPtr p == unsafeForeignPtrToPtr q
@@ -55,14 +60,29 @@ mallocForeignPtrArray0 size = do
 addForeignPtrFinalizer :: FinalizerPtr a -> ForeignPtr a -> IO ()
 addForeignPtrFinalizer = primAddFinalizer
 
+addForeignPtrFinalizerEnv :: FinalizerEnvPtr env a -> Ptr env -> ForeignPtr a -> IO ()
+addForeignPtrFinalizerEnv = primAddFinalizerEnv
+
 newForeignPtr :: FinalizerPtr a -> Ptr a -> IO (ForeignPtr a)
 newForeignPtr f p = do
   fp <- newForeignPtr_ p
   addForeignPtrFinalizer f fp
   return fp
 
+newForeignPtrEnv :: FinalizerEnvPtr env a -> Ptr env -> Ptr a -> IO (ForeignPtr a)
+newForeignPtrEnv f env p = do
+  fp <- newForeignPtr_ p
+  addForeignPtrFinalizerEnv f env fp
+  return fp
+
+addForeignPtrConcFinalizer :: ForeignPtr a -> IO () -> IO ()
+addForeignPtrConcFinalizer = addFinalizer
+
 newForeignPtr_ :: Ptr a -> IO (ForeignPtr a)
 newForeignPtr_ = primNewForeignPtr
+
+finalizeForeignPtr :: ForeignPtr a -> IO ()
+finalizeForeignPtr = primFinalizeForeignPtr
 
 withForeignPtr :: ForeignPtr a -> (Ptr a -> IO b) -> IO b
 withForeignPtr fp io = do

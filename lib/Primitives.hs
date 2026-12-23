@@ -350,6 +350,12 @@ primNewForeignPtr = _primitive "fpnew"
 primAddFinalizer :: FunPtr (Ptr a -> IO ()) -> ForeignPtr a -> IO ()
 primAddFinalizer = _primitive "fpfin"
 
+primAddFinalizerEnv :: FunPtr (Ptr env -> Ptr a -> IO ()) -> Ptr env -> ForeignPtr a -> IO ()
+primAddFinalizerEnv = _primitive "fpfinenv"
+
+primFinalizeForeignPtr :: ForeignPtr a -> IO ()
+primFinalizeForeignPtr = _primitive "fpfinalize"
+
 -- Run the IO action somewhat atomically.
 -- This means that it is guaranteed an uninterrupted slice.
 -- This is used for atomicModifyIORef which has a very bounded amount of work,

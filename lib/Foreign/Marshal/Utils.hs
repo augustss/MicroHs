@@ -9,6 +9,7 @@ module Foreign.Marshal.Utils (
   withMany,
   copyBytes,
   moveBytes,
+  fillBytes,
 ) where
 import qualified Prelude()
 import Primitives(IO)
@@ -17,8 +18,11 @@ import Data.Bool
 import Data.Eq(Eq(..))
 import Data.Function(($))
 import Data.Int(Int)
+import Data.Integral(fromIntegral)
 import Data.Maybe
 import Data.Num
+import Data.Ord((>))
+import Data.Word.Word8(Word8)
 import Foreign.Marshal.Alloc
 import Foreign.C.Types
 import Foreign.Ptr
@@ -69,9 +73,15 @@ withMany wth (x : xs) f =
 
 foreign import ccall unsafe "memcpy"  c_memcpy  :: Ptr () -> Ptr () -> CSize -> IO ()
 foreign import ccall unsafe "memmove" c_memmove :: Ptr () -> Ptr () -> CSize -> IO ()
+foreign import ccall unsafe "memset"  c_memset  :: Ptr () -> CInt -> CSize -> IO ()
 
-copyBytes :: forall a b . Ptr a -> Ptr a -> Int -> IO ()
+copyBytes :: forall a . Ptr a -> Ptr a -> Int -> IO ()
 copyBytes p q i = c_memcpy (castPtr p) (castPtr q) (intToCSize i)
 
-moveBytes :: forall a b . Ptr a -> Ptr a -> Int -> IO ()
+moveBytes :: forall a . Ptr a -> Ptr a -> Int -> IO ()
 moveBytes p q i = c_memmove (castPtr p) (castPtr q) (intToCSize i)
+
+fillBytes :: forall a . Ptr a -> Word8 -> Int -> IO ()
+fillBytes dest val size =
+  when (size > 0) $
+    c_memset (castPtr dest) (fromIntegral val) (intToCSize size)

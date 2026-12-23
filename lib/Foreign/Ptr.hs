@@ -60,7 +60,7 @@ plusPtr p i = primIntToPtr (primPtrToInt p `primIntAdd` i)
 
 alignPtr :: forall a . Ptr a -> Int -> Ptr a
 alignPtr p i =
-  case primIntRem (primPtrToInt p) i of
+  case primWordToInt (primWordRem (primPtrToWord p) (primIntToWord i)) of
     (0::Int) -> p
     n -> plusPtr p (i `primIntSub` n)
 
