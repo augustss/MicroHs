@@ -29,6 +29,7 @@ import Control.Exception.Base
 import Control.Exception.Internal
 import Control.Monad
 import Control.Monad.Fail
+import Control.Monad.Internal
 import Control.Monad.IO.Class
 import Control.Monad.ST
 import Control.Monad.ST.Lazy
@@ -103,6 +104,7 @@ import Data.Maybe_Type
 import Data.Monoid
 import Data.Monoid.Internal
 import Data.Num
+import Data.OldList
 import Data.Ord
 import Data.Orphans
 import Data.Ordering_Type

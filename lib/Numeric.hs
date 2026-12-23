@@ -19,8 +19,10 @@ module Numeric(
   readFloat,
   lexDigits,
   fromRat,
+  Floating(..),
   ) where
 import qualified Prelude(); import MiniPrelude
+import Data.Floating
 import Data.Fractional
 import Data.Integer_Type
 import Data.Ratio

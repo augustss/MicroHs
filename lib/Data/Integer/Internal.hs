@@ -18,7 +18,7 @@ module Data.Integer.Internal(
   ) where
 import qualified Prelude()
 import Primitives
-import Control.Monad
+import Control.Monad.Internal
 import Data.Bool
 import Data.Eq
 import Data.Function

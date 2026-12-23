@@ -118,6 +118,7 @@ library base
         Data.Maybe
         Data.Monoid
         Data.Num
+        Data.OldList
         Data.Ord
         Data.Proxy
         Data.Ratio
@@ -256,6 +257,7 @@ library base
         Control.Exception.Internal.Set
         Control.Exception.Internal.TVar
         Control.Exception.Internal.TransactionLog
+        Control.Monad.Internal
 --        Control.Monad.ST_Type
         Data.Bits.Base
         Data.Bool_Type

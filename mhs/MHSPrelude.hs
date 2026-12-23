@@ -36,6 +36,7 @@ module MHSPrelude(
   module System.IO.Base,
   module Text.Read,
   module Text.Show,
+  default Foldable,
   first, second,
   _usingMhs, _wordSize,
   _isWindows,
@@ -64,6 +65,7 @@ import Data.Either(Either(..), either)
 import Data.Enum(Enum(..))
 import Data.Eq(Eq(..))
 import Data.Float(Float)
+import Data.Foldable(Foldable)
 import Data.Fractional(Fractional(..), (^^), realToFrac)
 import Data.Function(id, const, (.), flip, ($), seq, ($!), until, asTypeOf)
 import Data.Functor(Functor(..), (<$>))
@@ -102,6 +104,8 @@ import Control.Exception(Exception, throw)
 -- So we can detect mhs vs ghc
 _usingMhs :: Bool
 _usingMhs = True
+
+default Foldable ([])
 
 -------
 

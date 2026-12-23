@@ -1,13 +1,13 @@
 module Data.Foldable.Internal(module Data.Foldable.Internal) where
 import qualified Prelude()
 import Control.Applicative
-import Control.Monad
+import Control.Monad.Internal
 import Data.Bool
 import Data.Function
 import Data.Functor
 import Data.Maybe_Type
 import Data.Monoid.Internal hiding (Max(..), Min(..))
-import Data.List
+import Data.OldList
 import Data.Ord
 import {-# SOURCE #-} Data.Typeable
 

@@ -23,6 +23,7 @@ module MiniPrelude(
   module Data.Word,
   module System.IO.Base,
   module Text.Show,
+  default Foldable,
   _usingMhs, _wordSize, _isWindows,
   ) where
 import qualified Prelude()
@@ -34,6 +35,7 @@ import Data.Char
 import Data.Enum
 import Data.Eq
 import Data.Either
+import Data.Foldable(Foldable)
 import Data.Function
 import Data.Functor
 import Data.Ord
@@ -63,3 +65,5 @@ import Primitives(_wordSize, _isWindows)
 -- So we can detect mhs vs ghc
 _usingMhs :: Bool
 _usingMhs = True
+
+default Foldable ([])

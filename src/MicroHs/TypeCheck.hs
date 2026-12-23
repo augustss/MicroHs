@@ -1686,15 +1686,28 @@ tInferDefs fcns = do
         tc (Pattern (i,_) _ _) _ = tcError (getSLoc i) "Cannot infer recursive pattern synonym types"
         tc _ _ = impossible
     zipWithM_ tc fcns xts
+  -- Solve constraints and default ambiguous type variables (not appearing
+  -- in the inferred types or multi-parameter constraints).
+  _ <- solveConstraints
+  xtsVs <- getMetaTyVars (map snd xts)
+  cs <- mapM (derefUVar . snd) =<< gets constraints
+  let mptcVs = metaTvs [ c | c <- cs, maybe True ((/= 1) . length . snd) (getAppM c) ]
+      ambigVs = (metaTvs cs \\ xtsVs) \\ mptcVs
+  mapM_ defaultOneTyVar ambigVs
   -- Get the unsolved constraints
   ctx <- getUnsolved
   -- For each definition, quantify over the free meta variables, and include
-  -- context mentioning them.
-  let genTop :: (Ident, EType) -> T EDef
+  -- context mentioning them (transitively).
+  let closeCtx vs = go vs ctx []
+        where go cur rest acc =
+                case partition (\ c -> not (null (cur `intersect` metaTvs [c]))) rest of
+                  ([], _)     -> acc
+                  (hit, rem') -> go (cur `union` metaTvs hit) rem' (acc ++ hit)
+      genTop :: (Ident, EType) -> T EDef
       genTop (i, t) = do
         t' <- derefUVar t
         let vs = metaTvs [t']
-            ctx' = filter (\ c -> not (null (vs `intersect` metaTvs [c]))) ctx
+            ctx' = closeCtx vs
             t'' = addConstraints ctx' t'
             vs' = metaTvs [t'']
         t''' <- quantify vs' t''
@@ -3247,8 +3260,9 @@ tcBindGrp' bs = do
        -- find constraints involving the local tyvars
        let ctx = nubBy eqEType $
                  filter (\ c -> not $ null $ intersect qvs' (metaTvs [c])) cs
-       let multiParam ct = maybe True ((/= 1) . length . snd) (getAppM ct)
-       if any multiParam ctx ||       -- temporary workaround for
+       let badCtx ct = maybe True ((/= 1) . length . snd) (getAppM ct)
+                    || any (`notElem` qvs') (metaTvs [ct])
+       if any badCtx ctx ||       -- temporary workaround for
           -- Overloaded bind: fallback to monomorphic behavior
           not (null ctx) && not (all isSynFcn bs') then
          return bs'

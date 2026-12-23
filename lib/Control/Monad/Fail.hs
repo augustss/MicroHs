@@ -3,7 +3,7 @@ import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
 import Control.Error
-import Control.Monad
+import Control.Monad.Internal
 import Data.Char
 import Data.List_Type
 import {-# SOURCE #-} Data.Typeable

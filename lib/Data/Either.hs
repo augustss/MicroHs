@@ -4,13 +4,13 @@ module Data.Either(module Data.Either) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
 import Control.Applicative
-import Control.Monad
+import Control.Monad.Internal
 import Data.Bool
 import Data.Eq
 import Data.Function
 import Data.Functor
 import Data.Int.Int
-import Data.List(foldr)
+import Data.OldList(foldr)
 import Data.Ord
 import {-# SOURCE #-} Data.Typeable
 import Text.Show

@@ -17,7 +17,7 @@ import Data.Char
 import Data.Eq
 import Data.Function
 import Data.Integral
-import Data.List
+import Data.OldList
 import Data.Num
 import Data.Ord
 import Data.Real

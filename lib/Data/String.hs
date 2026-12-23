@@ -9,7 +9,7 @@ import Data.Bool
 import Data.Char
 import Data.Eq
 import Data.Function
-import Data.List
+import Data.OldList
 import {-# SOURCE #-} Data.Typeable
 
 class IsString a where
