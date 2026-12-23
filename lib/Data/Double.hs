@@ -1,4 +1,4 @@
--- Copyright 2025 Lennart Augustsson
+-- Copyright 2025-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Double(Double, doubleToInt, castWord64ToDouble, castDoubleToWord64) where
 import qualified Prelude()              -- do not import Prelude

@@ -1,4 +1,4 @@
--- Copyright 2025 Lennart Augustsson
+-- Copyright 2025-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module MicroHs.Names(module MicroHs.Names) where
 import qualified Prelude(); import MHSPrelude

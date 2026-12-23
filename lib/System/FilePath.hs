@@ -1,4 +1,4 @@
--- Copyright 2025 Lennart Augustsson
+-- Copyright 2025-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 -- A port of Neil Mitchell's filepath package, Posix and Windows
 -- behaviour selected with the _isWindows primitive.

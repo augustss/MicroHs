@@ -5,7 +5,7 @@
 -----------------------------------------------------------------------------
 -- |
 -- Module      :  Text.Printf
--- Copyright   :  (c) Lennart Augustsson and Bart Massey 2013
+-- Copyright   :  (c) Lennart Augustsson and Bart Massey 2013, 2026
 -- License     :  BSD-style (see the file LICENSE in this distribution)
 --
 -- Maintainer  :  Bart Massey <bart@cs.pdx.edu>

@@ -1,4 +1,4 @@
--- Copyright 2023-2025 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Mhs.Builtin(
   module Control.Applicative,

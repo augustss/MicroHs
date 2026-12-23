@@ -1,4 +1,4 @@
--- Copyright 2023,2024 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module AllOfLib(main) where
 -- Only used to save the compilation cache.

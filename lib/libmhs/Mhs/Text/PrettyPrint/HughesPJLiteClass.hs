@@ -2,7 +2,7 @@
 -----------------------------------------------------------------------------
 -- |
 -- Module      :  Text.PrettyPrint.HughesPJClass
--- Copyright   :  (c) Lennart Augustsson 2014
+-- Copyright   :  (c) Lennart Augustsson 2014, 2026
 -- License     :  BSD-style (see the file LICENSE)
 --
 -- Maintainer  :  David Terei <code@davidterei.com>

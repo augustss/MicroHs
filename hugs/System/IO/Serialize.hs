@@ -1,4 +1,4 @@
--- Copyright 2024 Lennart Augustsson
+-- Copyright 2024-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module System.IO.Serialize(
 {-

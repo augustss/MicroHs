@@ -1,4 +1,4 @@
--- Copyright 2023,2024 Lennart Augustsson
+-- Copyright 2023-2026 Lennart Augustsson
 -- See LICENSE file for full license.
 module Data.Word.Word32(Word32, byteSwap32, bitReverse32) where
 import qualified Prelude()              -- do not import Prelude
