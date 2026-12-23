@@ -102,3 +102,26 @@ all:
 	$(MINST) --git=https://github.com/haskell/binary.git binary
 	$(MINST) assoc
 	$(MINST) these
+	$(MINST) case-insensitive
+	$(MINST) safe
+	$(MINST) old-locale
+	$(MINST) fail
+	$(MINST) clock
+	$(MINST) haskell-gi-overloading
+	$(MINST) reflection
+	$(MINST) nats
+	$(MINST) regex-base
+	$(MINST) explicit-exception
+	$(MINST) data-accessor
+	$(MINST) stm-chans
+	$(MINST) mime-types
+	$(MINST) xml-types
+	$(MINST) iso8601-time
+	$(MINST) xdg-basedir
+	$(MINST) unbounded-delays
+	$(MINST) data-array-byte
+	$(MINST) data-binary-ieee754
+	$(MINST) time-locale-compat
+	$(MINST) groups
+	$(MINST) hostname
+	$(MINST) mtl-compat
