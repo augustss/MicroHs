@@ -181,10 +181,18 @@ hPutStrLB h nl cs = do
     Left e ->
       case fromException (e :: SomeException) of
         Just (_ :: SomeAsyncException) -> throwIO e
-        Nothing -> mapM_ (hPutChar h) (take 512 cs) >> throwIO e
+        Nothing -> hPutStrChunk h cs 512 >> throwIO e
     Right (ds, es, nl') -> do
       withHandleWr h $ \ p -> mapM_ (chkOrd h (\ i -> c_putb i p)) ds
       hPutStrLB h nl' es
+
+-- Write at most n characters one by one (synchronous exception fallback).
+-- The string comes before the count so primRnfNoErr cannot unfold the count.
+hPutStrChunk :: Handle -> String -> Int -> IO ()
+hPutStrChunk _ [] _ = return ()
+hPutStrChunk h (c:cs) n = do
+  hPutChar h c
+  when (n > 1) $ hPutStrChunk h cs (n - 1)
 
 chkOrd :: Handle -> (Int -> IO ()) -> Char -> IO ()
 chkOrd h put c
