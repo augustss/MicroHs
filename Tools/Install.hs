@@ -234,18 +234,20 @@ asmFlags :: Flags -> [String]
 asmFlags flags = ["-DWANT_ASM=0" | not (useAsm flags)]
 
 -- Build a program from its generated C file.  It is linked with the eval.o
--- made by compileEval.  With extra flags, i.e., for PGO, eval.c has to be
--- compiled with them, so then it is compiled here.
+-- made by compileEval.  With extra flags (e.g., for PGO or -j on mhs),
+-- eval.c has to be compiled with them, so then it is compiled here.
 buildBin :: Flags -> FilePath -> String -> IO ()
 buildBin flags dir pgm = do
   let src = "generated" </> pgm <.> ".c"
       dst = dir </> pgm <.> exeSuffix flags
       ccf = cconf flags
       rts = "src" </> "runtime"
-      eval | null (xflags flags) = evalObj
-           | otherwise           = rts </> "eval.c"
+      extra = [xflags flags | not (null (xflags flags))] ++
+              ["-DJIT_DEFAULT=1" | jit flags && pgm == "mhs"]
+      eval | null extra = evalObj
+           | otherwise  = rts </> "eval.c"
   time ("buildBin " ++ pgm) $
-   cc flags ([xflags flags, get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf")] ++
+   cc flags (extra ++ [get ccf "ccflags", "-I" ++ rts, "-I" ++ (rts </> get ccf "conf")] ++
              asmFlags flags ++
              [rts </> "main.c", eval] ++
              [rts </> "eval_asm.S" | useAsm flags] ++
@@ -355,6 +357,7 @@ data Flags = Flags
   , verbose   :: Bool
   , quiet     :: Bool
   , pgo       :: Bool
+  , jit       :: Bool
   , macros    :: [(String, String)]
   , goals     :: [String]
   , confFile  :: FilePath
@@ -378,6 +381,7 @@ defaultFlags =
     , verbose   = False
     , quiet     = False
     , pgo       = False
+    , jit       = False
     , macros    = []
     , goals     = []
     , confFile  = "mhs.conf.in"
@@ -401,6 +405,7 @@ decodeArgs f (arg:args) =
     "-q"               -> decodeArgs f{quiet = True} args
     "--dryrun"         -> decodeArgs f{dryRun = True} args
     "--pgo"            -> decodeArgs f{pgo = True} args
+    "-j"               -> decodeArgs f{jit = True} args
     '-':'t':s          -> decodeArgs f{target = s} args
     '-':'i':s          -> decodeArgs f{instDirM = Just s} args
     '-':_              -> error $ "Unknown flag: " ++ arg ++ "\n" ++ usage
@@ -409,7 +414,7 @@ decodeArgs f (arg:args) =
       | otherwise      -> decodeArgs f{goals = goals f ++ [arg]} args
 
 usage :: String
-usage = "\ninstall [--help] [-v] [--dryrun] [--pgo] [-tTARGET] [-iDIR] [NAME=MACRO] [GOAL]\n"
+usage = "\ninstall [--help] [-v] [-j] [--dryrun] [--pgo] [-tTARGET] [-iDIR] [NAME=MACRO] [GOAL]\n"
 
 copyFileBS :: FilePath -> FilePath -> IO ()
 copyFileBS src dst = BS.readFile src >>= BS.writeFile dst
