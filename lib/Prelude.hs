@@ -89,7 +89,7 @@ import Data.Word.Word(Word)
 import System.IO(IO, putChar, putStr, putStrLn, print, getChar, getLine, getContents, interact,
                  FilePath, readFile, writeFile, appendFile, readLn, readIO)
 import System.IO.Error(IOError, ioError, userError)
-import Text.Read(ReadS, Read(readsPrec, readList), read, reads, readParen, lex)
+import Text.Read(ReadS, Read(..), read, reads, readParen, lex)  -- include readPrec/readListPrec for packages guarding GHC.Read with __GLASGOW_HASKELL__
 import Text.Show(Show(..), ShowS, shows, showChar, showString, showParen)
 import Primitives(_usingMhs, _wordSize, _isLinux, _isMacOS, _isWindows)
 
