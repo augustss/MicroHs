@@ -1,0 +1,7 @@
+structured: 35 cases, 0 mismatches
+random: 300 cases, 0 mismatches
+mixed: ('o',"ne",'t',"two","three","four")
+invalid byte: error, EOF=False
+write-only, closed, semi-closed: ("fails","fails","fails")
+concurrent lines: True
+async kill: killed=True, last line="last"
