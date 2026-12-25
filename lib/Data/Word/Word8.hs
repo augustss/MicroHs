@@ -15,7 +15,6 @@ import Data.Function
 --import Data.Int()  -- instances only
 import Data.Integer_Type
 import Data.Integral
-import Data.List
 import Data.Maybe_Type
 import Data.Num
 import Data.Ord

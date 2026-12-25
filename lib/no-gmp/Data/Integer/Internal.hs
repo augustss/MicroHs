@@ -31,7 +31,7 @@ import Data.OldList
 import Data.Maybe_Type
 import Data.Num
 import Data.Ord
-import Data.Word
+import Data.Word.Word
 import Data.Integer_Type
 
 isZero :: Integer -> Bool
