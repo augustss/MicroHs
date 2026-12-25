@@ -1,0 +1,9 @@
+(Just 1,Nothing)
+(Just (-1),[2,3])
+(Just 7,[4,4])
+(9,6)
+(0,3)
+8
+[True,True,True,False]
+(Just 5,5)
+Just 6
