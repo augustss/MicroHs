@@ -35,7 +35,7 @@ emit_defs(FILE *out)
     " * This file is checked into git (not rebuilt during normal builds).\n"
     " * Regenerate it with `make gen-asm-defs` whenever any of the following change\n"
     " * in src/runtime/eval.c:\n"
-    " *   - enum node_tag values D_NONE..T_BSCMP\n"
+    " *   - enum node_tag values D_NONE..T_BSAPPENDDOT\n"
     " *   - pointer tag bit widths/values (PTR_TAG_*)\n"
     " *   - fixed-layout prefix of struct engine (stack_ptr..heap_size, red_bb..red_ccb)\n"
     " *   - struct node, struct case_arity, struct forptr, struct bytestring,\n"
@@ -147,7 +147,67 @@ emit_defs(FILE *out)
   DEF(TAG_T_BSGT,             T_BSGT);
   DEF(TAG_T_BSGE,             T_BSGE);
   DEF(TAG_T_BSCMP,            T_BSCMP);
-  fprintf(out, "#define %-26s TAG_T_BSCMP\n", "TAG_EVALA_LAST");
+  DEF(TAG_T_ADD64,            T_ADD64);
+  DEF(TAG_T_SUB64,            T_SUB64);
+  DEF(TAG_T_MUL64,            T_MUL64);
+  DEF(TAG_T_QUOT64,           T_QUOT64);
+  DEF(TAG_T_REM64,            T_REM64);
+  DEF(TAG_T_SUBR64,           T_SUBR64);
+  DEF(TAG_T_NEG64,            T_NEG64);
+  DEF(TAG_T_UADD64,           T_UADD64);
+  DEF(TAG_T_USUB64,           T_USUB64);
+  DEF(TAG_T_UMUL64,           T_UMUL64);
+  DEF(TAG_T_UQUOT64,          T_UQUOT64);
+  DEF(TAG_T_UREM64,           T_UREM64);
+  DEF(TAG_T_USUBR64,          T_USUBR64);
+  DEF(TAG_T_UNEG64,           T_UNEG64);
+  DEF(TAG_T_AND64,            T_AND64);
+  DEF(TAG_T_OR64,             T_OR64);
+  DEF(TAG_T_XOR64,            T_XOR64);
+  DEF(TAG_T_INV64,            T_INV64);
+  DEF(TAG_T_SHL64,            T_SHL64);
+  DEF(TAG_T_SHR64,            T_SHR64);
+  DEF(TAG_T_ASHR64,           T_ASHR64);
+  DEF(TAG_T_POPCOUNT64,       T_POPCOUNT64);
+  DEF(TAG_T_CLZ64,            T_CLZ64);
+  DEF(TAG_T_CTZ64,            T_CTZ64);
+  DEF(TAG_T_EQ64,             T_EQ64);
+  DEF(TAG_T_NE64,             T_NE64);
+  DEF(TAG_T_LT64,             T_LT64);
+  DEF(TAG_T_LE64,             T_LE64);
+  DEF(TAG_T_GT64,             T_GT64);
+  DEF(TAG_T_GE64,             T_GE64);
+  DEF(TAG_T_ULT64,            T_ULT64);
+  DEF(TAG_T_ULE64,            T_ULE64);
+  DEF(TAG_T_UGT64,            T_UGT64);
+  DEF(TAG_T_UGE64,            T_UGE64);
+  DEF(TAG_T_ICMP64,           T_ICMP64);
+  DEF(TAG_T_UCMP64,           T_UCMP64);
+  DEF(TAG_T_FADD,             T_FADD);
+  DEF(TAG_T_FSUB,             T_FSUB);
+  DEF(TAG_T_FMUL,             T_FMUL);
+  DEF(TAG_T_FDIV,             T_FDIV);
+  DEF(TAG_T_FNEG,             T_FNEG);
+  DEF(TAG_T_FEQ,              T_FEQ);
+  DEF(TAG_T_FNE,              T_FNE);
+  DEF(TAG_T_FLT,              T_FLT);
+  DEF(TAG_T_FLE,              T_FLE);
+  DEF(TAG_T_FGT,              T_FGT);
+  DEF(TAG_T_FGE,              T_FGE);
+  DEF(TAG_T_DADD,             T_DADD);
+  DEF(TAG_T_DSUB,             T_DSUB);
+  DEF(TAG_T_DMUL,             T_DMUL);
+  DEF(TAG_T_DDIV,             T_DDIV);
+  DEF(TAG_T_DNEG,             T_DNEG);
+  DEF(TAG_T_DEQ,              T_DEQ);
+  DEF(TAG_T_DNE,              T_DNE);
+  DEF(TAG_T_DLT,              T_DLT);
+  DEF(TAG_T_DLE,              T_DLE);
+  DEF(TAG_T_DGT,              T_DGT);
+  DEF(TAG_T_DGE,              T_DGE);
+  DEF(TAG_T_BSAPPEND,         T_BSAPPEND);
+  DEF(TAG_T_BSAPPENDDOT,      T_BSAPPENDDOT);
+  fprintf(out, "#define %-26s TAG_T_BSAPPENDDOT\n", "TAG_EVALA_LAST");
 
   fprintf(out, "\n/* struct engine fixed-layout prefix offsets */\n");
   DEF(ASM_ENG_STACK_PTR,       offsetof(struct engine, stack_ptr));

@@ -779,7 +779,7 @@ wantOverflow(void)
 /***************************************/
 
 /* All node tags for nodes with a payload.
- * WARNING: Tags D_NONE..T_BSCMP (0..90) MUST be kept in sync with
+ * WARNING: Tags D_NONE..T_BSAPPENDDOT (0..150) MUST be kept in sync with
  * eval_asm_defs_<arch>.h (rebuild with `make gen-asm-defs`) and eval_arm64.S
  * (jump table order and tag values). */
 
@@ -815,6 +815,9 @@ enum node_tag { D_NONE,
                 T_AND64, T_OR64, T_XOR64, T_INV64, T_SHL64, T_SHR64, T_ASHR64,
                 T_POPCOUNT64, T_CLZ64, T_CTZ64,
                 T_EQ64, T_NE64, T_LT64, T_LE64, T_GT64, T_GE64, T_ULT64, T_ULE64, T_UGT64, T_UGE64, T_ICMP64, T_UCMP64,
+                T_FADD, T_FSUB, T_FMUL, T_FDIV, T_FNEG, T_FEQ, T_FNE, T_FLT, T_FLE, T_FGT, T_FGE,
+                T_DADD, T_DSUB, T_DMUL, T_DDIV, T_DNEG, T_DEQ, T_DNE, T_DLT, T_DLE, T_DGT, T_DGE,
+                T_BSAPPEND, T_BSAPPENDDOT,
                 T_ITOI64, T_I64TOI, T_UTOU64, T_U64TOU,
                 T_FPADD, T_FP2P, T_FPNEW, T_FPFIN,
                 T_FP2BS, T_BS2FP,
@@ -826,10 +829,8 @@ enum node_tag { D_NONE,
                 T_BINDBL2, T_BINDBL1, T_UNDBL1,
                 T_BINBS2, T_BINBS1,
                 T_ISINT,
-                T_FADD, T_FSUB, T_FMUL, T_FDIV, T_FNEG, T_ITOF, T_I64TOF, T_FTOI, T_UTOF,
-                T_FEQ, T_FNE, T_FLT, T_FLE, T_FGT, T_FGE,
-                T_DADD, T_DSUB, T_DMUL, T_DDIV, T_DNEG, T_ITOD, T_I64TOD, T_DTOI, T_UTOD,
-                T_DEQ, T_DNE, T_DLT, T_DLE, T_DGT, T_DGE,
+                T_ITOF, T_I64TOF, T_FTOI, T_UTOF,
+                T_ITOD, T_I64TOD, T_DTOI, T_UTOD,
                 T_FTOD, T_DTOF,
                 T_ARR_ALLOC, T_ARR_COPY, T_ARR_SIZE, T_ARR_READ, T_ARR_WRITE, T_ARR_TRUNC, T_ARR_EQ,
                 T_RAISE, T_RNF,
@@ -846,7 +847,6 @@ enum node_tag { D_NONE,
                 T_IO_THREADDELAY, T_IO_THREADSTATUS,
                 T_IO_GETMASKINGSTATE, T_IO_SETMASKINGSTATE,
                 T_PACKCSTRING, T_PACKCSTRINGLEN,
-                T_BSAPPEND,
                 T_BSUNPACK, T_BSREPLICATE, T_BSLENGTH, T_BSSUBSTR, T_BSINDEX,
                 T_BSNEW, T_BSREAD, T_BSWRITE, T_BSFREEZE, T_BSAPPBYTE, T_BSAPPCHAR, 
                 T_BSFROMUTF8, T_BSHEADUTF8, T_BSTAILUTF8,
@@ -854,7 +854,7 @@ enum node_tag { D_NONE,
                 T_UTF8DECODE, T_UTF8DECODEEND,
                 T_UTF8REVERSE, T_UTF8SKIPSPACE, T_UTF8SKIPNONSPACE, T_UTF8TRIMSPACEEND,
                 T_BSFIND, T_BSRFIND, T_BSASCIICASE, T_BSISASCII, T_BSCONCAT,
-                T_BSAPPENDDOT, T_BSGRAB, T_BSGRABLEN,
+                T_BSGRAB, T_BSGRABLEN,
                 T_SPNEW, T_SPDEREF, T_SPFREE,
                 T_WKNEWFIN, T_WKNEW, T_WKDEREF, T_WKFINAL,
                 T_IO_PP,           /* for debugging */
@@ -9411,10 +9411,6 @@ static engine_id_t start_new_engine(struct engine *creator, value_t heap_sz, val
 
 /* Reduce the primitive tag, which is at the head of the spine (n).
  * stk is the stack base of the calling evali. */
-#if HAS_ASM
-static NOINLINE struct prim_res evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag);
-#endif
-
 ASM_EXTERN NOINLINE struct prim_res
 evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 {
@@ -9430,6 +9426,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   switch (tag) {
 
 #if WANT_FLOAT32
+#if !HAS_ASM  /* else done in eval_asm.S */
   case T_FADD:
   case T_FSUB:
   case T_FMUL:
@@ -9440,33 +9437,16 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_FLE:
   case T_FGT:
   case T_FGE:
-#if HAS_ASM
-    CHECK(2);
-    y = ARG(TOP(1));
-    if (!is_DATA_NODE(y, D_FLT32)) evali(eng, y);
-    x = ARG(TOP(0));
-    if (!is_DATA_NODE(x, D_FLT32)) x = evali(eng, x);
-    PUSH(combBINFLT1);
-    return evalprimret(eng, x, T_BINFLT1);
-#else
     CHECK(2);
     n = ARG(TOP(1));
     PUSH(combBINFLT2);
     GOTOP(n);
-#endif
   case T_FNEG:
-#if HAS_ASM
-    CHECK(1);
-    x = ARG(TOP(0));
-    if (!is_DATA_NODE(x, D_FLT32)) x = evali(eng, x);
-    PUSH(combUNFLT1);
-    return evalprimret(eng, x, T_UNFLT1);
-#else
     CHECK(1);
     n = ARG(TOP(0));
     PUSH(combUNFLT1);
     GOTOP(n);
-#endif
+#endif  /* !HAS_ASM */
 
   case T_I64TOF:
     {
@@ -9536,6 +9516,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #endif  /* WANT_FLOAT64 && WANT_FLOAT32 */
 
 #if WANT_FLOAT64
+#if !HAS_ASM  /* else done in eval_asm.S */
   case T_DADD:
   case T_DSUB:
   case T_DMUL:
@@ -9546,33 +9527,16 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_DLE:
   case T_DGT:
   case T_DGE:
-#if HAS_ASM
-    CHECK(2);
-    y = ARG(TOP(1));
-    if (!is_DATA_NODE(y, D_DBL)) evali(eng, y);
-    x = ARG(TOP(0));
-    if (!is_DATA_NODE(x, D_DBL)) x = evali(eng, x);
-    PUSH(combBINDBL1);
-    return evalprimret(eng, x, T_BINDBL1);
-#else
     CHECK(2);
     n = ARG(TOP(1));
     PUSH(combBINDBL2);
     GOTOP(n);
-#endif
   case T_DNEG:
-#if HAS_ASM
-    CHECK(1);
-    x = ARG(TOP(0));
-    if (!is_DATA_NODE(x, D_DBL)) x = evali(eng, x);
-    PUSH(combUNDBL1);
-    return evalprimret(eng, x, T_UNDBL1);
-#else
     CHECK(1);
     n = ARG(TOP(0));
     PUSH(combUNDBL1);
     GOTOP(n);
-#endif
+#endif  /* !HAS_ASM */
 
 #if WANT_INT64
   case T_I64TOD:
@@ -9626,6 +9590,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     SETINT(n, get_XTAG(x) == D_INT ? GETVALUE(x) : -1);
     RET;
 
+#if !HAS_ASM  /* else done in eval_asm.S */
   case T_BSAPPEND:
   case T_BSAPPENDDOT:
   case T_BSEQ:
@@ -9635,22 +9600,13 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_BSGT:
   case T_BSGE:
   case T_BSCMP:
-#if HAS_ASM
-    CHECK(2);
-    y = ARG(TOP(1));
-    if (!is_DATA_NODE(y, D_FORPTR)) evali(eng, y);
-    x = ARG(TOP(0));
-    if (!is_DATA_NODE(x, D_FORPTR)) x = evali(eng, x);
-    PUSH(combBINBS1);
-    return evalprimret(eng, x, T_BINBS1);
-#else
     CHECK(2);
     n = ARG(TOP(1));
     PUSH(combBINBS2);
     GOTOP(n);
-#endif
+#endif  /* !HAS_ASM */
 
-#if WANT_INT64
+#if WANT_INT64 && !HAS_ASM
   case T_ADD64:
   case T_SUB64:
   case T_MUL64:
@@ -9681,15 +9637,6 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_UGT64:
   case T_UGE64:
   case T_UCMP64:
-#if HAS_ASM
-    CHECK(2);
-    y = ARG(TOP(1));
-    if (!is_DATA_NODE(y, D_INT64) && !is_DATA_NODE(y, D_INT)) evali(eng, y);
-    x = ARG(TOP(0));
-    if (!is_DATA_NODE(x, D_INT64)) x = evali(eng, x);
-    PUSH(combBININT64_1);
-    return evalprimret(eng, x, T_BININT64_1);
-#else
     CHECK(2);
     /*
     fprintf(stderr, "bin64 op=%s\n", TAGNAME(tag)); fflush(stderr);
@@ -9714,26 +9661,17 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       PUSH(combBININT64_2);
     }
     GOTOP(n);
-#endif
   case T_NEG64:
   case T_UNEG64:
   case T_INV64:
   case T_POPCOUNT64:
   case T_CLZ64:
   case T_CTZ64:
-#if HAS_ASM
-    CHECK(1);
-    x = ARG(TOP(0));
-    if (!is_DATA_NODE(x, D_INT64)) x = evali(eng, x);
-    PUSH(combUNINT64_1);
-    return evalprimret(eng, x, T_UNINT64_1);
-#else
     CHECK(1);
     n = ARG(TOP(0));
     PUSH(combUNINT64_1);
     GOTOP(n);
-#endif
-#endif  /* WANT_INT64 */
+#endif  /* WANT_INT64 && !HAS_ASM */
 
 
     /* Convert between different types. */
@@ -11019,6 +10957,25 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   RET;
 }
 
+#if HAS_ASM
+/* bs++ and bs++. for eval_asm.S; the arguments are evaluated and popped. */
+ASM_EXTERN NOINLINE NODEPTR
+evala_bsappend(struct engine *eng, NODEPTR n, size_t xlen, size_t ylen, void *x, void *y)
+{
+  struct bytestring xbs = { xlen, 0, x }, ybs = { ylen, 0, y };
+  SETBSTR(n, mkForPtrFree(eng, bsappend(xbs, ybs)));
+  return n;
+}
+
+ASM_EXTERN NOINLINE NODEPTR
+evala_bsappenddot(struct engine *eng, NODEPTR n, size_t xlen, size_t ylen, void *x, void *y)
+{
+  struct bytestring xbs = { xlen, 0, x }, ybs = { ylen, 0, y };
+  SETBSTR(n, mkForPtrFree(eng, bsappenddot(xbs, ybs)));
+  return n;
+}
+#else  /* HAS_ASM */
+
 /* n has been evaluated, and the marker tag is on top of the stack. */
 static NOINLINE struct prim_res
 evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
@@ -11350,6 +11307,7 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
     FATAL1("evalprimret %s", TAGNAME(tag));
   }
 }
+#endif  /* HAS_ASM */
 
 #undef RET
 #undef GOTOP
@@ -11458,6 +11416,9 @@ _Static_assert(offsetof(struct jit_frame, jf_saved_rstk) == 0 &&
 _Static_assert(T_S == TAG_T_S && T_CCB == TAG_T_CCB && T_ADD == TAG_T_ADD && T_UCMP == TAG_T_UCMP, "T_ tags 1 (run make gen-asm-defs)");
 _Static_assert(T_NEG == TAG_T_NEG && T_CTZ == TAG_T_CTZ && T_SEQ == TAG_T_SEQ && T_IO_RETURN == TAG_T_IO_RETURN, "T_ tags 2 (run make gen-asm-defs)");
 _Static_assert(T_BSEQ == TAG_T_BSEQ && T_BSNE == TAG_T_BSNE && T_BSLT == TAG_T_BSLT && T_BSLE == TAG_T_BSLE && T_BSGT == TAG_T_BSGT && T_BSGE == TAG_T_BSGE && T_BSCMP == TAG_T_BSCMP, "T_BS tags (run make gen-asm-defs)");
+_Static_assert(T_ADD64 == TAG_T_ADD64 && T_UCMP64 == TAG_T_UCMP64 && T_FADD == TAG_T_FADD && T_FGE == TAG_T_FGE, "T_ tags 3 (run make gen-asm-defs)");
+_Static_assert(T_DADD == TAG_T_DADD && T_DGE == TAG_T_DGE && T_BSAPPEND == TAG_T_BSAPPEND && T_BSAPPENDDOT == TAG_T_BSAPPENDDOT, "T_ tags 4 (run make gen-asm-defs)");
+_Static_assert(D_INT64 == TAG_D_INT64 && D_DBL == TAG_D_DBL && D_FLT32 == TAG_D_FLT32, "D_ tags 2 (run make gen-asm-defs)");
 _Static_assert(offsetof(struct forptr, finalizer) == ASM_FORPTR_FINALIZER, "FORPTR_FINALIZER (run make gen-asm-defs)");
 _Static_assert(offsetof(struct forptr, payload) + offsetof(struct bytestring, bs_size) == ASM_FORPTR_BS_SIZE, "FORPTR_BS_SIZE (run make gen-asm-defs)");
 _Static_assert(offsetof(struct forptr, payload) + offsetof(struct bytestring, bs_array) == ASM_FORPTR_BS_ARRAY, "FORPTR_BS_ARRAY (run make gen-asm-defs)");

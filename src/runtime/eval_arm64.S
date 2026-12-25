@@ -951,74 +951,76 @@ L_op_V_CASES:
     b    L_evala_top
 
 /* =========================================================================
- * Strict Int binary & unary argument helpers (bl L_eval_binint / bl L_eval_unint)
+ * Strict binary & unary argument helpers for Int, Int64, Float and Double
  * ========================================================================= */
 
-/* L_eval_binint:
+/* L_eval_<name>, for arguments x and y with data tags xtag and ytag:
  *   Checks 2 args (else jumps directly to L_evala_ret, preserving rn).
- *   Evaluates y = ARG(TOP(1)) then x = ARG(TOP(0)) to D_INT, pops 2.
- *   Returns: x0 = n (redex), x10 = xu, x11 = yu. */
-L_eval_binint:
+ *   Evaluates y = ARG(TOP(1)) then x = ARG(TOP(0)) to data nodes, pops 2.
+ *   Returns: x0 = n (redex), x10 = xu, x11 = yu (the raw 64-bit words;
+ *   the upper half of a Float is undefined). */
+.macro DEF_EVAL_BIN name, xtag, ytag
+L_eval_\name:
     sub  x8, rstk, rstack_ptr
     cmp  x8, #(2 * 8)
     b.lt L_evala_ret
-    /* Fast path: both operands already D_INT */
+    /* Fast path: both operands already evaluated */
     ldr  x13, [rstack_ptr]
     ldr  x12, [rstack_ptr, #8]        /* TOP(0), n = TOP(1) */
     ldr  x11, [x12, #8]                /* y = ARG(TOP(1)) */
-    tbnz w11, #1, L_eval_binint_slow_y
+    tbnz w11, #1, L_eval_\name\()_slow_y
     ldr  x8, [x11]
-    cmp  x8, rdint_tag
-    b.ne L_eval_binint_slow_y
+    cmp  x8, #ASM_MK_DATA_TAG(\ytag)
+    b.ne L_eval_\name\()_slow_y
     ldr  x10, [x13, #8]                /* x = ARG(TOP(0)) */
-    tbnz w10, #1, L_eval_binint_slow_x
+    tbnz w10, #1, L_eval_\name\()_slow_x
     ldr  x8, [x10]
-    cmp  x8, rdint_tag
-    b.ne L_eval_binint_slow_x
+    cmp  x8, #ASM_MK_DATA_TAG(\xtag)
+    b.ne L_eval_\name\()_slow_x
     ldr  x10, [x10, #8]                /* xu */
     ldr  x11, [x11, #8]                /* yu */
     add  rstack_ptr, rstack_ptr, #16   /* POP(2) */
     mov  x0, x12                       /* n */
     ret
 
-L_eval_binint_slow_x:
-    /* y (x11) is already a verified D_INT; evaluate only x (x10) */
+L_eval_\name\()_slow_x:
+    /* y (x11) is already verified; evaluate only x (x10) */
     ldr  x11, [x11, #8]                /* unbox yu (GC-safe on C stack!) */
     stp  x30, x11, [sp, #-16]!
     mov  rn, x10
     bl   L_evala
-    tbnz rn_w, #1, L_evala_err_binint0
+    tbnz rn_w, #1, L_evala_err_\name\()0
     ldr  x8, [rn]
-    cmp  x8, rdint_tag
-    b.ne L_evala_err_binint0
+    cmp  x8, #ASM_MK_DATA_TAG(\xtag)
+    b.ne L_evala_err_\name\()0
     ldr  x10, [rn, #8]                 /* xu */
     ldp  x30, x11, [sp], #16           /* restore op lr, yu */
     ldr  x0, [rstack_ptr, #8]          /* reload redex n (GC-safe!) */
     add  rstack_ptr, rstack_ptr, #16   /* POP(2) */
     ret
 
-L_eval_binint_slow_y:
+L_eval_\name\()_slow_y:
     /* Evaluate second arg y (already in x11), then x = ARG(TOP(0)) */
     str  x30, [sp, #-16]!              /* save op return address (8B, matches ldr below) */
     mov  rn, x11
     bl   L_evala
-    tbnz rn_w, #1, L_evala_err_binint1
+    tbnz rn_w, #1, L_evala_err_\name\()1
     ldr  x8, [rn]
-    cmp  x8, rdint_tag
-    b.ne L_evala_err_binint1
+    cmp  x8, #ASM_MK_DATA_TAG(\ytag)
+    b.ne L_evala_err_\name\()1
     ldr  x11, [rn, #8]                 /* unbox yu (GC-safe on C stack!) */
     str  x11, [sp, #8]
     ldr  x13, [rstack_ptr]             /* reload TOP(0) after GC */
     ldr  rn, [x13, #8]                 /* x */
     tbnz rn_w, #1, 3f
     ldr  x8, [rn]
-    cmp  x8, rdint_tag
+    cmp  x8, #ASM_MK_DATA_TAG(\xtag)
     b.eq 4f
 3:  bl   L_evala
-    tbnz rn_w, #1, L_evala_err_binint0
+    tbnz rn_w, #1, L_evala_err_\name\()0
     ldr  x8, [rn]
-    cmp  x8, rdint_tag
-    b.ne L_evala_err_binint0
+    cmp  x8, #ASM_MK_DATA_TAG(\xtag)
+    b.ne L_evala_err_\name\()0
 4:  ldr  x10, [rn, #8]                 /* unbox xu */
     ldr  x30, [sp]                     /* restore op lr */
     ldr  x11, [sp, #8]                 /* restore yu (matches 8B str above) */
@@ -1026,38 +1028,51 @@ L_eval_binint_slow_y:
     ldr  x0, [rstack_ptr, #8]          /* reload redex n (GC-safe!) */
     add  rstack_ptr, rstack_ptr, #16   /* POP(2) */
     ret
+.endm
 
-/* L_eval_unint:
+/* The same for one argument:
  *   Checks 1 arg (else jumps directly to L_evala_ret).
- *   Evaluates x = ARG(TOP(0)) to D_INT, pops 1.
+ *   Evaluates x = ARG(TOP(0)) to a data node, pops 1.
  *   Returns: x0 = n (redex), x10 = xu. */
-L_eval_unint:
+.macro DEF_EVAL_UN name, xtag
+L_eval_\name:
     sub  x8, rstk, rstack_ptr
     cmp  x8, #8
     b.lt L_evala_ret
     ldr  x12, [rstack_ptr]             /* n = TOP(0) */
     ldr  x10, [x12, #8]                /* x = ARG(TOP(0)) */
-    tbnz w10, #1, L_eval_unint_slow
+    tbnz w10, #1, L_eval_\name\()_slow
     ldr  x8, [x10]
-    cmp  x8, rdint_tag
-    b.ne L_eval_unint_slow
+    cmp  x8, #ASM_MK_DATA_TAG(\xtag)
+    b.ne L_eval_\name\()_slow
     ldr  x10, [x10, #8]                /* xu */
     add  rstack_ptr, rstack_ptr, #8    /* POP(1) */
     mov  x0, x12
     ret
 
-L_eval_unint_slow:
+L_eval_\name\()_slow:
     stp  x30, xzr, [sp, #-16]!
     mov  rn, x10
     bl   L_evala
-    tbnz rn_w, #1, L_evala_err_unint0
+    tbnz rn_w, #1, L_evala_err_\name\()0
     ldr  x8, [rn]
-    cmp  x8, rdint_tag
-    b.ne L_evala_err_unint0
+    cmp  x8, #ASM_MK_DATA_TAG(\xtag)
+    b.ne L_evala_err_\name\()0
     ldr  x10, [rn, #8]                 /* xu */
     ldp  x30, xzr, [sp], #16
     ldr  x0, [rstack_ptr], #8          /* n = TOP(0); POP(1) */
     ret
+.endm
+
+DEF_EVAL_BIN binint,   TAG_D_INT,   TAG_D_INT
+DEF_EVAL_UN  unint,    TAG_D_INT
+DEF_EVAL_BIN binint64, TAG_D_INT64, TAG_D_INT64
+DEF_EVAL_BIN shint64,  TAG_D_INT64, TAG_D_INT      /* the shift count is an Int */
+DEF_EVAL_UN  unint64,  TAG_D_INT64
+DEF_EVAL_BIN binflt,   TAG_D_FLT32, TAG_D_FLT32
+DEF_EVAL_UN  unflt,    TAG_D_FLT32
+DEF_EVAL_BIN bindbl,   TAG_D_DBL,   TAG_D_DBL
+DEF_EVAL_UN  undbl,    TAG_D_DBL
 
 /* Shared Bool / Ordering return: SETIND(n, combConstr(w10)); return V_CONSTR directly! */
 L_evala_gobool:
@@ -1068,28 +1083,58 @@ L_evala_gobool:
     EVALA_RET
 
 /* =========================================================================
- * Strict Int binary & unary operations (30 binops + 6 unops)
+ * Strict Int and Int64 binary & unary operations (30 binops + 6 unops each)
  * ========================================================================= */
-.macro DEF_ARITH_OP name, insn
+/* Write a data node with tag ty (TAG_D_...); clobbers x9. */
+.macro SETDATA ty, a, dst
+.if \ty == TAG_D_INT
+    SETCELL rdint_tag, \a, \dst
+.else
+    mov  x9, #ASM_MK_DATA_TAG(\ty)
+    SETCELL x9, \a, \dst
+.endif
+.endm
+
+.macro DEF_ARITH_OP name, insn, bin, ty
 L_op_\name:
-    bl   L_eval_binint
+    bl   L_eval_\bin
     \insn x10, x10, x11
-    SETCELL rdint_tag, x10, x0
+    SETDATA \ty, x10, x0
     EVALA_RET
 .endm
 
-DEF_ARITH_OP T_ADD,  add
-DEF_ARITH_OP T_SUB,  sub
-DEF_ARITH_OP T_MUL,  mul
+.macro DEF_CMP_OP name, cond, bin
+L_op_\name:
+    bl   L_eval_\bin
+    cmp  x10, x11
+    cset w10, \cond
+    b    L_evala_gobool
+.endm
 
-L_op_T_SUBR:
-    bl   L_eval_binint
+.macro DEF_UNINT_OP name, insn, un, ty
+L_op_\name:
+    bl   L_eval_\un
+    \insn x10, x10
+    SETDATA \ty, x10, x0
+    EVALA_RET
+.endm
+
+/* All the operations of an integer type: the argument helpers for the binary
+ * operations, the shifts, and the unary operations, the data tag of the
+ * result, and the suffix of the T_ names. */
+.macro DEF_INT_OPS bin, sh, un, ty, sfx
+DEF_ARITH_OP T_ADD\sfx, add, \bin, \ty
+DEF_ARITH_OP T_SUB\sfx, sub, \bin, \ty
+DEF_ARITH_OP T_MUL\sfx, mul, \bin, \ty
+
+L_op_T_SUBR\sfx:
+    bl   L_eval_\bin
     sub  x10, x11, x10
-    SETCELL rdint_tag, x10, x0
+    SETDATA \ty, x10, x0
     EVALA_RET
 
-L_op_T_QUOT:
-    bl   L_eval_binint
+L_op_T_QUOT\sfx:
+    bl   L_eval_\bin
     cbz  x11, L_evala_raise_div0
     mov  x8, #-0x8000000000000000
     cmp  x10, x8
@@ -1097,91 +1142,75 @@ L_op_T_QUOT:
     cmn  x11, #1
     b.eq L_evala_raise_ovf
 1:  sdiv x10, x10, x11
-    SETCELL rdint_tag, x10, x0
+    SETDATA \ty, x10, x0
     EVALA_RET
 
-L_op_T_REM:
-    bl   L_eval_binint
+L_op_T_REM\sfx:
+    bl   L_eval_\bin
     cbz  x11, L_evala_raise_div0
     cmn  x11, #1
     b.eq 1f
     sdiv x8, x10, x11
     msub x10, x8, x11, x10
-    SETCELL rdint_tag, x10, x0
+    SETDATA \ty, x10, x0
     EVALA_RET
-1:  SETCELL rdint_tag, xzr, x0
+1:  SETDATA \ty, xzr, x0
     EVALA_RET
 
-L_op_T_UQUOT:
-    bl   L_eval_binint
+L_op_T_UQUOT\sfx:
+    bl   L_eval_\bin
     cbz  x11, L_evala_raise_div0
     udiv x10, x10, x11
-    SETCELL rdint_tag, x10, x0
+    SETDATA \ty, x10, x0
     EVALA_RET
 
-L_op_T_UREM:
-    bl   L_eval_binint
+L_op_T_UREM\sfx:
+    bl   L_eval_\bin
     cbz  x11, L_evala_raise_div0
     udiv x8, x10, x11
     msub x10, x8, x11, x10
-    SETCELL rdint_tag, x10, x0
+    SETDATA \ty, x10, x0
     EVALA_RET
 
-DEF_ARITH_OP T_AND,  and
-DEF_ARITH_OP T_OR,   orr
-DEF_ARITH_OP T_XOR,  eor
-DEF_ARITH_OP T_SHL,  lsl
-DEF_ARITH_OP T_SHR,  lsr
-DEF_ARITH_OP T_ASHR, asr
+DEF_ARITH_OP T_AND\sfx, and, \bin, \ty
+DEF_ARITH_OP T_OR\sfx, orr, \bin, \ty
+DEF_ARITH_OP T_XOR\sfx, eor, \bin, \ty
+DEF_ARITH_OP T_SHL\sfx, lsl, \sh, \ty
+DEF_ARITH_OP T_SHR\sfx, lsr, \sh, \ty
+DEF_ARITH_OP T_ASHR\sfx, asr, \sh, \ty
 
-.macro DEF_CMP_OP name, cond
-L_op_\name:
-    bl   L_eval_binint
-    cmp  x10, x11
-    cset w10, \cond
-    b    L_evala_gobool
-.endm
+DEF_CMP_OP T_EQ\sfx, eq, \bin
+DEF_CMP_OP T_NE\sfx, ne, \bin
+DEF_CMP_OP T_LT\sfx, lt, \bin
+DEF_CMP_OP T_LE\sfx, le, \bin
+DEF_CMP_OP T_GT\sfx, gt, \bin
+DEF_CMP_OP T_GE\sfx, ge, \bin
+DEF_CMP_OP T_ULT\sfx, lo, \bin
+DEF_CMP_OP T_ULE\sfx, ls, \bin
+DEF_CMP_OP T_UGT\sfx, hi, \bin
+DEF_CMP_OP T_UGE\sfx, hs, \bin
 
-DEF_CMP_OP T_EQ,  eq
-DEF_CMP_OP T_NE,  ne
-DEF_CMP_OP T_LT,  lt
-DEF_CMP_OP T_LE,  le
-DEF_CMP_OP T_GT,  gt
-DEF_CMP_OP T_GE,  ge
-DEF_CMP_OP T_ULT, lo
-DEF_CMP_OP T_ULE, ls
-DEF_CMP_OP T_UGT, hi
-DEF_CMP_OP T_UGE, hs
-
-L_op_T_ICMP:
-    bl   L_eval_binint
+L_op_T_ICMP\sfx:
+    bl   L_eval_\bin
     cmp  x10, x11
     cset w8, gt
     add  w8, w8, #1                    /* 1 if ==, 2 if > */
     csel w10, wzr, w8, lt              /* 0 if <, else w8 */
     b    L_evala_gobool
 
-L_op_T_UCMP:
-    bl   L_eval_binint
+L_op_T_UCMP\sfx:
+    bl   L_eval_\bin
     cmp  x10, x11
     cset w8, hi
     add  w8, w8, #1                    /* 1 if ==, 2 if > */
     csel w10, wzr, w8, lo              /* 0 if <, else w8 */
     b    L_evala_gobool
 
-.macro DEF_UNINT_OP name, insn
-L_op_\name:
-    bl   L_eval_unint
-    \insn x10, x10
-    SETCELL rdint_tag, x10, x0
-    EVALA_RET
-.endm
+DEF_UNINT_OP T_NEG\sfx, neg, \un, \ty
+DEF_UNINT_OP T_INV\sfx, mvn, \un, \ty
 
-DEF_UNINT_OP T_NEG, neg
-DEF_UNINT_OP T_INV, mvn
-
-L_op_T_POPCOUNT:
-    bl   L_eval_unint
+L_op_T_POPCOUNT\sfx:
+    bl   L_eval_\un
     fmov d0, x10
     cnt  v0.8b, v0.8b
     addv b0, v0.8b
@@ -1189,14 +1218,69 @@ L_op_T_POPCOUNT:
     SETCELL rdint_tag, x10, x0
     EVALA_RET
 
-DEF_UNINT_OP T_CLZ, clz
+DEF_UNINT_OP T_CLZ\sfx, clz, \un, TAG_D_INT
 
-L_op_T_CTZ:
-    bl   L_eval_unint
+L_op_T_CTZ\sfx:
+    bl   L_eval_\un
     rbit x10, x10
     clz  x10, x10
     SETCELL rdint_tag, x10, x0
     EVALA_RET
+.endm
+
+DEF_INT_OPS binint,   binint,  unint,   TAG_D_INT
+DEF_INT_OPS binint64, shint64, unint64, TAG_D_INT64, 64
+
+/* =========================================================================
+ * Strict Float and Double operations (10 binops + 1 unop each)
+ *   r is the register prefix: s for Float, d for Double; w is w or x.
+ * ========================================================================= */
+.macro DEF_FP_ARITH_OP name, insn, r, w, bin, ty
+L_op_\name:
+    bl   L_eval_\bin
+    fmov \r\()0, \w\()10
+    fmov \r\()1, \w\()11
+    \insn \r\()0, \r\()0, \r\()1
+    fmov \w\()10, \r\()0
+    SETDATA \ty, x10, x0
+    EVALA_RET
+.endm
+
+.macro DEF_FP_CMP_OP name, cond, r, w, bin
+L_op_\name:
+    bl   L_eval_\bin
+    fmov \r\()0, \w\()10
+    fmov \r\()1, \w\()11
+    fcmp \r\()0, \r\()1
+    cset w10, \cond
+    b    L_evala_gobool
+.endm
+
+/* With a NaN lt and le are true, so < and <= use mi and ls. */
+.macro DEF_FP_OPS p, r, w, bin, un, ty
+DEF_FP_ARITH_OP T_\p\()ADD, fadd, \r, \w, \bin, \ty
+DEF_FP_ARITH_OP T_\p\()SUB, fsub, \r, \w, \bin, \ty
+DEF_FP_ARITH_OP T_\p\()MUL, fmul, \r, \w, \bin, \ty
+DEF_FP_ARITH_OP T_\p\()DIV, fdiv, \r, \w, \bin, \ty
+
+L_op_T_\p\()NEG:
+    bl   L_eval_\un
+    fmov \r\()0, \w\()10
+    fneg \r\()0, \r\()0
+    fmov \w\()10, \r\()0
+    SETDATA \ty, x10, x0
+    EVALA_RET
+
+DEF_FP_CMP_OP T_\p\()EQ, eq, \r, \w, \bin
+DEF_FP_CMP_OP T_\p\()NE, ne, \r, \w, \bin
+DEF_FP_CMP_OP T_\p\()LT, mi, \r, \w, \bin
+DEF_FP_CMP_OP T_\p\()LE, ls, \r, \w, \bin
+DEF_FP_CMP_OP T_\p\()GT, gt, \r, \w, \bin
+DEF_FP_CMP_OP T_\p\()GE, ge, \r, \w, \bin
+.endm
+
+DEF_FP_OPS F, s, w, binflt, unflt, TAG_D_FLT32
+DEF_FP_OPS D, d, x, bindbl, undbl, TAG_D_DBL
 
 /* =========================================================================
  * Strict ByteString comparisons (bs==, bs/=, bs<, bs<=, bs>, bs>=, bscmp)
@@ -1457,6 +1541,25 @@ L_op_T_BSCMP:
     csel w10, wzr, w8, lo              /* 0 if <, else w8 */
     b    L_evala_gobool
 
+/* bs++ and bs++.: the C function overwrites the redex and returns it. */
+.macro DEF_BSAPPEND_OP name, fn
+L_op_\name:
+    bl   L_eval_binbs
+    EV_SAVE
+    mov  x1, x0                        /* n */
+    mov  x0, reng
+    mov  x2, x12                       /* len_x */
+    mov  x3, x13                       /* len_y */
+    mov  x4, x14                       /* ptr_x */
+    mov  x5, x15                       /* ptr_y */
+    bl   SYM(\fn)
+    EV_LOAD
+    EVALA_RET
+.endm
+
+DEF_BSAPPEND_OP T_BSAPPEND,    evala_bsappend
+DEF_BSAPPEND_OP T_BSAPPENDDOT, evala_bsappenddot
+
 /* =========================================================================
  * Cold C-call trampolines & error handlers
  * ========================================================================= */
@@ -1586,30 +1689,29 @@ L_evala_err_constr:
     LOAD_ADDR x0, .Lstr_case_constr
     bl   SYM(mhs_err)
 
-L_evala_err_binint0:
+.macro DEF_ARG_ERR name
+L_evala_err_\name:
     EV_SAVE
-    LOAD_ADDR x0, .Lstr_binint0
+    LOAD_ADDR x0, .Lstr_\name
     bl   SYM(mhs_err)
+.endm
 
-L_evala_err_binint1:
-    EV_SAVE
-    LOAD_ADDR x0, .Lstr_binint1
-    bl   SYM(mhs_err)
-
-L_evala_err_unint0:
-    EV_SAVE
-    LOAD_ADDR x0, .Lstr_unint0
-    bl   SYM(mhs_err)
-
-L_evala_err_binbs0:
-    EV_SAVE
-    LOAD_ADDR x0, .Lstr_binbs0
-    bl   SYM(mhs_err)
-
-L_evala_err_binbs1:
-    EV_SAVE
-    LOAD_ADDR x0, .Lstr_binbs1
-    bl   SYM(mhs_err)
+DEF_ARG_ERR binint0
+DEF_ARG_ERR binint1
+DEF_ARG_ERR unint0
+DEF_ARG_ERR binint640
+DEF_ARG_ERR binint641
+DEF_ARG_ERR shint640
+DEF_ARG_ERR shint641
+DEF_ARG_ERR unint640
+DEF_ARG_ERR binflt0
+DEF_ARG_ERR binflt1
+DEF_ARG_ERR unflt0
+DEF_ARG_ERR bindbl0
+DEF_ARG_ERR bindbl1
+DEF_ARG_ERR undbl0
+DEF_ARG_ERR binbs0
+DEF_ARG_ERR binbs1
 
 /* =========================================================================
  * Assembly-ABI bump allocator slow paths & L_bump_refill_asm
@@ -1834,7 +1936,7 @@ L_alloc3_slow:
     ret
 
 /* =========================================================================
- * Main dispatch jump table (indexed by tag - TAG_V_CONSTR, tags 18..90)
+ * Main dispatch jump table (indexed by tag - TAG_V_CONSTR, tags 18..150)
  * ========================================================================= */
 RODATA_SECTION
     .p2align 2
@@ -1912,6 +2014,66 @@ L_evala_jt:
     .short L_op_T_BSGT - L_evala         /* 87: T_BSGT */
     .short L_op_T_BSGE - L_evala         /* 88: T_BSGE */
     .short L_op_T_BSCMP - L_evala        /* 89: T_BSCMP */
+    .short L_op_T_ADD64 - L_evala           /* 91: T_ADD64 */
+    .short L_op_T_SUB64 - L_evala           /* 92: T_SUB64 */
+    .short L_op_T_MUL64 - L_evala           /* 93: T_MUL64 */
+    .short L_op_T_QUOT64 - L_evala          /* 94: T_QUOT64 */
+    .short L_op_T_REM64 - L_evala           /* 95: T_REM64 */
+    .short L_op_T_SUBR64 - L_evala          /* 96: T_SUBR64 */
+    .short L_op_T_NEG64 - L_evala           /* 97: T_NEG64 */
+    .short L_op_T_ADD64 - L_evala           /* 98: T_UADD64 */
+    .short L_op_T_SUB64 - L_evala           /* 99: T_USUB64 */
+    .short L_op_T_MUL64 - L_evala           /* 100: T_UMUL64 */
+    .short L_op_T_UQUOT64 - L_evala         /* 101: T_UQUOT64 */
+    .short L_op_T_UREM64 - L_evala          /* 102: T_UREM64 */
+    .short L_op_T_SUBR64 - L_evala          /* 103: T_USUBR64 */
+    .short L_op_T_NEG64 - L_evala           /* 104: T_UNEG64 */
+    .short L_op_T_AND64 - L_evala           /* 105: T_AND64 */
+    .short L_op_T_OR64 - L_evala            /* 106: T_OR64 */
+    .short L_op_T_XOR64 - L_evala           /* 107: T_XOR64 */
+    .short L_op_T_INV64 - L_evala           /* 108: T_INV64 */
+    .short L_op_T_SHL64 - L_evala           /* 109: T_SHL64 */
+    .short L_op_T_SHR64 - L_evala           /* 110: T_SHR64 */
+    .short L_op_T_ASHR64 - L_evala          /* 111: T_ASHR64 */
+    .short L_op_T_POPCOUNT64 - L_evala      /* 112: T_POPCOUNT64 */
+    .short L_op_T_CLZ64 - L_evala           /* 113: T_CLZ64 */
+    .short L_op_T_CTZ64 - L_evala           /* 114: T_CTZ64 */
+    .short L_op_T_EQ64 - L_evala            /* 115: T_EQ64 */
+    .short L_op_T_NE64 - L_evala            /* 116: T_NE64 */
+    .short L_op_T_LT64 - L_evala            /* 117: T_LT64 */
+    .short L_op_T_LE64 - L_evala            /* 118: T_LE64 */
+    .short L_op_T_GT64 - L_evala            /* 119: T_GT64 */
+    .short L_op_T_GE64 - L_evala            /* 120: T_GE64 */
+    .short L_op_T_ULT64 - L_evala           /* 121: T_ULT64 */
+    .short L_op_T_ULE64 - L_evala           /* 122: T_ULE64 */
+    .short L_op_T_UGT64 - L_evala           /* 123: T_UGT64 */
+    .short L_op_T_UGE64 - L_evala           /* 124: T_UGE64 */
+    .short L_op_T_ICMP64 - L_evala          /* 125: T_ICMP64 */
+    .short L_op_T_UCMP64 - L_evala          /* 126: T_UCMP64 */
+    .short L_op_T_FADD - L_evala            /* 127: T_FADD */
+    .short L_op_T_FSUB - L_evala            /* 128: T_FSUB */
+    .short L_op_T_FMUL - L_evala            /* 129: T_FMUL */
+    .short L_op_T_FDIV - L_evala            /* 130: T_FDIV */
+    .short L_op_T_FNEG - L_evala            /* 131: T_FNEG */
+    .short L_op_T_FEQ - L_evala             /* 132: T_FEQ */
+    .short L_op_T_FNE - L_evala             /* 133: T_FNE */
+    .short L_op_T_FLT - L_evala             /* 134: T_FLT */
+    .short L_op_T_FLE - L_evala             /* 135: T_FLE */
+    .short L_op_T_FGT - L_evala             /* 136: T_FGT */
+    .short L_op_T_FGE - L_evala             /* 137: T_FGE */
+    .short L_op_T_DADD - L_evala            /* 138: T_DADD */
+    .short L_op_T_DSUB - L_evala            /* 139: T_DSUB */
+    .short L_op_T_DMUL - L_evala            /* 140: T_DMUL */
+    .short L_op_T_DDIV - L_evala            /* 141: T_DDIV */
+    .short L_op_T_DNEG - L_evala            /* 142: T_DNEG */
+    .short L_op_T_DEQ - L_evala             /* 143: T_DEQ */
+    .short L_op_T_DNE - L_evala             /* 144: T_DNE */
+    .short L_op_T_DLT - L_evala             /* 145: T_DLT */
+    .short L_op_T_DLE - L_evala             /* 146: T_DLE */
+    .short L_op_T_DGT - L_evala             /* 147: T_DGT */
+    .short L_op_T_DGE - L_evala             /* 148: T_DGE */
+    .short L_op_T_BSAPPEND - L_evala        /* 149: T_BSAPPEND */
+    .short L_op_T_BSAPPENDDOT - L_evala     /* 150: T_BSAPPENDDOT */
 
 /* =========================================================================
  * Error message strings
@@ -1921,6 +2083,17 @@ RODATA_SECTION
 .Lstr_binint0:     .asciz "BININT 0"
 .Lstr_binint1:     .asciz "BININT 1"
 .Lstr_unint0:      .asciz "UNINT 0"
+.Lstr_binint640:   .asciz "BININT64 0"
+.Lstr_binint641:   .asciz "BININT64 1"
+.Lstr_shint640:    .asciz "SHINT64 0"
+.Lstr_shint641:    .asciz "SHINT64 1"
+.Lstr_unint640:    .asciz "UNINT64 0"
+.Lstr_binflt0:     .asciz "BINFLT 0"
+.Lstr_binflt1:     .asciz "BINFLT 1"
+.Lstr_unflt0:      .asciz "UNFLT 0"
+.Lstr_bindbl0:     .asciz "BINDBL 0"
+.Lstr_bindbl1:     .asciz "BINDBL 1"
+.Lstr_undbl0:      .asciz "UNDBL 0"
 .Lstr_binbs0:      .asciz "BINBS 0"
 .Lstr_binbs1:      .asciz "BINBS 1"
 .Lstr_alloc_node:  .asciz "alloc_node"

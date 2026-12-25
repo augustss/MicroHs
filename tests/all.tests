@@ -37,6 +37,7 @@ LitMatch
 Word
 Integer
 IntegerChain
+PrimChain
 FromIntegral
 Enum
 MutRec
