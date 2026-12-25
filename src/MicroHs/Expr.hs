@@ -52,6 +52,7 @@ module MicroHs.Expr(
   impossible, impossibleShow, impossiblePP,
   getArrow, getArrows,
   showExprRaw,
+  ppDebug,
   mkEStr, mkExn,
   getAppM, getApp,
   TyVar, freeTyVars,
@@ -1071,6 +1072,9 @@ ppAlt l asep (ss, e) = text " |" <+> ppCommaSep (map (pPrint0 l) ss) <+> asep <+
 ppExprRaw :: Expr -> Doc
 ppExprRaw = pPrintPrec (PrettyLevel 1) 0
 
+ppDebug :: Pretty a => a -> String
+ppDebug = render . pPrintPrec (PrettyLevel 1) 0
+
 ppExpr :: Expr -> Doc
 ppExpr = pPrint
 
@@ -1147,6 +1151,9 @@ lookupPrec s = fromMaybe (10, 9, 10) $ lookup s   -- put parens both left and ri
   , ("==", (4, 4, 4))
 -}
   ]
+
+instance Pretty EField where
+  pPrintPrec l _ f = ppField l f
 
 ppField :: PrettyLevel -> EField -> Doc
 ppField l (EField is e) = hcat (punctuate (text ".") (map (pPrint0 l) is)) <+> text "=" <+> ppExpr e
