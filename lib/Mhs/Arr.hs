@@ -3,6 +3,7 @@ module Mhs.Arr(
   newArr,
   sizeArr,
   unsafeReadArr,
+  unsafeReadArrA,
   copyArr,
   unsafeFreezeMutSTArr,
   unsafeThawSTArr,
@@ -34,6 +35,9 @@ sizeArr (Arr a) = primPerformIO $ primArrSize a
 
 unsafeReadArr :: Arr a -> Int -> a
 unsafeReadArr (Arr a) i = primPerformIO $ unsafeReadMutIOArr a i
+
+unsafeReadArrA :: Applicative f => Arr a -> Int -> f a
+unsafeReadArrA (Arr a) i = primPerformIO $ pure <$> unsafeReadMutIOArr a i
 
 copyArr :: Arr a -> Arr a
 copyArr (Arr a) = primPerformIO $ Arr <$> copyMutIOArr a
