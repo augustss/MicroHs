@@ -3293,9 +3293,12 @@ tcBindGrp' bs = do
           return bs'
          else do
           -- There are constraints, so we need to re-typecheck for dictionary insertion.
-          -- First reset to state before type checking the group.
+          -- Reset to state before type checking the group, but preserve uvarSubst
+          -- and unique so outer unifications and meta-tyvars embedded in rxts remain
+          -- valid and do not collide with freshly allocated meta-tyvars.
 --          traceM $ "tcBindGrp redo"
-          put oldState                        -- reset state, with old constraints
+          cur <- get
+          put oldState{ uvarSubst = uvarSubst cur, unique = unique cur }
           extVals rxts                        -- add correct types to the symbol table
           mapM tcBind bs                      -- and type check again
 
