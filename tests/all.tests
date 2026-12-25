@@ -61,6 +61,7 @@ FunDep
 TypeLits
 View
 IOArray
+DataArray
 ST
 HigherKind
 PolyKind

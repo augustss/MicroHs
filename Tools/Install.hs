@@ -157,14 +157,15 @@ registerBase flags = do
       (bases, libs) = partition ((== baseName) . libName) (libraries flags)
       base =
         case bases of
-          [b] | isNothing (libModules b) -> b
-              | otherwise -> error $ "The [library] for " ++ baseName ++ " cannot have modules"
+          [b] -> b
           _ -> error $ "There must be exactly one [library] for " ++ baseName
       prefixes l = fromMaybe (error $ "The [library] for " ++ libName l ++ " has no modules") (libModules l)
       modules = map (showIdent . tModuleName)
       exported = modules (pkgExported pkg)
       bundles ps m = any (\ p -> m == p || (p ++ ".") `isPrefixOf` m) ps
-      isBundled m = any (\ l -> bundles (prefixes l) m) libs
+      inBase = bundles (fromMaybe [] (libModules base))
+      isIn l m = bundles (prefixes l) m && not (inBase m)
+      isBundled m = any (`isIn` m) libs
       register pid flds = do
         let file = mCabalMhs </> pid <.> "conf"
         msg flags $ "create " ++ file
@@ -183,7 +184,7 @@ registerBase flags = do
     register pid
       [ ("name", [libName l]), ("version", [libVersion l]), ("id", [pid]), ("key", [pid])
       , ("exposed", ["True"])
-      , ("exposed-modules", filter (bundles (prefixes l)) exported)
+      , ("exposed-modules", filter (isIn l) exported)
       , ("depends", [baseId])
       ]
   where
@@ -194,7 +195,7 @@ registerBase flags = do
 data Library = Library
   { libName    :: String
   , libVersion :: String
-  , libModules :: Maybe [String]    -- module prefixes, none for base
+  , libModules :: Maybe [String]    -- module prefixes, optional for base
   }
   deriving (Show)
 

@@ -138,8 +138,8 @@ conf = "$MHSCONF"
 -- The libraries are the base package, and the libraries whose modules
 -- are part of it.  The installer writes a Cabal registration file for each,
 -- so that tools like cabal know that these libraries are already installed.
--- The library named like the base package has no modules key; it gets the
--- modules of base that no other library has.  The other libraries depend on it.
+-- The library named like the base package gets the modules in its modules key,
+-- if any, and those that no other library has.  The other libraries depend on it.
 --
 -- The version numbers are fake, they are from GHC.  They are those of
 -- builtinPackages in MicroCabal, except for hashable: Data.Hashable has
@@ -148,6 +148,13 @@ conf = "$MHSCONF"
 [library]
 name = "base"
 version = "4.19.1.0"
+-- Modules of base that the prefixes of other libraries would wrongly match.
+modules = "Data.Array.Byte"
+
+[library]
+name = "array"
+version = "0.5.8.0"
+modules = "Data.Array"
 
 [library]
 name = "bytestring"

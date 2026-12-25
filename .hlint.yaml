@@ -40,7 +40,7 @@
 - ignore: {name: Use max, within: [Data.Ord]}
 - ignore: {name: Use traverse, within: [Data.Traversable]}
 - ignore: {name: Use sequenceA, within: [Data.Traversable]}
-- ignore: {name: Redundant lambda, within: [Data.Tuple]}
+- ignore: {name: Redundant lambda, within: [Data.Array.Base,Data.Tuple]}
 - ignore: {name: Use foldr, within: [Control.Applicative]}
 - ignore: {name: Use otherwise, within: [Data.Char,Data.Integer_Type,Data.Int.*,Data.Integer.Internal]}
 - ignore: {name: Use guards, within: [Data.Ord,Data.Int.*,Data.Integer.Internal,Numeric.FormatFloat,System.IO.Base]}
