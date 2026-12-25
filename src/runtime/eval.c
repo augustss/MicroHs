@@ -7593,9 +7593,6 @@ NODEPTR mkStringC(struct engine *eng, char *str);
 void
 convdbl(char *str, char *fmt, flt64_t x)
 {
-  /* Using 16 decimals will lose some precision.
-   * 17 would keep the precision, but it frequently looks very ugly.
-   */
   (void)snprintf(str, 25, fmt, x);
   if (strcmp(str, "nan") != 0 && strcmp(str, "-nan") != 0 &&
       strcmp(str, "inf") != 0 && strcmp(str, "-inf") != 0 &&
@@ -7605,11 +7602,14 @@ convdbl(char *str, char *fmt, flt64_t x)
   }
 }
 
+/* The number must be the same when read back, which takes
+ * 17 digits for a double and 9 for a float.
+ */
 void
-putdblb(flt64_t x, BFILE *p)
+putdblb(flt64_t x, char *fmt, BFILE *p)
 {
   char str[30];
-  convdbl(str, "%.16g", x);
+  convdbl(str, fmt, x);
   putsb(str, p);
 }
 
@@ -7795,10 +7795,10 @@ printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool pr
   case D_INT64: putb('#', f); putb('#', f); putdecb64(GETINT64VALUE(n), f); break;
 #endif  /* WANT_INT64 */
 #if WANT_FLOAT64
-  case D_DBL: putb('&', f); putdblb(GETDBLVALUE(n), f); break;
+  case D_DBL: putb('&', f); putdblb(GETDBLVALUE(n), "%.17g", f); break;
 #endif
 #if WANT_FLOAT32
-  case D_FLT32: putb('&', f); putb('&', f); putdblb((double)GETFLTVALUE(n), f); break;
+  case D_FLT32: putb('&', f); putb('&', f); putdblb((double)GETFLTVALUE(n), "%.9g", f); break;
 #endif
   case D_WEAK: SER_ERR("serialize WEAK unimplemented");
   case D_JIT:
