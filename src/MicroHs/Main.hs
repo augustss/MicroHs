@@ -139,8 +139,8 @@ longUsage = usage ++ "\nOptions:\n" ++ details
       \-v                 Increase verbosity (flag can be repeated)\n\
       \--version          Print the version\n\
       \-XCPP              Run cpphs on source files\n\
-      \-XNoCPP           Do not run cpphs on source files\n\
-      \-XNoImplicitPrelude  Do not add an implicit 'import Prelude'\n\
+      \-XNoCPP            Do not run cpphs on source files\n\
+      \-XNoImplicitPrelude Do not add an implicit 'import Prelude'\n\
       \-XImplicitPrelude  Add an implicit 'import Prelude' (default)\n\
       \-z                 Compress the combinator code\n\
       \-- ARG...          End of the mhs arguments, pass ARG... to the program being run (with -r)\n\
