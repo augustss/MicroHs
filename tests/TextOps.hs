@@ -4,7 +4,7 @@
 module TextOps where
 import Control.Concurrent (forkIO)
 import qualified Data.ByteString as B
-import Data.Bifunctor (first)
+import Data.Bifunctor (bimap, first)
 import qualified Data.Char as C
 import qualified Data.Char.Unicode as U
 import Data.IORef (newIORef, modifyIORef', readIORef)
@@ -130,13 +130,13 @@ main = do
   check "reverse" inputs (u . T.reverse . pack) L.reverse
   check "isAscii" inputs (T.isAscii . pack) (L.all C.isAscii)
   check "foldr'" inputs (T.foldr' (:) [] . pack) id
-  check "foldl1'" nonEmpty (T.foldl1' max . pack) (L.foldl1 max)
-  check "foldlM'" inputs (\ s -> T.foldlM' (\ acc c -> Just (c : acc)) [] (pack s)) (\ s -> Just (L.reverse s))
+  check "foldl1'" nonEmpty (T.foldl1' max . pack) L.maximum
+  check "foldlM'" inputs (T.foldlM' (\ acc c -> Just (c : acc)) [] . pack) (Just . L.reverse)
   check "commonPrefixes" [ (a, b) | a <- L.take 40 inputs, b <- L.take 40 inputs ]
     (\ (a, b) -> fmap (\ (p', r1, r2) -> (u p', u r1, u r2)) (T.commonPrefixes (pack a) (pack b)))
     (uncurry refCommonPrefixes)
   check "breakOnAll" withNeedle
-    (\ (q, s) -> L.map (\ (a, b) -> (u a, u b)) (T.breakOnAll (pack q) (pack s)))
+    (\ (q, s) -> L.map (bimap u u) (T.breakOnAll (pack q) (pack s)))
     (uncurry refBreakOnAll)
   check "measureOff" withInt
     (\ (n, s) -> let t = pack s; r = T.measureOff n t in (r, if n <= 0 || L.null s then 0 else if n <= L.length s then T.length (T.take n t) else -r))
@@ -186,10 +186,10 @@ main = do
                               (\ (i, s) -> L.dropWhile (p i) (L.dropWhileEnd (p i) s))
   check "span" withPred (\ (i, s) -> case T.span (p i) (pack s) of (a, b) -> (u a, u b)) (\ (i, s) -> L.span (p i) s)
   check "spanM" withPred
-    (\ (i, s) -> fmap (\ (a, b) -> (u a, u b)) (T.spanM (Just . p i) (pack s)))
+    (\ (i, s) -> fmap (bimap u u) (T.spanM (Just . p i) (pack s)))
     (\ (i, s) -> Just (L.span (p i) s))
   check "spanEndM" withPred
-    (\ (i, s) -> fmap (\ (a, b) -> (u a, u b)) (T.spanEndM (Just . p i) (pack s)))
+    (\ (i, s) -> fmap (bimap u u) (T.spanEndM (Just . p i) (pack s)))
     (\ (i, s) -> Just (L.dropWhileEnd (p i) s, L.reverse (L.takeWhile (p i) (L.reverse s))))
   -- Verify spanM / spanEndM stop on first False and visit chars in order
   do

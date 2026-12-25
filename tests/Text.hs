@@ -2,6 +2,7 @@ module Text where
 import Data.Int(Int64)
 import Data.IORef
 import qualified Data.List.NonEmpty as NE
+import Data.Maybe(isNothing)
 import Data.Text as T
 import Data.Text.Encoding
 import qualified Data.Text.Foreign as TF
@@ -99,7 +100,7 @@ main = do
     , NE.toList (TL.initsNE mc) == TL.inits mc
     , NE.toList (TL.tailsNE mc) == TL.tails mc
     , TL.commonPrefixes (TL.pack "foobar") (TL.pack "fooquux") == Just (TL.pack "foo", TL.pack "bar", TL.pack "quux")
-    , TL.commonPrefixes (TL.pack "abc") (TL.pack "xyz") == Nothing
+    , isNothing (TL.commonPrefixes (TL.pack "abc") (TL.pack "xyz"))
     , TL.breakOnAll (TL.pack "/") (TL.pack "a/b/c/") == [(TL.pack "a", TL.pack "/b/c/"), (TL.pack "a/b", TL.pack "/c/"), (TL.pack "a/b/c", TL.pack "/")]
     , TL.breakOnAll (TL.pack "aa") (TL.pack "aaa") == [(TL.empty, TL.pack "aaa")]
     , TL.spanM (Just . (< 'd')) mc == Just (TL.pack "abc", TL.pack "def")
@@ -126,7 +127,7 @@ main = do
     b <- TLIO.hGetLine h
     return (a, b)
   withFile fn WriteMode $ \ h -> TLIO.hPutStrLn h (TL.fromChunks [T.pack "line", T.pack "1"])
-  okLn <- withFile fn ReadMode $ \ h -> (== TL.pack "line1\n") <$> TLIO.hGetContents h
+  okLn <- withFile fn ReadMode (fmap (== TL.pack "line1\n") . TLIO.hGetContents)
   removePathForcibly fn
   print (cAll == TL.pack "hello \955\nworld\n", l1 == TL.pack "hello \955", l2 == TL.pack "world", okLn)
 

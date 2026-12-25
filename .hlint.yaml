@@ -78,6 +78,7 @@
 - ignore: {name: Use newtype instead of data, within: [JitCompile]}
 - ignore: {name: "Use <=", within: [JitCompile]}
 - ignore: {name: Avoid lambda, within: [JitAuto]}
+- ignore: {name: Redundant bang pattern, within: [RecPatFields]}
 
 - arguments:
     - --ignore-glob=lib/Data/Foldable1.hs
@@ -100,3 +101,5 @@
     - --ignore-glob=tests/StaticPtrShare.hs
     - --ignore-glob=tests/Error*.hs
     - --ignore-glob=tests/IntegerChain.hs
+    - --ignore-glob=tests/PatSyn.hs
+    - --ignore-glob=tests/PatSynE.hs

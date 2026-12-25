@@ -106,7 +106,7 @@ all:
 	$(MINST) safe
 	$(MINST) old-locale
 	$(MINST) fail
-	$(MINST) clock
+	if command -v hsc2hs >/dev/null 2>&1; then $(MINST) clock; fi
 	$(MINST) haskell-gi-overloading
 	$(MINST) reflection
 	$(MINST) nats

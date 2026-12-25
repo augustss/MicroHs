@@ -1,0 +1,7 @@
+./Error124.hs:7:37: error: type mismatch
+    expected: (Bool, Char, ())
+    actual:   (Bool, Int, Bool)
+  |
+7 |     in  (g () :: (Bool, Int, Bool), g 'x' :: (Bool, Char, ()))
+  |                                     ^
+

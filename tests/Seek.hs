@@ -428,8 +428,7 @@ runTests fn = do
   hClose he3
 
   -- Memory handle (empty and non-empty)
-  withByteStringHandle (bsFromStr "") $ \ hm ->
-    print =<< hIsEOF hm
+  withByteStringHandle (bsFromStr "") (print <=< hIsEOF)
   withByteStringHandle (bsFromStr "z") $ \ hm -> do
     print =<< hIsEOF hm
     print =<< hGetChar hm
