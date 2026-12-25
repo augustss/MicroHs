@@ -12,13 +12,13 @@ rnd s = s * 6364136223846793005 + 1442695040888963407
 doubles :: [Double]
 doubles =
   [ 0.1 + 0.2, 1/3, 2/3, 9007199254740993, 1.7976931348623157e308, 2.2250738585072014e-308, 5e-324
-  , 0, -0.0, 0.1, 1, 1e22, 1/0, -1/0 ] ++
-  filter (\ x -> not (isNaN x)) (map castWord64ToDouble (take 1000 (iterate rnd 42)))
+  , 0, -0.0, 0.1, 1, 1e22, 1/0, -(1/0) ] ++
+  filter (not . isNaN) (map castWord64ToDouble (take 1000 (iterate rnd 42)))
 
 floats :: [Float]
 floats =
-  [ 0.1, 1/3, 16777215, 3.4028235e38, 1.1754944e-38, 1.0e-45, 0, -0.0, 1/0, -1/0 ] ++
-  filter (\ x -> not (isNaN x)) (map (castWord32ToFloat . fromIntegral . (`div` 4294967296)) (take 1000 (iterate rnd 42)))
+  [ 0.1, 1/3, 16777215, 3.4028235e38, 1.1754944e-38, 1.0e-45, 0, -0.0, 1/0, -(1/0) ] ++
+  filter (not . isNaN) (map (castWord32ToFloat . fromIntegral . (`div` 4294967296)) (take 1000 (iterate rnd 42)))
 
 main :: IO ()
 main = do
