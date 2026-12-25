@@ -345,6 +345,97 @@ shLarge x y = if x > y then (x - y) * (x + y) + x * y * 3 else (y - x) * (y + x)
 shBoth :: Int -> Int -> Int
 shBoth a b = shSmall (shSmall a) + shLarge (shLarge a b) (shSmall b)
 
+-- 3-way comparisons (T_ICMP, T_UCMP, T_ICMP64, T_UCMP64): case (all arms,
+-- default arms, swapped literal LHS/RHS) and tail-returning compare.
+cmp3Int :: Int -> Int -> Int
+cmp3Int x y = case compare x y of { LT -> -1; EQ -> 0; GT -> 1 }
+
+cmp3Word :: Word -> Word -> Int
+cmp3Word x y = case compare x y of { LT -> -1; EQ -> 0; GT -> 1 }
+
+cmp3Int64 :: Int64 -> Int64 -> Int
+cmp3Int64 x y = case compare x y of { LT -> -1; EQ -> 0; GT -> 1 }
+
+cmp3Word64 :: Word64 -> Word64 -> Int
+cmp3Word64 x y = case compare x y of { LT -> -1; EQ -> 0; GT -> 1 }
+
+cmpDefLt :: Int -> Int -> Int
+cmpDefLt x y = case compare x y of { LT -> 10; _ -> 20 }
+
+cmpDefGt :: Int -> Int -> Int
+cmpDefGt x y = case compare x y of { GT -> 10; _ -> 20 }
+
+cmpDefEq :: Int -> Int -> Int
+cmpDefEq x y = case compare x y of { EQ -> 10; _ -> 20 }
+
+cmpLitLhsInt :: Int -> Int
+cmpLitLhsInt x = case compare (-1 :: Int) x of { LT -> -1; EQ -> 0; GT -> 1 }
+
+cmpLitRhsInt :: Int -> Int
+cmpLitRhsInt x = case compare x (-1 :: Int) of { LT -> -1; EQ -> 0; GT -> 1 }
+
+cmpLitLhsWord :: Word -> Int
+cmpLitLhsWord x = case compare (maxBound :: Word) x of { LT -> -1; EQ -> 0; GT -> 1 }
+
+cmpLitRhsWord :: Word -> Int
+cmpLitRhsWord x = case compare x (maxBound :: Word) of { LT -> -1; EQ -> 0; GT -> 1 }
+
+cmpTailInt :: Int -> Int -> Ordering
+cmpTailInt x y = x `seq` compare x y
+
+cmpTailWord :: Word -> Word -> Ordering
+cmpTailWord x y = x `seq` compare x y
+
+cmpTailInt64 :: Int64 -> Int64 -> Ordering
+cmpTailInt64 x y = x `seq` compare x y
+
+cmpTailWord64 :: Word64 -> Word64 -> Ordering
+cmpTailWord64 x y = x `seq` compare x y
+
+testOrdCmp :: IO ()
+testOrdCmp = do
+  let is  = [minBound, minBound + 1, -4096, -4095, -2, -1, 0, 1, 4095, 4096, maxBound - 1, maxBound] :: [Int]
+      ws  = [0, 1, 2, 4095, 4096, maxBound - 4096, maxBound - 4095, maxBound - 2, maxBound - 1, maxBound] :: [Word]
+      i64 = [minBound, minBound + 1, -4096, -1, 0, 1, 4095, maxBound - 1, maxBound] :: [Int64]
+      w64 = [0, 1, 4095, 4096, maxBound - 4095, maxBound - 1, maxBound] :: [Word64]
+  -- Evaluate once before compile so Ord dictionaries resolve to primitives.
+  _ <- evaluate (cmp3Int 0 1 + cmp3Word 0 1 + cmp3Int64 0 1 + cmp3Word64 0 1
+                 + cmpDefLt 0 1 + cmpDefGt 0 1 + cmpDefEq 0 1
+                 + cmpLitLhsInt 0 + cmpLitRhsInt 0 + cmpLitLhsWord 0 + cmpLitRhsWord 0)
+  _ <- evaluate (cmpTailInt 0 1 == LT && cmpTailWord 0 1 == LT && cmpTailInt64 0 1 == LT && cmpTailWord64 0 1 == LT)
+  let c3I   = compile cmp3Int
+      c3W   = compile cmp3Word
+      c3I64 = compile cmp3Int64
+      c3W64 = compile cmp3Word64
+      cDLt  = compile cmpDefLt
+      cDGt  = compile cmpDefGt
+      cDEq  = compile cmpDefEq
+      cLLI  = compile cmpLitLhsInt
+      cLRI  = compile cmpLitRhsInt
+      cLLW  = compile cmpLitLhsWord
+      cLRW  = compile cmpLitRhsWord
+      cTI   = compile cmpTailInt
+      cTW   = compile cmpTailWord
+      cTI64 = compile cmpTailInt64
+      cTW64 = compile cmpTailWord64
+  print ( [ c3I x y   | x <- is,  y <- is  ] == [ cmp3Int x y   | x <- is,  y <- is  ]
+        , [ c3W x y   | x <- ws,  y <- ws  ] == [ cmp3Word x y  | x <- ws,  y <- ws  ]
+        , [ c3I64 x y | x <- i64, y <- i64 ] == [ cmp3Int64 x y | x <- i64, y <- i64 ]
+        , [ c3W64 x y | x <- w64, y <- w64 ] == [ cmp3Word64 x y | x <- w64, y <- w64 ]
+        )
+  print ( [ (cDLt x y, cDGt x y, cDEq x y) | x <- is, y <- is ]
+       == [ (cmpDefLt x y, cmpDefGt x y, cmpDefEq x y) | x <- is, y <- is ]
+        , map cLLI is == map cmpLitLhsInt is
+        , map cLRI is == map cmpLitRhsInt is
+        , map cLLW ws == map cmpLitLhsWord ws
+        , map cLRW ws == map cmpLitRhsWord ws
+        )
+  print ( [ cTI x y   | x <- is,  y <- is  ] == [ cmpTailInt x y   | x <- is,  y <- is  ]
+        , [ cTW x y   | x <- ws,  y <- ws  ] == [ cmpTailWord x y  | x <- ws,  y <- ws  ]
+        , [ cTI64 x y | x <- i64, y <- i64 ] == [ cmpTailInt64 x y | x <- i64, y <- i64 ]
+        , [ cTW64 x y | x <- w64, y <- w64 ] == [ cmpTailWord64 x y | x <- w64, y <- w64 ]
+        )
+
 -- A let-bound thunk outside a recursive loop referenced once syntactically
 -- inside the loop must remain shared (and lazy) after JIT compilation.
 shareLoop :: IORef Int -> Int -> Int -> Int
@@ -561,6 +652,8 @@ main = do
   print (eight + againBox' (Box eight) 1, [eight, againBox' (Box eight) 2, eight])
   -- Many compilations.
   print (sum [ compile (mulAdd k) 2 | k <- [1 .. 300 :: Int] ])
+  -- 3-way Ordering comparisons (T_ICMP, T_UCMP, T_ICMP64, T_UCMP64).
+  testOrdCmp
   -- A compiled loop is preempted.
   spin' <- compileIO spinTo
   tid <- forkIO (void (evaluate (spin' (-1) 0)))

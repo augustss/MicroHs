@@ -1067,7 +1067,8 @@ enum {
   JP_ARITH2,                    /* R0 := T0 op R0, which cannot fail; code is the instruction */
   JP_DIV,                       /* R0 := T0 op R0, or an exception; code is which */
   JP_ARITH1,                    /* R0 := op R0, also the conversions; code is which */
-  JP_CMP                        /* a comparison; code is the condition after comparing the operands */
+  JP_CMP,                       /* a comparison; code is the condition after comparing the operands */
+  JP_ORD                        /* a 3-way Ordering comparison; code is LT cond, code2 is GT cond */
 };
 /* Division: quot and rem raise an exception when dividing by 0, and the
  * signed quot also when the result overflows (minBound by -1).
@@ -1188,6 +1189,10 @@ jc_prim(enum node_tag t)
   case T_FGE:                    P(JP_CMP, JT_FLT, JC_FGE);
   case T_FEQ:                    P(JP_CMP, JT_FLT, JC_FEQ);
   case T_FNE:                    P(JP_CMP, JT_FLT, JC_FNE);
+  case T_ICMP:                   P(JP_ORD, JT_INT, JC_LT, JC_GT);
+  case T_UCMP:                   P(JP_ORD, JT_INT, JC_LO, JC_HI);
+  case T_ICMP64:                 P(JP_ORD, JT_INT64, JC_LT, JC_GT);
+  case T_UCMP64:                 P(JP_ORD, JT_INT64, JC_LO, JC_HI);
   default:                       P(JP_NONE);
   }
 #undef P
@@ -1315,6 +1320,7 @@ static const char *const jc_hname[] = {
   B(CASE_DEFAULT)               /* the default: pop the fields */ \
   B(ARM)                        /* the arm for constructor a with b fields, vars */ \
   B(ARM_BOOL)                   /* the arm for False (a is 0) or True (1) of a comparison */ \
+  B(ARM_ORD)                    /* the arm for LT (a is 0), EQ (1), or GT (2) of a 3-way comparison */ \
   /* Let. */ \
   B(LET1)                       /* bind var, to what is pushed next */ \
   B(LET1_STRICT)                /* ditto, to a value of type ty */ \
@@ -1433,7 +1439,7 @@ static bool
 jc_block_preserves_r0(int op, int reg)
 {
   switch (op) {
-  case JB_ARM_BOOL: case JB_ARM: case JB_CMP_OP: case JB_LET1_STRICT:
+  case JB_ARM_BOOL: case JB_ARM_ORD: case JB_ARM: case JB_CMP_OP: case JB_LET1_STRICT:
   case JB_LET1: case JB_SELF_TAIL_CALL: case JB_CASE_SCRUT: case JB_SEQ_ARG:
   case JB_CMP_IMM: case JB_CMP: case JB_BRANCH: case JB_SAVE:
   case JB_ALLOC_BLOCK: case JB_STORE_AP: case JB_STORE_VALUE:
@@ -1746,7 +1752,7 @@ jc_strict_in(int x, struct jc_exp *e)
     return e->var == x;
   case JE_APP:
     if (jc_prim2(e, &op, &a, &b) &&
-        (op == T_SEQ || jc_is_arith2(p = jc_prim(op)) || p.cls == JP_CMP))
+        (op == T_SEQ || jc_is_arith2(p = jc_prim(op)) || p.cls == JP_CMP || p.cls == JP_ORD))
       return jc_strict_in(x, a) || jc_strict_in(x, b);
     if (jc_prim1(e, &op, &a) && jc_prim(op).cls == JP_ARITH1)
       return jc_strict_in(x, a);
@@ -2411,6 +2417,45 @@ jc_find_arm(struct jc_exp *e, int k)
   return 0;
 }
 
+/* Evaluate operands of a comparison (JP_CMP or JP_ORD) and emit the compare.
+ * Sets *swapped if literal a and non-literal b were swapped. */
+static struct jc_env *
+jc_emit_cmp(int arity, int depth, struct jc_env *env, enum node_tag op, struct jc_prim p,
+            struct jc_exp *a, struct jc_exp *b, bool *swapped)
+{
+  struct jc_block *k;
+  jc_emit_a(JB_CMP_OP, (int)op)->ty = p.ty;
+  *swapped = false;
+  if (a->kind == JE_LIT && b->kind != JE_LIT) {
+    struct jc_exp *tmp = a;
+    a = b;
+    b = tmp;
+    *swapped = true;
+  }
+  env = jc_unboxed(arity, depth, env, a, p.ty);
+  if (b->kind == JE_LIT && p.ty != JT_DBL && p.ty != JT_FLT && jc_is_addimm(b->bits)) {
+    jc_emit(JB_CMP_IMM)->imm = b->bits;
+  } else if (jc_is_simple_rhs(env, b)) {
+    jc_unboxed_leaf(depth, env, b, JR_T0);
+    k = jc_emit(JB_CMP);
+    k->ty = p.ty;
+    k->b = 1;
+  } else if (jc_no_call(env, b)) {
+    jc_emit_r(JB_SAVE, JR_T2);
+    env = jc_unboxed_sd(arity, depth, env, b, p.ty, 1);
+    k = jc_emit_r(JB_CMP, JR_T2);
+    k->ty = p.ty;
+  } else {
+    jc_emit_r(JB_SAVE, JR_R0);
+    jc_cg.cpush++;
+    env = jc_unboxed(arity, depth, env, b, p.ty);
+    jc_cg.cpush--;
+    k = jc_emit_r(JB_CMP, JR_R0);
+    k->ty = p.ty;
+  }
+  return env;
+}
+
 /* Compile an expression in tail position: its value is the value of the function. */
 static void
 jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct jc_exp *e)
@@ -2428,35 +2473,9 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
     if (!e->b && jc_prim2(e->a, &op, &a, &b) && (p = jc_prim(op)).cls == JP_CMP &&
         (rfalse = jc_find_arm(e, 0)) && (rtrue = jc_find_arm(e, 1))) {
       /* A comparison of unboxed values, and a branch. */
-      jc_emit_a(JB_CMP_OP, (int)op)->ty = p.ty;
-      uint8_t cond = p.code;
-      if (a->kind == JE_LIT && b->kind != JE_LIT) {
-        struct jc_exp *tmp = a;
-        a = b;
-        b = tmp;
-        cond = jc_flip_cond(cond);
-      }
-      env = jc_unboxed(arity, depth, env, a, p.ty);
-      if (b->kind == JE_LIT && p.ty != JT_DBL && p.ty != JT_FLT && jc_is_addimm(b->bits)) {
-        jc_emit(JB_CMP_IMM)->imm = b->bits;
-      } else if (jc_is_simple_rhs(env, b)) {
-        jc_unboxed_leaf(depth, env, b, JR_T0);
-        k = jc_emit(JB_CMP);
-        k->ty = p.ty;
-        k->b = 1;
-      } else if (jc_no_call(env, b)) {
-        jc_emit_r(JB_SAVE, JR_T2);
-        env = jc_unboxed_sd(arity, depth, env, b, p.ty, 1);
-        k = jc_emit_r(JB_CMP, JR_T2);
-        k->ty = p.ty;
-      } else {
-        jc_emit_r(JB_SAVE, JR_R0);
-        jc_cg.cpush++;
-        env = jc_unboxed(arity, depth, env, b, p.ty);
-        jc_cg.cpush--;
-        k = jc_emit_r(JB_CMP, JR_R0);
-        k->ty = p.ty;
-      }
+      bool swapped;
+      env = jc_emit_cmp(arity, depth, env, op, p, a, b, &swapped);
+      uint8_t cond = swapped ? jc_flip_cond(p.code) : p.code;
       int cmp_r0 = jc_cg.r0_var;
       int ltrue = jc_fresh_lbl();
       k = jc_emit(JB_BRANCH);
@@ -2469,6 +2488,84 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_emit_a(JB_ARM_BOOL, 1);
       jc_tail(loop, arity, depth, env, rtrue);
       return;
+    }
+    if (jc_prim2(e->a, &op, &a, &b) && (p = jc_prim(op)).cls == JP_ORD) {
+      bool zero_arity = true;
+      for (int j = 0; j < e->narms; j++)
+        if (e->arms[j].n != 0)
+          zero_arity = false;
+      struct jc_exp *rlt = jc_find_arm(e, 0);
+      struct jc_exp *req = jc_find_arm(e, 1);
+      struct jc_exp *rgt = jc_find_arm(e, 2);
+      if (zero_arity && e->b) {
+        if (!rlt) rlt = e->b;
+        if (!req) req = e->b;
+        if (!rgt) rgt = e->b;
+      }
+      if (zero_arity && rlt && req && rgt) {
+        /* A 3-way comparison of unboxed integers, and up to two branches. */
+        bool swapped;
+        env = jc_emit_cmp(arity, depth, env, op, p, a, b, &swapped);
+        uint8_t clt = swapped ? p.code2 : p.code;
+        uint8_t cgt = swapped ? p.code : p.code2;
+        int cmp_r0 = jc_cg.r0_var;
+        if (rlt == req && req == rgt) {
+          jc_tail(loop, arity, depth, env, rlt);
+        } else if (req == rgt) {
+          int llt = jc_fresh_lbl();
+          k = jc_emit(JB_BRANCH);
+          k->cond = clt;
+          k->l1 = llt;
+          jc_emit_a(JB_ARM_ORD, 2);
+          jc_tail(loop, arity, depth, env, rgt);
+          jc_emit_l(JB_LABEL, llt);
+          jc_cg.r0_var = cmp_r0;
+          jc_emit_a(JB_ARM_ORD, 0);
+          jc_tail(loop, arity, depth, env, rlt);
+        } else if (rlt == req) {
+          int lgt = jc_fresh_lbl();
+          k = jc_emit(JB_BRANCH);
+          k->cond = cgt;
+          k->l1 = lgt;
+          jc_emit_a(JB_ARM_ORD, 0);
+          jc_tail(loop, arity, depth, env, rlt);
+          jc_emit_l(JB_LABEL, lgt);
+          jc_cg.r0_var = cmp_r0;
+          jc_emit_a(JB_ARM_ORD, 2);
+          jc_tail(loop, arity, depth, env, rgt);
+        } else if (rlt == rgt) {
+          int leq = jc_fresh_lbl();
+          k = jc_emit(JB_BRANCH);
+          k->cond = JC_EQ;
+          k->l1 = leq;
+          jc_emit_a(JB_ARM_ORD, 0);
+          jc_tail(loop, arity, depth, env, rlt);
+          jc_emit_l(JB_LABEL, leq);
+          jc_cg.r0_var = cmp_r0;
+          jc_emit_a(JB_ARM_ORD, 1);
+          jc_tail(loop, arity, depth, env, req);
+        } else {
+          int llt = jc_fresh_lbl();
+          int leq = jc_fresh_lbl();
+          k = jc_emit(JB_BRANCH);
+          k->cond = clt;
+          k->l1 = llt;
+          k = jc_emit(JB_BRANCH);
+          k->cond = JC_EQ;
+          k->l1 = leq;
+          jc_emit_a(JB_ARM_ORD, 2);
+          jc_tail(loop, arity, depth, env, rgt);
+          jc_emit_l(JB_LABEL, llt);
+          jc_cg.r0_var = cmp_r0;
+          jc_emit_a(JB_ARM_ORD, 0);
+          jc_tail(loop, arity, depth, env, rlt);
+          jc_emit_l(JB_LABEL, leq);
+          jc_cg.r0_var = cmp_r0;
+          jc_emit_a(JB_ARM_ORD, 1);
+          jc_tail(loop, arity, depth, env, req);
+        }
+        return;
+      }
     }
     jc_emit(JB_CASE_SCRUT);
     jc_to_r0(arity, depth, env, e->a);
@@ -2584,6 +2681,29 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
     if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
       env = jc_seq_arg(arity, depth, env, a);
       jc_tail(loop, arity, depth, env, b);
+      return;
+    }
+    if (jc_prim2(e, &op, &a, &b) && (p = jc_prim(op)).cls == JP_ORD) {
+      bool swapped;
+      (void)jc_emit_cmp(arity, depth, env, op, p, a, b, &swapped);
+      uint8_t clt = swapped ? p.code2 : p.code;
+      int llt = jc_fresh_lbl(), leq = jc_fresh_lbl(), ldone = jc_fresh_lbl();
+      k = jc_emit(JB_BRANCH);
+      k->cond = clt;
+      k->l1 = llt;
+      k = jc_emit(JB_BRANCH);
+      k->cond = JC_EQ;
+      k->l1 = leq;
+      jc_emit_r(JB_LOAD_CON, JR_R0)->imm = combGT.node_bits;
+      jc_emit_l(JB_JUMP, ldone);
+      jc_emit_l(JB_LABEL, llt);
+      jc_emit_r(JB_LOAD_CON, JR_R0)->imm = combLT.node_bits;
+      jc_emit_l(JB_JUMP, ldone);
+      jc_emit_l(JB_LABEL, leq);
+      jc_emit_r(JB_LOAD_CON, JR_R0)->imm = combEQ.node_bits;
+      jc_emit_l(JB_LABEL, ldone);
+      jc_emit_a(JB_SETIND_REDEX, depth + arity);
+      jc_emit_a(JB_TAIL_JUMP, JH_RET);
       return;
     }
     if (jc_unboxed_ty(e, &ty)) {
@@ -3490,6 +3610,11 @@ jc_pp_block(FILE *f, struct jc_block *b)
   case JB_ARM_BOOL:
     fprintf(f, "ARM %s", b->a ? "True" : "False");
     break;
+  case JB_ARM_ORD: {
+    static const char *const ord_name[3] = { "LT", "EQ", "GT" };
+    fprintf(f, "ARM %s", ord_name[b->a]);
+    break;
+  }
   case JB_LET1_STRICT:
     fprintf(f, "%s_%s %s", name, jc_tyname[b->ty], jc_varname(b->var));
     break;
