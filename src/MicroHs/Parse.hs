@@ -717,7 +717,7 @@ pAPat =
          i <- pLIdentSym
          (pSpec '@' *> (EAt i <$> pAPat)) <|> pure (EVar i)
       )
-  <|> (evar <$> pUQIdentSym <*> optional pUpdate)
+  <|> (evar <$> pUQIdentSym <*> optional (pRecFields pPatV))
   <|> pLit
   <|> (lpar *> (eTuple <$> sepBy pPatV comma <* rpar))
   <|> (lbra *> (EListish . LList <$> sepBy1 pPat comma <* rbra))
@@ -926,11 +926,15 @@ pAExpr = do
   pure $ post ee ps
 
 pUpdate :: P [EField]
-pUpdate = pSpec '{' *> sepSEBy pEField comma <* pSpec '}'
+pUpdate = pRecFields pExpr
+
+-- The {...} part of a record expression or pattern, given the parser for the field values.
+pRecFields :: P Expr -> P [EField]
+pRecFields pVal = pSpec '{' *> sepSEBy pEField comma <* pSpec '}'
   where
     pEField = do
       fs <- (:) . unQualIdent <$> pLQIdentSym <*> many pSelect
-      EField fs <$> (equal *> pExpr) <|> pure (EFieldPun fs)
+      EField fs <$> (equal *> pVal) <|> pure (EFieldPun fs)
      <|>
       (EFieldWild <$ pSymbol "..")
 
