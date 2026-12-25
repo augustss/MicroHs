@@ -4,8 +4,12 @@ import Data.IORef
 import qualified Data.List.NonEmpty as NE
 import Data.Text as T
 import Data.Text.Encoding
+import qualified Data.Text.Foreign as TF
 import qualified Data.Text.Lazy as TL
 import qualified Data.Text.Lazy.IO as TLIO
+import Foreign.ForeignPtr(withForeignPtr)
+import Foreign.Marshal.Alloc(allocaBytes)
+import Foreign.Ptr(castPtr)
 import System.Directory(removePathForcibly)
 import System.IO(IOMode(..), withFile)
 
@@ -125,3 +129,46 @@ main = do
   okLn <- withFile fn ReadMode $ \ h -> (== TL.pack "line1\n") <$> TLIO.hGetContents h
   removePathForcibly fn
   print (cAll == TL.pack "hello \955\nworld\n", l1 == TL.pack "hello \955", l2 == TL.pack "world", okLn)
+
+  -- Data.Text.Foreign
+  let tf1 = T.pack "a\8364\128512z"   -- 1 + 3 + 4 + 1 = 9 UTF-8 bytes
+      tfNul = T.pack "a\0\955"        -- 1 + 1 + 2 = 4 UTF-8 bytes (modified UTF-8 internally)
+  rPtr <- TF.useAsPtr tf1 $ \ p n -> do
+    t' <- TF.fromPtr p n
+    return (fromIntegral n == (9 :: Int), t' == tf1)
+  rPtrNul <- TF.useAsPtr tfNul $ \ p n -> do
+    t' <- TF.fromPtr p n
+    return (fromIntegral n == (4 :: Int), t' == tfNul)
+  (fpF, fpN) <- TF.asForeignPtr tf1
+  tFromFP <- withForeignPtr fpF $ \ p -> TF.fromPtr p fpN
+  tCopy <- allocaBytes (TF.lengthWord8 tfNul) $ \ p -> do
+    TF.unsafeCopyToPtr tfNul p
+    TF.fromPtr p (fromIntegral (TF.lengthWord8 tfNul))
+  tCS <- TF.withCString tf1 TF.peekCString
+  tCS0 <- TF.withCString tf1 (TF.fromPtr0 . castPtr)
+  tCSL <- TF.withCStringLen tfNul $ \ csl@(_, l) -> do
+    t' <- TF.peekCStringLen csl
+    return (l == 4, t' == tfNul)
+  let tw = [ TF.takeWord8 n tf1 | n <- [0..10] ]
+      dw = [ TF.dropWord8 n tf1 | n <- [0..10] ]
+  print $ and
+    [ TF.lengthWord8 tf1 == 9
+    , TF.lengthWord8 tfNul == 4
+    , rPtr == (True, True)
+    , rPtrNul == (True, True)
+    , tFromFP == tf1
+    , tCopy == tfNul
+    , tCS == tf1
+    , tCS0 == tf1
+    , tCSL == (True, True)
+    , tw == [ T.empty, T.pack "a"
+            , T.pack "a\8364", T.pack "a\8364", T.pack "a\8364"
+            , T.pack "a\8364\128512", T.pack "a\8364\128512", T.pack "a\8364\128512", T.pack "a\8364\128512"
+            , tf1, tf1 ]
+    , dw == [ tf1, T.pack "\8364\128512z"
+            , T.pack "\128512z", T.pack "\128512z", T.pack "\128512z"
+            , T.pack "z", T.pack "z", T.pack "z", T.pack "z"
+            , T.empty, T.empty ]
+    , TF.takeWord8 2 tfNul == T.pack "a\0"
+    , TF.dropWord8 2 tfNul == T.pack "\955"
+    ]

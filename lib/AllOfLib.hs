@@ -125,6 +125,7 @@ import Data.String.Interpolate.Basic
 import Data.String.Interpolate.ShowS
 import Data.Text
 import Data.Text.Encoding
+import Data.Text.Foreign
 import Data.Text.IO
 import Data.Text.Lazy
 import Data.Text.Lazy.Builder
