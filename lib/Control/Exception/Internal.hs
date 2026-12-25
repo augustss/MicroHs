@@ -274,7 +274,7 @@ mask io =
     MaskedInterruptible   -> io block
     MaskedUninterruptible -> io blockUninterruptible
 
-uninterruptibleMask :: forall a . IO a -> IO a
+uninterruptibleMask_ :: forall a . IO a -> IO a
 uninterruptibleMask_ io = uninterruptibleMask (\ _ -> io)
 
 uninterruptibleMask :: ((forall a. IO a -> IO a) -> IO b) -> IO b
