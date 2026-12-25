@@ -516,19 +516,41 @@ buildSBin n k =
 strictConOrder :: Int -> Int -> Int -> SBin
 strictConOrder a b c = SBin a b c STip
 
+-- Join point whose RHS starts with a let must not float the inner let out
+-- onto the fast path, and seq on a strict constructor preserves strictness.
+joinLetRHS :: Maybe (Int, Int) -> Int -> Int
+joinLetRHS m y =
+  let j = let z = y * 3 + 1 in z + z
+  in case m of
+       Just (x, w) -> if x > 0 then x + w else j
+       Nothing     -> j
+
+seqStrictCon :: Int -> Int -> Int
+seqStrictCon a b = SBin a b (error "lazy") STip `seq` (a + b)
+
 testStrictCon :: IO ()
 testStrictCon = do
   _ <- evaluate (sBinSum (buildSBin 3 1))
   _ <- evaluate (strictConOrder 1 2 3)
+  _ <- evaluate (joinLetRHS Nothing 1 + seqStrictCon 1 2)
   let cBuild = compile buildSBin
       cOrd   = compile strictConOrder
-  print (cBuild 8 5 == buildSBin 8 5, sBinSum (cBuild 10 3) == sBinSum (buildSBin 10 3))
+      cJLR   = compile joinLetRHS
+      cSSC   = compile seqStrictCon
+  print ( cBuild 8 5 == buildSBin 8 5
+        , sBinSum (cBuild 10 3) == sBinSum (buildSBin 10 3)
+        , cJLR (Just (40, 2)) (error "unused join let") == 42
+        , cJLR (Just (0, 2)) 5 == 32 && cJLR Nothing 5 == 32
+        , cSSC 10 20 == 30
+        )
   -- Lazy 3rd field is not forced; strict 1st field is forced before 2nd.
   case cOrd 1 2 (error "lazy field") of
     SBin a b _ _ -> print (a, b)
     STip         -> print (0 :: Int, 0 :: Int)
   r <- try (evaluate (cOrd (1 `quot` 0) (error "second") 3)) :: IO (Either ArithException SBin)
   print r
+  r2 <- try (evaluate (cSSC (1 `quot` 0) 2)) :: IO (Either ArithException Int)
+  print r2
 
 -- A let-bound thunk outside a recursive loop referenced once syntactically
 -- inside the loop must remain shared (and lazy) after JIT compilation.

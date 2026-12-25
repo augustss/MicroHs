@@ -4182,18 +4182,29 @@ jc_case_of(struct jc_exp *s, struct jc_exp *c)
 }
 
 /* Apply f to arg during commuting conversion:
- *   seq v v          =>  v
- *   (seq a b) arg    =>  seq a (b arg)
- *   (let v = a in b) arg => let v = a in (b arg)  (when v not free in arg) */
+ *   seq v v                  =>  v
+ *   seq (let v = a in b) arg =>  let v = a in seq b arg  (v not free in arg)
+ *   seq (seq a b) arg        =>  seq a (seq b arg)
+ *   (seq a b) arg            =>  seq a (b arg)
+ *   (let v = a in b) arg     =>  let v = a in (b arg)    (v not free in arg) */
 static struct jc_exp *
 jc_app_cc(struct jc_exp *f, struct jc_exp *arg)
 {
   enum node_tag op;
   struct jc_exp *sa, *sb;
-  if (f->kind == JE_APP && f->a->kind == JE_PRIM && jc_tag(f->a) == T_SEQ &&
-      f->b->kind == JE_VAR && arg->kind == JE_VAR && f->b->var == arg->var) {
-    jc_ncc++;
-    return arg;
+  if (f->kind == JE_APP && f->a->kind == JE_PRIM && jc_tag(f->a) == T_SEQ) {
+    if (f->b->kind == JE_VAR && arg->kind == JE_VAR && f->b->var == arg->var) {
+      jc_ncc++;
+      return arg;
+    }
+    if (f->b->kind == JE_LET1 && !jc_has_fv(arg, f->b->var)) {
+      jc_ncc++;
+      return jc_let(JE_LET1, f->b->var, f->b->a, jc_app_cc(jc_app(f->a, f->b->b), arg));
+    }
+    if (jc_prim2(f->b, &op, &sa, &sb) && op == T_SEQ) {
+      jc_ncc++;
+      return jc_app(jc_app(f->a, sa), jc_app_cc(jc_app(f->a, sb), arg));
+    }
   }
   if (jc_prim2(f, &op, &sa, &sb) && op == T_SEQ) {
     jc_ncc++;
@@ -4241,17 +4252,18 @@ jc_cc(struct jc_exp *e)
       jc_ncc++;
       return b;
     }
-    if (r->kind == JE_LET1 && !jc_has_fv(b, r->var)) {
-      jc_ncc++;
-      return jc_let(JE_LET1, r->var, r->a, jc_cc(jc_let(JE_LET1, e->var, r->b, b)));
-    }
     enum node_tag op;
     struct jc_exp *sa, *sb, *ba, *bb;
-    if (jc_prim2(r, &op, &sa, &sb) && op == T_SEQ &&
-        jc_prim2(b, &op, &ba, &bb) && op == T_SEQ &&
+    if (jc_prim2(b, &op, &ba, &bb) && op == T_SEQ &&
         ba->kind == JE_VAR && ba->var == e->var) {
-      jc_ncc++;
-      return jc_app(jc_app(r->a->a, sa), jc_cc(jc_let(JE_LET1, e->var, sb, b)));
+      if (r->kind == JE_LET1 && !jc_has_fv(b, r->var)) {
+        jc_ncc++;
+        return jc_let(JE_LET1, r->var, r->a, jc_cc(jc_let(JE_LET1, e->var, r->b, b)));
+      }
+      if (jc_prim2(r, &op, &sa, &sb) && op == T_SEQ) {
+        jc_ncc++;
+        return jc_app(jc_app(r->a->a, sa), jc_cc(jc_let(JE_LET1, e->var, sb, b)));
+      }
     }
     return jc_let(JE_LET1, e->var, r, b);
   }
