@@ -436,6 +436,65 @@ testOrdCmp = do
         , [ cTW64 x y | x <- w64, y <- w64 ] == [ cmpTailWord64 x y | x <- w64, y <- w64 ]
         )
 
+-- Join point used from multiple arms at different depths (0, 1, 2 fields),
+-- and never evaluated on the fast path.
+joinMulti :: Maybe (Int, Int) -> Int -> Int
+joinMulti mx y =
+  let fallback = y * 10 + 7
+  in case mx of
+       Nothing -> fallback
+       Just p -> case p of
+         (a, b) -> if a + b > 10 then a * b else fallback
+
+-- Nested join points: inner join point jumps to outer join point.
+joinNested :: Maybe Int -> Maybe Int -> Int -> Int
+joinNested mx my z =
+  let outer = z + 100
+      inner = case my of
+        Nothing -> outer
+        Just b  -> if b == 0 then outer else b + z
+  in case mx of
+       Nothing -> outer
+       Just a  -> if a > 0 then a * 2 else inner
+
+-- Join point containing a tail self-call inside a loop.
+joinLoop :: Int -> [Int] -> Int
+joinLoop acc xs =
+  let step = case xs of { [] -> acc; _:ys -> joinLoop (acc + 1) ys }
+  in case xs of
+       [] -> acc
+       y:_ -> if y < 0 then acc else step
+
+-- (seq a f) b commutes to seq a (f b) while preserving strictness of a.
+seqApp :: Int -> Int -> Int
+seqApp x y = (x `seq` (+ 1)) y
+
+-- let x = e in seq x x simplifies to e.
+letSeqSelf :: Int -> Int
+letSeqSelf x = let y = x * 3 + 1 in y `seq` y
+
+testJoinAndSeq :: IO ()
+testJoinAndSeq = do
+  let jCases = [(Nothing, 5), (Just (2, 3), 5), (Just (4, 9), 5)]
+      nCases = [(Nothing, Nothing, 3), (Just 5, Nothing, 3), (Just 0, Nothing, 3), (Just 0, Just 0, 3), (Just 0, Just 7, 3)]
+  _ <- evaluate (joinMulti Nothing 1 + joinNested Nothing Nothing 1 + joinLoop 0 [1, 2] + seqApp 1 2 + letSeqSelf 1)
+  let cJM  = compile joinMulti
+      cJN  = compile joinNested
+      cJL  = compile joinLoop
+      cSA  = compile seqApp
+      cLSS = compile letSeqSelf
+  print ( [ cJM m y | (m, y) <- jCases ] == [ joinMulti m y | (m, y) <- jCases ]
+        , [ cJN mx my z | (mx, my, z) <- nCases ] == [ joinNested mx my z | (mx, my, z) <- nCases ]
+        , cJL 0 [1, 2, 3, -1, 4] == joinLoop 0 [1, 2, 3, -1, 4]
+        , cJL 0 [1 .. 100] == joinLoop 0 [1 .. 100]
+        , cSA 10 20 == 21
+        , cLSS 7 == 22
+        )
+  -- Verify join point is not evaluated on the fast path, and seqApp stays strict in x.
+  print (cJM (Just (5, 6)) (error "unused join"))
+  r <- try (evaluate (cSA (1 `quot` 0) 20)) :: IO (Either ArithException Int)
+  print r
+
 -- A let-bound thunk outside a recursive loop referenced once syntactically
 -- inside the loop must remain shared (and lazy) after JIT compilation.
 shareLoop :: IORef Int -> Int -> Int -> Int
@@ -654,6 +713,9 @@ main = do
   print (sum [ compile (mulAdd k) 2 | k <- [1 .. 300 :: Int] ])
   -- 3-way Ordering comparisons (T_ICMP, T_UCMP, T_ICMP64, T_UCMP64).
   testOrdCmp
+  -- Join points (tail-only let), nested join points, self-loop join points,
+  -- and seq commuting/simplification.
+  testJoinAndSeq
   -- A compiled loop is preempted.
   spin' <- compileIO spinTo
   tid <- forkIO (void (evaluate (spin' (-1) 0)))

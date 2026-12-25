@@ -419,13 +419,14 @@ jc_prim1(struct jc_exp *e, enum node_tag *op, struct jc_exp **a)
  * times the size of the extracted code. */
 
 /* What a variable is to the code generator. */
-enum { JN_PARAM, JN_SLOT, JN_DIRECT, JN_REF };
+enum { JN_PARAM, JN_SLOT, JN_DIRECT, JN_REF, JN_JOIN };
 struct jc_env {
   struct jc_env *next;
   int            var;
   uint8_t        kind;
   bool           ev;            /* known to be evaluated */
   int            ix;
+  int            lbl;           /* join label for JN_JOIN */
   NODEPTR        ref;
 };
 
@@ -1250,6 +1251,7 @@ static const char *const jc_hname[] = {
   /* Control. */ \
   B(LABEL)                      /* the label l1 is here */ \
   B(JUMP)                       /* jump to l1 */ \
+  B(DROP)                       /* pop a entries from the stack */ \
   B(BRANCH)                     /* jump to l1 if cond holds */ \
   B(TAIL_JUMP)                  /* jump to the runtime helper a */ \
   B(EVAL)                       /* R0 := R0 evaluated; for a constructor with fields or a partial */ \
@@ -1441,7 +1443,7 @@ jc_block_preserves_r0(int op, int reg)
   switch (op) {
   case JB_ARM_BOOL: case JB_ARM_ORD: case JB_ARM: case JB_CMP_OP: case JB_LET1_STRICT:
   case JB_LET1: case JB_SELF_TAIL_CALL: case JB_CASE_SCRUT: case JB_SEQ_ARG:
-  case JB_CMP_IMM: case JB_CMP: case JB_BRANCH: case JB_SAVE:
+  case JB_CMP_IMM: case JB_CMP: case JB_BRANCH: case JB_SAVE: case JB_DROP:
   case JB_ALLOC_BLOCK: case JB_STORE_AP: case JB_STORE_VALUE:
   case JB_PUSH: case JB_PUSH_CON: case JB_PUSH_PRIM: case JB_BUMP:
   case JB_BOX:
@@ -1568,6 +1570,14 @@ jc_bind(struct jc_env *env, int v, int kind, int ix, bool ev)
   e->kind = (uint8_t)kind;
   e->ix = ix;
   e->ev = ev;
+  return e;
+}
+
+static struct jc_env *
+jc_bind_join(struct jc_env *env, int v, int depth, int lbl)
+{
+  struct jc_env *e = jc_bind(env, v, JN_JOIN, depth, false);
+  e->lbl = lbl;
   return e;
 }
 
@@ -1790,6 +1800,57 @@ jc_count_apps(struct jc_env *env, struct jc_exp *e)
   return 0;
 }
 
+static bool jc_has_fv(struct jc_exp *e, int var);
+static bool jc_is_join_let(struct jc_exp *e);
+
+/* True if v only ever appears in e as a bare JE_VAR in tail position
+ * (never inside a non-tail expression, lambda, letrec, or case scrutinee). */
+static bool
+jc_is_join_var(int v, struct jc_exp *e, int *count)
+{
+  enum node_tag op;
+  struct jc_exp *a, *b;
+  switch (e->kind) {
+  case JE_VAR:
+    if (e->var == v)
+      (*count)++;
+    return true;
+  case JE_CASE:
+    if (jc_has_fv(e->a, v))
+      return false;
+    for (int j = 0; j < e->narms; j++) {
+      bool shadowed = false;
+      for (int i = 0; i < e->arms[j].n; i++)
+        if (e->arms[j].vars[i] == v)
+          shadowed = true;
+      if (!shadowed && !jc_is_join_var(v, e->arms[j].rhs, count))
+        return false;
+    }
+    return !e->b || jc_is_join_var(v, e->b, count);
+  case JE_LET1:
+    if (jc_has_fv(e->a, v)) {
+      if (!jc_is_join_let(e) || !jc_is_join_var(v, e->a, count))
+        return false;
+    }
+    return e->var == v || jc_is_join_var(v, e->b, count);
+  case JE_APP:
+    if (jc_prim2(e, &op, &a, &b) && op == T_SEQ)
+      return !jc_has_fv(a, v) && jc_is_join_var(v, b, count);
+    return !jc_has_fv(e, v);
+  default:
+    return !jc_has_fv(e, v);
+  }
+}
+
+/* True if let v = a in b can be compiled as a 0-argument join point:
+ * v only appears as a bare variable in tail position of b (at least once). */
+static bool
+jc_is_join_let(struct jc_exp *e)
+{
+  int count = 0;
+  return e->kind == JE_LET1 && jc_is_join_var(e->var, e->b, &count) && count > 0;
+}
+
 /* Does the function, with arity parameters, call itself in tail position? */
 static bool
 jc_has_tail_self_call(int self, int arity, struct jc_exp *e)
@@ -1803,7 +1864,8 @@ jc_has_tail_self_call(int self, int arity, struct jc_exp *e)
         return true;
     return e->b && jc_has_tail_self_call(self, arity, e->b);
   case JE_LET1:
-    return e->var != self && jc_has_tail_self_call(self, arity, e->b);
+    return (jc_is_join_let(e) && jc_has_tail_self_call(self, arity, e->a)) ||
+           (e->var != self && jc_has_tail_self_call(self, arity, e->b));
   case JE_APP: {
     if (jc_prim2(e, &op, &a, &b) && op == T_SEQ)
       return jc_has_tail_self_call(self, arity, b);
@@ -2624,6 +2686,14 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
   }
 
   case JE_LET1:
+    if (jc_is_join_let(e)) {
+      int ljoin = jc_fresh_lbl();
+      struct jc_env *jenv = jc_bind_join(env, e->var, depth, ljoin);
+      jc_tail(loop, arity, depth, jenv, e->b);
+      jc_emit_l(JB_LABEL, ljoin);
+      jc_tail(loop, arity, depth, env, e->a);
+      return;
+    }
     if (jc_unboxed_ty(e->a, &ty) && jc_strict_in(e->var, e->b)) {
       /* If e->a is a literal or an integer identity op on a variable/literal,
        * reuse the already-boxed scalar node instead of unboxing and allocating
@@ -2768,6 +2838,20 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
     k->ty = e->ty;
     jc_emit_a(JB_TAIL_JUMP, JH_RET);
     return;
+
+  case JE_VAR: {
+    struct jc_env *v = jc_lookup(env, e->var);
+    if (v && v->kind == JN_JOIN) {
+      if (depth > v->ix)
+        jc_emit_a(JB_DROP, depth - v->ix);
+      jc_emit_l(JB_JUMP, v->lbl);
+      return;
+    }
+    jc_to_r0(arity, depth, env, e);
+    jc_emit_a(JB_SETIND_REDEX, depth + arity);
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+    return;
+  }
 
   default:
     jc_to_r0(arity, depth, env, e);
@@ -2942,6 +3026,14 @@ jc_expand(struct jc_block *b)
     break;
   case JB_JUMP:
     I_B(b->l1);
+    break;
+  case JB_DROP:
+    if (a * WORD < 4096) {
+      I_ADDI(JR_STK, JR_STK, a * WORD);
+    } else {
+      jc_li(JR_T0, (uint64_t)a * WORD, "");
+      I_OP3(JI_ADD, JR_STK, JR_STK, JR_T0);
+    }
     break;
   case JB_BRANCH:
     I_BCOND(b->cond, b->l1);
@@ -3634,7 +3726,7 @@ jc_pp_block(FILE *f, struct jc_block *b)
   case JB_PUSH_SPINE:
     fprintf(f, "PUSH_SPINE (n=%d)", b->a);
     break;
-  case JB_SELF_LOOP_PROLOGUE: case JB_SLOW_BLOCK: case JB_TAKE_BLOCK: case JB_BUMP: case JB_MOVE_ARGS:
+  case JB_SELF_LOOP_PROLOGUE: case JB_SLOW_BLOCK: case JB_TAKE_BLOCK: case JB_BUMP: case JB_DROP: case JB_MOVE_ARGS:
     fprintf(f, "%s %d", name, b->a);
     break;
   default:
@@ -4074,6 +4166,31 @@ jc_case_of(struct jc_exp *s, struct jc_exp *c)
   return r;
 }
 
+/* Apply f to arg during commuting conversion:
+ *   seq v v          =>  v
+ *   (seq a b) arg    =>  seq a (b arg)
+ *   (let v = a in b) arg => let v = a in (b arg)  (when v not free in arg) */
+static struct jc_exp *
+jc_app_cc(struct jc_exp *f, struct jc_exp *arg)
+{
+  enum node_tag op;
+  struct jc_exp *sa, *sb;
+  if (f->kind == JE_APP && f->a->kind == JE_PRIM && jc_tag(f->a) == T_SEQ &&
+      f->b->kind == JE_VAR && arg->kind == JE_VAR && f->b->var == arg->var) {
+    jc_ncc++;
+    return arg;
+  }
+  if (jc_prim2(f, &op, &sa, &sb) && op == T_SEQ) {
+    jc_ncc++;
+    return jc_app(jc_app(f->a->a, sa), jc_app_cc(sb, arg));
+  }
+  if (f->kind == JE_LET1 && !jc_has_fv(arg, f->var)) {
+    jc_ncc++;
+    return jc_let(JE_LET1, f->var, f->a, jc_app_cc(f->b, arg));
+  }
+  return jc_app(f, arg);
+}
+
 /* The expression with its cases converted, innermost first. */
 static struct jc_exp *
 jc_cc(struct jc_exp *e)
@@ -4087,7 +4204,7 @@ jc_cc(struct jc_exp *e)
     return r;
   case JE_APP:
     r = jc_cc(e->a);
-    return jc_app(r, jc_cc(e->b));
+    return jc_app_cc(r, jc_cc(e->b));
   case JE_CASE:
     r = jc_exp(JE_CASE);
     *r = *e;
@@ -4098,9 +4215,19 @@ jc_cc(struct jc_exp *e)
     }
     r->b = e->b ? jc_cc(e->b) : 0;
     return jc_case_of(jc_cc(e->a), r);
-  case JE_LET1:
+  case JE_LET1: {
     r = jc_cc(e->a);
-    return jc_let(JE_LET1, e->var, r, jc_cc(e->b));
+    struct jc_exp *b = jc_cc(e->b);
+    if (b->kind == JE_VAR && b->var == e->var) {
+      jc_ncc++;
+      return r;
+    }
+    if (!jc_has_fv(b, e->var)) {
+      jc_ncc++;
+      return b;
+    }
+    return jc_let(JE_LET1, e->var, r, b);
+  }
   case JE_LETREC:
     return jc_let(JE_LETREC, e->var, jc_cc(e->a), 0);
   default:
@@ -4309,7 +4436,7 @@ jc_lift_tail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
     return r;
   case JE_LET1: {
     struct jc_vars b = { bound, e->var };
-    x = jc_lift_nontail(st, bound, e->a);
+    x = jc_is_join_let(e) ? jc_lift_tail(st, bound, e->a) : jc_lift_nontail(st, bound, e->a);
     return jc_let(JE_LET1, e->var, x, jc_lift_tail(st, &b, e->b));
   }
   case JE_LAM:
@@ -4405,7 +4532,7 @@ jc_lifted_uses(struct jc_exp *e, int var, bool tail)
         return true;
     return e->b && jc_lifted_uses(e->b, var, true);
   case JE_LET1:
-    return jc_lifted_uses(e->a, var, false) || (e->var != var && jc_lifted_uses(e->b, var, true));
+    return jc_lifted_uses(e->a, var, jc_is_join_let(e)) || (e->var != var && jc_lifted_uses(e->b, var, true));
   case JE_LAM:
     return jc_has_fv(e, var);
   case JE_APP:

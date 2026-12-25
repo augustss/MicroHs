@@ -77,6 +77,7 @@
 # JIT tests: a constructor with a field, a not of a comparison, and a function that is a lambda after some work.
 - ignore: {name: Use newtype instead of data, within: [JitCompile]}
 - ignore: {name: "Use <=", within: [JitCompile]}
+- ignore: {name: Redundant seq, within: [JitCompile]}
 - ignore: {name: Avoid lambda, within: [JitAuto]}
 - ignore: {name: Redundant bang pattern, within: [RecPatFields]}
 
