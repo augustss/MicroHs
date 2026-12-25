@@ -12,6 +12,7 @@
 Hello
 # IOTest        IOTest.ref
 Serdes
+SerFloat
 SerdesDescr
 Reflect
 Extract
