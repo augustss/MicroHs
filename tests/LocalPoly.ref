@@ -4,3 +4,5 @@
 ((True,True,True),(True,True,True))
 (True,True,'a',True)
 (True,((True,'a',True),(True,'a',True)))
+('a',True)
+(('a',True),(True,True),True,True)

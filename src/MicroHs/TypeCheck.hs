@@ -3250,6 +3250,7 @@ tcBindGrp' bs = do
       return bs'
      else do
       let envts = getEnvTypes' oldState -- types in scope outside the group
+               ++ [ t | Entry t _ <- stElemsLcl (typeTable oldState) ]
       envvs <- getMetaTyVars envts      -- all unification variables in the environment
       let qvs' = qvs \\ envvs
       if null qvs' then                 -- no variables to generalize
@@ -3309,8 +3310,9 @@ isSynFcn _ = False
 
 generalizeType :: SLoc -> [TRef] -> EType -> T EType
 generalizeType loc vs t = noEffect $ do           -- ignore the setUVar done in here
-  let is = map (\ v -> mkIdentSLoc loc ('a':show v)) (metaTvs [t] `intersect` vs)
-  zipWithM_ (\ v i -> setUVar v (EVar i)) vs is   -- make real type variables
+  let vs' = metaTvs [t] `intersect` vs
+      is = map (\ v -> mkIdentSLoc loc ('a':show v)) vs'
+  zipWithM_ (\ v i -> setUVar v (EVar i)) vs' is  -- make real type variables
   t' <- derefUVar t                               -- and substitute those
   return $ eForall' QImpl (map (`IdKind` EVar dummyIdent) is) t'
 
