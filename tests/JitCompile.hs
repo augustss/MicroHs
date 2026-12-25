@@ -495,6 +495,41 @@ testJoinAndSeq = do
   r <- try (evaluate (cSA (1 `quot` 0) 20)) :: IO (Either ArithException Int)
   print r
 
+-- Strict constructor wrapper beta-reduction (nested + tail + strictness order).
+data SBin = SBin !Int !Int Int !SBin | STip deriving (Eq, Show)
+
+sBinSum :: SBin -> Int
+sBinSum STip = 0
+sBinSum (SBin a b c r) = a + b + c + sBinSum r
+
+buildSBin :: Int -> Int -> SBin
+buildSBin 0 _ = STip
+buildSBin n k =
+  let r = buildSBin (n - 1) k
+  in case r of
+       STip -> SBin 1 k (n * 10) STip
+       SBin s _ _ _ ->
+         if even s
+           then SBin (s + 1) (k + n) (n * 10) r
+           else SBin (s + 2) (k + n) (n * 10) (SBin (s + 1) k (n * 5) r)
+
+strictConOrder :: Int -> Int -> Int -> SBin
+strictConOrder a b c = SBin a b c STip
+
+testStrictCon :: IO ()
+testStrictCon = do
+  _ <- evaluate (sBinSum (buildSBin 3 1))
+  _ <- evaluate (strictConOrder 1 2 3)
+  let cBuild = compile buildSBin
+      cOrd   = compile strictConOrder
+  print (cBuild 8 5 == buildSBin 8 5, sBinSum (cBuild 10 3) == sBinSum (buildSBin 10 3))
+  -- Lazy 3rd field is not forced; strict 1st field is forced before 2nd.
+  case cOrd 1 2 (error "lazy field") of
+    SBin a b _ _ -> print (a, b)
+    STip         -> print (0 :: Int, 0 :: Int)
+  r <- try (evaluate (cOrd (1 `quot` 0) (error "second") 3)) :: IO (Either ArithException SBin)
+  print r
+
 -- A let-bound thunk outside a recursive loop referenced once syntactically
 -- inside the loop must remain shared (and lazy) after JIT compilation.
 shareLoop :: IORef Int -> Int -> Int -> Int
@@ -716,6 +751,8 @@ main = do
   -- Join points (tail-only let), nested join points, self-loop join points,
   -- and seq commuting/simplification.
   testJoinAndSeq
+  -- Strict constructor wrapper beta-reduction and strictness ordering.
+  testStrictCon
   -- A compiled loop is preempted.
   spin' <- compileIO spinTo
   tid <- forkIO (void (evaluate (spin' (-1) 0)))

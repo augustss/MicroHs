@@ -101,4 +101,7 @@ True
 (True,True,True,True,True,True)
 30
 Left divide by zero
+(True,True)
+(1,2)
+Left divide by zero
 preempted

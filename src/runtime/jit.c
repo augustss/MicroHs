@@ -1801,7 +1801,19 @@ jc_count_apps(struct jc_env *env, struct jc_exp *e)
 }
 
 static bool jc_has_fv(struct jc_exp *e, int var);
+static bool jc_is_con_app(struct jc_exp *e, int *k, int *n, struct jc_exp ***args);
 static bool jc_is_join_let(struct jc_exp *e);
+
+/* True if e is already in WHNF (a literal, primitive, constructor, or
+ * saturated constructor application). */
+static bool
+jc_is_whnf(struct jc_exp *e)
+{
+  int k, n;
+  struct jc_exp **args;
+  return e->kind == JE_LIT || e->kind == JE_PRIM || e->kind == JE_CON ||
+         jc_is_con_app(e, &k, &n, &args);
+}
 
 /* True if v only ever appears in e as a bare JE_VAR in tail position
  * (never inside a non-tail expression, lambda, letrec, or case scrutinee). */
@@ -1984,7 +1996,7 @@ jc_box_r0(int ty)
 static struct jc_env *
 jc_seq_arg(int arity, int depth, struct jc_env *env, struct jc_exp *x)
 {
-  if (x->kind == JE_LIT || x->kind == JE_PRIM)
+  if (jc_is_whnf(x))
     return env;
   if (x->kind == JE_VAR) {
     struct jc_env *v = jc_lookup(env, x->var);
@@ -2008,6 +2020,8 @@ jc_seq_arg(int arity, int depth, struct jc_env *env, struct jc_exp *x)
   struct jc_block *se = jc_emit(JB_SEQ_EVAL);
   se->a = depth;
   se->b = jc_cg.cpush;
+  if (x->kind == JE_VAR)
+    env = jc_mark_evaluated(x->var, env);
   return env;
 }
 
@@ -2645,6 +2659,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
           cs->b = jc_cg.cpush;
           jc_emit_l(JB_JUMP, ldone);
         });
+      env = jc_mark_evaluated(e->a->var, env);
     } else {
       k = jc_emit(JB_EVAL);
       k->a = depth;
@@ -2743,7 +2758,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_emit(JB_LET1)->var = e->var;
       jc_to_r0(arity, depth, env, e->a);
       jc_emit_r(JB_PUSH, JR_R0);
-      jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, false), e->b);
+      jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, jc_is_whnf(e->a)), e->b);
     }
     return;
 
@@ -4226,6 +4241,18 @@ jc_cc(struct jc_exp *e)
       jc_ncc++;
       return b;
     }
+    if (r->kind == JE_LET1 && !jc_has_fv(b, r->var)) {
+      jc_ncc++;
+      return jc_let(JE_LET1, r->var, r->a, jc_cc(jc_let(JE_LET1, e->var, r->b, b)));
+    }
+    enum node_tag op;
+    struct jc_exp *sa, *sb, *ba, *bb;
+    if (jc_prim2(r, &op, &sa, &sb) && op == T_SEQ &&
+        jc_prim2(b, &op, &ba, &bb) && op == T_SEQ &&
+        ba->kind == JE_VAR && ba->var == e->var) {
+      jc_ncc++;
+      return jc_app(jc_app(r->a->a, sa), jc_cc(jc_let(JE_LET1, e->var, sb, b)));
+    }
     return jc_let(JE_LET1, e->var, r, b);
   }
   case JE_LETREC:
@@ -4612,6 +4639,186 @@ jc_pp_prog(const char *what, struct jc_def *defs, int ndefs, struct jc_exp *e)
   jc_pp_tail(stderr, e, 0);
 }
 
+/* A strict constructor wrapper: \p0..p{k-1} -> seq p_i (... (C a0..a{n-1}))
+ * where each constructor field is a parameter (used at most once) or a
+ * constant (literal/constructor).  Beta-reducing saturated calls in strict
+ * contexts avoids allocating a call spine + wrapper call + redundant seqs. */
+struct jc_con_wrap {
+  int var;
+  int arity;
+  int *params;
+  int nseqs;
+  int *seq_idx;                 /* param index (0..arity-1) for each seq, in order */
+  NODEPTR con;
+  int cn;
+  struct jc_exp **cargs;
+};
+
+static bool
+jc_match_con_wrap(struct jc_def *d, struct jc_con_wrap *w)
+{
+  struct jc_exp *body;
+  int arity = jc_peel_lams(d->exp, &body);
+  if (arity <= 0 || arity > 16 || jc_has_fv(d->exp, d->var))
+    return false;
+  int *params = jc_params(d->exp, arity);
+  int seq_idx[32];
+  int nseqs = 0;
+  enum node_tag op;
+  struct jc_exp *sa, *sb;
+  while (jc_prim2(body, &op, &sa, &sb) && op == T_SEQ) {
+    if (sa->kind == JE_LIT || sa->kind == JE_CON) {
+      body = sb;
+      continue;
+    }
+    if (sa->kind != JE_VAR || nseqs >= 32)
+      return false;
+    int idx = -1;
+    for (int m = 0; m < arity; m++)
+      if (params[m] == sa->var) {
+        idx = m;
+        break;
+      }
+    if (idx < 0)
+      return false;
+    seq_idx[nseqs++] = idx;
+    body = sb;
+  }
+  int ck, cn;
+  struct jc_exp **cargs;
+  if (!jc_is_con_app(body, &ck, &cn, &cargs))
+    return false;
+  bool used[16] = { 0 };
+  for (int j = 0; j < cn; j++) {
+    if (cargs[j]->kind == JE_LIT || cargs[j]->kind == JE_CON)
+      continue;
+    if (cargs[j]->kind != JE_VAR)
+      return false;
+    int idx = -1;
+    for (int m = 0; m < arity; m++)
+      if (params[m] == cargs[j]->var) {
+        idx = m;
+        break;
+      }
+    if (idx < 0 || used[idx])
+      return false;
+    used[idx] = true;
+  }
+  w->var = d->var;
+  w->arity = arity;
+  w->params = params;
+  w->nseqs = nseqs;
+  w->seq_idx = jc_alloc((size_t)(nseqs + 1) * sizeof(int));
+  for (int i = 0; i < nseqs; i++)
+    w->seq_idx[i] = seq_idx[i];
+  w->con = jc_head(body, &cn)->node;
+  w->cn = cn;
+  w->cargs = cargs;
+  return true;
+}
+
+/* Beta-reduce saturated calls to strict constructor wrappers in strict contexts. */
+static struct jc_exp *
+jc_beta_con(struct jc_con_wrap *ws, int nws, struct jc_exp *e, bool strict_ctx)
+{
+  struct jc_exp *r, *a, *b;
+  enum node_tag op;
+  switch (e->kind) {
+  case JE_LAM:
+    r = jc_exp(JE_LAM);
+    r->var = e->var;
+    r->a = jc_beta_con(ws, nws, e->a, true);
+    return r;
+  case JE_LETREC:
+    return jc_let(JE_LETREC, e->var, jc_beta_con(ws, nws, e->a, true), 0);
+  case JE_CASE:
+    r = jc_exp(JE_CASE);
+    *r = *e;
+    r->a = jc_beta_con(ws, nws, e->a, true);
+    r->arms = jc_alloc((size_t)(e->narms + 1) * sizeof(struct jc_arm));
+    for (int j = 0; j < e->narms; j++) {
+      r->arms[j] = e->arms[j];
+      r->arms[j].rhs = jc_beta_con(ws, nws, e->arms[j].rhs, strict_ctx);
+    }
+    r->b = e->b ? jc_beta_con(ws, nws, e->b, strict_ctx) : 0;
+    return r;
+  case JE_LET1: {
+    struct jc_exp *ba, *bb;
+    bool rhs_strict = jc_is_join_let(e) ||
+      (jc_prim2(e->b, &op, &ba, &bb) && op == T_SEQ && ba->kind == JE_VAR && ba->var == e->var);
+    a = jc_beta_con(ws, nws, e->a, rhs_strict);
+    b = jc_beta_con(ws, nws, e->b, strict_ctx);
+    return jc_let(JE_LET1, e->var, a, b);
+  }
+  case JE_APP: {
+    if (jc_prim2(e, &op, &a, &b) && op == T_SEQ) {
+      a = jc_beta_con(ws, nws, a, true);
+      b = jc_beta_con(ws, nws, b, strict_ctx);
+      return jc_app(jc_app(e->a->a, a), b);
+    }
+    int n;
+    struct jc_exp *h = jc_head(e, &n);
+    if (strict_ctx && h->kind == JE_VAR) {
+      for (int wi = 0; wi < nws; wi++) {
+        struct jc_con_wrap *w = &ws[wi];
+        if (w->var == h->var && w->arity == n) {
+          struct jc_exp **args = jc_args(e, n, 0);
+          bool is_strict[16] = { 0 };
+          int first_seq[16];
+          for (int m = 0; m < n; m++)
+            first_seq[m] = -1;
+          for (int i = 0; i < w->nseqs; i++) {
+            int m = w->seq_idx[i];
+            is_strict[m] = true;
+            if (first_seq[m] < 0)
+              first_seq[m] = i;
+          }
+          struct jc_exp *eval_args[16];
+          struct jc_exp *ref[16];
+          int lvar[16];
+          for (int m = 0; m < n; m++) {
+            eval_args[m] = jc_beta_con(ws, nws, args[m], is_strict[m]);
+            if (is_strict[m] && !jc_is_atom(eval_args[m])) {
+              lvar[m] = jc_fresh(1);
+              ref[m] = jc_var(lvar[m]);
+            } else {
+              lvar[m] = JC_NOVAR;
+              ref[m] = eval_args[m];
+            }
+          }
+          struct jc_exp *res = jc_leaf(w->con);
+          for (int j = 0; j < w->cn; j++) {
+            struct jc_exp *ca = w->cargs[j];
+            if (ca->kind == JE_VAR) {
+              for (int m = 0; m < n; m++)
+                if (w->params[m] == ca->var) {
+                  ca = ref[m];
+                  break;
+                }
+            }
+            res = jc_app(res, ca);
+          }
+          struct jc_exp *seq_comb = jc_leaf(mk_TAG(T_SEQ));
+          for (int i = w->nseqs; i-- > 0; ) {
+            int m = w->seq_idx[i];
+            res = jc_app(jc_app(seq_comb, ref[m]), res);
+            if (lvar[m] != JC_NOVAR && first_seq[m] == i)
+              res = jc_let(JE_LET1, lvar[m], eval_args[m], res);
+          }
+          jc_ncc++;
+          return res;
+        }
+      }
+    }
+    a = jc_beta_con(ws, nws, e->a, false);
+    b = jc_beta_con(ws, nws, e->b, false);
+    return jc_app(a, b);
+  }
+  default:
+    return e;
+  }
+}
+
 /* Compile the code that jx_extract has extracted.  Returns the compiled
  * function, or NIL if the code is not a function with parameters. */
 static NODEPTR
@@ -4640,9 +4847,43 @@ jc_compile(void)
   if (jc_debug & JD_DECOMPILE)
     jc_pp_prog("decompiled", defs, ndefs, e);
   long ncc = jc_ncc;
+  /* Beta-reduce saturated calls to strict constructor wrappers in strict contexts. */
+  struct jc_con_wrap *wraps = jc_alloc((size_t)(ndefs + 1) * sizeof(struct jc_con_wrap));
+  int nwraps = 0;
+  for (int i = 0; i < ndefs; i++) {
+    if (i == 0 && e->kind == JE_VAR && defs[0].var == e->var)
+      continue;
+    if (jc_match_con_wrap(&defs[i], &wraps[nwraps]))
+      nwraps++;
+  }
+  if (nwraps > 0) {
+    for (int i = 0; i < ndefs; i++)
+      defs[i].exp = jc_beta_con(wraps, nwraps, defs[i].exp, true);
+    e = jc_beta_con(wraps, nwraps, e, true);
+  }
   for (int i = 0; i < ndefs; i++)
     defs[i].exp = jc_cc(defs[i].exp);
   e = jc_cc(e);
+  /* Drop any strict constructor wrapper def whose calls were all beta-reduced. */
+  if (nwraps > 0) {
+    int keep = 0;
+    for (int i = 0; i < ndefs; i++) {
+      bool is_wrap = false;
+      for (int wi = 0; wi < nwraps; wi++)
+        if (wraps[wi].var == defs[i].var)
+          is_wrap = true;
+      if (is_wrap) {
+        bool used = jc_has_fv(e, defs[i].var);
+        for (int j = 0; j < ndefs && !used; j++)
+          if (j != i && jc_has_fv(defs[j].exp, defs[i].var))
+            used = true;
+        if (!used)
+          continue;
+      }
+      defs[keep++] = defs[i];
+    }
+    ndefs = keep;
+  }
   if ((jc_debug & JD_COMMUTE) && (jc_ncc != ncc || !(jc_debug & JD_DECOMPILE)))
     jc_pp_prog("converted", defs, ndefs, e);
 
