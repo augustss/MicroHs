@@ -1106,6 +1106,7 @@ get_FUN(NODEPTR n)
 }
 #endif
 
+#if !HAS_ASM
 /* Is the non-NIL NODEPTR a data node with tag t? */
 static ALWAYS_INLINE bool
 is_DATA_NODE(NODEPTR n, enum node_tag t)
@@ -1113,6 +1114,7 @@ is_DATA_NODE(NODEPTR n, enum node_tag t)
   XASSERT(!is_NIL(n));
   return !is_VIRT(n) && n.node_ptr->ufun.node_bits == MK_DATA_TAG(t);
 }
+#endif
 
 /* If the NODEPTR points to an indirection, return it */
 static INLINE NODEPTR
@@ -9077,6 +9079,7 @@ bscompare(struct bytestring bsp, struct bytestring bsq)
   return 0;
 }
 
+#if !HAS_ASM
 static INLINE bool
 bsequal(struct bytestring bsp, struct bytestring bsq)
 {
@@ -9084,6 +9087,7 @@ bsequal(struct bytestring bsp, struct bytestring bsq)
     (bsp.bs_array == bsq.bs_array || bsp.bs_size == 0 ||
      memcmp(bsp.bs_array, bsq.bs_array, bsp.bs_size) == 0);
 }
+#endif
 
 void
 rnf_rec(struct engine *eng, bits_t *done, NODEPTR n)
