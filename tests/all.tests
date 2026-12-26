@@ -63,6 +63,7 @@ TypeLits
 View
 IOArray
 DataArray
+GhcCompat
 ST
 HigherKind
 PolyKind
