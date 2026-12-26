@@ -3534,6 +3534,8 @@ revoke_throwto(struct engine *eng, struct mthread *mt)
 void
 check_thrown(struct engine *eng, bool intr)
 {
+  if (eng->in_raise)
+    return;
   struct mthread *me = eng->runq.mq_head;
   if (me->mt_mask == mask_uninterruptible ||
       (!intr && me->mt_mask == mask_interruptible)) {
@@ -4944,7 +4946,15 @@ run_threads(struct engine *eng)
     if (eng->runq.mq_head->mt_callback && eng->runq.mq_head->mt_id != MAIN_THREAD)
       report_callback_exn(eng, eng->the_exn); /* the callback had been left blocked: no JavaScript caller */
 #endif
-    mt = remove_q_head(&eng->runq);
+    /* Keep mt at the head of runq while formatting the uncaught exception:
+     * displayException may run unsafePerformIO (e.g. errnoToIOError ->
+     * allocaBytes -> mask -> getMaskingState) which expects runq.mq_head. */
+    mt = eng->runq.mq_head;
+    mt->mt_mval = NIL_NODEPTR;
+    mt->mt_mvdone = false;
+#if WANT_THREADS
+    ffi_drop(mt);
+#endif
     if (mt->mt_id == MAIN_THREAD || mt->mt_cb) {
       die_exn(eng, eng->the_exn);
     } else {
@@ -4953,14 +4963,6 @@ run_threads(struct engine *eng)
         printf("start_exec: mt=%p id=%d died from exn\n", mt, (int)mt->mt_id);
       }
 #endif  /* THREAD_DEBUG */
-      mt->mt_state = ts_died;
-      mt->mt_root = NIL_NODEPTR;
-      mt->mt_mval = NIL_NODEPTR;
-      mt->mt_mvdone = false;
-#if WANT_THREADS
-      ffi_drop(mt);
-#endif
-      release_throwto(eng, mt);      /* release anyone blocked in throwTo to it */
       /* Child threads from forkIO wrap actions in childHandler, so only
        * unguarded RTS-spawned threads (e.g. weak finalizers) reach here.
        * A JavaScript callback's thread was reported above. */
@@ -4969,6 +4971,7 @@ run_threads(struct engine *eng)
             (GETVALUE(eng->the_exn) == exn_threadkilled ||
              GETVALUE(eng->the_exn) == exn_blockedmvar ||
              GETVALUE(eng->the_exn) == exn_blockedstm))) {
+        bool is_rts = get_XTAG(eng->the_exn) == D_INT;
         bool saved_in_raise = eng->in_raise;
         eng->in_raise = true;
         const char *msg = exn_msg(eng, eng->the_exn);
@@ -4978,7 +4981,13 @@ run_threads(struct engine *eng)
 #else
         (void)msg;
 #endif
+        if (!is_rts)
+          FREE((void *)msg);
       }
+      (void)remove_q_head(&eng->runq);
+      mt->mt_state = ts_died;
+      mt->mt_root = NIL_NODEPTR;
+      release_throwto(eng, mt);      /* release anyone blocked in throwTo to it */
     }
   }
 #if THREAD_DEBUG
