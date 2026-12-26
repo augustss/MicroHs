@@ -53,7 +53,22 @@ library base
         Control.Monad.Zip
         Control.WrappedMonad
         Data.Any
+        Data.Array
+        Data.Array.Base
         Data.Array.Byte
+        Data.Array.IArray
+        Data.Array.IO
+        Data.Array.IO.Internals
+        Data.Array.IO.Safe
+        Data.Array.MArray
+        Data.Array.MArray.Safe
+        Data.Array.ST
+        Data.Array.ST.Safe
+        Data.Array.Storable
+        Data.Array.Storable.Internals
+        Data.Array.Storable.Safe
+        Data.Array.Unboxed
+        Data.Array.Unsafe
         Data.Bifoldable
         Data.Bifoldable1
         Data.Bifunctor
@@ -260,6 +275,8 @@ library base
         Control.Exception.Internal.TransactionLog
         Control.Monad.Internal
 --        Control.Monad.ST_Type
+        Data.Array.IOArray
+        Data.Array.STArray
         Data.Bits.Base
         Data.Bool_Type
         Data.ByteString.Builder.ASCII
