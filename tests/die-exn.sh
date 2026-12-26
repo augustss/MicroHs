@@ -6,6 +6,7 @@
 # Run from tests, with the compiler (and optional compiler flags) as arguments.
 set -eu
 root=$(cd .. && pwd)
+cache=$(pwd)/.mhscache
 compiler=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 shift
 work=$(mktemp -d)
@@ -40,7 +41,7 @@ main = do
     workMissing tag = "/no/such/path/mhs-die-exn-" ++ tag
 EOM
 
-"$compiler" "$@" -o "$work/die-bin" DieExn >/dev/null
+"$compiler" "$@" -CR"$cache" -o "$work/die-bin" DieExn >/dev/null
 
 # 1. Uncaught throwErrno* (removeFile) on main thread must exit 1, not SIGSEGV.
 set +e

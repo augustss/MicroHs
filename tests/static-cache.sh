@@ -5,11 +5,13 @@
 # Run from tests, with the compiler (and optional compiler flags) as arguments.
 set -eu
 root=$(cd .. && pwd)
+cache=$(pwd)/.mhscache
 compiler=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 shift
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 cd "$work"
+if [ -f "$cache" ]; then cp "$cache" .mhscache; fi
 export MHSDIR="$root"
 
 cat > StaticShared.hs <<'EOM'

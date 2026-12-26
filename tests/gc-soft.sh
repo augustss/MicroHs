@@ -10,6 +10,7 @@
 # Run from tests, with the compiler (and optional compiler flags) as arguments.
 set -eu
 root=$(cd .. && pwd)
+cache=$(pwd)/.mhscache
 compiler=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 shift
 work=$(mktemp -d)
@@ -23,7 +24,7 @@ main :: IO ()
 main = print (sum [ (i*i) `mod` 1000003 | i <- [1..200000] ])
 EOM
 
-"$compiler" "$@" -o "$work/soft-bin" Soft >/dev/null
+"$compiler" "$@" -CR"$cache" -o "$work/soft-bin" Soft >/dev/null
 out=$("$work/soft-bin" +RTS -g100000 -RTS)
 test "$out" = "99863963591" || { echo "gc-soft: expected 99863963591, got: $out"; exit 1; }
 

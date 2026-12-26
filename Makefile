@@ -241,7 +241,7 @@ runtestgsan: bin/mhsevalsane bin/gmhs
 
 # Run test examples going via JavaScript
 runtestemscripten: bin/mhseval bin/mhs libexec/cpphs bin/tester
-	cd tests; MHSDIR=.. $(MAKE) XTESTER="../bin/tester -temscripten" CACHEMHS=../bin/mhs MHSTARGET="-temscripten" MHS="../bin/mhs -CR -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" info test testpipenonblockioem testjsflag testjsbits testforimpjs testjsval testbrowserrts testjscallback testjsdeadlock testjsdeadlockfree testjswebinput testjsrnf testjsshowyield testjsslice testjsdeepdie testjsblockedcallback testjsexportblocked testjsexittimer testjsexitcallback testjsfinalizedead testjstrap testjsstopbare
+	cd tests; MHSDIR=.. $(MAKE) XTESTER="../bin/tester -temscripten" CACHEMHS=../bin/mhs MHSTARGET="-temscripten" MHS="../bin/mhs -CR -oout.js" EVAL="$(NODE) $(NODEFLAGS) out.js" cache info test testpipenonblockioem testjsflag testjsbits testforimpjs testjsval testbrowserrts testjscallback testjsdeadlock testjsdeadlockfree testjswebinput testjsrnf testjsshowyield testjsslice testjsdeepdie testjsblockedcallback testjsexportblocked testjsexittimer testjsexitcallback testjsfinalizedead testjstrap testjsstopbare
 	cd tests; $(MAKE) MHS=../bin/mhs testforexpjs
 
 runtestinstemscripten:
