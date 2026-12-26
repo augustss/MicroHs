@@ -403,7 +403,7 @@ installmsg:
 	@echo "*  Programs run by mhs (in $(MCABALLIBEXEC)):"
 	@echo '*    cpphs   - C preprocessor'
 	@echo '*  Libraries:'
-	@echo '*    base (bytestring, deepseq, directory, hashable, text, stm)'
+	@echo '*    base (array, bytestring, deepseq, directory, hashable, text, stm)'
 	@echo '*  Configuration (in $(MDATA)):'
 	@echo '*    mhs.conf  – package path and build targets'
 	@echo '***************************************************'

@@ -12,7 +12,6 @@ all:
 	$(MINST) colour
 	$(MINST) ansi-terminal-types
 	$(MINST) ansi-terminal
-	$(MINST) array
 	$(MINST) unordered-containers
 	$(MINST) async
 	$(MINST) --git=https://github.com/sol/call-stack.git call-stack
