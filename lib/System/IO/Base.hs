@@ -110,10 +110,14 @@ hFlush :: Handle -> IO ()
 hFlush h = withHandleWr h c_flushb
 
 hGetCharB :: Handle -> Ptr BFILE -> IO Char
-hGetCharB h p = do
+hGetCharB h = getChrB h (ioErrH h EOF "hGetChar")
+
+-- Read a character; at the end of the file, run the given action.
+getChrB :: Handle -> IO Char -> Ptr BFILE -> IO Char
+getChrB h eof p = do
   c <- c_getb p
   if c == (-1::Int) then
-    ioErrH h EOF "hGetChar"
+    eof
   else if c `primIntAnd` 0x1ff800 == 0xd800 then
     ioErrH h InvalidArgument "hGetChar: surrogate"
   else
@@ -216,14 +220,16 @@ splitLine (c:cs) n
 putStrLn :: String -> IO ()
 putStrLn = hPutStrLn stdout
 
+-- Take the handle's lock once per line instead of once per character.
+-- As in GHC, the end of the file also ends a line; it is an
+-- error only when there are no characters to return.
 hGetLine :: Handle -> IO String
-hGetLine h = loop ""
-  where loop s = do
-          c <- hGetChar h
-          if c == '\n' then
-            return (reverse s)
-           else
-            loop (c:s)
+hGetLine h = withHandleRd h $ \ p -> do
+  let next = getChrB h (return '\n') p
+      more s c
+        | c == '\n' = return (reverse s)
+        | otherwise = next >>= more (c:s)
+  hGetCharB h p >>= more ""
 
 getLine :: IO String
 getLine = hGetLine stdin
