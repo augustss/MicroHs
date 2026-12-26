@@ -76,6 +76,10 @@ indirections in place, dispatches virtual combinators through a compact relative
 jump table (`L_evala_jt`, zero runtime relocations), allocates heap cells inline
 from `[rbump_ptr, rbump_end)` with out-of-line slow paths (`L_alloc1_slow`..`L_alloc3_slow`,
 `L_bump_refill_asm`), and calls out to C (`evalprimop`) for rare/complex primitives.
+The strict binary and unary primitives on `Int`, `Int64`, `Float`, and `Double`
+evaluate their arguments with a direct `L_evala` call and are done in assembly.
+They come from the same macros (`DEF_EVAL_BIN`, `DEF_INT_OPS`, `DEF_FP_OPS`),
+which take the data tag of the type.
 
 When `L_evala_data` encounters a `D_JIT` node, it loads `struct jit_desc *` into
 `JR_R1` (`x1` / `rdi`) and jumps directly to `jd->jd_code`.

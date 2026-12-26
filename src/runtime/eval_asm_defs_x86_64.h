@@ -4,7 +4,7 @@
  * This file is checked into git (not rebuilt during normal builds).
  * Regenerate it with `make gen-asm-defs` whenever any of the following change
  * in src/runtime/eval.c:
- *   - enum node_tag values D_NONE..T_BSCMP
+ *   - enum node_tag values D_NONE..T_BSAPPENDDOT
  *   - pointer tag bit widths/values (PTR_TAG_*)
  *   - fixed-layout prefix of struct engine (stack_ptr..heap_size, red_bb..red_ccb)
  *   - struct node, struct case_arity, struct forptr, struct bytestring,
@@ -114,7 +114,67 @@
 #define TAG_T_BSGT                 88
 #define TAG_T_BSGE                 89
 #define TAG_T_BSCMP                90
-#define TAG_EVALA_LAST             TAG_T_BSCMP
+#define TAG_T_ADD64                91
+#define TAG_T_SUB64                92
+#define TAG_T_MUL64                93
+#define TAG_T_QUOT64               94
+#define TAG_T_REM64                95
+#define TAG_T_SUBR64               96
+#define TAG_T_NEG64                97
+#define TAG_T_UADD64               98
+#define TAG_T_USUB64               99
+#define TAG_T_UMUL64               100
+#define TAG_T_UQUOT64              101
+#define TAG_T_UREM64               102
+#define TAG_T_USUBR64              103
+#define TAG_T_UNEG64               104
+#define TAG_T_AND64                105
+#define TAG_T_OR64                 106
+#define TAG_T_XOR64                107
+#define TAG_T_INV64                108
+#define TAG_T_SHL64                109
+#define TAG_T_SHR64                110
+#define TAG_T_ASHR64               111
+#define TAG_T_POPCOUNT64           112
+#define TAG_T_CLZ64                113
+#define TAG_T_CTZ64                114
+#define TAG_T_EQ64                 115
+#define TAG_T_NE64                 116
+#define TAG_T_LT64                 117
+#define TAG_T_LE64                 118
+#define TAG_T_GT64                 119
+#define TAG_T_GE64                 120
+#define TAG_T_ULT64                121
+#define TAG_T_ULE64                122
+#define TAG_T_UGT64                123
+#define TAG_T_UGE64                124
+#define TAG_T_ICMP64               125
+#define TAG_T_UCMP64               126
+#define TAG_T_FADD                 127
+#define TAG_T_FSUB                 128
+#define TAG_T_FMUL                 129
+#define TAG_T_FDIV                 130
+#define TAG_T_FNEG                 131
+#define TAG_T_FEQ                  132
+#define TAG_T_FNE                  133
+#define TAG_T_FLT                  134
+#define TAG_T_FLE                  135
+#define TAG_T_FGT                  136
+#define TAG_T_FGE                  137
+#define TAG_T_DADD                 138
+#define TAG_T_DSUB                 139
+#define TAG_T_DMUL                 140
+#define TAG_T_DDIV                 141
+#define TAG_T_DNEG                 142
+#define TAG_T_DEQ                  143
+#define TAG_T_DNE                  144
+#define TAG_T_DLT                  145
+#define TAG_T_DLE                  146
+#define TAG_T_DGT                  147
+#define TAG_T_DGE                  148
+#define TAG_T_BSAPPEND             149
+#define TAG_T_BSAPPENDDOT          150
+#define TAG_EVALA_LAST             TAG_T_BSAPPENDDOT
 
 /* struct engine fixed-layout prefix offsets */
 #define ASM_ENG_STACK_PTR          0
