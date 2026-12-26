@@ -974,7 +974,7 @@ When running a program directly (`-r`), in the interactive mode, or when generat
 Hackage is full of great packages; unfortunately most of them contain some GHC specific code. Some compile as is, many need small changes.  Here are some tips:
 * Use CPP to make MicroHs specific changes, testing `#ifdef __MHS__`.
 * In the `.cabal` file you can use `if impl(mhs)` conditionals, and `mhs-options:` for MicroHs specific flags.
-* GHC specific modules (e.g., `GHC.Exts`) are often only partially available.  The `ghc-compat` package provides some of this.
+* GHC specific modules (e.g., `GHC.Exts`) are often only partially available.  Those that exist are in `base`; they used to be the `ghc-compat` package.
 * Things that commonly need fixing are unboxed types and primitives, Template Haskell, and unsupported extensions.
 
 When you have a working port, please try to get the changes upstream, and report the status.

@@ -86,6 +86,13 @@
     - --ignore-glob=lib/MiniPrelude.hs
     - --ignore-glob=lib/Prelude.hs
     - --ignore-glob=lib/gmp/Data/Integer_Type.hs
+    - --ignore-glob=lib/GHC/Exts.hs
+    - --ignore-glob=lib/GHC/Foreign.hs
+    - --ignore-glob=lib/GHC/IO/**/*.hs
+    - --ignore-glob=lib/GHC/Internal/**/*.hs
+    - --ignore-glob=lib/GHC/ST.hs
+    - --ignore-glob=lib/GHC/Stack.hs
+    - --ignore-glob=lib/System/Posix/Internals.hs
     - --ignore-glob=ghc/MHSPrelude.hs
     - --ignore-glob=mhs/MHSPrelude.hs
     - --ignore-glob=tests/Bang.hs
