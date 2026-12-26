@@ -10,7 +10,7 @@ import qualified Prelude(); import MiniPrelude
 import Control.Exception(bracket)
 import Data.Bits((.&.), shiftR)
 import Foreign.C.String
-import System.Directory(getTemporaryDirectory, removeFile)
+import System.Directory(removeFile)
 import System.Exit
 import System.IO.Base
 
@@ -86,9 +86,9 @@ buildCmd cmd args redirs =
   let body = unwords (quoteCmd cmd : map quoteArg args ++ redirs)
   in if _isWindows then wrapWin body else body
 
-withTempFile :: FilePath -> String -> (FilePath -> Handle -> IO a) -> IO a
-withTempFile tmpDir tmpl act =
-  bracket (openTempFile tmpDir tmpl)
+withTempFile :: String -> (FilePath -> Handle -> IO a) -> IO a
+withTempFile tmpl act =
+  bracket (openTmpFile tmpl)
           (\ (fn, h) -> hClose h >> removeFile fn)
           (uncurry act)
 
@@ -99,26 +99,24 @@ readFileStrict fn = do
 
 -- An approximation of readProcess
 readProcess :: FilePath -> [String] -> String -> IO String
-readProcess cmd args sin = do
-  tmpDir <- getTemporaryDirectory
-  withTempFile tmpDir "in.txt" $ \ fin hin -> do
+readProcess cmd args sin =
+  withTempFile "in.txt" $ \ fin hin -> do
     hPutStr hin sin
     hClose hin
-    withTempFile tmpDir "out.txt" $ \ fout hout -> do
+    withTempFile "out.txt" $ \ fout hout -> do
       hClose hout
       callCommand $ buildCmd cmd args ["<" ++ quoteArg fin, ">" ++ quoteArg fout]
       readFileStrict fout
 
 -- An approximation of readProcessWithExitCode
 readProcessWithExitCode :: FilePath -> [String] -> String -> IO (ExitCode, String, String)
-readProcessWithExitCode cmd args sin = do
-  tmpDir <- getTemporaryDirectory
-  withTempFile tmpDir "in.txt" $ \ fin hin -> do
+readProcessWithExitCode cmd args sin =
+  withTempFile "in.txt" $ \ fin hin -> do
     hPutStr hin sin
     hClose hin
-    withTempFile tmpDir "out.txt" $ \ fout hout -> do
+    withTempFile "out.txt" $ \ fout hout -> do
       hClose hout
-      withTempFile tmpDir "err.txt" $ \ ferr herr -> do
+      withTempFile "err.txt" $ \ ferr herr -> do
         hClose herr
         rc <- system $ buildCmd cmd args ["<" ++ quoteArg fin, ">" ++ quoteArg fout, "2>" ++ quoteArg ferr]
         out <- readFileStrict fout
