@@ -175,3 +175,4 @@ HideEQ
 HidePun
 EUVarDefer
 RecPatFields
+ReadLitChar

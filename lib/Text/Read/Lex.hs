@@ -38,7 +38,7 @@ module Text.Read.Lex
 import qualified Prelude()
 import Control.Error
 import Control.Monad
-import Data.Char
+import Data.Char hiding (lexLitChar)
 import Data.Bool
 import Data.Bounded
 import Data.Eq

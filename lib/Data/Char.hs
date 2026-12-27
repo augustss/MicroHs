@@ -20,9 +20,7 @@ module Data.Char(
   digitToInt,
   intToDigit,
   toLower, toUpper, toTitle,
-  showLitChar,
-  -- lexLitChar, readLitChar,
-  -- XXX For now, don't import Text.Read, it's a bloated beast.
+  showLitChar, lexLitChar, readLitChar,
   ) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives
@@ -37,8 +35,6 @@ import Data.Int.Int
 import Data.List_Type
 import Data.Num
 import Data.Ord
---import {-# SOURCE #-} Text.Read.Internal (lexLitChar, readLitChar)
--- XXX For now, don't import Text.Read, it's a bloated beast.
 import Text.Show
 
 instance Eq Char where
@@ -229,3 +225,85 @@ showLitChar c rest =
     look [] = ("\\"::String) ++ show (ord c) ++ if needDigitProtect then "\\&"::String else ""
     look ((d,s):xs) = if d == c then '\\':s ++ (if c == '\SO' && needHProtect then "\\&"::String else "") else look xs
   in look spec ++ rest
+
+-- | Read a string representation of a character, using Haskell
+-- source-language escape conventions.  For example:
+--
+-- > lexLitChar "\\nHello" == [("\\n", "Hello")]
+lexLitChar :: String -> [(String, String)]
+lexLitChar = parseLitChar (\ _ lit rest -> (lit, rest))
+
+-- | Read a string representation of a character, using Haskell
+-- source-language escape conventions, and convert it to the character
+-- that it encodes.  For example:
+--
+-- > readLitChar "\\nHello" == [('\n', "Hello")]
+readLitChar :: String -> [(Char, String)]
+readLitChar = parseLitChar (\ c _ rest -> (c, rest))
+
+parseLitChar :: (Char -> String -> String -> a) -> String -> [a]
+parseLitChar _ [] = []
+parseLitChar k ('\\':s) =
+  case s of
+    'a':cs  -> done '\a'  "\\a"  cs
+    'b':cs  -> done '\b'  "\\b"  cs
+    'f':cs  -> done '\f'  "\\f"  cs
+    'n':cs  -> done '\n'  "\\n"  cs
+    'r':cs  -> done '\r'  "\\r"  cs
+    't':cs  -> done '\t'  "\\t"  cs
+    'v':cs  -> done '\v'  "\\v"  cs
+    '\\':cs -> done '\\'  "\\\\" cs
+    '"':cs  -> done '"'   "\\\"" cs
+    '\'':cs -> done '\''  "\\'"  cs
+    '^':c:cs | '@' <= c && c <= '_' -> done (primChr (ord c - ord '@')) ['\\', '^', c] cs
+    c:cs | c == 'o' || c == 'O' -> readNum 8 isOctDigit ['\\', c] cs
+    c:cs | c == 'x' || c == 'X' -> readNum 16 isHexDigit ['\\', c] cs
+    c:_  | isDigit c -> readNum 10 isDigit "\\" s
+    _ -> matchAscii asciiNames s
+  where
+    done r lit rest = [k r lit (dropEmpties rest)]
+
+    readNum base isD pfx ds =
+      case spanDigits ds of
+        ([], _) -> []
+        (digs, rest) ->
+          let n = foldNum 0 digs
+          in  if n <= 0x10ffff then done (primChr n) (pfx ++ digs) rest else []
+      where
+        spanDigits [] = ([], [])
+        spanDigits xs@(c:cs)
+          | isD c = case spanDigits cs of (ys, zs) -> (c:ys, zs)
+          | otherwise = ([], xs)
+        foldNum acc [] = acc
+        foldNum acc (c:cs) =
+          let acc' = if acc > 0x10ffff then acc else acc * base + digitToInt c
+          in  foldNum acc' cs
+
+    matchAscii [] _ = []
+    matchAscii ((c, name):xs) cs =
+      case stripPfx name cs of
+        [rest] -> done c ('\\':name) rest
+        _ -> matchAscii xs cs
+      where
+        stripPfx [] ys = [ys]
+        stripPfx (p:ps) (y:ys) | p == y = stripPfx ps ys
+        stripPfx _ _ = []
+
+    -- \SOH must come before \SO (maximal munch, Haskell 2010 section 2.6).
+    asciiNames :: [(Char, String)]
+    asciiNames =
+      [ ('\NUL', "NUL"), ('\SOH', "SOH"), ('\STX', "STX"), ('\ETX', "ETX"),
+        ('\EOT', "EOT"), ('\ENQ', "ENQ"), ('\ACK', "ACK"), ('\BEL', "BEL"),
+        ('\BS',  "BS"),  ('\HT',  "HT"),  ('\LF',  "LF"),  ('\VT',  "VT"),
+        ('\FF',  "FF"),  ('\CR',  "CR"),  ('\SO',  "SO"),  ('\SI',  "SI"),
+        ('\DLE', "DLE"), ('\DC1', "DC1"), ('\DC2', "DC2"), ('\DC3', "DC3"),
+        ('\DC4', "DC4"), ('\NAK', "NAK"), ('\SYN', "SYN"), ('\ETB', "ETB"),
+        ('\CAN', "CAN"), ('\EM',  "EM"),  ('\SUB', "SUB"), ('\ESC', "ESC"),
+        ('\FS',  "FS"),  ('\GS',  "GS"),  ('\RS',  "RS"),  ('\US',  "US"),
+        ('\SP',  "SP"),  ('\DEL', "DEL")
+      ]
+parseLitChar k (c:cs) = [k c [c] (dropEmpties cs)]
+
+dropEmpties :: String -> String
+dropEmpties ('\\':'&':cs) = dropEmpties cs
+dropEmpties cs = cs

@@ -265,32 +265,6 @@ readListPrecDefault = list readPrec
 lex :: ReadS String             -- As defined by H2010
 lex s  = readP_to_S L.hsLex s
 
--- | Read a string representation of a character, using Haskell
--- source-language escape conventions.  For example:
---
--- > lexLitChar  "\\nHello"  =  [("\\n", "Hello")]
---
-lexLitChar :: ReadS String      -- As defined by H2010
-lexLitChar = readP_to_S (do { (s, _) <- P.gather L.lexChar ;
-                              let { s' = removeNulls s } ;
-                              return s' })
-    where
-    -- remove nulls from end of the character if they exist
-    removeNulls [] = []
-    removeNulls ('\\':'&':xs) = removeNulls xs
-    removeNulls (first:rest) = first : removeNulls rest
-        -- There was a skipSpaces before the P.gather L.lexChar,
-        -- but that seems inconsistent with readLitChar
-
--- | Read a string representation of a character, using Haskell
--- source-language escape conventions, and convert it to the character
--- that it encodes.  For example:
---
--- > readLitChar "\\nHello"  =  [('\n', "Hello")]
---
-readLitChar :: ReadS Char       -- As defined by H2010
-readLitChar = readP_to_S L.lexChar
-
 -- | Reads a non-empty string of decimal digits.
 lexDigits :: ReadS String
 lexDigits = readP_to_S (P.munch1 isDigit)
