@@ -2,13 +2,16 @@
 -- | Combinators, Just in Time — slides for a talk about the MicroHs JIT.
 module Main (main) where
 
-import           Miso (text)
+import           Miso (ms, text)
 import           Miso.CSS (styleInline_)
 import qualified Miso.Html as H
+import qualified Miso.Html.Property as P
 import           Miso.Slides
 import           Miso.Slides.Diagram
 import           Miso.String (MisoString)
 import qualified Miso.String as MS
+import qualified Miso.Svg as S
+import qualified Miso.Svg.Property as SP
 
 main :: IO ()
 main = runSlides deck
@@ -32,14 +35,14 @@ sub s = H.sub_ [] [text s]
 
 deck :: [Slide]
 deck =
-  [ bookmark 0 $
+  [ bookmark '0' $
     titleSlideWith
       []
       "Combinators, Just in Time"
       "A JIT for MicroHs"
       [ author "Lennart Augustsson" ]
 
-  , titleSlide "Compiling with Combinators" ""
+  , bookmark '1' $ titleSlide "Compiling with Combinators" ""
 
   , slideH [tt "SKI", " and ", tt "BC", " combinators"]
       [ columns
@@ -120,7 +123,7 @@ deck =
           ]
       ]
 
-  , titleSlide "Constructors and case" ""
+  , bookmark '2' $ titleSlide "Constructors and case" ""
 
   , slide "Why special combinators?"
       [ bullets
@@ -213,7 +216,7 @@ deck =
           ]
       ]
 
-  , titleSlide "Compiling with combinators, reality" ""
+  , bookmark '3' $ titleSlide "Compiling with combinators, reality" ""
 
   , slideH ["Desugaring ", tt "fac :: Int -> Int"]
       [ codeLines
@@ -295,7 +298,7 @@ deck =
           ]
       ]
 
-  , titleSlide "Graph reduction" ""
+  , bookmark '4' $ titleSlide "Graph reduction" ""
 
   , slideH ["Application graph: ", tt "B + (* 2) 20 2"]
       [ graph exprGraph
@@ -335,7 +338,7 @@ deck =
           ]
       ]
 
-  , titleSlide "Graph reduction, reality" ""
+  , bookmark '5' $ titleSlide "Graph reduction, reality" ""
 
   , slideH ["Graph transformations: ", tt "SKIBC"]
       [ H.div_ [styleInline_ "font-size: 0.66em"]
@@ -391,7 +394,7 @@ deck =
           ]
       ]
 
-  , titleSlide "Detour, partial evaluation" ""
+  , bookmark '6' $ titleSlide "Detour, partial evaluation" ""
 
   , slideH ["Overloaded ", tt "nfibO"]
       [ codeBlock "0.68em"
@@ -492,7 +495,7 @@ deck =
           ]
       ]
 
-  , titleSlide "Just In Time Compilation" ""
+  , bookmark '7' $ titleSlide "Just In Time Compilation" ""
 
   , slide "The basic idea"
       [ bullets
@@ -743,7 +746,7 @@ deck =
           ]
       ]
 
-  , slideH ["ARM64 assembly & machine code (", tt "160 bytes", ")"]
+  , slideH ["ARM64 machine code (", tt "160 bytes", ")"]
       [ columns
           [ [ H.pre_ [styleInline_ "font-size: 0.37em; padding: 0.4em 0.7em; margin: 0.2em 0; line-height: 1.15"]
                 [ H.code_ [] [text (MS.intercalate "\n"
@@ -818,15 +821,273 @@ deck =
           ]
       ]
 
-  , titleSlide "Register use" ""
+  , bookmark '8' $ titleSlide "Register use" ""
 
-  , slide "Register use"
-      [ para ["PLACEHOLDER: talk about registers"] ]
+  , slide "Hot evaluator state in registers"
+      [ H.div_ [styleInline_ "font-size: 0.78em"]
+          [ table ["Hot state", "ARM64", "x86-64"]
+              [ [ "Current node (arg & result)"
+                , tt "x0", tt "rax" ]
+              , [ "Eval stack (sp / limit)"
+                , H.span_ [] [tt "x20", " / ", tt "x21"]
+                , H.span_ [] [tt "rbx", " / ", tt "r13"] ]
+              , [ "Frame base"
+                , tt "x19", tt "r12" ]
+              , [ "Bump allocator (ptr / end)"
+                , H.span_ [] [tt "x23", " / ", tt "x24"]
+                , H.span_ [] [tt "r14", " / ", tt "r15"] ]
+              , [ "Engine pointer"
+                , tt "x26", tt "rbp" ]
+              , [ "Time-slice counter"
+                , tt "w22", tt "[rbp+...]" ]
+              , [ "Jump table & tags"
+                , H.span_ [] [tt "x25", ", ", tt "x27", ", ", tt "x28"]
+                , "RIP-rel / imm" ]
+              ]
+          ]
+      , H.div_ [styleInline_ "font-size: 0.76em; margin-top: 0.3em"]
+          [ para
+              [ "All pinned registers are C callee-saved (10 on ARM64, 6 on x86-64); "
+              , tt "x27", " = ", tt "D_INT", ", ", tt "x28", " = ", tt "D_IND", "."
+              ]
+          ]
+      ]
 
-  , titleSlide "Memory allocation" ""
+  , slide "A custom calling convention in assembly"
+      [ H.div_ [styleInline_ "font-size: 0.84em"]
+          [ bullets
+              [ H.span_ []
+                  [ strong "C ABI limitation: "
+                  , "C cannot keep 6–10 mutable globals in registers across calls (recursive "
+                  , tt "eval", " or JIT calls)."
+                  ]
+              , H.span_ []
+                  [ strong "Custom ABI: "
+                  , "the only way to keep them live across calls is our own calling convention, "
+                  , strong "coded in assembly", "."
+                  ]
+              , H.span_ []
+                  [ strong "Shared by interpreter & JIT: "
+                  , tt "L_evala", " and JIT code share the same pinned registers and mutate them in place."
+                  ]
+              , H.span_ []
+                  [ strong "C boundary: "
+                  , tt "evali", " loads registers on entry; rare C/GC calls flush & reload only mutable fields ("
+                  , tt "EV_SAVE", " / ", tt "EV_LOAD", ")."
+                  ]
+              ]
+          ]
+      , H.div_ [styleInline_ "font-size: 0.90em"]
+          [ flow
+              [ [strong "C caller", small "evali"]
+              , [strong "Load regs", small "C → asm ABI"]
+              , [strong "L_evala ⇄ JIT", small "regs live across calls"]
+              , [strong "EV_SAVE / LOAD", small "rare C / GC calls"]
+              ]
+          ]
+      ]
 
-  , slide "Memory allocation"
-      [ para ["PLACEHOLDER: talk about memory"] ]
+  , bookmark '9' $ titleSlide "Memory allocation" ""
+
+  , slide "Free bitmap & single-cell allocation"
+      [ heapSingleSVG
+      , H.div_ [styleInline_ "font-size: 0.80em; margin-top: 0.35em"]
+          [ bullets
+              [ H.span_ []
+                  [ strong "Separate bitmap (", tt "free_map", "): "
+                  , "1 bit per 2-word heap cell (", tt "1", " = free, ", tt "0"
+                  , " = used) — no mark bit needed inside cells."
+                  ]
+              , H.span_ []
+                  [ strong "GC marking: "
+                  , "set every bit to ", tt "1", " (", tt "memset"
+                  , "), then walk from the roots clearing reachable bits to "
+                  , tt "0", ". No sweep phase needed!"
+                  ]
+              , H.span_ []
+                  [ strong "Allocating one cell: "
+                  , "scan ", tt "free_map", " for a non-zero 64-bit word "
+                  , tt "w", "; find the first set bit (", tt "k = ctz(w)"
+                  , ") and clear it (", tt "w & (w - 1)", ")."
+                  ]
+              ]
+          ]
+      ]
+
+  , slide "Free runs & bump-pointer allocation"
+      [ heapBumpSVG
+      , H.div_ [styleInline_ "margin-top: 0.3em"]
+          [ columns
+              [ [ H.div_ [styleInline_ "font-size: 0.84em"] [strong "Finding a run of free cells"]
+                , codeBlock "0.52em"
+                    [ "k   = ctz(w);              // first 1 bit"
+                    , "run = ctz(~(w >> k));      // consecutive 1s"
+                    , "w  &= ~(((1ULL<<run)-1)<<k);"
+                    ]
+                , H.div_ [styleInline_ "font-size: 0.76em"]
+                    [ para
+                        [ "If the run reaches bit 63, keep claiming consecutive all-"
+                        , tt "1", " words (and leading ", tt "1"
+                        , "s of the next word) and clear their bits eagerly."
+                        ]
+                    ]
+                ]
+              , [ H.div_ [styleInline_ "font-size: 0.84em"] [strong "Bump-pointer allocation"]
+                , codeBlock "0.52em"
+                    [ "if (bump_ptr == bump_end)"
+                    , "  bump_refill();           // cold path"
+                    , "n = bump_ptr++;            // 2 insns!"
+                    ]
+                , H.div_ [styleInline_ "font-size: 0.76em"]
+                    [ para
+                        [ tt "bump_ptr", " / ", tt "bump_end"
+                        , " live in pinned registers ("
+                        , tt "x23", "/", tt "x24"
+                        , "), avoiding per-cell bitmap traffic. The JIT batches "
+                        , tt "n", " cells into a single range check."
+                        ]
+                    ]
+                ]
+              ]
+          ]
+      , H.div_ [styleInline_ "font-size: 0.76em; margin-top: 0.2em"]
+          [ para
+              [ strong "In practice: "
+              , "median free run is 10–15 cells, average 40–50 — so "
+              , tt "bump_refill()", " is cold."
+              ]
+          ]
+      ]
+
+  , bookmark 'a' $ titleSlide "Preemption" ""
+
+  , slide "Preemption: just throw away the stack"
+      [ H.div_ [styleInline_ "font-size: 0.84em"]
+          [ bullets
+              [ H.span_ []
+                  [ strong "No per-thread stacks: "
+                  , "a MicroHs green thread is just a root node ("
+                  , tt "mt_root", ") in the heap."
+                  ]
+              , H.span_ []
+                  [ strong "When to switch: "
+                  , tt "glob_slice", " counts down on reductions, or the thread blocks on "
+                  , tt "takeMVar", ", ", tt "threadDelay", ", or I/O."
+                  ]
+              , H.span_ []
+                  [ strong "Discard the stack: "
+                  , tt "resched()", " simply throws away both the C stack and the pointer stack via "
+                  , tt "longjmp", " back to the scheduler."
+                  ]
+              , H.span_ []
+                  [ strong "Recreate on resume: "
+                  , "every combinator step updates its redex in place, so all progress lives in the heap — re-evaluating "
+                  , tt "mt_root", " naturally rebuilds the stack."
+                  ]
+              ]
+          ]
+      , H.div_ [styleInline_ "font-size: 0.88em"]
+          [ flow
+              [ [strong "Run thread", small "eval mt_root"]
+              , [strong "Slice / block", small "resched()"]
+              , [strong "Throw away stacks", small "longjmp"]
+              , [strong "Resume later", small "re-eval mt_root"]
+              ]
+          ]
+      ]
+
+  , slide "How it goes wrong with JIT code"
+      [ codeBlock "0.64em"
+          [ "f x = case g x of { ... }" ]
+      , H.div_ [styleInline_ "margin-top: 0.25em"]
+          [ columns
+              [ [ H.div_ [styleInline_ "font-size: 0.86em"] [strong "Combinator interpreter"]
+                , H.div_ [styleInline_ "font-size: 0.78em"]
+                    [ bullets
+                        [ H.span_ []
+                            [ tt "f x", " overwrites the heap redex with "
+                            , tt "D_... ... (g x)", " ", em "before", " evaluating "
+                            , tt "g x", "."
+                            ]
+                        , H.span_ []
+                            [ tt "g x", " lives in the heap, so every reduction inside "
+                            , tt "g", " is saved there."
+                            ]
+                        , "Throwing away the stack is completely safe."
+                        ]
+                    ]
+                ]
+              , [ H.div_ [styleInline_ "font-size: 0.86em"] [strong "JIT-compiled ", tt "f"]
+                , H.div_ [styleInline_ "font-size: 0.78em"]
+                    [ bullets
+                        [ H.span_ []
+                            [ "To avoid allocation, ", tt "f", " evaluates "
+                            , tt "g x", " ", strong "only on the stack", " — nothing in the heap."
+                            ]
+                        , H.span_ []
+                            [ "The heap redex is still untouched ("
+                            , tt "f x", ")."
+                            ]
+                        , H.span_ []
+                            [ "Rescheduling inside ", tt "g"
+                            , " discards the stack and ", strong "loses all of ", tt "g", strong "'s work", "!"
+                            ]
+                        ]
+                    ]
+                ]
+              ]
+          ]
+      , H.div_ [styleInline_ "font-size: 0.78em; margin-top: 0.2em"]
+          [ para
+              [ "Resuming re-runs ", tt "f x", " from scratch — risking "
+              , strong "livelock", " (if ", tt "g", " exceeds one slice) or "
+              , strong "duplicate side effects", ". (Same for tail-recursive self-loops.)"
+              ]
+          ]
+      ]
+
+  , slide "Solution: on-demand checkpointing"
+      [ H.div_ [styleInline_ "font-size: 0.83em"]
+          [ bullets
+              [ H.span_ []
+                  [ strong "Cheap fast path: "
+                  , "each JIT → ", tt "L_evala"
+                  , " call links a 48-byte ", tt "jit_frame", " on the C stack onto "
+                  , tt "eng->jit_frame_top", " and unlinks it on return; self-loops check "
+                  , tt "glob_slice", "."
+                  ]
+              , H.span_ []
+                  [ strong "Only on ", tt "resched()", ": "
+                  , "before ", tt "longjmp"
+                  , ", walk active JIT frames innermost-to-outermost and materialize each one into its heap redex:"
+                  ]
+              , H.span_ []
+                  [ strong "Self-loop yield: "
+                  , "overwrite the redex with "
+                  , ttH ["self a", sub "0", " ... a", sub "n-1"], "."
+                  ]
+              , H.span_ []
+                  [ strong "Suspended call (e.g., ", tt "g x", "): "
+                  , "capture ", tt "g x", ", live stack slots & saved unboxed values in a continuation ("
+                  , tt "L_jit_resume", ") at the redex; resuming jumps straight back to "
+                  , tt "resume_pc", "."
+                  ]
+              ]
+          ]
+      , H.div_ [styleInline_ "font-size: 0.86em"]
+          [ flow
+              [ [strong "JIT → eval", small "link jit_frame"]
+              , [strong "Normal return", small "unlink (zero alloc)"]
+              , [strong "resched() only", small "checkpoint to heap"]
+              , [strong "Resume", small "L_jit_resume → pc"]
+              ]
+          ]
+      ]
+
+  , bookmark 'b' $ titleSlide "Conclusions" ""
+
+  , slide "Conclusions"
+      [ para ["PLACEHOLDER: conclusions"] ]
   ]
 
 hotIdea :: [Html]
@@ -941,3 +1202,174 @@ fac5Stack =
         )
     :@ l "#5"
     )
+
+-----------------------------------------------------------------------------
+-- Heap & free-bitmap diagrams
+
+svgMono :: MisoString
+svgMono = "ui-monospace, Menlo, Consolas, monospace"
+
+svgText :: Int -> Int -> MisoString -> MisoString -> MisoString -> MisoString -> MisoString -> Html
+svgText x y anchor fill sz wt s =
+  S.text_
+    [ SP.x_ (ms x), SP.y_ (ms y)
+    , SP.textAnchor_ anchor, SP.dominantBaseline_ "central"
+    , SP.fill_ fill, SP.fontSize_ sz, SP.fontWeight_ wt
+    , SP.fontFamily_ svgMono
+    ]
+    [text s]
+
+-- | Heap cells paired with the separate free bitmap, highlighting the first set bit.
+heapSingleSVG :: Html
+heapSingleSVG =
+  H.div_ [P.class_ "graph"]
+    [ S.svg_
+        [ SP.viewBox_ "0 0 2740 460"
+        , styleInline_ "width: 26em"
+        ]
+        ( rowLabels
+          ++ concatMap drawCol (zip [0 :: Int ..] cells)
+          ++ firstBitCallout
+          ++ [ svgText 2640 426 "end" "#666" "62" "normal" "1 = free,  0 = used" ]
+        )
+    ]
+  where
+    x0 = 540
+    cw = 175
+    cellY = 62
+    cellH = 112
+    bitY  = 230
+    bitH  = 94
+    -- (isFree, cell label)
+    cells :: [(Bool, MisoString)]
+    cells =
+      [ (False, "@"), (False, "#1"), (True,  ""),  (False, "@")
+      , (True,  ""),  (True,  ""),   (True,  ""),  (True,  "")
+      , (False, "C"), (True,  ""),   (True,  ""),  (True,  "")
+      ]
+    rowLabels =
+      [ svgText 500 (cellY + cellH `div` 2) "end" "#222" "68" "bold" "cells[]"
+      , svgText 500 (bitY  + bitH  `div` 2) "end" "#222" "68" "bold" "free_map"
+      ]
+    drawCol (i, (isFree, lbl)) =
+      let x  = x0 + i * cw
+          cx = x + cw `div` 2
+          isFirst = i == 2
+          cFill   = if isFirst then "#fbeeec" else if isFree then "#fdfdfb" else "#e8e7e0"
+          cStroke = if isFirst then "#b33" else "#777"
+          cSw     = if isFirst then "11" else "7"
+          bFill   = if isFree then "#fbeeec" else "#f0f0eb"
+          bStroke = if isFree then "#b33" else "#888"
+          bTxtCol = if isFree then "#b33" else "#777"
+          bTxtWt  = if isFree then "bold" else "normal"
+          bTxt    = if isFree then "1" else "0"
+      in  [ svgText cx 30 "middle" "#888" "56" "normal" (ms i)
+          , S.rect_ [ SP.x_ (ms x), SP.y_ (ms cellY)
+                    , P.width_ (ms cw), P.height_ (ms cellH)
+                    , SP.fill_ cFill, SP.stroke_ cStroke, SP.strokeWidth_ cSw ]
+          , svgText cx (cellY + cellH `div` 2) "middle" "#444" "68" "normal" lbl
+          , S.line_ [ SP.x1_ (ms cx), SP.y1_ (ms (cellY + cellH + 6))
+                    , SP.x2_ (ms cx), SP.y2_ (ms (bitY - 6))
+                    , SP.stroke_ "#bbb", SP.strokeWidth_ "6", SP.strokeDasharray_ "12 10" ]
+          , S.rect_ [ SP.x_ (ms x), SP.y_ (ms bitY)
+                    , P.width_ (ms cw), P.height_ (ms bitH)
+                    , SP.fill_ bFill, SP.stroke_ bStroke, SP.strokeWidth_ "7" ]
+          , svgText cx (bitY + bitH `div` 2) "middle" bTxtCol "70" bTxtWt bTxt
+          ]
+    firstBitCallout =
+      let cx = x0 + 2 * cw + cw `div` 2
+      in  [ S.line_ [ SP.x1_ (ms cx), SP.y1_ "392"
+                    , SP.x2_ (ms cx), SP.y2_ "346"
+                    , SP.stroke_ "#b33", SP.strokeWidth_ "9" ]
+          , S.polygon_ [ SP.points_ (ms cx <> ",332 " <> ms (cx - 18) <> ",360 " <> ms (cx + 18) <> ",360")
+                       , SP.fill_ "#b33" ]
+          , svgText cx 426 "middle" "#b33" "64" "bold" "first set bit (k = 2)"
+          ]
+
+-- | Heap & bitmap after claiming a contiguous run of 4 free cells into [bump_ptr, bump_end).
+heapBumpSVG :: Html
+heapBumpSVG =
+  H.div_ [P.class_ "graph"]
+    [ S.svg_
+        [ SP.viewBox_ "0 0 2740 490"
+        , styleInline_ "width: 24.5em"
+        ]
+        ( rowLabels
+          ++ concatMap drawCol (zip [0 :: Int ..] cells)
+          ++ runHighlight
+          ++ ptrArrows
+          ++ bottomBracket
+        )
+    ]
+  where
+    x0 = 540
+    cw = 175
+    cellY = 122
+    cellH = 112
+    bitY  = 278
+    bitH  = 94
+    -- 0=used, 1=claimed run, 2=remaining free
+    cells :: [(Int, MisoString)]
+    cells =
+      [ (0, "@"),  (0, "#1"), (0, "@"),  (0, "@")
+      , (1, "+0"), (1, "+1"), (1, "+2"), (1, "+3")
+      , (0, "C"),  (2, ""),   (2, ""),   (2, "")
+      ]
+    rowLabels =
+      [ svgText 500 (cellY + cellH `div` 2) "end" "#222" "68" "bold" "cells[]"
+      , svgText 500 (bitY  + bitH  `div` 2) "end" "#222" "68" "bold" "free_map"
+      ]
+    drawCol (i, (st, lbl)) =
+      let x  = x0 + i * cw
+          cx = x + cw `div` 2
+          cFill   = case st of { 1 -> "#fbeeec"; 2 -> "#fdfdfb"; _ -> "#e8e7e0" }
+          cStroke = if st == 1 then "#b33" else "#777"
+          cTxtCol = if st == 1 then "#b33" else "#444"
+          bFill   = case st of { 1 -> "#f3d3cf"; 2 -> "#fbeeec"; _ -> "#f0f0eb" }
+          bStroke = if st == 0 then "#888" else "#b33"
+          bTxtCol = if st == 0 then "#777" else "#b33"
+          bTxtWt  = if st == 0 then "normal" else "bold"
+          bTxt    = case st of { 1 -> "1→0"; 2 -> "1"; _ -> "0" }
+          bSz     = if st == 1 then "58" else "70"
+      in  [ S.rect_ [ SP.x_ (ms x), SP.y_ (ms cellY)
+                    , P.width_ (ms cw), P.height_ (ms cellH)
+                    , SP.fill_ cFill, SP.stroke_ cStroke, SP.strokeWidth_ "7" ]
+          , svgText cx (cellY + cellH `div` 2) "middle" cTxtCol "64" "normal" lbl
+          , S.line_ [ SP.x1_ (ms cx), SP.y1_ (ms (cellY + cellH + 5))
+                    , SP.x2_ (ms cx), SP.y2_ (ms (bitY - 5))
+                    , SP.stroke_ "#bbb", SP.strokeWidth_ "6", SP.strokeDasharray_ "10 10" ]
+          , S.rect_ [ SP.x_ (ms x), SP.y_ (ms bitY)
+                    , P.width_ (ms cw), P.height_ (ms bitH)
+                    , SP.fill_ bFill, SP.stroke_ bStroke, SP.strokeWidth_ "7" ]
+          , svgText cx (bitY + bitH `div` 2) "middle" bTxtCol bSz bTxtWt bTxt
+          ]
+    rxStart = x0 + 4 * cw
+    rxEnd   = x0 + 8 * cw
+    runHighlight =
+      [ S.rect_ [ SP.x_ (ms rxStart), SP.y_ (ms cellY)
+                , P.width_ (ms (4 * cw)), P.height_ (ms cellH)
+                , SP.fill_ "none", SP.stroke_ "#b33", SP.strokeWidth_ "13" ]
+      ]
+    ptrArrows =
+      [ svgText rxStart 28 "middle" "#b33" "66" "bold" "bump_ptr"
+      , S.line_ [ SP.x1_ (ms rxStart), SP.y1_ "56", SP.x2_ (ms rxStart), SP.y2_ "100"
+                , SP.stroke_ "#b33", SP.strokeWidth_ "9" ]
+      , S.polygon_ [ SP.points_ (ms rxStart <> ",114 " <> ms (rxStart - 18) <> ",88 " <> ms (rxStart + 18) <> ",88")
+                   , SP.fill_ "#b33" ]
+      , svgText rxEnd 28 "middle" "#26b" "66" "bold" "bump_end"
+      , S.line_ [ SP.x1_ (ms rxEnd), SP.y1_ "56", SP.x2_ (ms rxEnd), SP.y2_ "100"
+                , SP.stroke_ "#26b", SP.strokeWidth_ "9" ]
+      , S.polygon_ [ SP.points_ (ms rxEnd <> ",114 " <> ms (rxEnd - 18) <> ",88 " <> ms (rxEnd + 18) <> ",88")
+                   , SP.fill_ "#26b" ]
+      , svgText ((rxStart + rxEnd) `div` 2) 80 "middle" "#b33" "60" "normal" "bump region (4 cells)"
+      ]
+    bottomBracket =
+      let midX = (rxStart + rxEnd) `div` 2
+      in  [ S.line_ [ SP.x1_ (ms rxStart), SP.y1_ "386", SP.x2_ (ms rxStart), SP.y2_ "410"
+                    , SP.stroke_ "#b33", SP.strokeWidth_ "8" ]
+          , S.line_ [ SP.x1_ (ms rxStart), SP.y1_ "410", SP.x2_ (ms rxEnd), SP.y2_ "410"
+                    , SP.stroke_ "#b33", SP.strokeWidth_ "8" ]
+          , S.line_ [ SP.x1_ (ms rxEnd), SP.y1_ "386", SP.x2_ (ms rxEnd), SP.y2_ "410"
+                    , SP.stroke_ "#b33", SP.strokeWidth_ "8" ]
+          , svgText midX 454 "middle" "#b33" "62" "bold" "k = 4, run = 4  (cleared at once)"
+          ]
