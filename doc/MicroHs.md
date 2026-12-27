@@ -922,6 +922,8 @@ For example, `./prog +RTS -H1M -v -RTS hello` runs `prog` with a heap of 1M cell
 
 The heap and the stack have a fixed size; they do not grow. A program that runs out of heap stops with the error `heap exhausted`, and one that runs out of stack stops with `stack overflow`. Run it again with a bigger `-H` or `-K`.
 
+The memory of bytestrings, arrays, `mallocForeignPtrBytes`, and the digits of an `Integer` is allocated outside the heap. A garbage collection also runs when 64 MB of it has been allocated since the last one. This limit is higher when the program has much live data, and it is never higher than the size of the heap.
+
 ---
 
 # Packages

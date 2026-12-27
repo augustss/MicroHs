@@ -865,7 +865,7 @@ enum node_tag { D_NONE,
                 T_IO_MKJITSTUB, T_IO_SETJITREF, T_IO_FFINODE, T_IO_PTRTONODE,
                 T_COMPILE,
                 T_IO_ENGINEID, T_IO_NEWENGINE, T_IO_SENDENGINE, T_IO_MAILBOX, T_IO_STDMVAR,
-                T_FPFINENV, T_FPFINALIZE,
+                T_FPFINENV, T_FPFINALIZE, T_FPMALLOC,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -1610,7 +1610,7 @@ struct engine {
   NODEPTR           *stack_limit;   /* PUSH fails when stack_ptr reaches this */
   int                glob_slice;    /* reductions left until slice_end() */
   counter_t          num_free;
-  counter_t          gc_free_floor; /* free-cell floor for the -g soft GC limit; 0 disables (checked by asm slow paths) */
+  counter_t          gc_free_floor; /* collect when num_free is below this, see gc_update_free_floor() and gc_count_bytes(); 0 disables (checked by asm slow paths) */
   node              *cells;         /* All cells */
   bits_t            *free_map;      /* 1 bit per node, 0=free, 1=used */
   heapoffs_t         free_map_nwords;
@@ -1776,6 +1776,9 @@ struct engine {
   counter_t       max_num_marked;
   counter_t       num_arr_alloc;
   counter_t       num_arr_free;
+  size_t          ext_bytes;        /* memory outside the heap allocated since the last GC */
+  size_t          ext_limit;        /* collect when ext_bytes reaches this */
+  size_t          live_arr_bytes;   /* size of the arrays that survived the last GC */
   counter_t       num_fin_alloc;
   counter_t       num_fin_free;
   counter_t       num_bs_alloc;
@@ -1904,6 +1907,24 @@ static struct engine_entry *engine_registry[ENGINE_HASH_BUCKETS];
 
 /***************************************/
 
+/* Memory outside the cell heap that only gc() frees: arrays, bytestrings,
+ * the digits of an Integer, and mallocForeignPtrBytes().  Collect when
+ * this much of it has been allocated since the last collection, or more
+ * if there is much live data, see gc_update_free_floor(). */
+#if !defined(EXT_GC_BYTES)
+#define EXT_GC_BYTES (64 * 1024 * 1024)
+#endif
+
+/* Count size bytes of such memory.  At the limit, raise the free-cell
+ * floor, so that the next check for free cells does a collection. */
+static INLINE void
+gc_count_bytes(struct engine *eng, size_t size)
+{
+  eng->ext_bytes += size;
+  if (UNLIKELY(eng->ext_bytes >= eng->ext_limit))
+    eng->gc_free_floor = eng->params.heap_size + 1;
+}
+
 struct ioarray*
 arr_alloc(struct engine *eng, size_t sz, NODEPTR e)
 {
@@ -1921,6 +1942,7 @@ arr_alloc(struct engine *eng, size_t sz, NODEPTR e)
     arr->array[i] = e;
   //PRINT("arr_alloc(%d, %p) = %p\n", (int)sz, e, arr);
   eng->num_arr_alloc++;
+  gc_count_bytes(eng, sz * sizeof(NODEPTR));
   return arr;
 }
 
@@ -1937,6 +1959,7 @@ arr_copy(struct engine *eng, struct ioarray *oarr)
   arr->size = sz;
   memcpy(arr->array, oarr->array, sz * sizeof(NODEPTR));
   eng->num_arr_alloc++;
+  gc_count_bytes(eng, sz * sizeof(NODEPTR));
   return arr;
 }
 
@@ -2491,6 +2514,17 @@ gc_update_free_floor(struct engine *eng)
   counter_t soft   = (counter_t)eng->params.gc_soft_cells;
   if (thr < soft) thr = soft;
   eng->gc_free_floor = (soft && thr < usable) ? (usable - thr) : 0;
+
+  /* The limit for memory outside the heap, see gc_count_bytes().  A
+   * collection takes time in proportion to the live cells and array
+   * elements, so with much live data the limit is 1.5 times its size.
+   * It is at most the size of the heap. */
+  size_t lim = (size_t)live * sizeof(struct node) + eng->live_arr_bytes;
+  size_t top = (size_t)usable * sizeof(struct node);
+  lim += lim / 2;
+  if (lim < EXT_GC_BYTES) lim = EXT_GC_BYTES;
+  eng->ext_limit = lim < top ? lim : top;
+  eng->ext_bytes = 0;
 }
 
 /* Check that there are k nodes available, if not then GC.  The
@@ -5203,6 +5237,7 @@ struct {
   { "fpfin", T_FPFIN, 3 },
   { "fpfinenv", T_FPFINENV, 4 },
   { "fpfinalize", T_FPFINALIZE, 2 },
+  { "fpmalloc", T_FPMALLOC, 2 },
   //  { "fpstr", T_FPSTR },
   { "fp2bs", T_FP2BS, 2 },
   { "bs2fp", T_BS2FP, 1 },
@@ -6421,10 +6456,12 @@ gc(struct engine *eng)
 
   eng->gc_scan_time -= GETTIMEMILLI();
   /* Free unused arrays */
+  eng->live_arr_bytes = 0;
   for (struct ioarray **arrp = &eng->array_root; *arrp; ) {
     struct ioarray *arr = *arrp;
     if (arr->marked || arr->permanent) {
       arr->marked = 0;
+      eng->live_arr_bytes += arr->size * sizeof(NODEPTR);
       arrp = &arr->next;
     } else {
       *arrp = arr->next;        /* unlink */
@@ -8296,6 +8333,7 @@ mkForPtr(struct engine *eng, struct bytestring bs)
     eng->num_bs_bytes += bs.bs_size;
     if (eng->num_bs_inuse > eng->num_bs_inuse_max)
       eng->num_bs_inuse_max = eng->num_bs_inuse;
+    gc_count_bytes(eng, bs.bs_size);
   }
   //printf("mkForPtr p=%p fin=%p fp=%p\n", p, fin, fp);
   fin->next = eng->final_root;
@@ -10341,6 +10379,18 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GCCHECK(2);
       NODEPTR res = alloc_node(eng, D_FORPTR);
       SETFORPTR(res, mkForPtrP(eng, xp));
+      POPN(2);
+      GOPAIR(res);
+    }
+  case T_FPMALLOC:
+    {
+      CHECK(2);
+      xi = evalint(eng, STKARG(0));
+      GCCHECK(2);
+      NODEPTR res = alloc_node(eng, D_FORPTR);
+      struct bytestring bs = { NOSIZE, 0, mmalloc(xi) };
+      SETFORPTR(res, mkForPtrFree(eng, bs));
+      gc_count_bytes(eng, xi);
       POPN(2);
       GOPAIR(res);
     }
@@ -14538,10 +14588,23 @@ mpz_get_si64(mpz_t op)
 
 from_t mhs_new_mpz(struct engine *eng, int s) { return mhs_from_ForPtr(eng, s, 0, new_mpz(eng)); }
 
+/* Return from a stub that has put a result in its first argument, and count its digits. */
+static from_t
+mpz_done(struct engine *eng, int s, int n)
+{
+  mpz_ptr p = mhs_to_Ptr(eng, s, 0);
+#if WANT_GMP
+  gc_count_bytes(eng, mpz_size(p) * sizeof(mp_limb_t));
+#else
+  gc_count_bytes(eng, MP_ALLOC(p) * sizeof(mp_digit));
+#endif
+  return mhs_from_Unit(eng, s, n);
+}
+
 /* Stubs for GMP functions */
-from_t mhs_mpz_abs(struct engine *eng, int s) { mpz_abs(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
-from_t mhs_mpz_add(struct engine *eng, int s) { mpz_add(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
-from_t mhs_mpz_and(struct engine *eng, int s) { mpz_and(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
+from_t mhs_mpz_abs(struct engine *eng, int s) { mpz_abs(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mpz_done(eng, s, 2); }
+from_t mhs_mpz_add(struct engine *eng, int s) { mpz_add(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mpz_done(eng, s, 3); }
+from_t mhs_mpz_and(struct engine *eng, int s) { mpz_and(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mpz_done(eng, s, 3); }
 from_t mhs_mpz_cmp(struct engine *eng, int s) { return mhs_from_Int(eng, s, 2, mpz_cmp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1))); }
 #if WANT_GMP && (WANT_FLOAT64 || WANT_FLOAT32)
 /* GMP's mpz_get_d truncates toward zero; round to nearest even per IEEE-754. */
@@ -14603,10 +14666,10 @@ from_t mhs_mpz_get_si(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1
 from_t mhs_mpz_init_set_si(struct engine *eng, int s) { mpz_init_set_si(mhs_to_Ptr(eng, s, 0), mhs_to_Int(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
 from_t mhs_mpz_init_set_ui(struct engine *eng, int s) { mpz_init_set_ui(mhs_to_Ptr(eng, s, 0), mhs_to_Word(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
 #endif
-from_t mhs_mpz_ior(struct engine *eng, int s) { mpz_ior(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
-from_t mhs_mpz_mul(struct engine *eng, int s) { mpz_mul(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
-from_t mhs_mpz_mul_2exp(struct engine *eng, int s) { mpz_mul_2exp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Int(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
-from_t mhs_mpz_neg(struct engine *eng, int s) { mpz_neg(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
+from_t mhs_mpz_ior(struct engine *eng, int s) { mpz_ior(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mpz_done(eng, s, 3); }
+from_t mhs_mpz_mul(struct engine *eng, int s) { mpz_mul(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mpz_done(eng, s, 3); }
+from_t mhs_mpz_mul_2exp(struct engine *eng, int s) { mpz_mul_2exp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Int(eng, s, 2)); return mpz_done(eng, s, 3); }
+from_t mhs_mpz_neg(struct engine *eng, int s) { mpz_neg(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mpz_done(eng, s, 2); }
 from_t mhs_mpz_popcount(struct engine *eng, int s) {
   mpz_ptr a = mhs_to_Ptr(eng, s, 0);
   from_t r;
@@ -14621,11 +14684,11 @@ from_t mhs_mpz_popcount(struct engine *eng, int s) {
   }
   return r;
 }
-from_t mhs_mpz_sub(struct engine *eng, int s) { mpz_sub(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
-from_t mhs_mpz_fdiv_q_2exp(struct engine *eng, int s) { mpz_fdiv_q_2exp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Int(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
-from_t mhs_mpz_tdiv_qr(struct engine *eng, int s) { mpz_tdiv_qr(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2), mhs_to_Ptr(eng, s, 3)); return mhs_from_Unit(eng, s, 4); }
+from_t mhs_mpz_sub(struct engine *eng, int s) { mpz_sub(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mpz_done(eng, s, 3); }
+from_t mhs_mpz_fdiv_q_2exp(struct engine *eng, int s) { mpz_fdiv_q_2exp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Int(eng, s, 2)); return mpz_done(eng, s, 3); }
+from_t mhs_mpz_tdiv_qr(struct engine *eng, int s) { mpz_tdiv_qr(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2), mhs_to_Ptr(eng, s, 3)); return mpz_done(eng, s, 4); }
 from_t mhs_mpz_tstbit(struct engine *eng, int s) { return mhs_from_Int(eng, s, 2, mpz_tstbit(mhs_to_Ptr(eng, s, 0), mhs_to_Int(eng, s, 1))); }
-from_t mhs_mpz_xor(struct engine *eng, int s) { mpz_xor(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
+from_t mhs_mpz_xor(struct engine *eng, int s) { mpz_xor(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mpz_done(eng, s, 3); }
 #if WANT_INT64
 from_t mhs_mpz_init_set_si64(struct engine *eng, int s) { mpz_init_set_si64(mhs_to_Ptr(eng, s, 0), mhs_to_Int64(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
 from_t mhs_mpz_init_set_ui64(struct engine *eng, int s) { mpz_init_set_ui64(mhs_to_Ptr(eng, s, 0), mhs_to_Word64(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }

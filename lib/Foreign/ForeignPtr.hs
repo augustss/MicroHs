@@ -37,25 +37,18 @@ instance Ord (ForeignPtr a) where
 instance Show (ForeignPtr a) where
     showsPrec p f = showsPrec p (unsafeForeignPtrToPtr f)
 
-mallocForeignPtr :: Storable a => IO (ForeignPtr a)
-mallocForeignPtr = do
-  ptr <- malloc
-  newForeignPtr finalizerFree ptr
+mallocForeignPtr :: forall a . Storable a => IO (ForeignPtr a)
+mallocForeignPtr = mallocForeignPtrBytes (sizeOf (undefined :: a))
 
+-- The memory counts towards the next garbage collection.
 mallocForeignPtrBytes :: Int -> IO (ForeignPtr a)
-mallocForeignPtrBytes size = do
-  ptr <- mallocBytes size
-  newForeignPtr finalizerFree ptr
+mallocForeignPtrBytes = _primitive "fpmalloc"
 
-mallocForeignPtrArray :: Storable a => Int -> IO (ForeignPtr a)
-mallocForeignPtrArray size = do
-  ptr <- mallocArray size
-  newForeignPtr finalizerFree ptr
+mallocForeignPtrArray :: forall a . Storable a => Int -> IO (ForeignPtr a)
+mallocForeignPtrArray size = mallocForeignPtrBytes (size * sizeOf (undefined :: a))
 
 mallocForeignPtrArray0 :: Storable a => Int -> IO (ForeignPtr a)
-mallocForeignPtrArray0 size = do
-  ptr <- mallocArray0 size
-  newForeignPtr finalizerFree ptr
+mallocForeignPtrArray0 size = mallocForeignPtrArray (size + 1)
 
 addForeignPtrFinalizer :: FinalizerPtr a -> ForeignPtr a -> IO ()
 addForeignPtrFinalizer = primAddFinalizer
