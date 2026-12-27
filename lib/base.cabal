@@ -261,12 +261,14 @@ library base
         -- temporarily
         Primitives
         -- Only here for compatibility with GHC
+        GHC.Base
         GHC.Conc
         GHC.Conc.Sync
         GHC.Exts
         GHC.Fingerprint
         GHC.Float
         GHC.Foreign
+        GHC.Integer
         GHC.Internal.Conc.Signal
         GHC.Internal.IO.Device
         GHC.Internal.Types
@@ -283,6 +285,7 @@ library base
         GHC.IO
         GHC.IORef
         GHC.IO.String
+        GHC.Magic
         GHC.ResponseFile
         GHC.Stack
         GHC.ST

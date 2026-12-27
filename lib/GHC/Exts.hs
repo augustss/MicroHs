@@ -2,10 +2,11 @@ module GHC.Exts(
   TYPE,
   --
   build, augment,
-  inline,
+  inline, oneShot,
   --
-  Int(I#), Int#, (==#), (<#),
+  Int(I#), Int#, (+#), (-#), (*#), (==#), (/=#), (<#), (<=#), (>#), (>=#),
   isTrue#,
+  Char(C#), Char#, chr#, ord#,
 --  pattern I#,
   --
   ST, unsafeIOToST,
@@ -34,7 +35,9 @@ module GHC.Exts(
   Proxy#, proxy#,
   ) where
 import qualified Control.Monad.ST_Type as ST
+import Data.Char(chr, ord)
 import GHC.Internal.Types
+import GHC.Magic(inline, oneShot)
 import Data.Proxy
 
 data TYPE     -- this is nothing like TYPE in GHC, but allows imports to be unaltered
@@ -52,22 +55,51 @@ augment g xs = g (:) xs
 unsafeIOToST :: IO a -> ST s a
 unsafeIOToST = ST.ST
 
-inline :: a -> a
-inline x = x
-
 -- Fake unboxed Int
 type Int# = Int
 pattern I# :: Int# -> Int
 pattern I# i = i
 
+(+#) :: Int# -> Int# -> Int#
+(+#) = (+)
+
+(-#) :: Int# -> Int# -> Int#
+(-#) = (-)
+
+(*#) :: Int# -> Int# -> Int#
+(*#) = (*)
+
 (==#) :: Int# -> Int# -> Int#
 x ==# y = if x == y then 1 else 0
+
+(/=#) :: Int# -> Int# -> Int#
+x /=# y = if x /= y then 1 else 0
 
 (<#) :: Int# -> Int# -> Int#
 x <# y = if x < y then 1 else 0
 
+(<=#) :: Int# -> Int# -> Int#
+x <=# y = if x <= y then 1 else 0
+
+(>#) :: Int# -> Int# -> Int#
+x ># y = if x > y then 1 else 0
+
+(>=#) :: Int# -> Int# -> Int#
+x >=# y = if x >= y then 1 else 0
+
 isTrue# :: Int# -> Bool
 isTrue# x = x /= 0
+
+-- Fake unboxed Char
+type Char# = Char
+pattern C# :: Char# -> Char
+pattern C# c = c
+
+chr# :: Int# -> Char#
+chr# = chr
+
+ord# :: Char# -> Int#
+ord# = ord
 
 -------------------------------------
 

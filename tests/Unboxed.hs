@@ -25,6 +25,12 @@ main :: IO ()
 main = do
   case Unboxed.f# 2 of
     (# x, y #) -> print (x, y)
+  case Unboxed.f# 5 of
+    (#q, r#) -> print (q, r)
+  let k :: (Int) -> (# Int, Int#)
+      k (x) = let y = x + 1 in (#x, y#)
+  case k 7 of
+    (#a, b#) -> print (a, b)
   putStrLn $ d $ g 2
   putStrLn $ d $ h True
   print ('a', 'b'#)
