@@ -40,7 +40,13 @@ deck =
       []
       "Combinators, Just in Time"
       "A JIT for MicroHs"
-      [ author "Lennart Augustsson" ]
+      [ author "Lennart Augustsson"
+      , H.div_ [styleInline_ "margin-top: 0.4em; font-size: 0.78em; color: #555"]
+          [ link "mailto:lennart@augustsson.net" "lennart@augustsson.net"
+          , "  ·  "
+          , link "https://github.com/augustss/MicroHs" "https://github.com/augustss/MicroHs"
+          ]
+      ]
 
   , bookmark '1' $ titleSlide "Compiling with Combinators" ""
 
@@ -1087,7 +1093,39 @@ deck =
   , bookmark 'b' $ titleSlide "Conclusions" ""
 
   , slide "Conclusions"
-      [ para ["PLACEHOLDER: conclusions"] ]
+      [ H.div_ [styleInline_ "font-size: 0.82em"]
+          [ bullets
+              [ H.span_ []
+                  [ strong "Combinators + JIT fit naturally: "
+                  , "graph reduction specializes overloaded code in place for free; the JIT compiles the specialized graphs at runtime."
+                  ]
+              , H.span_ []
+                  [ strong "Seamless runtime integration: "
+                  , "compiled and interpreted code share the exact same heap, tags, GC, serialization, and green threads."
+                  ]
+              , H.span_ []
+                  [ strong "Low-level machinery pays off everywhere: "
+                  , "a custom assembly ABI keeps hot state in registers across calls, and bitmap free runs enable 2-instruction bump allocation."
+                  ]
+              , H.span_ []
+                  [ strong "Stackless preemption still works: "
+                  , "on-demand checkpointing preserves exact concurrency semantics without slowing down the fast path."
+                  ]
+              , H.span_ []
+                  [ strong "Still small: "
+                  , "~7,500 lines of C for extraction, decompilation, optimization, and ARM64 + x86-64 backends (plus ~2,200 lines of asm/arch)."
+                  ]
+              ]
+          ]
+      ]
+
+  , titleSlideWith
+      []
+      "Thank you"
+      "Questions?"
+      [ H.div_ [styleInline_ "margin-top: 1.2em; font-size: 0.9em"]
+          [ link "https://github.com/augustss/MicroHs" "github.com/augustss/MicroHs" ]
+      ]
   ]
 
 hotIdea :: [Html]
