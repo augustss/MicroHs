@@ -150,8 +150,9 @@ copyBase flags = do
 registerBase :: Flags -> IO ()
 registerBase flags = do
   pkg <- readSerialized ("generated" </> "base.pkg") :: IO Package
-  let mCabalMhs = instDir flags </> ("mhs-" ++ version flags)
-      pkgDir = mCabalMhs </> "packages"
+  let mhsDir = "mhs-" ++ version flags
+      mCabalMhs = instDir flags </> mhsDir
+      pkgDir = "${pkgroot}" </> mhsDir </> "packages"
       baseName = showIdent (pkgName pkg)
       baseId = baseName ++ "-" ++ showVersion (pkgVersion pkg)
       (bases, libs) = partition ((== baseName) . libName) (libraries flags)
