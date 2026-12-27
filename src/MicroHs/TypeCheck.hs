@@ -1555,7 +1555,7 @@ expandInst dinst@(Instance act bs extra) = do
   ccs <- expandTup uccs
   (instBinds, defs) <- unzip <$> forM ccs (\ cc -> do
     let loc = getSLoc act
-        qiCls = getAppCon cc
+        (qiCls, clsArgs) = getApp cc
         iInst = mkInstId loc cc
 --    tcTrace ("expandInst " ++ show iInst)
 --    (e, _) <- tLookupV iCls
@@ -1563,7 +1563,7 @@ expandInst dinst@(Instance act bs extra) = do
 --    let qiCls = getAppCon e
 
     -- Lookup known class: supers => _ | fds where mits
-    (ClassInfo _ supers _ mits fds) <-
+    (ClassInfo clsVks supers _ mits fds) <-
       case M.lookup qiCls ct of
         Nothing -> tcError loc $ "not a class " ++ showIdent qiCls
         Just x -> return x
@@ -1586,9 +1586,12 @@ expandInst dinst@(Instance act bs extra) = do
         -- When the method type has nested quantifiers the type checker cannot handle
         --  m = mDflt
         -- so we eta expand the definition t
-        --  m $1 ... = mDflt $1 ...
-        mkDefault i t = ELam loc [Eqn vs $ simpleAlts $ eApps (EVar dfltId) vs]
+        --  m $1 ... = mDflt @t1 ... @tn $1 ...
+        -- Passing the instance head types explicitly allows ambiguous default methods
+        -- (where the class parameters do not all appear in the method type).
+        mkDefault i t = ELam loc [Eqn vs $ simpleAlts $ eApps (EVar dfltId) (targs ++ vs)]
           where dfltId = setSLocIdent loc $ mkDefaultMethodId $ qualIdent clsMdl i
+                targs = zipWith (\ (IdKind _ k) a -> ETypeArg (EQVar a k)) clsVks clsArgs
                 vs = [EVar $ mkIdentSLoc loc $ "$" ++ show k | k <- [0 .. countArrows t - 1] ]
 
     let body = eEqns [] $ eLetB extra $ eApps (EVar $ mkClassConstructor qiCls) args
