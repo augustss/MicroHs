@@ -91,7 +91,7 @@ static bool jx_keep_cycles;     /* keep uncompiled non-root cycles as definition
 static NODEPTR
 jx_skip_ind(NODEPTR p)
 {
-  while (!is_VIRT(p) && !is_AP(FUN(p)) && get_DATA_TAG(FUN(p)) == D_IND)
+  while (!is_VIRT(p) && FUN(p).node_bits == MK_DATA_TAG(D_IND))
     p = ARG(p);
   return p;
 }
@@ -122,6 +122,8 @@ jx_classify(struct engine *eng, NODEPTR p)
       n = f;
       continue;
     }
+    if (f.node_bits > MK_DATA_TAG(D_JIT))
+      return JX_DATA;
     switch (get_DATA_TAG(f)) {
     case D_IND:      n = ARG(n); continue;
     case D_IO_CCALL: return d < FFI_IX(GETVALUE(n)).ffi_arity ? JX_COPY : JX_REDEX;
@@ -226,7 +228,7 @@ jx_visit(struct engine *eng, NODEPTR p)
    * looking through (inlining) a D_JIT node when its original graph is small,
    * to avoid duplicating large already-compiled functions into callers. */
   NODEPTR ref = p;
-  while (jx_through && !is_VIRT(p) && !is_AP(FUN(p)) && get_DATA_TAG(FUN(p)) == D_JIT &&
+  while (jx_through && !is_VIRT(p) && FUN(p).node_bits == MK_DATA_TAG(D_JIT) &&
          JIT(p)->jd_arity > 0 && !is_NIL(JIT(p)->jd_orig))
     p = jx_skip_ind(JIT(p)->jd_orig);
   if (is_VIRT(p)) {
@@ -244,6 +246,8 @@ jx_visit(struct engine *eng, NODEPTR p)
   NODEPTR f = FUN(p);
   if (is_AP(f)) {
     k = jx_classify(eng, p);
+  } else if (f.node_bits > MK_DATA_TAG(D_JIT)) {
+    k = JX_DATA;
   } else {
     switch (get_DATA_TAG(f)) {
     case D_IO_CCALL:

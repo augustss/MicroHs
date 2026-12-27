@@ -151,10 +151,14 @@ instance Storable Cell where
   sizeOf _ = nodeSize info
   alignment _ = wordBytes info
   peek p = do
-    f <- field 0
-    case f of
-      ValueTag t -> value t
-      _          -> AP f <$> field (payload info)
+    w <- peekByteOff p 0 :: IO Word
+    if (w .&. 1) /= 0 && ((w .&. 3) == 1 || w >= fromIntegral ((vConstr info `shiftL` 2) .|. 3)) then
+      DATA (-1) <$> val
+    else do
+      let f = decodeNodePtr (fromIntegral w)
+      case f of
+        ValueTag t -> value t
+        _          -> AP f <$> field (payload info)
     where
       field o = decodeNodePtr <$> peekByteOff p o
       val :: forall a . Storable a => IO a

@@ -1148,10 +1148,59 @@ set_DATA_TAG(NODEPTR n, enum node_tag t)
   n.node_ptr->ufun = mk_DATA_TAG(t);
 }
 
+/* Compact 1-cell encoding for C_0_2 ((,)) and C_1_2 ((:)):
+ *   ufun = e0 | 1   (LSB=1, > MK_DATA_TAG(D_JIT); real ptrs end in ...01, virtual >= 75)
+ *   uarg = e1 | k   (k = 0 for C_0_2, k = 1 for C_1_2)
+ * Disjoint from AP ((ufun & 1) == 0) and all D_* payload tags (ufun <= MK_DATA_TAG(D_JIT)).
+ */
+static ALWAYS_INLINE bool
+is_COMPACT2_fun(NODEPTR f)
+{
+  return (f.node_bits & PTR_AP_MASK) != 0 && f.node_bits > MK_DATA_TAG(D_JIT);
+}
+
+static ALWAYS_INLINE bool
+is_COMPACT2(NODEPTR n)
+{
+  return !is_VIRT(n) && is_COMPACT2_fun(n.node_ptr->ufun);
+}
+
+static ALWAYS_INLINE NODEPTR
+compact2_e0(NODEPTR n)
+{
+  NODEPTR r;
+  r.node_bits = n.node_ptr->ufun.node_bits & ~(tag_t)1;
+  return r;
+}
+
+static ALWAYS_INLINE NODEPTR
+compact2_e1(NODEPTR n)
+{
+  NODEPTR r;
+  r.node_bits = n.node_ptr->uarg.uuarg.node_bits & ~(tag_t)1;
+  return r;
+}
+
+static ALWAYS_INLINE int
+compact2_tag(NODEPTR n)
+{
+  return (int)(n.node_ptr->uarg.uuarg.node_bits & 1);
+}
+
+static ALWAYS_INLINE void
+set_COMPACT2(NODEPTR n, int k, NODEPTR e0, NODEPTR e1)
+{
+  XASSERT((k & ~1) == 0);
+  XASSERT((e0.node_bits & 1) == 0 && (e1.node_bits & 1) == 0);
+  n.node_ptr->ufun.node_bits = e0.node_bits | 1;
+  n.node_ptr->uarg.uuarg.node_bits = e1.node_bits | (tag_t)k;
+}
+
 /*
  * The tag of any NODEPTR (this is what GETTAG used to be):
  *  - virtual pointer: the encoded tag (T_xxx or V_xxx)
  *  - real pointer to an application: X_AP
+ *  - real pointer to a compact C_0_2/C_1_2 cell: V_CONSTR
  *  - real pointer to a data node: the D_xxx tag (including D_IND)
  */
 static INLINE enum node_tag
@@ -1162,6 +1211,8 @@ get_XTAG(NODEPTR n)
   NODEPTR f = n.node_ptr->ufun;
   if (is_AP(f))
     return X_AP;
+  if (f.node_bits > MK_DATA_TAG(D_JIT))
+    return V_CONSTR;
   return get_DATA_TAG(f);
 }
 
@@ -4476,7 +4527,7 @@ sample_node(struct engine *eng, NODEPTR n)
   while (nd < SAMPLE_MAX_DEPTH && !is_VIRT(p)) {
     NODEPTR f = FUN(p);
     if (!is_AP(f)) {
-      if (get_DATA_TAG(f) == D_IND) {
+      if (f.node_bits == MK_DATA_TAG(D_IND)) {
         p = ARG(p);
         continue;
       }
@@ -4493,6 +4544,8 @@ sample_node(struct engine *eng, NODEPTR n)
     head_arity = arity_virt(eng, p);
   } else if (is_AP(FUN(p))) {
     head_arity = 0;
+  } else if (is_COMPACT2_fun(FUN(p))) {
+    head_arity = -1;
   } else {
     switch (get_DATA_TAG(FUN(p))) {
     case D_IO_CCALL: head_arity = FFI_IX(GETVALUE(p)).ffi_arity; break;
@@ -4553,7 +4606,7 @@ sample_node(struct engine *eng, NODEPTR n)
     eng->num_samples_hit++;
   } else {
     /* Record the head, p, to see what these samples are. */
-    enum node_tag t = is_VIRT(p) ? get_VIRT_TAG(p) : (enum node_tag)get_DATA_TAG(FUN(p));
+    enum node_tag t = get_XTAG(p);
     if (t <= T_LAST_TAG)
       eng->sample_miss_heads[t]++;
   }
@@ -4775,6 +4828,17 @@ new_ap(struct engine *eng, NODEPTR f, NODEPTR a)
   return n;
 }
 
+/* Create a new compact C_0_2 / C_1_2 cell */
+static INLINE NODEPTR
+new_compact2(struct engine *eng, int k, NODEPTR e0, NODEPTR e1)
+{
+  struct node *p = alloc_node_ptr(eng);
+  NODEPTR n;
+  n.node_ptr = p;
+  set_COMPACT2(n, k, e0, e1);
+  return n;
+}
+
 #if WANT_JIT
 /* Find the call site that the frame f returns to, and its function.
  * A compiled function keeps its own node in one of its slots, so the function
@@ -4790,7 +4854,7 @@ jit_find_site(struct engine *eng, const struct jit_frame *f, struct jit_desc **o
   NODEPTR *end = f->jf_prev ? f->jf_prev->jf_stk : eng->stack_bot;
   for (NODEPTR *p = f->jf_stk; p < end; p++) {
     NODEPTR n = *p;
-    if (is_VIRT(n) || is_AP(FUN(n)) || get_DATA_TAG(FUN(n)) != D_JIT)
+    if (is_VIRT(n) || FUN(n).node_bits != MK_DATA_TAG(D_JIT))
       continue;
     struct jit_desc *jd = JIT(n);
     uintptr_t base = (uintptr_t)jd->jd_code;
@@ -6023,8 +6087,19 @@ mark(struct engine *eng, NODEPTR *np)
   //  mark_depth++;
   //  if (mark_depth % 10000 == 0)
   //    PRINT("mark depth %"PRIcounter"\n", mark_depth);
- top:
-  n = indir(np);
+ top: ;
+  tag_t slot_bit = np->node_bits & 1;
+  n.node_bits = np->node_bits & ~(tag_t)1;
+  {
+    NODEPTR p_ind = get_IND(n);
+    if (!is_NIL(p_ind)) {
+      do {
+        n = p_ind;
+        p_ind = get_IND(n);
+      } while (!is_NIL(p_ind));
+      np->node_bits = n.node_bits | slot_bit;
+    }
+  }
   p = get_node_ptr(n);
   if (!p)
     goto fin;                   /* not a real pointer, but there may be more pending work */
@@ -6051,7 +6126,7 @@ mark(struct engine *eng, NODEPTR *np)
       if (!is_NIL(r)) {
         /* n is now an indirection to r.  Redirect this reference and mark r;
          * other references to n will be redirected when they are marked. */
-        *np = r;
+        np->node_bits = r.node_bits | slot_bit;
         goto top;
       }
       f = FUN(n);               /* gc_reduce may have redirected FUN(n) */
@@ -6093,6 +6168,29 @@ mark(struct engine *eng, NODEPTR *np)
     goto top;
   }
 
+  if (f.node_bits > MK_DATA_TAG(D_JIT)) {
+    /* Compact 1-cell C_0_2 / C_1_2: ufun = e0 | 1, uarg = e1 | k. */
+    NODEPTR e0 = { .node_bits = f.node_bits & ~(tag_t)1 };
+#if MARK_PFQ > 0
+    if (sp >= pfq_floor) {
+      NODEPTR e1 = { .node_bits = ARG(n).node_bits & ~(tag_t)1 };
+      /* Push tail (e1) first, head (e0) last so lists drain head before tail
+       * and stay O(1) stack depth. */
+      if (!is_marked_used_fast(e1, h_cells, h_end, h_start, h_fmap))
+        MARK_PUSH_SLOT(&ARG(n));
+      if (!is_marked_used_fast(e0, h_cells, h_end, h_start, h_fmap))
+        MARK_PUSH_SLOT(&FUN(n));
+      goto fin;
+    }
+#endif  /* MARK_PFQ */
+    if (!is_marked_used_fast(e0, h_cells, h_end, h_start, h_fmap)) {
+      PREFETCH_READ(e0.node_ptr);
+      MARK_PUSH_SLOT(&FUN(n));
+    }
+    np = &ARG(n);
+    goto top;
+  }
+
   switch (get_DATA_TAG(f)) {
 #if GCRED && INTTABLE
   case D_INT:
@@ -6102,7 +6200,7 @@ mark(struct engine *eng, NODEPTR *np)
       if (LOW_INT <= val && val < HIGH_INT) {
         NODEPTR i = eng->intTable[val - LOW_INT];
         set_IND(n, i);          /* other references will be redirected later */
-        *np = i;                /* redirect this reference */
+        np->node_bits = i.node_bits | slot_bit; /* redirect this reference */
         COUNT(eng->red_int);
       }
       goto fin;
@@ -6181,7 +6279,7 @@ mark(struct engine *eng, NODEPTR *np)
      * MARK_PFQ-1 other visits worth of time to arrive in cache. */
     while (pfq_n < MARK_PFQ && sp < stk) {
       NODEPTR *slot = (*sp++).node_pptr;
-      MARK_PREFETCH(slot->node_ptr);
+      MARK_PREFETCH((struct node *)(slot->node_bits & ~(tag_t)1));
       pfq[pfq_tail] = slot;
       pfq_tail = (pfq_tail + 1) % MARK_PFQ;
       pfq_n++;
@@ -7652,7 +7750,7 @@ find_sharing(struct engine *eng, counter_t *num_sharedp, struct print_bits *pb, 
 
   //PRINT("find_sharing %p %llu ", n, LABEL(n));
   tag_t tag = get_XTAG(n);
-  if (tag == X_AP || tag == D_ARR || tag == D_FORPTR || tag == D_JIT) {
+  if (tag == X_AP || tag == D_ARR || tag == D_FORPTR || tag == D_JIT || is_COMPACT2(n)) {
     if (test_bit(eng, pb->shared_bits, n)) {
       /* Alread marked as shared */
       //PRINT("shared\n");
@@ -7666,6 +7764,11 @@ find_sharing(struct engine *eng, counter_t *num_sharedp, struct print_bits *pb, 
       /* Mark as visited, and recurse */
       //PRINT("unmarked\n");
       set_bit(eng, pb->marked_bits, n);
+      if (is_COMPACT2(n)) {
+        find_sharing(eng, num_sharedp, pb, compact2_e0(n));
+        n = compact2_e1(n);
+        goto top;
+      }
       switch(tag) {
       case X_AP:
         find_sharing(eng, num_sharedp, pb, FUN(n));
@@ -7786,8 +7889,30 @@ printrec(struct engine *eng, BFILE *f, struct print_bits *pb, NODEPTR n, bool pr
   }
 
   //if (n == atptr) putb('@', f);
-  tag = get_XTAG(n);
-  switch (tag) {
+  bool is_compact = is_COMPACT2(n);
+  tag = is_compact ? X_AP : get_XTAG(n);
+  if (is_compact) {
+    NODEPTR con = mk_CON(V_CONSTR, compact2_tag(n), 2);
+    NODEPTR e0 = compact2_e0(n);
+    NODEPTR e1 = compact2_e1(n);
+    if (prefix) {
+      putb('(', f);
+      putb('(', f);
+      printrec(eng, f, pb, con, prefix);
+      putb(' ', f);
+      printrec(eng, f, pb, e0, prefix);
+      putb(')', f);
+      putb(' ', f);
+      printrec(eng, f, pb, e1, prefix);
+      putb(')', f);
+    } else {
+      printrec(eng, f, pb, con, prefix);
+      printrec(eng, f, pb, e0, prefix);
+      putb('@', f);
+      printrec(eng, f, pb, e1, prefix);
+      putb('@', f);
+    }
+  } else switch (tag) {
   case X_AP:
     if (prefix) {
       putb('(', f);
@@ -8161,7 +8286,7 @@ sample_report(struct engine *eng)
       if (is_AP(f)) {
         h = f;
         nargs++;
-      } else if (get_DATA_TAG(f) == D_IND) {
+      } else if (f.node_bits == MK_DATA_TAG(D_IND)) {
         h = ARG(h);
       } else {
         break;
@@ -8387,14 +8512,32 @@ mkNil(void)
 static INLINE NODEPTR
 mkCons(struct engine *eng, NODEPTR x, NODEPTR xs)
 {
-  return new_ap(eng, new_ap(eng, combCons, x), xs);
+  return new_compact2(eng, 1, x, xs);
+}
+
+static INLINE bool
+is_cons_cell(NODEPTR n, NODEPTR *hd, NODEPTR *tl)
+{
+  if (is_COMPACT2(n) && compact2_tag(n) == 1) {
+    *hd = compact2_e0(n);
+    *tl = compact2_e1(n);
+    return true;
+  }
+  NODEPTR x;
+  if (get_XTAG(n) == X_AP && get_XTAG(x = indir(&FUN(n))) == X_AP &&
+      eq_NODEPTR(indir(&FUN(x)), combCons)) {
+    *hd = ARG(x);
+    *tl = ARG(n);
+    return true;
+  }
+  return false;
 }
 
 size_t
 strNodes(size_t len)
 {
-  /* Each character will need a CHAR node and a CONS node, a CONS uses 2 T_AP nodes */
-  len *= (1 + 2);
+  /* Each character needs a CHAR node and a compact CONS node (1 cell). */
+  len *= (1 + 1);
   /* And each string will need a NIL */
   len += 1;
   return len;
@@ -8428,19 +8571,19 @@ NODEPTR
 mkStringU(struct engine *eng, struct bytestring bs)
 {
   BFILE *ubuf = add_utf8(openb_rd_mem(bs.bs_array, bs.bs_size));
-  NODEPTR n, *np, nc;
+  NODEPTR n = mkNil(), tail = NIL_NODEPTR, nc;
 
-  //printf("mkStringU %d %s\n", (int)bs.size, (char*)bs.string);
-
-  n = mkNil();
-  np = &n;
   for(;;) {
     int c = getb(ubuf);
     if (c < 0)
       break;
     nc = mkInt(eng, c);
-    *np = mkCons(eng, nc, *np);
-    np = &ARG(*np);
+    NODEPTR cell = mkCons(eng, nc, mkNil());
+    if (is_NIL(tail))
+      n = cell;
+    else
+      ARG(tail).node_bits = cell.node_bits | 1;
+    tail = cell;
   }
   closeb(ubuf);
   return n;
@@ -8449,15 +8592,12 @@ mkStringU(struct engine *eng, struct bytestring bs)
 NODEPTR
 bsunpack(struct engine *eng, struct bytestring bs)
 {
-  NODEPTR n, *np, nc;
+  NODEPTR n = mkNil(), nc;
   size_t i;
 
-  n = mkNil();
-  np = &n;
-  for(i = 0; i < bs.bs_size; i++) {
-    nc = mkInt(eng, ((uint8_t *)bs.bs_array)[i]);
-    *np = mkCons(eng, nc, *np);
-    np = &ARG(*np);
+  for(i = bs.bs_size; i > 0; i--) {
+    nc = mkInt(eng, ((uint8_t *)bs.bs_array)[i - 1]);
+    n = mkCons(eng, nc, n);
   }
   return n;
 }
@@ -8943,9 +9083,9 @@ evalstring(struct engine *eng, NODEPTR n)
     POP(1);
     if (eq_NODEPTR(n, combNil))
       break;
-    else if (get_XTAG(n) == X_AP && get_XTAG(x = indir(&FUN(n))) == X_AP && eq_NODEPTR(indir(&FUN(x)), combCons)) { /* Cons */
-      PUSH(n);                  /* protect from GC */
-      c = evalint(eng, ARG(x));
+    else if (is_cons_cell(n, &x, &n)) { /* Cons: x = head, n = tail */
+      PUSH(n);                  /* protect tail from GC */
+      c = evalint(eng, x);
       n = POPTOP();
       if ((c & 0x1ff800) == 0xd800) {
         // c is a surrogate
@@ -8969,7 +9109,6 @@ evalstring(struct engine *eng, NODEPTR n)
       } else {
 	ERR("invalid char");
       }
-      n = ARG(n);
     } else {
       FATAL("evalstring not Nil/Cons");
     }
@@ -9009,9 +9148,10 @@ bsconcat(NODEPTR list)
       n = bsconcat_follow(n);
       if (eq_NODEPTR(n, combNil))
         break;
-      if (!(get_XTAG(n) == X_AP && get_XTAG(x = indir(&FUN(n))) == X_AP && eq_NODEPTR(indir(&FUN(x)), combCons)))
+      NODEPTR tl;
+      if (!is_cons_cell(n, &x, &tl))
         FATAL("bsconcat: list not evaluated");
-      e = bsconcat_follow(ARG(x));
+      e = bsconcat_follow(x);
       if (get_XTAG(e) != D_FORPTR)
         FATAL("bsconcat: element not evaluated");
       struct bytestring bs = FORPTR(e)->payload;
@@ -9021,7 +9161,7 @@ bsconcat(NODEPTR list)
         memcpy(q, bs.bs_array, bs.bs_size);
         q += bs.bs_size;
       }
-      n = ARG(n);
+      n = tl;
     }
   }
   return r;
@@ -9115,6 +9255,12 @@ rnf_rec(struct engine *eng, bits_t *done, NODEPTR n)
     }
   }
   n = evali(eng, n);
+  if (is_COMPACT2(n)) {
+    PUSH(compact2_e1(n));       /* protect from GC */
+    rnf_rec(eng, done, compact2_e0(n));
+    n = POPTOP();
+    goto top;
+  }
   if (get_XTAG(n) == X_AP) {
     PUSH(ARG(n));               /* protect from GC */
     rnf_rec(eng, done, FUN(n));
@@ -9307,6 +9453,8 @@ is_whnf(struct engine *eng, NODEPTR n)
       n = f;
       continue;
     }
+    if (f.node_bits > MK_DATA_TAG(D_JIT))
+      return true;              /* compact C_0_2 / C_1_2 value */
     switch (get_DATA_TAG(f)) {
     case D_IND:      n = ARG(n); continue;
     case D_IO_CCALL: return d < FFI_IX(GETVALUE(n)).ffi_arity + 1;
@@ -10410,9 +10558,9 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_IO_STATS:
     {
-    GCCHECK(5);
+    GCCHECK(4);
     CHKARG1;
-    NODEPTR res = new_ap(eng, new_ap(eng, combPair, mkInt(eng, (uvalue_t)NUM_ALLOC)), mkInt(eng, (uvalue_t)(eng->num_reductions - eng->glob_slice)));
+    NODEPTR res = new_compact2(eng, 0, mkInt(eng, (uvalue_t)NUM_ALLOC), mkInt(eng, (uvalue_t)(eng->num_reductions - eng->glob_slice)));
     GOPAIR(res);
     }
 
@@ -10677,7 +10825,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       struct jit_desc *jd = new_jit_raw(eng, code, (size_t)bytes, 0, 1, &init, NIL_NODEPTR);
       NODEPTR jn = alloc_node(eng, D_JIT);
       JIT(jn) = jd;
-      NODEPTR pair = new_ap(eng, new_ap(eng, combPair, mkPtr(eng, jd)), jn);
+      NODEPTR pair = new_compact2(eng, 0, mkPtr(eng, jd), jn);
       POPN(3);
       GOPAIR(pair);
 #else
@@ -10791,14 +10939,13 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
           POP(1);
           if (eq_NODEPTR(cur, combNil))
             break;
-          if (!(get_XTAG(cur) == X_AP && get_XTAG(x = indir(&FUN(cur))) == X_AP &&
-                eq_NODEPTR(indir(&FUN(x)), combCons)))
+          NODEPTR tl;
+          if (!is_cons_cell(cur, &x, &tl))
             FATAL("IO.newengine: args not Nil/Cons");
-          PUSH(cur);
-          (void)evalbstr(eng, ARG(x));
+          PUSH(tl);
+          (void)evalbstr(eng, x);
           cur = POPTOP();
           argc++;
-          cur = ARG(cur);
         }
       }
       (void)evalbstr(eng, STKARG(3));
@@ -11383,6 +11530,11 @@ _Static_assert(PTR_TAG_TAG_BITS == ASM_PTR_TAG_TAG_BITS, "PTR_TAG_TAG_BITS (run 
 _Static_assert(PTR_TAG_NCON_BITS == ASM_PTR_TAG_NCON_BITS, "PTR_TAG_NCON_BITS (run make gen-asm-defs)");
 _Static_assert(PTR_TAG_NARG_BITS == ASM_PTR_TAG_NARG_BITS, "PTR_TAG_NARG_BITS (run make gen-asm-defs)");
 _Static_assert(ASM_CONSTR_NCON_SHIFT == PTR_TAG_BITS + PTR_TAG_TAG_BITS, "ASM_CONSTR_NCON_SHIFT");
+_Static_assert((MK_CON(V_CONSTR, 0, 2) >> 14) == 0x800 &&
+               (MK_CON(V_CONSTR, 1, 2) >> 14) == 0x800 &&
+               (MK_CON(V_CONSTR, 2, 2) >> 14) != 0x800 &&
+               (MK_CON(V_CONSTR, 0, 1) >> 14) != 0x800 &&
+               MK_DATA_TAG(D_JIT) < MK_TAG(V_CONSTR), "compact C_0_2/C_1_2 encoding");
 _Static_assert(ASM_CONSTR_NARG_SHIFT == PTR_TAG_BITS + PTR_TAG_TAG_BITS + PTR_TAG_NCON_BITS, "ASM_CONSTR_NARG_SHIFT");
 _Static_assert((uint32_t)ASM_CONSTR_MASK == ~(uint32_t)(PTR_TAG_NCON_MASK << (PTR_TAG_BITS + PTR_TAG_TAG_BITS)), "ASM_CONSTR_MASK");
 _Static_assert(D_NONE == TAG_D_NONE && X_AP == TAG_X_AP && D_IND == TAG_D_IND && D_INT == TAG_D_INT, "D_ tags (run make gen-asm-defs)");
@@ -11641,6 +11793,55 @@ evali(struct engine *eng, NODEPTR an)
       PUSH(n);
       n = f;
       continue;
+    }
+    if (f.node_bits > MK_DATA_TAG(D_JIT)) {
+      /* Compact 1-cell C_0_2 / C_1_2 */
+      if (STACK_ABOVE(stk) >= 1 && is_VIRT(TOP(0))) {
+        enum node_tag ltag = get_VIRT_TAG(TOP(0));
+        if (ltag == V_LOOKD || ltag == V_LOOKS) {
+          int k = compact2_tag(n);
+          NODEPTR p = TOP(0);
+          NODEPTR fk;
+          int fidx, npop;
+          if (ltag == V_LOOKD) {
+            fidx = 1 + k;
+            npop = 2 + get_CASE_size(p);
+          } else {
+            struct case_arity *c = get_case_arity(eng, p);
+            int lo = 0, hi = c->m;
+            npop = 3 + c->m;
+            for (;;) {
+              if (lo >= hi) {
+                fk = ARG(TOP(1));
+                POP(npop);
+                n = TOP(-1);
+                GOIND(fk);
+              }
+              int mid = (lo + hi) / 2;
+              int ki = c->tags[mid];
+              if (ki == k) {
+                fidx = 2 + mid;
+                break;
+              } else if (ki < k) {
+                lo = mid + 1;
+              } else {
+                hi = mid;
+              }
+            }
+          }
+          struct node *p0;
+          PUSH(n);              /* protect n across ALLOC1 -> GC */
+          ALLOC1(p0);
+          n = POPTOP();
+          NODEPTR e0 = compact2_e0(n);
+          NODEPTR e1 = compact2_e1(n);
+          fk = ARG(TOP(fidx));
+          POP(npop);
+          n = TOP(-1);
+          GOAP2_P(p0, fk, e0, e1);
+        }
+      }
+      RET;
     }
     tag = get_DATA_TAG(f);
     if (tag == D_IND) {
@@ -11906,6 +12107,16 @@ evali(struct engine *eng, NODEPTR an)
     {
       int k, nn;
       get_CON_info(n, &k, &nn);
+      /* Compact saturated C_0_2 / C_1_2 in place when returning WHNF (no waiting LOOK). */
+      if (nn == 2 && k <= 1 && STACK_ABOVE(stk) >= 2 &&
+          (STACK_ABOVE(stk) == 2 || !is_VIRT(TOP(2)) ||
+           (get_VIRT_TAG(TOP(2)) != V_LOOKD && get_VIRT_TAG(TOP(2)) != V_LOOKS))) {
+        NODEPTR outer = TOP(1);
+        set_COMPACT2(outer, k, ARG(TOP(0)), ARG(outer));
+        POP(2);
+        n = outer;
+        RET;
+      }
       /* Stack layout when there is a case waiting:
        *   TOP(0) .. TOP(nn-1)   constructor spine, ARG(TOP(i)) is field i
        *   TOP(nn)               LOOKx_m marker
@@ -13248,8 +13459,10 @@ start_new_engine(struct engine *creator, value_t heap_sz, value_t stack_sz,
     NODEPTR cur = args_list;
     for (int i = 0; i < argc; i++) {
       cur = bsconcat_follow(cur);
-      NODEPTR x = bsconcat_follow(FUN(cur));
-      NODEPTR e = bsconcat_follow(ARG(x));
+      NODEPTR hd, tl;
+      if (!is_cons_cell(cur, &hd, &tl))
+        FATAL("start_new_engine: args not Cons");
+      NODEPTR e = bsconcat_follow(hd);
       struct bytestring bs = FORPTR(e)->payload;
       char *s = MALLOC(bs.bs_size + 1);
       if (!s) {
@@ -13262,7 +13475,7 @@ start_new_engine(struct engine *creator, value_t heap_sz, value_t stack_sz,
         memcpy(s, bs.bs_array, bs.bs_size);
       s[bs.bs_size] = '\0';
       st->owned_argv[i] = s;
-      cur = ARG(cur);
+      cur = tl;
     }
     st->owned_argv[argc] = 0;
     st->params.argc = argc;

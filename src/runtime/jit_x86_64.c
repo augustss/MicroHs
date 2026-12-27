@@ -877,6 +877,18 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     xa_alu32_ri(b, 4, "and", a, (int32_t)((1u << i->imm) - 1));
     return;
 
+  case JI_ORI1:
+    if (a != rb)
+      xa_mov64(b, a, rb);
+    xa_alu64_ri(b, 1, "or", a, 1);
+    return;
+
+  case JI_BIC1:
+    if (a != rb)
+      xa_mov64(b, a, rb);
+    xa_alu64_ri(b, 4, "and", a, -2);
+    return;
+
   case JI_SHRIW:
     if (a != rb)
       xa_mov32(b, a, rb);

@@ -284,8 +284,9 @@ L_evala_data:
     mov  rn, x8
     tbz  w8, #1, 1b                    /* real pointer -> continue unwind */
     b    L_evala_virt
-5:  /* Data node tag >= D_IO_CCALL (14): D_JIT is by far the hottest. */
+5:  /* Data node tag >= D_IO_CCALL (14): D_JIT is hottest, followed by compact C_0_2/C_1_2. */
     cmp  x8, #ASM_MK_DATA_TAG(TAG_D_JIT)
+    b.hi L_evala_ret                   /* > DATA_TAG_JIT -> compact C_0_2 / C_1_2 WHNF! */
     b.ne 6f
     ldr  x1, [rn, #8]                  /* struct jit_desc * */
     ldr  x2, [x1, #ASM_JIT_DESC_CODE]
@@ -724,6 +725,28 @@ L_op_T_SEQ:
     b    .Lseq_eval
 
 /* =========================================================================
+ * Constructor compaction (V_CONSTR): compact saturated C_0_2 / C_1_2 in place
+ * ========================================================================= */
+L_op_V_CONSTR:
+    lsr  w8, rn_w, #14                 /* k>>1 in bits 0..9, nn in bits 10..17 */
+    cmp  w8, #0x800                    /* nn == 2 && k <= 1 ? */
+    b.ne L_evala_ret
+    sub  x9, rstk, rstack_ptr
+    cmp  x9, #16                       /* saturated (2 args on stack)? */
+    b.lt L_evala_ret                   /* PAP (:) or ((:) x) -> return unwound */
+    ldr  x9, [rstack_ptr]              /* TOP(0) = AP(C_k_2, e0) */
+    ldr  x10, [rstack_ptr, #8]         /* TOP(1) = outer redex AP(..., e1) */
+    ldr  x11, [x9, #8]                 /* e0 */
+    ldr  x12, [x10, #8]                /* e1 */
+    ubfx x8, rn, #13, #1               /* k (0 or 1) */
+    orr  x11, x11, #1                  /* e0 | 1 */
+    orr  x12, x12, x8                  /* e1 | k */
+    SETCELL x11, x12, x10              /* overwrite outer redex with compact C_k_2 */
+    add  rstack_ptr, rstack_ptr, #16
+    mov  rn, x10                       /* return compact cell ptr */
+    EVALA_RET
+
+/* =========================================================================
  * Case analysis (V_CASED, V_CASES) — recursive bl L_evala, no V_LOOKD/V_LOOKS
  * ========================================================================= */
 L_op_V_CASED:
@@ -738,9 +761,9 @@ L_op_V_CASED:
     ldr  x10, [rstack_ptr, x9, lsl #3] /* TOP(m) = case redex */
     ldr  rn, [x10, #8]                 /* scrutinee = ARG(TOP(m)) */
     tbnz rn_w, #1, .Lcased_virt        /* virtual -> fast path for nn == 0 */
-    /* Fast peek for already-evaluated 1-field or 2-field constructors */
+    /* Fast peek for already-evaluated compact C_k_2, 1-field, or 2-field constructors */
     ldr  x11, [rn]                     /* f1 = FUN(scrut) */
-    tbnz w11, #0, .Lcased_eval         /* f1 data (D_IND/etc.) -> bl L_evala */
+    tbnz w11, #0, .Lcased_data         /* f1 bit0==1 -> compact C_k_2 or D_IND/etc. */
     tbnz w11, #1, .Lcased_f1_virt      /* f1 virtual -> fast path for nn == 1 */
     ldr  x12, [x11]                    /* f2 = FUN(f1) */
     tbnz w12, #0, .Lcased_eval         /* f1 is data (e.g. D_IND), not AP! */
@@ -760,6 +783,32 @@ L_op_V_CASED:
     SETCELL rn, x9, x1                 /* p0 = (fk e0) */
     SETCELL x1, x10, x8                /* n  = (p0 e1) */
     str  x1, [rstack_ptr, #-8]!        /* TOP(0) = p0; total pop = (m + 1) - 2 */
+    b    L_evala_top
+
+.Lcased_data:
+    cmp  x11, #ASM_MK_DATA_TAG(TAG_D_JIT)
+    b.ls .Lcased_eval                  /* D_IND / D_JIT / etc. -> bl L_evala */
+    ldr  x12, [rn, #8]                 /* e1 | k */
+    and  w12, w12, #1                  /* fidx = k (0 or 1) */
+    mov  w13, w9                       /* offset to case redex = m */
+.Lcase_compact2_apply:
+    /* Shared compact C_k_2 arm dispatch:
+     *   rn  = compact cell ptr (rooted at ARG(TOP(w13)))
+     *   w12 = fidx (slot index of selected arm)
+     *   w13 = slot index of case redex (m for V_CASED, m+1 for V_CASES) */
+    mov  x11, rn                       /* preserve across ALLOC1 */
+    ALLOC1 COMPACT2                    /* x1 = p0 (L_alloc1_slow preserves x11..x13) */
+    ldr  x8, [rstack_ptr, w12, uxtw #3]
+    ldr  rn, [x8, #8]                  /* fk */
+    ldr  x9, [x11]                     /* e0 | 1 */
+    ldr  x10, [x11, #8]                /* e1 | k */
+    and  x9, x9, #~1                   /* e0 */
+    and  x10, x10, #~1                 /* e1 */
+    add  rstack_ptr, rstack_ptr, w13, uxtw #3 /* points at case redex n */
+    ldr  x8, [rstack_ptr]              /* n = case redex (stays at TOP(1)) */
+    SETCELL rn, x9, x1                 /* p0 = (fk e0) */
+    SETCELL x1, x10, x8                /* n  = (p0 e1) */
+    str  x1, [rstack_ptr, #-8]!        /* TOP(0) = p0 */
     b    L_evala_top
 
 .Lcased_f1_virt:
@@ -805,8 +854,8 @@ L_op_V_CASED:
 
 .Lcased_after_eval:
     ldp  x9, xzr, [sp], #16            /* restore m in x9 */
-    /* Expect rn = V_CONSTR (virtual), TOP(0)..TOP(nn-1) = constructor spine */
-    tbz  rn_w, #1, L_evala_err_constr
+    /* Real ptr -> compact C_0_2 / C_1_2; virtual -> V_CONSTR with spine */
+    tbz  rn_w, #1, .Lcased_after_compact2
     ubfx w8, rn_w, #2, #11
     cmp  w8, #TAG_V_CONSTR
     b.ne L_evala_err_constr
@@ -815,7 +864,18 @@ L_op_V_CASED:
     add  w12, w11, w10                 /* fidx = nn + k */
     add  w13, w11, w9                  /* nn + m */
     add  w13, w13, #1                  /* npop = nn + m + 1 */
-    /* Fall through to L_evala_constr_apply */
+    b    L_evala_constr_apply
+
+.Lcased_after_compact2:
+    ldr  x11, [rn]
+    cmp  x11, #ASM_MK_DATA_TAG(TAG_D_JIT)
+    b.ls L_evala_err_constr
+    ldr  x8, [rstack_ptr, w9, uxtw #3] /* TOP(m) = case redex */
+    str  rn, [x8, #8]                  /* root rn in ARG(TOP(m)) across ALLOC1 */
+    ldr  x12, [rn, #8]
+    and  w12, w12, #1                  /* fidx = k */
+    mov  w13, w9                       /* redex offset = m */
+    b    .Lcase_compact2_apply
 
 /* Shared constructor-arm dispatch:
  *   w11 = nn (fields on TOP(0)..TOP(nn-1)), w12 = fidx, w13 = npop. */
@@ -912,7 +972,7 @@ L_op_V_CASES:
     stp  x8, xzr, [sp, #-16]!          /* save table index i (realloc-safe!) */
     bl   L_evala
     ldp  x8, xzr, [sp], #16            /* restore index i */
-    tbz  rn_w, #1, L_evala_err_constr
+    tbz  rn_w, #1, .Lcases_compact2
     ubfx w9, rn_w, #2, #11
     cmp  w9, #TAG_V_CONSTR
     b.ne L_evala_err_constr
@@ -948,6 +1008,45 @@ L_op_V_CASES:
     add  rstack_ptr, rstack_ptr, w13, uxtw #3
     ldur x9, [rstack_ptr, #-8]         /* case redex */
     SETCELL rdind_tag, rn, x9           /* SETIND(n, fk) */
+    b    L_evala_top
+
+.Lcases_compact2:
+    ldr  x11, [rn]
+    cmp  x11, #ASM_MK_DATA_TAG(TAG_D_JIT)
+    b.ls L_evala_err_constr
+    ldr  x10, [rn, #8]
+    and  w10, w10, #1                  /* k = 0 or 1 */
+    ldr  x9, [reng, #ASM_ENG_CASE_ARITIES]
+    add  x8, x8, x8, lsl #1
+    add  x9, x9, x8, lsl #3            /* c = &case_arities[i] */
+    ldrh w14, [x9, #ASM_CASE_ARITY_M]  /* hi = m */
+    ldr  x15, [x9, #ASM_CASE_ARITY_TAGS]
+    add  w13, w14, #1                  /* redex offset = m + 1 */
+    mov  w8, #0                        /* lo = 0 */
+5:  cmp  w8, w14
+    b.ge 8f                            /* not found -> default arm */
+    add  w9, w8, w14
+    lsr  w9, w9, #1                    /* mid */
+    ldrh w16, [x15, w9, uxtw #1]
+    cmp  w16, w10
+    b.eq 7f
+    b.lt 6f
+    mov  w14, w9
+    b    5b
+6:  add  w8, w9, #1
+    b    5b
+7:  /* Found at mid: root rn in ARG(TOP(m+1)), fidx = 1 + mid, redex offset = m+1 */
+    ldr  x8, [rstack_ptr, w13, uxtw #3]
+    str  rn, [x8, #8]
+    add  w12, w9, #1
+    b    .Lcase_compact2_apply
+8:  /* Default arm at TOP(0), npop = m + 2 */
+    ldr  x8, [rstack_ptr]
+    ldr  rn, [x8, #8]
+    add  w13, w13, #1                  /* npop = m + 2 */
+    add  rstack_ptr, rstack_ptr, w13, uxtw #3
+    ldur x9, [rstack_ptr, #-8]
+    SETCELL rdind_tag, rn, x9
     b    L_evala_top
 
 /* =========================================================================
@@ -1853,6 +1952,7 @@ DEF_ALLOC_STUB T_CCB_3,   L_alloc2_slow
 DEF_ALLOC_STUB T_IO_THEN, L_alloc2_slow
 DEF_ALLOC_STUB CONSTR2,   L_alloc1_slow
 DEF_ALLOC_STUB CASED2,    L_alloc1_slow
+DEF_ALLOC_STUB COMPACT2,  L_alloc1_slow
 
 /* L_alloc1_slow: rbump_ptr == rbump_end. Preserves x0 and x11..x13! Returns p0 in x1. */
 L_alloc1_slow:
@@ -1941,7 +2041,7 @@ L_alloc3_slow:
 RODATA_SECTION
     .p2align 2
 L_evala_jt:
-    .short L_evala_ret - L_evala         /* 18: V_CONSTR (unwound return!) */
+    .short L_op_V_CONSTR - L_evala       /* 18: V_CONSTR (compact C_0_2/C_1_2 or unwound return) */
     .short L_evala_primop - L_evala      /* 18: V_TAG */
     .short L_op_V_CASED - L_evala        /* 19: V_CASED */
     .short L_evala_ret - L_evala         /* 20: V_LOOKD */
