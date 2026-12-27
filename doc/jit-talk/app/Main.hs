@@ -41,7 +41,7 @@ deck =
       "Combinators, Just in Time"
       "A JIT for MicroHs"
       [ author "Lennart Augustsson"
-      , H.div_ [styleInline_ "margin-top: 0.4em; font-size: 0.78em; color: #555"]
+      , H.div_ [styleInline_ "position: absolute; bottom: 1.8em; left: 0; right: 0; text-align: center; font-size: 0.75em; color: #555"]
           [ link "mailto:lennart@augustsson.net" "lennart@augustsson.net"
           , "  ·  "
           , link "https://github.com/augustss/MicroHs" "https://github.com/augustss/MicroHs"
@@ -1125,6 +1125,42 @@ deck =
       "Questions?"
       [ H.div_ [styleInline_ "margin-top: 1.2em; font-size: 0.9em"]
           [ link "https://github.com/augustss/MicroHs" "github.com/augustss/MicroHs" ]
+      ]
+
+  , bookmark 'z' $
+    slide "About these slides"
+      [ H.div_ [styleInline_ "font-size: 0.86em"]
+          [ bullets
+              [ H.span_ []
+                  [ "Written in Haskell with the "
+                  , link "https://github.com/augustss/miso-slides" "miso-slides"
+                  , " package on top of "
+                  , link "https://haskell-miso.org" "miso", "."
+                  ]
+              , H.span_ []
+                  [ "Built and served with the "
+                  , link "https://haskell-miso.org/docs/cli/" "miso CLI"
+                  , " (", tt "miso dev", " / ", tt "miso build", ")."
+                  ]
+              , "Compiled by MicroHs and emscripten to WebAssembly — running directly in the browser (no GHC needed)."
+              , H.span_ []
+                  [ "Combinator graphs ("
+                  , tt "Miso.Slides.Diagram"
+                  , "), heap diagrams, bookmarks, and laser pointer ("
+                  , tt "Shift+P", ") are all pure Haskell + SVG."
+                  ]
+              ]
+          ]
+      , codeBlock "0.56em"
+          [ "deck :: [Slide]"
+          , "deck ="
+          , "  [ bookmark '0' $"
+          , "    titleSlideWith [] \"Combinators, Just in Time\" \"A JIT for MicroHs\""
+          , "      [ author \"Lennart Augustsson\", ... ]"
+          , "  , bookmark '1' $ titleSlide \"Compiling with Combinators\" \"\""
+          , "  , ..."
+          , "  ]"
+          ]
       ]
   ]
 
