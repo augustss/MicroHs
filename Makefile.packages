@@ -8,7 +8,6 @@
 MINST=mcabal -q install
 
 all:
-	$(MINST) ghc-compat
 	$(MINST) colour
 	$(MINST) ansi-terminal-types
 	$(MINST) ansi-terminal
