@@ -48,7 +48,7 @@ deck =
           ]
       ]
 
-  , bookmark '1' $ titleSlide "Compiling with Combinators" ""
+  , bookmark '1' $ titleSlide "Compiling with combinators" ""
 
   , slideH [tt "SKI", " and ", tt "BC", " combinators"]
       [ columns
@@ -132,17 +132,19 @@ deck =
   , bookmark '2' $ titleSlide "Constructors and case" ""
 
   , slide "Why special combinators?"
-      [ bullets
-          [ "MicroHs used to use Scott encoding of data types (pure lambda expressions)."
-          , "That makes it very hard to recognize what represents constructors and case expressions."
-          , H.span_ []
-              [ "So we introduce special combinators: "
-              , tt "C_k_n", " for constructors and ", tt "D_...", " for "
-              , tt "case", " expressions."
+      [ H.div_ [styleInline_ "font-size: 0.92em"]
+          [ bullets
+              [ "MicroHs used to use Scott encoding of data types (pure lambda expressions)."
+              , "That makes it very hard to recognize what represents constructors and case expressions."
+              , H.span_ []
+                  [ "So we introduce special combinators: "
+                  , tt "C_k_n", " for constructors and ", tt "D_...", " for "
+                  , tt "case", " expressions."
+                  ]
               ]
           ]
       , strong "Scott encoding (old)"
-      , codeBlock "0.66em"
+      , codeBlock "0.62em"
           [ "False   = \\f t -> f"
           , "True    = \\f t -> t"
           , "Nothing = \\n j -> n"
@@ -151,19 +153,21 @@ deck =
       ]
 
   , slideH ["Constructors: ", tt "C_k_n"]
-      [ bullets
-          [ H.span_ []
-              [ tt "C_k_n", " is constructor number ", tt "k"
-              , " (0-based) taking ", tt "n", " fields."
-              ]
-          , H.span_ []
-              [ "Applied to ", tt "n", " arguments, "
-              , ttH ["C_k_n x", sub "1", " ... x", sub "n"]
-              , " is a value (WHNF — no reduction)."
+      [ H.div_ [styleInline_ "font-size: 0.94em"]
+          [ bullets
+              [ H.span_ []
+                  [ tt "C_k_n", " is constructor number ", tt "k"
+                  , " (0-based) taking ", tt "n", " fields."
+                  ]
+              , H.span_ []
+                  [ "Applied to ", tt "n", " arguments, "
+                  , ttH ["C_k_n x", sub "1", " ... x", sub "n"]
+                  , " is a value (WHNF — no reduction)."
+                  ]
               ]
           ]
       , strong "Examples"
-      , codeBlock "0.64em"
+      , codeBlock "0.60em"
           [ "False   = C_0_0    -- data Bool = False | True"
           , "True    = C_1_0"
           , ""
@@ -176,22 +180,24 @@ deck =
       ]
 
   , slideH ["Case expressions: ", tt "D_..."]
-      [ bullets
-          [ H.span_ []
-              [ ttH ["D_a", sub "0", "_..._a", sub "m-1", " f", sub "0", " ... f", sub "m-1", " e"]
-              , " — ", tt "m", " arms ("
-              , ttH ["a", sub "k"], " = arity of constructor ", tt "k"
-              , "), scrutinee ", tt "e", " last."
-              ]
-          , H.span_ []
-              [ "Evaluate ", tt "e", " to "
-              , ttH ["C_k_n x", sub "1", " ... x", sub "n"]
-              , ", then reduce to "
-              , ttH ["f", sub "k", " x", sub "1", " ... x", sub "n"], "."
+      [ H.div_ [styleInline_ "font-size: 0.88em"]
+          [ bullets
+              [ H.span_ []
+                  [ ttH ["D_a", sub "0", "_..._a", sub "m-1", " f", sub "0", " ... f", sub "m-1", " e"]
+                  , " — ", tt "m", " arms ("
+                  , ttH ["a", sub "k"], " = arity of constructor ", tt "k"
+                  , "), scrutinee ", tt "e", " last."
+                  ]
+              , H.span_ []
+                  [ "Evaluate ", tt "e", " to "
+                  , ttH ["C_k_n x", sub "1", " ... x", sub "n"]
+                  , ", then reduce to "
+                  , ttH ["f", sub "k", " x", sub "1", " ... x", sub "n"], "."
+                  ]
               ]
           ]
-      , strong "Examples"
-      , codeBlock "0.58em"
+      , H.div_ [styleInline_ "font-size: 0.90em"] [strong "Examples"]
+      , codeBlock "0.52em"
           [ "-- False = C_0_0, True = C_1_0"
           , "if c then t else e  ≡  D_0_0 e t c"
           , ""
@@ -200,7 +206,7 @@ deck =
           , "-- maybe _ f (Just x) = f x"
           , "maybe d f m  ≡  D_0_1 d f m      -- i.e. maybe = D_0_1"
           ]
-      , H.div_ [styleInline_ "font-size: 0.85em"]
+      , H.div_ [styleInline_ "font-size: 0.78em"]
           [ para
               [ "Putting the scrutinee last lets ", tt "\\x -> case x of ..."
               , " eta-reduce (so ", tt "maybe = D_0_1", ")."
@@ -363,12 +369,14 @@ deck =
       ]
 
   , slideH ["Pointer stack: unwinding ", tt "fac #5"]
-      [ H.div_ [styleInline_ "font-size: 0.82em"]
+      [ H.div_ [styleInline_ "font-size: 0.74em"]
           [ graphWithStack ["s0", "s1", "s2"] fac5Stack ]
-      , para
-          [ "Unwinding the left spine pushes each ", tt "@"
-          , " node onto the pointer stack until a combinator ("
-          , tt "S", ") is reached."
+      , H.div_ [styleInline_ "font-size: 0.88em"]
+          [ para
+              [ "Unwinding the left spine pushes each ", tt "@"
+              , " node onto the pointer stack until a combinator ("
+              , tt "S", ") is reached."
+              ]
           ]
       ]
 
@@ -492,7 +500,8 @@ deck =
               [ H.span_ []
                   [ "All dictionary lookups and ", tt "fromInteger"
                   , " calls reduced in place (", tt "i+", ", ", tt "isub", ", "
-                  , tt "i>", ", ", tt "#1", ", ", tt "#2", ")."
+                  , tt "i>", ", ", tt "#1", ", ", tt "#2", "; "
+                  , tt "C i<", " ⇒ ", tt "i>", ")."
                   ]
               , H.span_ []
                   [ "Identical node-for-node to a monomorphic ", tt "nfib :: Int -> Int", "!" ]
@@ -501,7 +510,7 @@ deck =
           ]
       ]
 
-  , bookmark '7' $ titleSlide "Just In Time Compilation" ""
+  , bookmark '7' $ titleSlide "Just in time compilation" ""
 
   , slide "The basic idea"
       [ bullets
@@ -550,7 +559,7 @@ deck =
         [ H.div_ [styleInline_ "margin-top: 0.8em"] [strong "Actual implementation"]
         , bullets
             [ "Put the counters in a small table and hash the node address to access it."
-            , "Only increment every 1000 unwind steps."
+            , "Only sample every 1000 reductions (reusing the time-slice counter)."
             ]
         ]
       )
@@ -586,26 +595,26 @@ deck =
       ]
 
   , slideH ["Decompiling ", tt "nfib", ": the wrong hot node"]
-      [ H.div_ [styleInline_ "font-size: 0.9em"]
+      [ H.div_ [styleInline_ "font-size: 0.86em"]
           [ para
               [ "Every ", tt "@"
               , " node on a cycle gets unwound just as often — sampling can pick an inner node:"
               ]
           ]
-      , codeBlock "0.54em"
+      , codeBlock "0.52em"
           [ "nfib = (S (C' D_0_0 (C' i+ (S' i+ (B nfib (isub #1))"
           , "                                    (B nfib (isub #2))) #1) #1)) (i> #2)"
           , "       └────────────────────── hot node ───────────────────────┘"
           ]
-      , strong "Decompiled from that hot node"
-      , codeBlock "0.56em"
+      , H.div_ [styleInline_ "font-size: 0.90em"] [strong "Decompiled from that hot node"]
+      , codeBlock "0.52em"
           [ "self = \\ x1 x2 ->"
           , "  case x1 x2 of"
           , "    C_0_0 -> i+ (i+ (self (\\ x3 -> i< x3 #2) (i- x2 #1))"
           , "                    (self (\\ x4 -> i< x4 #2) (i- x2 #2))) #1"
           , "    C_1_0 -> #1"
           ]
-      , H.div_ [styleInline_ "font-size: 0.88em"]
+      , H.div_ [styleInline_ "font-size: 0.84em"]
           [ para
               [ "Still valid, but a strange 2-argument higher-order function that passes "
               , tt "\\ x -> i< x #2", " to itself on every call!"
@@ -754,7 +763,7 @@ deck =
 
   , slideH ["ARM64 machine code (", tt "160 bytes", ")"]
       [ columns
-          [ [ H.pre_ [styleInline_ "font-size: 0.37em; padding: 0.4em 0.7em; margin: 0.2em 0; line-height: 1.15"]
+          [ [ H.pre_ [styleInline_ "font-size: 0.34em; padding: 0.35em 0.65em; margin: 0.15em 0; line-height: 1.13"]
                 [ H.code_ [] [text (MS.intercalate "\n"
                     [ "; CHECK_STACK 1 L2"
                     , "  0000: d1002288  sub x8, x20, #8"
@@ -786,7 +795,7 @@ deck =
                     , "  0050: 5400012b  b.lt L1"
                     ])] ]
             ]
-          , [ H.pre_ [styleInline_ "font-size: 0.37em; padding: 0.4em 0.7em; margin: 0.2em 0; line-height: 1.15"]
+          , [ H.pre_ [styleInline_ "font-size: 0.34em; padding: 0.35em 0.65em; margin: 0.15em 0; line-height: 1.13"]
                 [ H.code_ [] [text (MS.intercalate "\n"
                     [ "; ARM False: INT_+_IMM 1"
                     , "  0054: 91000400  add x0, x0, #1"
@@ -818,11 +827,11 @@ deck =
                     ])] ]
             ]
           ]
-      , H.div_ [styleInline_ "font-size: 0.78em"]
+      , H.div_ [styleInline_ "font-size: 0.74em"]
           [ para
               [ tt "x20", " = pointer stack, ", tt "x19", " = frame base, "
-              , tt "x21", " = stack limit, ", tt "x27", " = ", tt "D_INT"
-              , " tag, ", tt "x0", " = node / unboxed ", tt "Int", "."
+              , tt "x21", " = stack limit, ", tt "x26", " = ", tt "eng", ", "
+              , tt "x27", " = ", tt "D_INT", " tag, ", tt "x0", " = node / unboxed ", tt "Int", "."
               ]
           ]
       ]
@@ -922,15 +931,15 @@ deck =
 
   , slide "Free runs & bump-pointer allocation"
       [ heapBumpSVG
-      , H.div_ [styleInline_ "margin-top: 0.3em"]
+      , H.div_ [styleInline_ "margin-top: 0.2em"]
           [ columns
-              [ [ H.div_ [styleInline_ "font-size: 0.84em"] [strong "Finding a run of free cells"]
-                , codeBlock "0.52em"
-                    [ "k   = ctz(w);              // first 1 bit"
-                    , "run = ctz(~(w >> k));      // consecutive 1s"
+              [ [ H.div_ [styleInline_ "font-size: 0.82em"] [strong "Finding a run of free cells"]
+                , codeBlock "0.48em"
+                    [ "k   = ctz(w);           // first 1 bit"
+                    , "run = ctz(~(w >> k));   // 1-run len"
                     , "w  &= ~(((1ULL<<run)-1)<<k);"
                     ]
-                , H.div_ [styleInline_ "font-size: 0.76em"]
+                , H.div_ [styleInline_ "font-size: 0.74em"]
                     [ para
                         [ "If the run reaches bit 63, keep claiming consecutive all-"
                         , tt "1", " words (and leading ", tt "1"
@@ -938,13 +947,13 @@ deck =
                         ]
                     ]
                 ]
-              , [ H.div_ [styleInline_ "font-size: 0.84em"] [strong "Bump-pointer allocation"]
-                , codeBlock "0.52em"
+              , [ H.div_ [styleInline_ "font-size: 0.82em"] [strong "Bump-pointer allocation"]
+                , codeBlock "0.48em"
                     [ "if (bump_ptr == bump_end)"
-                    , "  bump_refill();           // cold path"
-                    , "n = bump_ptr++;            // 2 insns!"
+                    , "  bump_refill();        // cold path"
+                    , "n = bump_ptr++;         // 2 insns!"
                     ]
-                , H.div_ [styleInline_ "font-size: 0.76em"]
+                , H.div_ [styleInline_ "font-size: 0.74em"]
                     [ para
                         [ tt "bump_ptr", " / ", tt "bump_end"
                         , " live in pinned registers ("
@@ -956,7 +965,7 @@ deck =
                 ]
               ]
           ]
-      , H.div_ [styleInline_ "font-size: 0.76em; margin-top: 0.2em"]
+      , H.div_ [styleInline_ "font-size: 0.74em; margin-top: 0.15em"]
           [ para
               [ strong "In practice: "
               , "median free run is 10–15 cells, average 40–50 — so "
@@ -1129,7 +1138,7 @@ deck =
 
   , bookmark 'z' $
     slide "About these slides"
-      [ H.div_ [styleInline_ "font-size: 0.86em"]
+      [ H.div_ [styleInline_ "font-size: 0.82em"]
           [ bullets
               [ H.span_ []
                   [ "Written in Haskell with the "
@@ -1151,13 +1160,13 @@ deck =
                   ]
               ]
           ]
-      , codeBlock "0.56em"
+      , codeBlock "0.52em"
           [ "deck :: [Slide]"
           , "deck ="
           , "  [ bookmark '0' $"
           , "    titleSlideWith [] \"Combinators, Just in Time\" \"A JIT for MicroHs\""
           , "      [ author \"Lennart Augustsson\", ... ]"
-          , "  , bookmark '1' $ titleSlide \"Compiling with Combinators\" \"\""
+          , "  , bookmark '1' $ titleSlide \"Compiling with combinators\" \"\""
           , "  , ..."
           , "  ]"
           ]
@@ -1366,7 +1375,7 @@ heapBumpSVG =
   H.div_ [P.class_ "graph"]
     [ S.svg_
         [ SP.viewBox_ "0 0 2740 490"
-        , styleInline_ "width: 24.5em"
+        , styleInline_ "width: 23em"
         ]
         ( rowLabels
           ++ concatMap drawCol (zip [0 :: Int ..] cells)
