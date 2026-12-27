@@ -260,6 +260,39 @@ library base
         System.IO.Base
         -- temporarily
         Primitives
+        -- Only here for compatibility with GHC
+        GHC.Conc
+        GHC.Conc.Sync
+        GHC.Exts
+        GHC.Fingerprint
+        GHC.Float
+        GHC.Foreign
+        GHC.Internal.Conc.Signal
+        GHC.Internal.IO.Device
+        GHC.Internal.Types
+        GHC.IO.Buffer
+        GHC.IO.Encoding.Failure
+        GHC.IO.Encoding
+        GHC.IO.Encoding.Iconv
+        GHC.IO.Encoding.Latin1
+        GHC.IO.Encoding.Types
+        GHC.IO.Encoding.UTF16
+        GHC.IO.Encoding.UTF32
+        GHC.IO.Encoding.UTF8
+        GHC.IO.Exception
+        GHC.IO
+        GHC.IORef
+        GHC.IO.String
+        GHC.ResponseFile
+        GHC.Stack
+        GHC.ST
+        GHC.TopHandler
+        GHC.TypeLits
+        GHC.Types
+        GHC.Word
+        Language.Haskell.TH.Quote
+        Language.Haskell.TH.Syntax
+        System.Posix.Internals
 
     other-modules:
         Control.Concurrent.STM.Internal
