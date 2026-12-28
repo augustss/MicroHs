@@ -223,7 +223,7 @@ commands =
     )
   , ("clear       clear all definitions", const $ do
       updateLines (const preamble)
-      modify $ \ is -> is{ isCache = emptyCache, isSymbols = noSymbols }
+      reload
       return True
     )
   , ("reload      reload modules", const $ do
@@ -232,6 +232,8 @@ commands =
     )
   , ("delete PRE  delete definition(s) with prefix PRE", \ line -> do
       updateLines (unlines . filter (not . isPrefixOf line) . lines)
+      -- An import may be gone, so the state of the imports must be recomputed.
+      modify $ \ is -> is{ isCComp = (-1, undefined, undefined) }
       return True
     )
   , ("type EXPR   show type of EXPR", \ line -> do
@@ -699,8 +701,8 @@ updateTCStateCache (EModule mn es ds) = do
       nImps = length imps
       mdl = EModule mn es imps
   (oNImps, _, _) <- gets isCComp
-  -- Imports can only be added and deleted, so if it's the same
-  -- number of imports as before, then they must be identical.
+  -- Imports are only added, except by commands that set the old number to -1.
+  -- So if it's the same number of imports as before, then they must be identical.
   if nImps == oNImps then
     return ()
    else do
