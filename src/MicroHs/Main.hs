@@ -29,7 +29,7 @@ import MicroHs.MakeCArray
 import MicroHs.Package
 import MicroHs.PkgInstall
 import MicroHs.Translate
-import MicroHs.TypeCheck(TModule(..), showValueExport, showTypeExport, showTypeExportAssocs, TypeExport)
+import MicroHs.TypeCheck(TModule(..), showValueExport, showTypeExport, showTypeExportAssocs, TypeExport, filterGlobTables, isInstId)
 --import MhsEval
 import System.Cmd
 import System.Exit
@@ -259,13 +259,14 @@ mainBuildPkg flags namever amns = do
       (name, ver) = splitNameVer namever
       (exported, other) = partition ((`elem` mns) . tModuleName) mdls
       pkgDeps = map (\ p -> (pkgName p, pkgVersion p)) $ getPkgs cash
+      ownInsts = [ i | tm <- mdls, (i, _) <- tBindingsOf tm, isInstId i ]
       pkg = Package { pkgName = mkIdent name
                     , pkgVersion = ver
                     , pkgCompiler = mhsVersion
                     , pkgOptl = lArgs flags
                     , pkgExported = exported
                     , pkgOther = other
-                    , pkgTables = getCacheTables cash
+                    , pkgTables = filterGlobTables (map tModuleName mdls) ownInsts (getCacheTables cash)
                     , pkgDepends = pkgDeps }
   --print (map tModuleName $ pkgOther pkg)
   t1 <- getTimeMilli

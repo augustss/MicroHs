@@ -74,14 +74,16 @@ compileCacheTop flags mn ch = do
 
 compileMany :: Flags -> [IdentModule] -> Cache -> IO Cache
 compileMany flags mns ach = do
-  execStateIO (do mapM_ (loadPkg flags) (preload flags)
-                  mapM_ (loadEmbedPkg flags) Embed.packages
+  execStateIO (do mapM_ (loadEmbedPkg flags) Embed.packages
+                  mapM_ (loadPkg flags) (preload flags)
+                  loadDependencies flags
                   mapM_ (compileModuleCachedTop True flags ImpNormal) mns)
               ach
 
 loadEmbedded :: Flags -> Cache -> IO Cache
 loadEmbedded flags ach =
-  execStateIO (mapM_ (loadEmbedPkg flags) Embed.packages) ach
+  execStateIO (do mapM_ (loadEmbedPkg flags) Embed.packages
+                  loadDependencies flags) ach
 
 getCached :: Flags -> IO Cache
 getCached flags | not (readCache flags) = return emptyCache
@@ -122,8 +124,9 @@ loadBoots flags = do
 compile :: Flags -> IdentModule -> Cache -> IO ((IdentModule, [LDef]), Symbols, Cache)
 compile flags nm ach = do
   let comp = do
-        mapM_ (loadPkg flags) (preload flags)
         mapM_ (loadEmbedPkg flags) Embed.packages
+        mapM_ (loadPkg flags) (preload flags)
+        loadDependencies flags
         res <- compileModuleCachedTop True flags ImpNormal nm
         loadBoots flags
         loadDependencies flags
@@ -618,6 +621,7 @@ loadPkg flags fn = do
     liftIO $ putStrLn $ "Loading package " ++ fn
   pkg <- liftIO $ readSerialized fn
   loadPkg' (Just fn) pkg
+  loadDependencies flags
 
 loadPkg' :: Maybe FilePath -> Package -> CM ()
 loadPkg' mfn pkg = do
@@ -646,15 +650,17 @@ loadDependencies flags = do
     mapM_ (loadDeps flags) deps'
     loadDependencies flags  -- loadDeps can add new dependencies
 
--- Find a package in the package searcg path.
+-- Find a package in the package search path.
 loadDeps :: Flags -> (IdentPackage, Version) -> CM ()
 loadDeps flags (pid, pver) = do
-  mres <- liftIO $ openBinaryFilePath (pkgPaths flags) (packageDir </> unIdent pid ++ "-" ++ showVersion pver <.> packageSuffix)
-  case mres of
-    Nothing -> mhsError $ "Cannot find package " ++ showIdent pid
-    Just (pfn, hdl) -> do
-      liftIO $ hClose hdl
-      loadPkg flags pfn
+  loaded <- gets (map pkgName . getPkgs)
+  unless (pid `elem` loaded) $ do
+    mres <- liftIO $ openBinaryFilePath (pkgPaths flags) (packageDir </> unIdent pid ++ "-" ++ showVersion pver <.> packageSuffix)
+    case mres of
+      Nothing -> mhsError $ "Cannot find package " ++ showIdent pid
+      Just (pfn, hdl) -> do
+        liftIO $ hClose hdl
+        loadPkg flags pfn
 
 -- Deal with literate Haskell
 unlit :: FilePath -> String -> String

@@ -4,7 +4,7 @@
 module MicroHs.TypeCheck(
   typeCheck,
   TModule(..), showTModule,
-  GlobTables(..), emptyGlobTables, mergeGlobTables, deleteModuleGlobTables,
+  GlobTables(..), emptyGlobTables, mergeGlobTables, deleteModuleGlobTables, filterGlobTables,
   impossible, impossibleShow,
   mkClassConstructor,
   mkSuperSel,
@@ -99,6 +99,28 @@ deleteModuleGlobTables mn insts g =
     delInsts (c, InstInfo m l fds) =
       let m' = M.fromList [ ie | ie@(_, e) <- M.toList m, not (isOwn e) ]
           l' = [ d | d@(InstDict e _) <- l, not (isOwn e) ]
+      in  if M.null m' && null l' then Nothing else Just (c, InstInfo m' l' fds)
+
+-- Keep only what the given modules have added to the global tables.
+-- Dual of deleteModuleGlobTables, used when building a package so that
+-- dependency tables (and built-in tuple data definitions) are not duplicated
+-- into every package.
+filterGlobTables :: [IdentModule] -> [Ident] -> GlobTables -> GlobTables
+filterGlobTables mns insts g =
+  GlobTables { gSynTable   = keepOwn (gSynTable g),
+               gDataTable  = keepOwn (gDataTable g),
+               gClassTable = keepOwn (gClassTable g),
+               gInstInfo   = M.fromList (mapMaybe keepInsts (M.toList (gInstInfo g))) }
+  where
+    mnSet = M.fromList [ (mn, ()) | mn <- mns ]
+    keepOwn :: forall a . M.Map a -> M.Map a
+    keepOwn m = M.fromList [ ie | ie@(i, _) <- M.toList m, isJust (M.lookup (qualOf i) mnSet) ]
+    instSet = M.fromList [ (i, ()) | i <- insts ]
+    isOwn (EVar i) = isJust (M.lookup i instSet)
+    isOwn _ = False
+    keepInsts (c, InstInfo m l fds) =
+      let m' = M.fromList [ ie | ie@(_, e) <- M.toList m, isOwn e ]
+          l' = [ d | d@(InstDict e _) <- l, isOwn e ]
       in  if M.null m' && null l' then Nothing else Just (c, InstInfo m' l' fds)
 
 type Symbols = (SymTab, SymTab)
