@@ -44,9 +44,10 @@ main = do
   install flags'
 
   end <- getTimeMilli
-  let delta = (end - start) `quot` 100
-      (sec, tenths) = delta `quotRem` 10
-  putStrLn $ "Install time: " ++ show sec ++ "." ++ show tenths ++ "s"
+  when verbose $ do
+    let delta = (end - start) `quot` 100
+        (sec, tenths) = delta `quotRem` 10
+    putStrLn $ "Install time: " ++ show sec ++ "." ++ show tenths ++ "s"
 
 install :: Flags -> IO ()
 install flags = do
