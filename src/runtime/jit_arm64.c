@@ -413,6 +413,14 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0x12000000 | ((imm - 1) << 10) | (b << 5) | a;
     TXT("and w%u, w%u, #0x%x", a, b, (1u << i->imm) - 1);
     break;
+  case JI_ORI1:
+    w = 0xB2400000 | (b << 5) | a;
+    TXT("orr x%u, x%u, #1", a, b);
+    break;
+  case JI_BIC1:
+    w = 0x927FF800 | (b << 5) | a;
+    TXT("and x%u, x%u, #~1", a, b);
+    break;
   case JI_SHRIW:
     w = 0x53007C00 | (imm << 16) | (b << 5) | a;
     TXT("lsr w%u, w%u, #%d", a, b, i->imm);

@@ -299,8 +299,9 @@ L_evala_data:
     test cl, 2                         /* real pointer -> continue unwind */
     jz   1b
     jmp  L_evala_virt
-5:  /* Data node tag >= D_IO_CCALL (14): D_JIT is by far the hottest. */
+5:  /* Data node tag >= D_IO_CCALL (14): D_JIT is hottest, followed by compact C_0_2/C_1_2. */
     cmp  rcx, DATA_TAG_JIT
+    ja   L_evala_ret                   /* > DATA_TAG_JIT -> compact C_0_2 / C_1_2 WHNF! */
     jne  6f
     mov  rdi, [rn + 8]                 /* JR_R1 = struct jit_desc * */
     jmp  qword ptr [rdi + ASM_JIT_DESC_CODE]
@@ -749,6 +750,32 @@ L_op_T_SEQ:
     jmp  .Lseq_eval
 
 /* =========================================================================
+ * Constructor compaction (V_CONSTR): compact saturated C_0_2 / C_1_2 in place
+ * ========================================================================= */
+L_op_V_CONSTR:
+    mov  ecx, rn_d
+    shr  ecx, 14                       /* k>>1 in bits 0..9, nn in bits 10..17 */
+    cmp  ecx, 0x800                    /* nn == 2 && k <= 1 ? */
+    jne  L_evala_ret
+    mov  r8, rstk
+    sub  r8, rstack_ptr
+    cmp  r8, 16                        /* saturated (2 args on stack)? */
+    jl   L_evala_ret                   /* PAP (:) or ((:) x) -> return unwound */
+    mov  r8,  [rstack_ptr]             /* TOP(0) = AP(C_k_2, e0) */
+    mov  r9,  [rstack_ptr + 8]         /* TOP(1) = outer redex AP(..., e1) */
+    mov  r10, [r8 + 8]                 /* e0 */
+    mov  r11, [r9 + 8]                 /* e1 */
+    mov  ecx, rn_d
+    shr  ecx, 13
+    and  ecx, 1                        /* rcx = k (0 or 1), upper 32 bits zeroed */
+    or   r10, 1                        /* e0 | 1 */
+    or   r11, rcx                      /* e1 | k */
+    SETCELL r10, r11, r9               /* overwrite outer redex with compact C_k_2 */
+    add  rstack_ptr, 16
+    mov  rn, r9                        /* return compact cell ptr */
+    EVALA_RET
+
+/* =========================================================================
  * Case analysis (V_CASED, V_CASES) — recursive call L_evala, no V_LOOKD/V_LOOKS
  * ========================================================================= */
 L_op_V_CASED:
@@ -766,10 +793,10 @@ L_op_V_CASED:
     mov  rn, [r10 + 8]                 /* scrutinee = ARG(TOP(m)) */
     test rn_b, 2                       /* virtual -> fast path for nn == 0 */
     jnz  .Lcased_virt
-    /* Fast peek for already-evaluated 1-field or 2-field constructors */
+    /* Fast peek for already-evaluated compact C_k_2, 1-field, or 2-field constructors */
     mov  r11, [rn]                     /* f1 = FUN(scrut) */
-    test r11b, 1                       /* f1 data (D_IND/etc.) -> call L_evala */
-    jnz  .Lcased_eval
+    test r11b, 1                       /* f1 bit0==1 -> compact C_k_2 or D_IND/etc. */
+    jnz  .Lcased_data
     test r11b, 2                       /* f1 virtual -> fast path for nn == 1 */
     jnz  .Lcased_f1_virt
     mov  rdx, [r11]                    /* f2 = FUN(f1) */
@@ -795,6 +822,33 @@ L_op_V_CASED:
     SETCELL rdi, r11, r8               /* n  = (p0 e1) */
     sub  rstack_ptr, 8
     mov  [rstack_ptr], rdi             /* TOP(0) = p0; total pop = (m + 1) - 2 */
+    jmp  L_evala_top
+
+.Lcased_data:
+    cmp  r11, DATA_TAG_JIT
+    jbe  .Lcased_eval                  /* D_IND / D_JIT / etc. -> call L_evala */
+    mov  r10d, r9d                     /* r10 = redex offset = m */
+    mov  r9, [rn + 8]                  /* e1 | k */
+    and  r9d, 1                        /* r9 = fidx = k (0 or 1) */
+.Lcase_compact2_apply:
+    /* Shared compact C_k_2 arm dispatch:
+     *   rn  = compact cell ptr (rooted at ARG(TOP(r10)))
+     *   r9  = fidx (slot index of selected arm)
+     *   r10 = slot index of case redex (m for V_CASED, m+1 for V_CASES) */
+    mov  r8, rn                        /* preserve across ALLOC1 */
+    ALLOC1 COMPACT2                    /* rdi = p0 (L_alloc1_slow preserves r8..r10) */
+    mov  rcx, [rstack_ptr + r9 * 8]
+    mov  rn,  [rcx + 8]                /* fk */
+    mov  r9,  [r8]                     /* e0 | 1 */
+    mov  r11, [r8 + 8]                 /* e1 | k */
+    and  r9,  -2                       /* e0 */
+    and  r11, -2                       /* e1 */
+    lea  rstack_ptr, [rstack_ptr + r10 * 8] /* points at case redex n */
+    mov  r8,  [rstack_ptr]             /* n = case redex (stays at TOP(1)) */
+    SETCELL rn,  r9,  rdi              /* p0 = (fk e0) */
+    SETCELL rdi, r11, r8               /* n  = (p0 e1) */
+    sub  rstack_ptr, 8
+    mov  [rstack_ptr], rdi             /* TOP(0) = p0 */
     jmp  L_evala_top
 
 .Lcased_f1_virt:
@@ -845,9 +899,9 @@ L_op_V_CASED:
 .Lcased_after_eval:
     mov  r10, [rsp]                    /* restore m in r10 */
     add  rsp, 16
-    /* Expect rn = V_CONSTR (virtual), TOP(0)..TOP(nn-1) = constructor spine */
+    /* Real ptr -> compact C_0_2 / C_1_2; virtual -> V_CONSTR with spine */
     test rn_b, 2
-    jz   L_evala_err_constr
+    jz   .Lcased_after_compact2
     mov  ecx, rn_d
     shr  ecx, 2
     and  ecx, 0x7ff
@@ -860,7 +914,16 @@ L_op_V_CASED:
     shr  r8d, 24                       /* r8d = nn (field count) */
     lea  r9d, [r8d + r11d]             /* r9d = fidx = nn + k */
     lea  r10d, [r8d + r10d + 1]        /* r10d = npop = nn + m + 1 */
-    /* Fall through to L_evala_constr_apply */
+    jmp  L_evala_constr_apply
+
+.Lcased_after_compact2:
+    cmp  qword ptr [rn], DATA_TAG_JIT
+    jbe  L_evala_err_constr
+    mov  rcx, [rstack_ptr + r10 * 8]   /* TOP(m) = case redex */
+    mov  [rcx + 8], rn                 /* root rn in ARG(TOP(m)) across ALLOC1 */
+    mov  r9, [rn + 8]
+    and  r9d, 1                        /* r9 = fidx = k */
+    jmp  .Lcase_compact2_apply         /* r10 = redex offset = m */
 
 /* Shared constructor-arm dispatch:
  *   r8d = nn (fields on TOP(0)..TOP(nn-1)), r9d = fidx, r10d = npop. */
@@ -970,7 +1033,7 @@ L_op_V_CASES:
     mov  r8, [rsp]                     /* restore index i */
     add  rsp, 16
     test rn_b, 2
-    jz   L_evala_err_constr
+    jz   .Lcases_compact2
     mov  ecx, rn_d
     shr  ecx, 2
     and  ecx, 0x7ff
@@ -1008,6 +1071,43 @@ L_op_V_CASES:
     mov  rcx, [rstack_ptr + r11 * 8]
     mov  rn,  [rcx + 8]                /* fk = ARG(TOP(nn)) */
     lea  rstack_ptr, [rstack_ptr + r10 * 8]
+    mov  rdx, [rstack_ptr - 8]         /* case redex */
+    SETCELL_IMM DATA_TAG_IND, rn, rdx  /* SETIND(n, fk) */
+    jmp  L_evala_top
+
+.Lcases_compact2:
+    cmp  qword ptr [rn], DATA_TAG_JIT
+    jbe  L_evala_err_constr
+    mov  rdx, [rn + 8]
+    and  edx, 1                        /* edx = k (0 or 1) */
+    mov  r9, [reng + ASM_ENG_CASE_ARITIES]
+    lea  r8, [r8 + r8 * 2]
+    lea  r9, [r9 + r8 * 8]             /* c = &case_arities[i] */
+    movzx edi, word ptr [r9 + ASM_CASE_ARITY_M] /* hi = c->m */
+    mov  rsi, [r9 + ASM_CASE_ARITY_TAGS]        /* c->tags */
+    lea  r10d, [edi + 1]               /* r10 = redex offset = m + 1 */
+    xor  ecx, ecx                      /* lo = 0 */
+5:  cmp  ecx, edi                      /* lo >= hi ? */
+    jge  8f                            /* not found -> default arm */
+    lea  r8d, [ecx + edi]
+    shr  r8d, 1                        /* mid = (lo + hi) / 2 */
+    movzx r9d, word ptr [rsi + r8 * 2] /* ki = c->tags[mid] */
+    cmp  r9d, edx
+    je   7f
+    jl   6f
+    mov  edi, r8d                      /* hi = mid */
+    jmp  5b
+6:  lea  ecx, [r8d + 1]                /* lo = mid + 1 */
+    jmp  5b
+7:  /* Found at mid: root rn in ARG(TOP(m+1)), fidx = 1 + mid, redex offset = m+1 */
+    mov  rcx, [rstack_ptr + r10 * 8]
+    mov  [rcx + 8], rn
+    lea  r9d, [r8d + 1]                /* r9 = fidx = 1 + mid */
+    jmp  .Lcase_compact2_apply         /* r10 = m + 1 */
+8:  /* Default arm at TOP(0), npop = m + 2 */
+    mov  rcx, [rstack_ptr]
+    mov  rn,  [rcx + 8]                /* fk = ARG(TOP(0)) */
+    lea  rstack_ptr, [rstack_ptr + r10 * 8 + 8] /* POP(m + 2) */
     mov  rdx, [rstack_ptr - 8]         /* case redex */
     SETCELL_IMM DATA_TAG_IND, rn, rdx  /* SETIND(n, fk) */
     jmp  L_evala_top
@@ -2024,6 +2124,7 @@ DEF_ALLOC_STUB T_CCB_3,   L_alloc2_slow
 DEF_ALLOC_STUB T_IO_THEN, L_alloc2_slow
 DEF_ALLOC_STUB CONSTR2,   L_alloc1_slow
 DEF_ALLOC_STUB CASED2,    L_alloc1_slow
+DEF_ALLOC_STUB COMPACT2,  L_alloc1_slow
 
 /* L_alloc1_slow: rbump_ptr == rbump_end. Preserves rax and r8..r10! Returns p0 in rdi. */
 L_alloc1_slow:
@@ -2119,7 +2220,7 @@ L_alloc3_slow:
     .text
     .p2align 2
 L_evala_jt:
-    .long L_evala_ret - L_evala_jt         /* 18: V_CONSTR (unwound return!) */
+    .long L_op_V_CONSTR - L_evala_jt       /* 18: V_CONSTR (compact C_0_2/C_1_2 or unwound return) */
     .long L_evala_primop - L_evala_jt      /* 19: V_TAG */
     .long L_op_V_CASED - L_evala_jt        /* 20: V_CASED */
     .long L_evala_ret - L_evala_jt         /* 21: V_LOOKD */

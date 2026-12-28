@@ -180,6 +180,8 @@ enum jc_iop {
   JI_UNLINK_JF,                 /* unlink struct jit_frame from [reng + JIT_FRAME_TOP] & pop 32B */
   JI_UBFXW,                     /* a := the imm2 bits of b from bit imm */
   JI_ANDIW_BITS,                /* a := the low imm bits of b (1..31) */
+  JI_ORI1,                      /* a := b | 1 (64-bit) */
+  JI_BIC1,                      /* a := b & ~1 (64-bit) */
   JI_SHRIW,                     /* a := the low 32 bits of b, shifted right imm */
   JI_ADDSTKW,                   /* pop as many entries as the low 32 bits of a */
   /* Floating point, of type ty.  F is a floating point register. */
@@ -492,7 +494,7 @@ jc_entry_var(int i)
 static bool
 jc_literal(NODEPTR n, int *ty, uint64_t *bits)
 {
-  if (is_VIRT(n) || is_AP(FUN(n)))
+  if (is_VIRT(n) || is_AP(FUN(n)) || is_COMPACT2_fun(FUN(n)))
     return false;
   switch (get_DATA_TAG(FUN(n))) {
   case D_INT:
@@ -1281,6 +1283,7 @@ static const char *const jc_hname[] = {
   B(PUSH_CON)                   /* push the constructor imm */ \
   B(PUSH_PRIM)                  /* push the primitive imm */ \
   B(MKAP)                       /* pop an argument and a function, push their application; l1 l2 as BOX */ \
+  B(MKCOMPACT2)                 /* pop e1 and e0, push compact C_a_2; l1 l2 as BOX */ \
   B(BOX)                        /* push a new value node of type ty for the unboxed value R0; */ \
                                 /*   the slow path of the allocation is at l1, and comes back to l2 */ \
   B(ALLOC1_SLOW)                /* R1 := a new cell, when the run of free cells is used up */ \
@@ -1289,6 +1292,7 @@ static const char *const jc_hname[] = {
   B(SLOW_BLOCK)                 /* build the a cells one at a time instead */ \
   B(CELL_ADDR)                  /* reg := cell a of the block */ \
   B(STORE_AP)                   /* cell a of the block := the application of T0 to T1 */ \
+  B(STORE_COMPACT2)             /* cell a of the block := compact C_b_2 of T0 and T1 */ \
   B(STORE_VALUE)                /* cell a of the block := a value node of type ty for the unboxed value R0 */ \
   B(TAKE_BLOCK)                 /* R0 := the block, of a cells, which is now used */ \
   B(BUMP)                       /* the block, of a cells, is now used */ \
@@ -1317,8 +1321,11 @@ static const char *const jc_hname[] = {
   /* Case. */ \
   B(CASE_SCRUT)                 /* the scrutinee: */ \
   B(CASE_TAG)                   /*   T2 := the constructor number of R0 */ \
+  B(CASE_TAG_COMPACT)           /*   T2 := constructor number of R0 (compact or V_CONSTR); T3 := stack fields if b */ \
   B(CASE_NFIELDS)               /*   T3 := the number of fields of R0 */ \
   B(CASE_MATCH)                 /* jump to l1 if T2 is a */ \
+  B(BRANCH_COMPACT)             /* jump to l1 if R0 is a compact C_k_2 (bit 1 == 0) */ \
+  B(UNPACK_COMPACT2)            /* push e1 and e0 of compact C_a_2 in R0 */ \
   B(CASE_DEFAULT)               /* the default: pop the fields */ \
   B(ARM)                        /* the arm for constructor a with b fields, vars */ \
   B(ARM_BOOL)                   /* the arm for False (a is 0) or True (1) of a comparison */ \
@@ -1333,6 +1340,7 @@ static const char *const jc_hname[] = {
   B(SETIND_REDEX)               /* the redex := an indirection to R0; pop a entries, also the redex */ \
   B(RETURN_VALUE)               /* the redex := a value node of type ty for the unboxed value R0; */ \
                                 /*   R0 := the redex; pop a entries, also the redex */ \
+  B(RETURN_COMPACT2)            /* the redex := compact C_b_2(T0, T1); R0 := redex; pop a entries incl redex */ \
   B(RETURN_CON)                 /* push a-1 contiguous spine cells from R0, and R0 := constructor imm */ \
   B(TAIL_JIT)                   /* push a-1 spine cells, R0 := D_JIT imm, slice check -> l1, jump to code */ \
   B(PUSH_SPINE)                 /* push a-1 contiguous spine cells from R0, R0 := prim imm (if b) else T3 */ \
@@ -1444,7 +1452,7 @@ jc_block_preserves_r0(int op, int reg)
   case JB_ARM_BOOL: case JB_ARM_ORD: case JB_ARM: case JB_CMP_OP: case JB_LET1_STRICT:
   case JB_LET1: case JB_SELF_TAIL_CALL: case JB_CASE_SCRUT: case JB_SEQ_ARG:
   case JB_CMP_IMM: case JB_CMP: case JB_BRANCH: case JB_SAVE: case JB_DROP:
-  case JB_ALLOC_BLOCK: case JB_STORE_AP: case JB_STORE_VALUE:
+  case JB_ALLOC_BLOCK: case JB_STORE_AP: case JB_STORE_COMPACT2: case JB_STORE_VALUE:
   case JB_PUSH: case JB_PUSH_CON: case JB_PUSH_PRIM: case JB_BUMP:
   case JB_BOX:
     return true;
@@ -1789,12 +1797,31 @@ jc_strict_in(int x, struct jc_exp *e)
 }
 
 /* The number of cells of the graph of an expression. */
+static bool
+jc_is_compact2(struct jc_exp *e, int *k, struct jc_exp **e0, struct jc_exp **e1)
+{
+  if (e->kind != JE_APP || e->a->kind != JE_APP || e->a->a->kind != JE_CON)
+    return false;
+  int ck, cn;
+  get_CON_info(e->a->a->node, &ck, &cn);
+  if (cn != 2 || ck > 1)
+    return false;
+  *k = ck;
+  *e0 = e->a->b;
+  *e1 = e->b;
+  return true;
+}
+
 static int
 jc_count_apps(struct jc_env *env, struct jc_exp *e)
 {
   e = jc_unwrap_boxed_id(env, e);
   if (jc_boxed_safe_arith(env, e))
     return 1;
+  int ck;
+  struct jc_exp *c0, *c1;
+  if (jc_is_compact2(e, &ck, &c0, &c1))
+    return 1 + jc_count_apps(env, c0) + jc_count_apps(env, c1);
   if (e->kind == JE_APP)
     return 1 + jc_count_apps(env, e->a) + jc_count_apps(env, e->b);
   return 0;
@@ -2282,6 +2309,24 @@ jc_fast_app(int arity, int depth, struct jc_env *env, int idx, struct jc_exp *e)
   }
   if (e->kind != JE_APP)
     return idx;
+  int ck;
+  struct jc_exp *c0, *c1;
+  if (jc_is_compact2(e, &ck, &c0, &c1)) {
+    c0 = jc_unwrap_boxed_id(env, c0);
+    c1 = jc_unwrap_boxed_id(env, c1);
+    int next1 = c0->kind == JE_APP ? jc_fast_app(arity, depth, env, idx + 1, c0) : idx + 1;
+    int next2 = c1->kind == JE_APP ? jc_fast_app(arity, depth, env, next1, c1) : next1;
+    if (c0->kind == JE_APP)
+      jc_emit_r(JB_CELL_ADDR, JR_T0)->a = idx + 1;
+    else
+      jc_load_leaf_to(JR_T0, depth, env, c0);
+    if (c1->kind == JE_APP)
+      jc_emit_r(JB_CELL_ADDR, JR_T1)->a = next1;
+    else
+      jc_load_leaf_to(JR_T1, depth, env, c1);
+    jc_emit_a(JB_STORE_COMPACT2, idx)->b = ck;
+    return next2;
+  }
   struct jc_exp *f = jc_unwrap_boxed_id(env, e->a);
   struct jc_exp *a = jc_unwrap_boxed_id(env, e->b);
   int next1 = f->kind == JE_APP ? jc_fast_app(arity, depth, env, idx + 1, f) : idx + 1;
@@ -2362,16 +2407,23 @@ jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e)
     jc_load_ref_to(JR_T0, depth, jc_add_ref(e->node), e);
     jc_emit_r(JB_PUSH, JR_T0);
     break;
-  case JE_APP:
+  case JE_APP: {
+    int ck;
+    struct jc_exp *c0, *c1;
     if (jc_boxed_safe_arith(env, e) && jc_unboxed_ty(e, &ty)) {
       (void)jc_unboxed(arity, depth, env, e, ty);
       jc_box_r0(ty);
+    } else if (jc_is_compact2(e, &ck, &c0, &c1)) {
+      jc_push_exp(arity, depth, env, c0);
+      jc_push_exp(arity, depth + 1, env, c1);
+      jc_alloc1(jc_emit_a(JB_MKCOMPACT2, ck));
     } else {
       jc_push_exp(arity, depth, env, e->a);
       jc_push_exp(arity, depth + 1, env, e->b);
       jc_alloc1(jc_emit(JB_MKAP));
     }
     break;
+  }
   default:
     jc_unsupported();
   }
@@ -2382,10 +2434,63 @@ jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e)
 static bool
 jc_spine_plain(struct jc_env *env, struct jc_exp *e)
 {
+  int ck;
+  struct jc_exp *c0, *c1;
   for (struct jc_exp *p = e->a; p->kind == JE_APP; p = p->a)
-    if (jc_boxed_safe_arith(env, p))
+    if (jc_boxed_safe_arith(env, p) || jc_is_compact2(p, &ck, &c0, &c1))
       return false;
   return true;
+}
+
+/* Compile a tail compact C_0_2 / C_1_2 application: allocate only the child
+ * cells (0 when both fields are leaves), overwrite the redex with (e0|1, e1|ck),
+ * pop all slots including the redex, and return R0 = redex directly via JH_RET. */
+static void
+jc_tail_compact2(int arity, int depth, struct jc_env *env, int ck, struct jc_exp *c0, struct jc_exp *c1)
+{
+  c0 = jc_unwrap_boxed_id(env, c0);
+  c1 = jc_unwrap_boxed_id(env, c1);
+  int k = jc_count_apps(env, c0) + jc_count_apps(env, c1);
+  int pop = depth + arity;
+  if (k > 255) {
+    jc_push_exp(arity, depth, env, c0);
+    jc_push_exp(arity, depth + 1, env, c1);
+    jc_emit(JB_POP_PAIR);
+    jc_emit_a(JB_RETURN_COMPACT2, pop)->b = ck;
+    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+    return;
+  }
+  int lslow = 0;
+  if (k > 0) {
+    lslow = jc_fresh_lbl();
+    jc_emit_a(JB_ALLOC_BLOCK, k)->l1 = lslow;
+    int next1 = c0->kind == JE_APP ? jc_fast_app(arity, depth, env, 0, c0) : 0;
+    if (c1->kind == JE_APP)
+      (void)jc_fast_app(arity, depth, env, next1, c1);
+  }
+  if (c0->kind == JE_APP)
+    jc_emit_r(JB_CELL_ADDR, JR_T0)->a = 0;
+  else
+    jc_load_leaf_to(JR_T0, depth, env, c0);
+  if (c1->kind == JE_APP)
+    jc_emit_r(JB_CELL_ADDR, JR_T1)->a = c0->kind == JE_APP ? jc_count_apps(env, c0) : 0;
+  else
+    jc_load_leaf_to(JR_T1, depth, env, c1);
+  if (k > 0)
+    jc_emit_a(JB_BUMP, k);
+  jc_emit_a(JB_RETURN_COMPACT2, pop)->b = ck;
+  jc_emit_a(JB_TAIL_JUMP, JH_RET);
+  if (k > 0) {
+    JC_STUB({
+        jc_emit_l(JB_LABEL, lslow);
+        jc_emit_a(JB_SLOW_BLOCK, k);
+        jc_push_exp(arity, depth, env, c0);
+        jc_push_exp(arity, depth + 1, env, c1);
+        jc_emit(JB_POP_PAIR);
+        jc_emit_a(JB_RETURN_COMPACT2, pop)->b = ck;
+        jc_emit_a(JB_TAIL_JUMP, JH_RET);
+      });
+  }
 }
 
 enum jc_tail_kind { JTK_TOP, JTK_CON, JTK_JIT, JTK_UNWIND };
@@ -2665,13 +2770,46 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       k->a = depth;
       k->b = jc_cg.cpush;
     }
+    /* Fast path for list case (C_0_0 and C_1_2, no default): bit 1 of R0
+     * distinguishes [] (virtual, bit 1 == 1) from (:) (compact ptr, bit 1 == 0). */
+    if (!e->b && e->narms == 2 &&
+        ((e->arms[0].k == 0 && e->arms[0].n == 0 && e->arms[1].k == 1 && e->arms[1].n == 2) ||
+         (e->arms[1].k == 0 && e->arms[1].n == 0 && e->arms[0].k == 1 && e->arms[0].n == 2))) {
+      struct jc_arm *anil = e->arms[0].n == 0 ? &e->arms[0] : &e->arms[1];
+      struct jc_arm *acons = e->arms[0].n == 2 ? &e->arms[0] : &e->arms[1];
+      int lcons = jc_fresh_lbl();
+      jc_emit_l(JB_BRANCH_COMPACT, lcons);
+      k = jc_emit_a(JB_ARM, anil->k);
+      k->b = 0;
+      k->vars = anil->vars;
+      jc_tail(loop, arity, depth, env, anil->rhs);
+      jc_emit_l(JB_LABEL, lcons);
+      k = jc_emit_a(JB_ARM, acons->k);
+      k->b = 2;
+      k->vars = acons->vars;
+      jc_note_depth(depth + 2);
+      jc_emit_a(JB_UNPACK_COMPACT2, 1);
+      struct jc_env *aenv = jc_bind(env, acons->vars[1], JN_DIRECT, depth, false);
+      aenv = jc_bind(aenv, acons->vars[0], JN_DIRECT, depth + 1, false);
+      jc_tail(loop, arity, depth + 2, aenv, acons->rhs);
+      return;
+    }
+    bool has_compact = e->b != 0;
+    for (int j = 0; j < e->narms; j++)
+      if (e->arms[j].n == 2 && e->arms[j].k <= 1)
+        has_compact = true;
     /* Without a default the arms cover all the constructors,
      * so the last arm needs no test: it is what is left. */
     int ntested = !e->b && e->narms > 0 ? e->narms - 1 : e->narms;
-    if (ntested > 0)
-      jc_emit(JB_CASE_TAG);
-    if (e->b)
-      jc_emit(JB_CASE_NFIELDS);
+    if (has_compact) {
+      if (ntested > 0 || e->b)
+        jc_emit(JB_CASE_TAG_COMPACT)->b = e->b != 0;
+    } else {
+      if (ntested > 0)
+        jc_emit(JB_CASE_TAG);
+      if (e->b)
+        jc_emit(JB_CASE_NFIELDS);
+    }
     int lbl0 = jc_cg.next_lbl;
     jc_cg.next_lbl += ntested;
     for (int j = 0; j < ntested; j++)
@@ -2691,10 +2829,17 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       k = jc_emit_a(JB_ARM, arm->k);
       k->b = arm->n;
       k->vars = arm->vars;
-      /* The evaluation has pushed the fields: the spine of the constructor. */
       struct jc_env *aenv = env;
-      for (int i = arm->n; i-- > 0; )
-        aenv = jc_bind(aenv, arm->vars[i], JN_SLOT, depth + arm->n - 1 - i, false);
+      if (arm->n == 2 && arm->k <= 1) {
+        jc_note_depth(depth + 2);
+        jc_emit_a(JB_UNPACK_COMPACT2, arm->k);
+        aenv = jc_bind(aenv, arm->vars[1], JN_DIRECT, depth, false);
+        aenv = jc_bind(aenv, arm->vars[0], JN_DIRECT, depth + 1, false);
+      } else {
+        /* The evaluation has pushed the fields: the spine of the constructor. */
+        for (int i = arm->n; i-- > 0; )
+          aenv = jc_bind(aenv, arm->vars[i], JN_SLOT, depth + arm->n - 1 - i, false);
+      }
       jc_tail(loop, arity, depth + arm->n, aenv, arm->rhs);
     }
     return;
@@ -2819,14 +2964,27 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
     }
     int entry_arity = loop ? loop->arity : arity;
     if (h->kind == JE_CON) {
+      int ck, cn;
+      struct jc_exp *c0, *c1;
+      if (jc_is_compact2(e, &ck, &c0, &c1)) {
+        jc_tail_compact2(arity, depth, env, ck, c0, c1);
+        return;
+      }
+      get_CON_info(h->node, &ck, &cn);
+      if (cn == 2 && ck <= 1) {
+        /* Partial application of C_0_2 / C_1_2: jump to JH_TOP so L_op_V_CONSTR
+         * compacts it if the caller already has the remaining argument(s) on stack. */
+        jc_tail_app(arity, depth, env, e, JTK_TOP, 0, 0, NIL_NODEPTR);
+        return;
+      }
       jc_note_depth(n - entry_arity - jc_cg.depth_base);
       jc_tail_app(arity, depth, env, e, JTK_CON, h, n, NIL_NODEPTR);
       return;
     }
     if (h->kind == JE_VAR) {
       struct jc_env *ve = jc_lookup(env, h->var);
-      if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) && !is_AP(FUN(ve->ref)) &&
-          get_DATA_TAG(FUN(ve->ref)) == D_JIT && JIT(ve->ref)->jd_arity > 0) {
+      if (ve && ve->kind == JN_REF && !is_VIRT(ve->ref) &&
+          FUN(ve->ref).node_bits == MK_DATA_TAG(D_JIT) && JIT(ve->ref)->jd_arity > 0) {
         jc_note_depth(n - entry_arity - jc_cg.depth_base);
         jc_tail_app(arity, depth, env, e, JTK_JIT, h, n, ve->ref);
         return;
@@ -2841,11 +2999,14 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
     return;
   }
 
-  case JE_CON:
+  case JE_CON: {
+    int ck, cn;
+    get_CON_info(e->node, &ck, &cn);
     jc_load_leaf_to(JR_R0, depth, env, e);
     jc_emit_a(JB_SETIND_REDEX, depth + arity);
-    jc_emit_a(JB_TAIL_JUMP, JH_RET);
+    jc_emit_a(JB_TAIL_JUMP, (cn == 2 && ck <= 1) ? JH_TOP : JH_RET);
     return;
+  }
 
   case JE_LIT:
     jc_unboxed_leaf(depth, env, e, JR_R0);
@@ -3074,6 +3235,12 @@ jc_expand(struct jc_block *b)
     I_MOV(JR_T0, JR_R0);
     I_MOV(JR_T1, JR_STK);
     jc_i2imm(JI_TBNZW, JR_R0, 0, lvirt, 1);
+    /* Top-level real pointer: fast-check compact C_0_2 / C_1_2 before loop. */
+    I_LOAD(JR_T2, JR_R0, 0);
+    jc_i2imm(JI_TBZW, JR_T2, 0, lpush, 0);   /* real AP -> push and unwind */
+    I_CMPI(JR_T2, (int)MK_DATA_TAG(D_JIT));
+    I_BCOND(JC_HI, b->l2);                   /* compact C_0_2 / C_1_2 -> done! */
+    I_B(lind);
     I_LABEL(lloop);
     I_LOAD(JR_T2, JR_R0, 0);
     jc_i2imm(JI_TBNZW, JR_T2, 0, lind, 0);
@@ -3086,16 +3253,24 @@ jc_expand(struct jc_block *b)
     I_LABEL(lvirt);
     jc_i(JI_ANDIW_BITS, JR_T2, JR_R0, 0, PTR_TAG_BITS + PTR_TAG_TAG_BITS);
     jc_i(JI_CMPIW, JR_T2, 0, 0, (int)MK_TAG(V_CONSTR));
-    I_BCOND(JC_EQ, b->l2);
+    I_BCOND(JC_NE, b->l1);
+    /* Uncompacted C_0_2 / C_1_2 AP spine -> slow path compacts it in place. */
+    jc_i(JI_SHRIW, JR_T2, JR_R0, 0, 14);
+    jc_i(JI_CMPIW, JR_T2, 0, 0, 0x800);
+    I_BCOND(JC_NE, b->l2);
+    I_B(b->l1);
     I_LABEL(lind);
-    /* Fallthrough from lvirt has bit 0 == 0 in JR_T2, so never equals JR_DIND. */
     I_CMP(JR_T2, JR_DIND);
     I_BCOND(JC_NE, b->l1);
     I_LOAD(JR_R0, JR_R0, ARG_OFF);
     jc_i2imm(JI_TBNZW, JR_R0, 0, lvirt, 1);
     I_LOAD(JR_T2, JR_R0, 0);
-    jc_i2imm(JI_TBZW, JR_T2, 0, lpush, 0); /* real AP -> push and continue */
-    I_B(b->l1);                             /* 2nd data/D_IND -> slow (prevents cycles) */
+    jc_i2imm(JI_TBZW, JR_T2, 0, lpush, 0);   /* real AP -> push and continue */
+    I_CMP(JR_STK, JR_T1);
+    I_BCOND(JC_NE, b->l1);
+    I_CMPI(JR_T2, (int)MK_DATA_TAG(D_JIT));
+    I_BCOND(JC_HI, b->l2);                   /* D_IND -> compact C_0_2 / C_1_2 */
+    I_B(b->l1);                              /* 2nd data/D_IND -> slow (prevents cycles) */
     break;
   }
   case JB_EVAL_CONSTR_SLOW: {
@@ -3206,6 +3381,16 @@ jc_expand(struct jc_block *b)
     I_STORE(JR_T1, JR_R1, ARG_OFF);
     I_PUSH(JR_R1);
     break;
+  case JB_MKCOMPACT2:
+    jc_x_alloc1(b);
+    jc_i(JI_POP2, JR_T1, JR_T0, 0, 0);
+    jc_i(JI_ORI1, JR_T0, JR_T0, 0, 0);
+    if (a)
+      jc_i(JI_ORI1, JR_T1, JR_T1, 0, 0);
+    I_STORE(JR_T0, JR_R1, 0);
+    I_STORE(JR_T1, JR_R1, ARG_OFF);
+    I_PUSH(JR_R1);
+    break;
   case JB_BOX:
     /* ALLOC1 fast path and L_alloc1_slow both preserve JR_R0. */
     jc_x_alloc1(b);
@@ -3231,6 +3416,13 @@ jc_expand(struct jc_block *b)
     I_ADDI(b->reg, JR_BUMP, a * CELL);
     break;
   case JB_STORE_AP:
+    I_STORE(JR_T0, JR_BUMP, a * CELL);
+    I_STORE(JR_T1, JR_BUMP, a * CELL + ARG_OFF);
+    break;
+  case JB_STORE_COMPACT2:
+    jc_i(JI_ORI1, JR_T0, JR_T0, 0, 0);
+    if (b->b)
+      jc_i(JI_ORI1, JR_T1, JR_T1, 0, 0);
     I_STORE(JR_T0, JR_BUMP, a * CELL);
     I_STORE(JR_T1, JR_BUMP, a * CELL + ARG_OFF);
     break;
@@ -3502,12 +3694,40 @@ jc_expand(struct jc_block *b)
   case JB_CASE_TAG:
     jc_i2imm(JI_UBFXW, JR_T2, JR_R0, PTR_TAG_BITS + PTR_TAG_TAG_BITS, PTR_TAG_NCON_BITS);
     break;
+  case JB_CASE_TAG_COMPACT: {
+    int lvirt = jc_fresh_lbl();
+    int ldone = jc_fresh_lbl();
+    jc_i2imm(JI_TBNZW, JR_R0, 0, lvirt, 1);
+    I_LOAD(JR_T2, JR_R0, ARG_OFF);
+    jc_i(JI_ANDIW_BITS, JR_T2, JR_T2, 0, 1);
+    if (b->b)
+      jc_li(JR_T3, 0, "");
+    I_B(ldone);
+    I_LABEL(lvirt);
+    jc_i2imm(JI_UBFXW, JR_T2, JR_R0, PTR_TAG_BITS + PTR_TAG_TAG_BITS, PTR_TAG_NCON_BITS);
+    if (b->b)
+      jc_i(JI_SHRIW, JR_T3, JR_R0, 0, PTR_TAG_BITS + PTR_TAG_TAG_BITS + PTR_TAG_NCON_BITS);
+    I_LABEL(ldone);
+    break;
+  }
   case JB_CASE_NFIELDS:
     jc_i(JI_SHRIW, JR_T3, JR_R0, 0, PTR_TAG_BITS + PTR_TAG_TAG_BITS + PTR_TAG_NCON_BITS);
     break;
   case JB_CASE_MATCH:
     jc_i(JI_CMPIW, JR_T2, 0, 0, a);
     I_BCOND(JC_EQ, b->l1);
+    break;
+  case JB_BRANCH_COMPACT:
+    jc_i2imm(JI_TBZW, JR_R0, 0, b->l1, 1);
+    break;
+  case JB_UNPACK_COMPACT2:
+    I_LOAD(JR_T0, JR_R0, 0);
+    I_LOAD(JR_T1, JR_R0, ARG_OFF);
+    jc_i(JI_BIC1, JR_T0, JR_T0, 0, 0);
+    if (a)
+      jc_i(JI_BIC1, JR_T1, JR_T1, 0, 0);
+    I_PUSH(JR_T1);
+    I_PUSH(JR_T0);
     break;
   case JB_CASE_DEFAULT:
     jc_i(JI_ADDSTKW, JR_T3, 0, 0, 0);
@@ -3534,6 +3754,16 @@ jc_expand(struct jc_block *b)
     I_ADDI(JR_STK, JR_STK, a * WORD);
     jc_x_store_value(ty, JR_T1, 0);
     I_MOV(JR_R0, JR_T1);
+    break;
+  case JB_RETURN_COMPACT2:
+    I_LOAD(JR_T2, JR_STK, (a - 1) * WORD);
+    I_ADDI(JR_STK, JR_STK, a * WORD);
+    jc_i(JI_ORI1, JR_T0, JR_T0, 0, 0);
+    if (b->b)
+      jc_i(JI_ORI1, JR_T1, JR_T1, 0, 0);
+    I_STORE(JR_T0, JR_T2, 0);
+    I_STORE(JR_T1, JR_T2, ARG_OFF);
+    I_MOV(JR_R0, JR_T2);
     break;
   case JB_RETURN_CON:
     for (int i = 0; i < a - 1; i++) {
@@ -3662,6 +3892,9 @@ jc_pp_block(FILE *f, struct jc_block *b)
   case JB_MKAP:
     fprintf(f, "%s L%d L%d", name, b->l1, b->l2);
     break;
+  case JB_MKCOMPACT2:
+    fprintf(f, "%s C_%d_2 L%d L%d", name, b->a, b->l1, b->l2);
+    break;
   case JB_BOX:
     fprintf(f, "%s_D%s L%d L%d", name, jc_tyname[b->ty], b->l1, b->l2);
     break;
@@ -3670,6 +3903,9 @@ jc_pp_block(FILE *f, struct jc_block *b)
     break;
   case JB_STORE_AP:
     fprintf(f, "%s #%d", name, b->a);
+    break;
+  case JB_STORE_COMPACT2:
+    fprintf(f, "%s #%d C_%d_2", name, b->a, b->b);
     break;
   case JB_IMM:
     fprintf(f, "%s_IMM %s <- ", jc_tyname[b->ty], reg);
@@ -5360,7 +5596,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
             /* It needs a reschedule, which loses the work of the compiled
              * functions that are on the stack (each has its node there). */
             for (NODEPTR *p = eng->stack_ptr; p < eng->stack_bot; p++) {
-              if (!is_VIRT(*p) && !is_AP(FUN(*p)) && get_DATA_TAG(FUN(*p)) == D_JIT) {
+              if (!is_VIRT(*p) && FUN(*p).node_bits == MK_DATA_TAG(D_JIT)) {
                 waited = true;
                 extracted = false;
                 break;
