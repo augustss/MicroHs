@@ -4,7 +4,7 @@ module Data.Integer.Internal(
   Integer,
   zeroI, oneI, negOneI,
   eqI, neI, cmpI, ltI, leI, gtI, geI,
-  addI, subI, mulI, quotRemI, gcdI,
+  addI, subI, mulI, quotI, remI, quotRemI, divI, modI, divModI, gcdI,
   negateI, absI,
   andI, orI, xorI,
   shiftLI, shiftRI,
@@ -42,7 +42,12 @@ foreign import capi unsafe "mpz_sub"         mpz_sub         :: Ptr MPZ -> Ptr M
 foreign import capi unsafe "mpz_mul"         mpz_mul         :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
 foreign import capi unsafe "mpz_neg"         mpz_neg         :: Ptr MPZ -> Ptr MPZ ->                       IO ()
 foreign import capi unsafe "mpz_abs"         mpz_abs         :: Ptr MPZ -> Ptr MPZ ->                       IO ()
+foreign import capi unsafe "mpz_tdiv_q"      mpz_tdiv_q      :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
+foreign import capi unsafe "mpz_tdiv_r"      mpz_tdiv_r      :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
 foreign import capi unsafe "mpz_tdiv_qr"     mpz_tdiv_qr     :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ -> Ptr MPZ -> IO ()
+foreign import capi unsafe "mpz_fdiv_q"      mpz_fdiv_q      :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
+foreign import capi unsafe "mpz_fdiv_r"      mpz_fdiv_r      :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
+foreign import capi unsafe "mpz_fdiv_qr"     mpz_fdiv_qr     :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ -> Ptr MPZ -> IO ()
 foreign import capi unsafe "mpz_gcd"         mpz_gcd         :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
 foreign import capi unsafe "mpz_cmp"         mpz_cmp         :: Ptr MPZ -> Ptr MPZ ->                       IO Int
 foreign import capi unsafe "mpz_and"         mpz_and         :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
@@ -89,18 +94,34 @@ absI = unop mpz_abs
 gcdI :: Integer -> Integer -> Integer
 gcdI = binop mpz_gcd
 
-quotRemI :: Integer -> Integer -> (Integer, Integer)
-quotRemI (I x) (I y) = unsafePerformIO $ do
+quotI :: Integer -> Integer -> Integer
+quotI = binop mpz_tdiv_q
+
+remI :: Integer -> Integer -> Integer
+remI = binop mpz_tdiv_r
+
+divI :: Integer -> Integer -> Integer
+divI = binop mpz_fdiv_q
+
+modI :: Integer -> Integer -> Integer
+modI = binop mpz_fdiv_r
+
+binop2 :: (Ptr MPZ -> Ptr MPZ -> Ptr MPZ -> Ptr MPZ -> IO ()) -> Integer -> Integer -> (Integer, Integer)
+binop2 f (I x) (I y) = unsafePerformIO $ do
   q <- newMPZ
   r <- newMPZ
   withForeignPtr x $ \ px ->
     withForeignPtr y $ \ py ->
       withForeignPtr q $ \ pq ->
         withForeignPtr r $ \ pr ->
-          mpz_tdiv_qr pq pr px py
+          f pq pr px py
   return (I q, I r)
 
--- XXX should do quot and rem too
+quotRemI :: Integer -> Integer -> (Integer, Integer)
+quotRemI = binop2 mpz_tdiv_qr
+
+divModI :: Integer -> Integer -> (Integer, Integer)
+divModI = binop2 mpz_fdiv_qr
 
 zeroI :: Integer
 zeroI = _intToInteger (0::Int)

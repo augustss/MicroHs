@@ -15084,7 +15084,12 @@ from_t mhs_mpz_popcount(struct engine *eng, int s) {
   return r;
 }
 from_t mhs_mpz_sub(struct engine *eng, int s) { mpz_sub(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
+from_t mhs_mpz_fdiv_q(struct engine *eng, int s) { mpz_fdiv_q(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
+from_t mhs_mpz_fdiv_r(struct engine *eng, int s) { mpz_fdiv_r(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
+from_t mhs_mpz_fdiv_qr(struct engine *eng, int s) { mpz_fdiv_qr(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2), mhs_to_Ptr(eng, s, 3)); return mhs_from_Unit(eng, s, 4); }
 from_t mhs_mpz_fdiv_q_2exp(struct engine *eng, int s) { mpz_fdiv_q_2exp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Int(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
+from_t mhs_mpz_tdiv_q(struct engine *eng, int s) { mpz_tdiv_q(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
+from_t mhs_mpz_tdiv_r(struct engine *eng, int s) { mpz_tdiv_r(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_tdiv_qr(struct engine *eng, int s) { mpz_tdiv_qr(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2), mhs_to_Ptr(eng, s, 3)); return mhs_from_Unit(eng, s, 4); }
 from_t mhs_mpz_tstbit(struct engine *eng, int s) { return mhs_from_Int(eng, s, 2, mpz_tstbit(mhs_to_Ptr(eng, s, 0), mhs_to_Int(eng, s, 1))); }
 from_t mhs_mpz_xor(struct engine *eng, int s) { mpz_xor(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
@@ -15369,7 +15374,12 @@ const struct ffi_entry ffi_table[] = {
   { "mpz_neg", 2, mhs_mpz_neg},
   { "mpz_popcount", 1, mhs_mpz_popcount},
   { "mpz_sub", 3, mhs_mpz_sub},
+  { "mpz_fdiv_q", 3, mhs_mpz_fdiv_q},
+  { "mpz_fdiv_r", 3, mhs_mpz_fdiv_r},
+  { "mpz_fdiv_qr", 4, mhs_mpz_fdiv_qr},
   { "mpz_fdiv_q_2exp", 3, mhs_mpz_fdiv_q_2exp},
+  { "mpz_tdiv_q", 3, mhs_mpz_tdiv_q},
+  { "mpz_tdiv_r", 3, mhs_mpz_tdiv_r},
   { "mpz_tdiv_qr", 4, mhs_mpz_tdiv_qr},
   { "mpz_tstbit", 2, mhs_mpz_tstbit},
   { "mpz_xor", 3, mhs_mpz_xor},

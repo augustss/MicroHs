@@ -61,8 +61,18 @@ instance Num Integer where
   _fromWord = _wordToInteger
 
 instance Integral Integer where
+  quot x y =
+    if y == 0 then throw DivideByZero else quotI x y
+  rem x y =
+    if y == 0 then throw DivideByZero else remI x y
+  div x y =
+    if y == 0 then throw DivideByZero else divI x y
+  mod x y =
+    if y == 0 then throw DivideByZero else modI x y
   quotRem x y =
     if y == 0 then throw DivideByZero else quotRemI x y
+  divMod x y =
+    if y == 0 then throw DivideByZero else divModI x y
   toInteger x = x
   _gcd = gcdI
 

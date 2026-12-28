@@ -153,8 +153,51 @@ static inline void mpz_fdiv_q_2exp(mpz_ptr q, mpz_srcptr n, mp_bitcnt_t bitcnt) 
     mp_int_clear(&rem);
 }
 
+static inline void mpz_tdiv_q(mpz_ptr q, mpz_srcptr n, mpz_srcptr d) {
+    mp_int_div((mpz_ptr)n, (mpz_ptr)d, q, NULL);
+}
+
+static inline void mpz_tdiv_r(mpz_ptr r, mpz_srcptr n, mpz_srcptr d) {
+    mp_int_div((mpz_ptr)n, (mpz_ptr)d, NULL, r);
+}
+
 static inline void mpz_tdiv_qr(mpz_ptr q, mpz_ptr r, mpz_srcptr n, mpz_srcptr d) {
     mp_int_div((mpz_ptr)n, (mpz_ptr)d, q, r);
+}
+
+static inline void mpz_fdiv_q(mpz_ptr q, mpz_srcptr n, mpz_srcptr d) {
+    int sn = mp_int_compare_zero((mpz_ptr)n);
+    int sd = mp_int_compare_zero((mpz_ptr)d);
+    if (sn == 0 || ((sn < 0) == (sd < 0))) {
+        mp_int_div((mpz_ptr)n, (mpz_ptr)d, q, NULL);
+    } else {
+        __imath_mpz_t rem;
+        mp_int_init(&rem);
+        mp_int_div((mpz_ptr)n, (mpz_ptr)d, q, &rem);
+        if (mp_int_compare_zero(&rem) != 0) {
+            mp_int_sub_value(q, 1, q);
+        }
+        mp_int_clear(&rem);
+    }
+}
+
+static inline void mpz_fdiv_r(mpz_ptr r, mpz_srcptr n, mpz_srcptr d) {
+    int sd = mp_int_compare_zero((mpz_ptr)d);
+    mp_int_div((mpz_ptr)n, (mpz_ptr)d, NULL, r);
+    int sr = mp_int_compare_zero(r);
+    if (sr != 0 && ((sr < 0) != (sd < 0))) {
+        mp_int_add(r, (mpz_ptr)d, r);
+    }
+}
+
+static inline void mpz_fdiv_qr(mpz_ptr q, mpz_ptr r, mpz_srcptr n, mpz_srcptr d) {
+    int sd = mp_int_compare_zero((mpz_ptr)d);
+    mp_int_div((mpz_ptr)n, (mpz_ptr)d, q, r);
+    int sr = mp_int_compare_zero(r);
+    if (sr != 0 && ((sr < 0) != (sd < 0))) {
+        mp_int_sub_value(q, 1, q);
+        mp_int_add(r, (mpz_ptr)d, r);
+    }
 }
 
 static inline void mpz_gcd(mpz_ptr rop, mpz_srcptr op1, mpz_srcptr op2) {

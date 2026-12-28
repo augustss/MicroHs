@@ -88,6 +88,20 @@ main = do
   -- single-digit divisor with a remainder >= 2^31 (wrong on 32-bit long)
   print (quotRem (10000000000 :: Integer) 3340013649)
   print (divMod (-10000000000 :: Integer) 3340013649)
+  print [ (quot a b, rem a b, div a b, mod a b)
+        | a <- [7, -7, 6, -6, 0 :: Integer]
+        , b <- [3, -3 :: Integer]
+        , (quot a b, rem a b) == quotRem a b
+        , (div a b, mod a b) == divMod a b
+        ]
+  let bigA = 10^(40::Int) + 7 :: Integer
+      bigB = 3340013649 :: Integer
+  print $ and [ (quot a b, rem a b) == quotRem a b
+                && (div a b, mod a b) == divMod a b
+                && quot a b * b + rem a b == a
+                && div a b * b + mod a b == a
+              | a <- [bigA, -bigA], b <- [bigB, -bigB]
+              ]
   print (gcd (3340013649 :: Integer) (10^(10::Int)))
   print [ gcd (a :: Integer) b | (a, b) <- [(0, 0), (0, -5), (-5, 0), (-48, 18), (48, -18), (-48, -18)] ]
   print $ gcd (12 * 10^(40::Int) :: Integer) (18 * 10^(40::Int)) == 6 * 10^(40::Int)
