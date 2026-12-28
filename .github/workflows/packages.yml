@@ -1,0 +1,117 @@
+name: MicroHs prebuilt packages
+# Build .pkg files for all packages in Makefile.packages when a version tag
+# is pushed, and publish them to a separate repository (PACKAGES_REPO) so
+# they can be fetched from both native mhs and web-mhs without CORS errors
+# (via raw.githubusercontent.com or GitHub Pages) and without bloating git
+# clones of MicroHs.
+#
+# One-time setup (already configured for augustss/MicroHs-packages):
+#   1. Public repository augustss/MicroHs-packages with GitHub Pages on 'main'.
+#   2. Repo-scoped write deploy key on augustss/MicroHs-packages, with the
+#      private key stored as secret PACKAGES_DEPLOY_KEY in augustss/MicroHs.
+#
+# Published URLs (both send Access-Control-Allow-Origin: *):
+#   https://augustss.github.io/MicroHs-packages/<VERSION>/<pkg>.pkg
+#   https://augustss.github.io/MicroHs-packages/<VERSION>/index.json
+#   https://augustss.github.io/MicroHs-packages/<VERSION>/index.txt
+#   https://raw.githubusercontent.com/augustss/MicroHs-packages/main/<VERSION>/<pkg>.pkg
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Push built .pkg files to PACKAGES_REPO"
+        type: boolean
+        default: false
+
+env:
+  PACKAGES_REPO: augustss/MicroHs-packages
+  PKG_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+concurrency:
+  group: publish-packages
+  cancel-in-progress: false
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+    - name: checkout MicroHs
+      uses: actions/checkout@v4
+
+    - name: build and install mhs
+      run: |
+        make minstall
+        echo "$HOME/.mcabal/bin" >> "$GITHUB_PATH"
+
+    - name: check version
+      run: |
+        VERSION=$("$HOME/.mcabal/bin/mhs" --numeric-version | tr -d '\r')
+        if [ -n "$PKG_TAG" ] && [ "$PKG_TAG" != "v$VERSION" ]; then
+          echo "Tag $PKG_TAG does not match mhs version $VERSION"
+          exit 1
+        fi
+        echo "MHS_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+    - name: build and install Makefile.packages
+      run: make -f Makefile.packages
+
+    - name: collect .pkg files and build index
+      run: |
+        PKGDIR="$HOME/.mcabal/mhs-$MHS_VERSION/packages"
+        OUTDIR="pkg-out/$MHS_VERSION"
+        mkdir -p "$OUTDIR"
+        cp "$PKGDIR"/*.pkg "$OUTDIR/"
+        python3 .github/pkg-index.py "$HOME/.mcabal/bin/mhs" "$OUTDIR"
+        ls -lh "$OUTDIR"
+
+    - name: upload packages artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: packages-${{ env.MHS_VERSION }}
+        path: pkg-out/
+        if-no-files-found: error
+
+    - name: publish to ${{ env.PACKAGES_REPO }}
+      if: github.ref_type == 'tag' || inputs.publish == true
+      env:
+        PACKAGES_DEPLOY_KEY: ${{ secrets.PACKAGES_DEPLOY_KEY }}
+      run: |
+        if [ -z "$PACKAGES_DEPLOY_KEY" ]; then
+          echo "::error::Secret PACKAGES_DEPLOY_KEY is not set. Add a write deploy key for $PACKAGES_REPO."
+          exit 1
+        fi
+        install -d -m 700 "$HOME/.ssh"
+        printf '%s\n' "$PACKAGES_DEPLOY_KEY" > "$HOME/.ssh/pkg_deploy_key"
+        chmod 600 "$HOME/.ssh/pkg_deploy_key"
+        ssh-keyscan -t ed25519 github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+        export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/pkg_deploy_key -o IdentitiesOnly=yes"
+
+        rm -rf pkg-repo
+        git clone --depth 1 "git@github.com:${PACKAGES_REPO}.git" pkg-repo
+        cd pkg-repo
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+        # Handle an empty newly-created repository.
+        if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+          git checkout -b main
+        fi
+
+        rm -rf "$MHS_VERSION"
+        cp -R "../pkg-out/$MHS_VERSION" "$MHS_VERSION"
+
+        # Maintain top-level lists of available compiler versions.
+        find . -maxdepth 1 -mindepth 1 -type d ! -name '.*' -printf '%f\n' | sort -V > versions.txt
+        tail -n 1 versions.txt > latest.txt
+
+        git add "$MHS_VERSION" versions.txt latest.txt
+        if git diff --cached --quiet; then
+          echo "No changes to publish for MicroHs $MHS_VERSION"
+        else
+          git commit -m "Publish MicroHs $MHS_VERSION packages"
+          git push origin HEAD:main
+        fi
+        rm -f "$HOME/.ssh/pkg_deploy_key"
