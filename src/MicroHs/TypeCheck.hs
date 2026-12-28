@@ -492,11 +492,11 @@ addInstTable ics = do
       case (iks, ctx, getApp ct) of
         ([], [], (c, [EVar i])) -> (c, InstInfo (M.singleton i e) [] fds)
         (_,  _,  (c, ts      )) ->
-          let hasVars = not (null iks)
+          let n = fromIntegral (length iks)
               s = zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks (iterate (+ 1) 0)
-              ctx' = if hasVars then map (subst s) ctx else ctx
-              ts'  = if hasVars then map (subst s) ts  else ts
-          in  (c, InstInfo M.empty [InstDict e hasVars ctx' ts'] fds)
+              ctx' = if n == 0 then ctx else map (subst s) ctx
+              ts'  = if n == 0 then ts  else map (subst s) ts
+          in  (c, InstInfo M.empty [InstDict e n ctx' ts'] fds)
     iis = map mkInstInfo ics
   it <- gets instTable
   putInstTable $ foldr (uncurry $ M.insertWith mergeInstInfo) it iis
@@ -3938,11 +3938,6 @@ solveInst loc iCls cts = do
 --  traceM $ "solveInst " ++ prettyShow cts
   it <- gets instTable
 --  tcTrace ("instances:\n" ++ unlines (map showInstDef (M.toList it)))
-  -- XXX The solveGen&co functions are not in the T monad.
-  -- But we sometimes need to instantiate type variable, so we use the
-  -- hack to pass dowwn a starting uniq.
-  -- This ought to be fixed, but is will be less efficient.
-  uniq <- do ts <- get; let { u = unique ts }; put ts{ unique = u+100 }; return u   -- make room for many UVars
   case M.lookup iCls it of
     Nothing -> return Nothing   -- no instances, so no chance
     Just (InstInfo atomMap insts fds) -> do
@@ -3953,31 +3948,41 @@ solveInst loc iCls cts = do
             -- If the goal is just (C T) and there is an instance, the solution is simple
             Just e  -> return $ Just (e, [], [])
             -- Not found, but there might be a generic instance
-            Nothing -> solveGen uniq (M.null atomMap) fds insts loc iCls cts
-        _           -> solveGen uniq (M.null atomMap) fds insts loc iCls cts
+            Nothing -> solveGen (M.null atomMap) fds insts loc iCls cts
+        _           -> solveGen (M.null atomMap) fds insts loc iCls cts
 
 -- When matching constraint (C _a) against an instance of the form
 -- instance (C b) then we don't want to match if the
 -- _a is later instantiated and it turns out we should
 -- have matched a (C T) instead.
-solveGen :: TRef -> Bool -> [IFunDep] -> [InstDict] -> SolveOne
-solveGen uniq noAtoms fds insts loc iCls cts = do
+solveGen :: Bool -> [IFunDep] -> [InstDict] -> SolveOne
+solveGen noAtoms fds insts loc iCls cts = do
 --  tcTrace ("solveGen: " ++ show (iCls, cts))
 --  tcTrace ("solveGen: insts=" ++ show insts)
-  let matches = getBestMatches $ findMatches uniq noAtoms loc fds insts cts
---  tcTrace ("solveGen: matches allMatches =" ++ showListS show (findMatches uniq noAtoms loc fds insts cts))
+  let matches = getBestMatches $ findMatches noAtoms loc fds insts cts
+--  tcTrace ("solveGen: matches allMatches =" ++ showListS show (findMatches noAtoms loc fds insts cts))
 --  tcTrace ("solveGen: matches bestMatches=" ++ showListS showMatch matches)
   case matches of
-    []              -> return Nothing
-    [(de, ctx, is)] ->
-      if null ctx then
-        return $ Just (de, [], is)
+    [] -> return Nothing
+    [(de, n, s, ctx, is, rawImp)] -> do
+      u <- if n == 0 || (null ctx && null rawImp) then
+             return 0
+           else do
+             ts <- get
+             let u0 = unique ts
+             put ts{ unique = u0 + n }
+             return u0
+      let inst = if n == 0 then const id else instEUVar u
+          ctx' = map (inst s) ctx
+          imp' = [ (l, inst is t, t') | (l, t, t') <- rawImp ]
+      if null ctx' then
+        return $ Just (de, [], imp')
       else do
         d <- newDictIdent loc
 --        tcTrace ("constraint " ++ showIdent di ++ " :: " ++ showEType ct ++ "\n" ++
---                "   turns into " ++ showIdent d ++ " :: " ++ showEType (tupleConstraints ctx) ++ ", " ++
+--                "   turns into " ++ showIdent d ++ " :: " ++ showEType (tupleConstraints ctx') ++ ", " ++
 --                showIdent di ++ " = " ++ showExpr (EApp de (EVar d)))
-        return $ Just (EApp de (EVar d), [(d, tupleConstraints ctx)], is)
+        return $ Just (EApp de (EVar d), [(d, tupleConstraints ctx')], imp')
     _ -> tcError loc $ "Multiple constraint solutions for: " ++ showEType (tApps iCls cts)
 --                     ++ show (map fst matches)
 
@@ -4181,31 +4186,35 @@ mkConstDict loc iCls e = do
 
 type TySubst = [(TRef, EType)]
 
+-- A candidate match before fresh TRefs are allocated for any unbound pattern vars:
+-- (dict expr, quantified var count, full subst, context, fd-input subst, raw improvements).
+type Match = (Expr, TRef, TySubst, [EConstraint], TySubst, [Improve])
+
 -- Given some instances and a constraint, find the matching instances.
--- For each matching instance return: (subst-size, (dict-expression, new-constraints))
+-- For each matching instance return: (subst-size, match)
 -- The subst-size is the size of the substitution that made the input instance match.
 -- It is a measure of how exact the match is.
-findMatches :: TRef -> Bool -> SLoc -> [IFunDep] -> [InstDict] -> [EType] -> [(Int, (Expr, [EConstraint], [Improve]))]
-findMatches _ False _ _ _ [EUVar _] = []
-findMatches uniq _ loc fds ds its =
+findMatches :: Bool -> SLoc -> [IFunDep] -> [InstDict] -> [EType] -> [(Int, Match)]
+findMatches False _ _ _ [EUVar _] = []
+findMatches _ loc fds ds its =
  let rrr =
-       [ (length s, (de, map (substEUVar s . sh) ctx, imp))
-       | InstDict de hasVars ctx ts <- ds
-       , let sh = if hasVars then shiftEUVar uniq else id
-       , let ts' = if hasVars then map sh ts else ts
-       , Just (s, imp) <- [matchTypes loc ts' its fds]
+       [ (length s, (de, n, s, ctx, is, rawImp))
+       | InstDict de n ctx ts <- ds
+       , Just (s, is, rawImp) <- [matchTypes loc ts its fds]
        ]
  in --trace ("findMatches: " ++ showListS showInstDict ds ++ "; " ++ show its ++ "; " ++ show fds ++ "; " ++ show rrr)
     rrr
 
--- Shift EUVar indices in a quantified InstDict by a fresh TRef base.
-shiftEUVar :: TRef -> EType -> EType
-shiftEUVar u = go
+-- Instantiate a pattern type from an InstDict: substitute matched pattern
+-- variables (0 .. n-1) from s, and turn any remaining unbound pattern
+-- variables into fresh unification variables starting at u.
+instEUVar :: TRef -> TySubst -> EType -> EType
+instEUVar u s = go
   where
     go t@(EVar _)        = t
     go t@(ELit _ _)      = t
     go (EApp f a)        = EApp (go f) (go a)
-    go (EUVar i)         = EUVar (u + i)
+    go (EUVar i)         = fromMaybe (EUVar (u + i)) (lookup i s)
     go (EForall b iks t) = EForall b iks (go t)
     go _                 = impossible
 
@@ -4222,7 +4231,7 @@ substEUVar _ _ = impossible
 
 -- Length of lists match, because of kind correctness.
 -- fds is a non-empty list.
-matchTypes :: SLoc -> [EType] -> [EType] -> [IFunDep] -> Maybe (TySubst, [Improve])
+matchTypes :: SLoc -> [EType] -> [EType] -> [IFunDep] -> Maybe (TySubst, TySubst, [Improve])
 matchTypes _ ats ats' [] = do
   -- Simple special case when there are no fundeps.
 --  traceM $ "\nmatchTypes " ++ prettyShow (ats, ats') ++ show ats
@@ -4230,10 +4239,10 @@ matchTypes _ ats ats' [] = do
       loop r _ _ = pure r
   s <- loop [] ats ats'
 --  traceM $ "\nmatchTypes " ++ prettyShow (ats, ats', s)
-  pure (s, [])
+  pure (s, [], [])
 matchTypes loc ts ts' fds = asum $ map (matchTypesFD loc ts ts') fds
 
-matchTypesFD :: SLoc -> [EType] -> [EType] -> IFunDep -> Maybe (TySubst, [Improve])
+matchTypesFD :: SLoc -> [EType] -> [EType] -> IFunDep -> Maybe (TySubst, TySubst, [Improve])
 --matchTypesFD _ ts ts' io | trace ("matchTypesFD: " ++ show (ts, ts', io)) False = undefined
 matchTypesFD loc ts ts' (ins, outs) = do
   let matchFD :: Bool -> EType -> EType -> Maybe TySubst
@@ -4242,8 +4251,8 @@ matchTypesFD loc ts ts' (ins, outs) = do
   tms <- sequence $ zipWith3 matchFD outs ts ts'
   tm  <- combineTySubsts tms               -- combine all substitutions
   is  <- combineTySubsts [ s | (True, s) <- zip ins tms]  -- subst from input FDs
-  let imp = [ (loc, substEUVar is t, t') | (True, t, t') <- zip3 outs ts ts' ]  -- improvements
-  pure (tm, imp)
+  let imp = [ (loc, t, t') | (True, t, t') <- zip3 outs ts ts' ]  -- raw improvements
+  pure (tm, is, imp)
 
 -- Match two types, instantiate variables in the first type.
 matchType :: TySubst -> EType -> EType -> Maybe TySubst
@@ -4258,7 +4267,7 @@ matchType = match
     match r (EUVar i) t' =
       -- For a variable, check that any previous match is the same.
       case lookup i r of
-        Just t  -> match r t t'
+        Just t  -> if eqEType t t' then pure r else Nothing
         Nothing -> pure ((i, t') : r)
     match _ _ _ = Nothing
 
@@ -4274,18 +4283,18 @@ combineTySubsts = combs []
     comb1 v t r =
       case lookup v r of
         Nothing -> Just ((v, t) : r)
-        Just t' -> matchType r t' t
+        Just t' -> if eqEType t' t then Just r else Nothing
 
 -- Get the best matches.  These are the matches with the smallest substitution.
 -- Always prefer arguments rather than global instances.
 -- If there are multiple alternatives with the args, just pick one.
 -- This can arise from diamonds in the superclass chain.
-getBestMatches :: [(Int, (Expr, [EConstraint], [Improve]))] -> [(Expr, [EConstraint], [Improve])]
+getBestMatches :: [(Int, Match)] -> [Match]
 getBestMatches [] = []
 getBestMatches ams =
   let isDictArg (EVar i) = isPrefixIdent (adictPrefix ++ uniqIdentSep) i
       isDictArg _ = True
-      (args, insts) = partition (\ (_, (ei, _, _)) -> isDictArg ei) ams
+      (args, insts) = partition (\ (_, (ei, _, _, _, _, _)) -> isDictArg ei) ams
       pick ms =
         let b = minimum (map fst ms)         -- minimum substitution size
         in  [ ec | (s, ec) <- ms, s == b ]   -- pick out the smallest

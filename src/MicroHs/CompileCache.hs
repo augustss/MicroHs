@@ -154,7 +154,7 @@ addPackage mf p c = c{
 -- must not be read.
 -- Change cacheFormat when the layout of the cache changes.
 cacheFormat :: Int
-cacheFormat = 3
+cacheFormat = 4
 
 -- The first line of the cache file, for a compiler version.
 cacheHeader :: String -> BS.ByteString
