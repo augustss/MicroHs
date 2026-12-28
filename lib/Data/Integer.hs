@@ -64,6 +64,7 @@ instance Integral Integer where
   quotRem x y =
     if y == 0 then throw DivideByZero else quotRemI x y
   toInteger x = x
+  _gcd = gcdI
 
 instance Real Integer where
   toRational i = _integerToRational i

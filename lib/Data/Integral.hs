@@ -29,6 +29,8 @@ class (Real a, Enum a) => Integral a where
   -- Used by fromIntegral to avoid going through Integer.
   -- Must be the same as fromInteger . toInteger.
   _fromIntegral :: forall b . Num b => a -> b
+  -- Used by gcd to allow specialization (e.g., mpz_gcd for Integer).
+  _gcd      :: a -> a -> a
 
   n `quot` d       =  q  where (q,r) = quotRem n d
   n `rem` d        =  r  where (q,r) = quotRem n d
@@ -38,10 +40,11 @@ class (Real a, Enum a) => Integral a where
                         where qr@(q,r) = quotRem n d
   quotRem n d      = (quot n d, rem n d)
   _fromIntegral x  = fromInteger (toInteger x)
+  _gcd x y         =  gcd' (abs x) (abs y)
+                        where gcd' a b = if b == 0 then a else gcd' b (a `rem` b)
 
 gcd :: forall a . (Integral a) => a -> a -> a
-gcd x y = gcd' (abs x) (abs y)
-  where gcd' a b = if b == 0 then a else gcd' b (a `rem` b)
+gcd = _gcd
 
 lcm :: forall a . (Integral a) => a -> a -> a
 lcm x y =

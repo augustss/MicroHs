@@ -15004,6 +15004,7 @@ from_t mhs_mpz_abs(struct engine *eng, int s) { mpz_abs(mhs_to_Ptr(eng, s, 0), m
 from_t mhs_mpz_add(struct engine *eng, int s) { mpz_add(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_and(struct engine *eng, int s) { mpz_and(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_cmp(struct engine *eng, int s) { return mhs_from_Int(eng, s, 2, mpz_cmp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1))); }
+from_t mhs_mpz_gcd(struct engine *eng, int s) { mpz_gcd(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 #if WANT_GMP && (WANT_FLOAT64 || WANT_FLOAT32)
 /* GMP's mpz_get_d truncates toward zero; round to nearest even per IEEE-754. */
 static double
@@ -15355,6 +15356,7 @@ const struct ffi_entry ffi_table[] = {
   { "mpz_add", 3, mhs_mpz_add},
   { "mpz_and", 3, mhs_mpz_and},
   { "mpz_cmp", 2, mhs_mpz_cmp},
+  { "mpz_gcd", 3, mhs_mpz_gcd},
 #if WANT_FLOAT64
   { "mpz_get_d", 1, mhs_mpz_get_d},
 #endif  /* WANT_FLOAT64 */

@@ -4,7 +4,7 @@ module Data.Integer.Internal(
   Integer,
   zeroI, oneI, negOneI,
   eqI, neI, cmpI, ltI, leI, gtI, geI,
-  addI, subI, mulI, quotRemI,
+  addI, subI, mulI, quotRemI, gcdI,
   negateI, absI,
   andI, orI, xorI,
   shiftLI, shiftRI,
@@ -43,6 +43,7 @@ foreign import capi unsafe "mpz_mul"         mpz_mul         :: Ptr MPZ -> Ptr M
 foreign import capi unsafe "mpz_neg"         mpz_neg         :: Ptr MPZ -> Ptr MPZ ->                       IO ()
 foreign import capi unsafe "mpz_abs"         mpz_abs         :: Ptr MPZ -> Ptr MPZ ->                       IO ()
 foreign import capi unsafe "mpz_tdiv_qr"     mpz_tdiv_qr     :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ -> Ptr MPZ -> IO ()
+foreign import capi unsafe "mpz_gcd"         mpz_gcd         :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
 foreign import capi unsafe "mpz_cmp"         mpz_cmp         :: Ptr MPZ -> Ptr MPZ ->                       IO Int
 foreign import capi unsafe "mpz_and"         mpz_and         :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
 foreign import capi unsafe "mpz_ior"         mpz_ior         :: Ptr MPZ -> Ptr MPZ -> Ptr MPZ ->            IO ()
@@ -84,6 +85,9 @@ negateI = unop mpz_neg
 
 absI :: Integer -> Integer
 absI = unop mpz_abs
+
+gcdI :: Integer -> Integer -> Integer
+gcdI = binop mpz_gcd
 
 quotRemI :: Integer -> Integer -> (Integer, Integer)
 quotRemI (I x) (I y) = unsafePerformIO $ do

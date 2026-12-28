@@ -577,7 +577,7 @@ runtimeFFI = [
   "opendir", "closedir", "readdir", "c_d_name", "chdir", "mkdir", "getcwd",
   "getcpu",
   "get_mem", "openb_rd_mem", "openb_wr_mem",
-  "new_mpz", "mpz_abs", "mpz_add", "mpz_and", "mpz_cmp", "mpz_get_d", "mpz_get_f",
+  "new_mpz", "mpz_abs", "mpz_add", "mpz_and", "mpz_cmp", "mpz_gcd", "mpz_get_d", "mpz_get_f",
   "mpz_get_si", "mpz_init_set_si", "mpz_init_set_ui",
   "mpz_ior",
   "mpz_mul", "mpz_mul_2exp", "mpz_neg", "mpz_popcount", "mpz_sub", "mpz_fdiv_q_2exp",

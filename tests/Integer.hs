@@ -89,5 +89,8 @@ main = do
   print (quotRem (10000000000 :: Integer) 3340013649)
   print (divMod (-10000000000 :: Integer) 3340013649)
   print (gcd (3340013649 :: Integer) (10^(10::Int)))
+  print [ gcd (a :: Integer) b | (a, b) <- [(0, 0), (0, -5), (-5, 0), (-48, 18), (48, -18), (-48, -18)] ]
+  print $ gcd (12 * 10^(40::Int) :: Integer) (18 * 10^(40::Int)) == 6 * 10^(40::Int)
+  print $ gcd (-48 :: Int) 18
   print (1.5 :: Double)   -- Conversion to Int64 in show
   print (2.0 ^ 40 :: Double)

@@ -157,6 +157,12 @@ static inline void mpz_tdiv_qr(mpz_ptr q, mpz_ptr r, mpz_srcptr n, mpz_srcptr d)
     mp_int_div((mpz_ptr)n, (mpz_ptr)d, q, r);
 }
 
+static inline void mpz_gcd(mpz_ptr rop, mpz_srcptr op1, mpz_srcptr op2) {
+    if (mp_int_gcd((mpz_ptr)op1, (mpz_ptr)op2, rop) == MP_UNDEF) {
+        mp_int_zero(rop);
+    }
+}
+
 static inline int mpz_cmp(mpz_srcptr op1, mpz_srcptr op2) {
     return mp_int_compare((mpz_ptr)op1, (mpz_ptr)op2);
 }
