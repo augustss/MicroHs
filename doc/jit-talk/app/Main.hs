@@ -1099,7 +1099,12 @@ deck =
           ]
       ]
 
-  , bookmark 'b' $ titleSlide "Conclusions" ""
+  , bookmark 'b' $ titleSlide "Results" ""
+
+  , slide "Results"
+      [ para ["PLACEHOLDER: benchmarks and results"] ]
+
+  , bookmark 'c' $ titleSlide "Conclusions" ""
 
   , slide "Conclusions"
       [ H.div_ [styleInline_ "font-size: 0.82em"]
