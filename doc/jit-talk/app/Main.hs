@@ -1101,8 +1101,51 @@ deck =
 
   , bookmark 'b' $ titleSlide "Results" ""
 
-  , slide "Results"
-      [ para ["PLACEHOLDER: benchmarks and results"] ]
+  , benchResultsSlide False
+
+  , benchResultsSlide True
+
+  , slide "Results: highlights & bottlenecks"
+      [ H.div_ [styleInline_ "display: flex; gap: 1.4em; align-items: flex-start"]
+          [ H.div_ [styleInline_ "flex: 0.96; min-width: 0"]
+              [ H.div_ [styleInline_ "font-size: 0.80em; margin-bottom: 0.15em"]
+                  [strong "Top JIT speedups (vs. interpreter)"]
+              , benchBarSVG
+              ]
+          , H.div_ [styleInline_ "flex: 1.04; min-width: 0"]
+              [ H.div_ [styleInline_ "font-size: 0.80em"] [strong "Observations"]
+              , H.div_ [styleInline_ "font-size: 0.68em; line-height: 1.32"]
+                  [ H.ul_ [styleInline_ "padding-left: 1.15em; margin: 0.35em 0"]
+                      [ H.li_ [styleInline_ "margin: 0.28em 0"]
+                          [ strong "Symbolic & list code: "
+                          , "5–10× faster; ", strong "1.3–3×", " of GHC ("
+                          , tt "ansi", ", ", tt "life", ", ", tt "infer"
+                          , "), beating GHC on ", tt "wheel-sieve2", " (0.4×) & ", tt "eff/CSD", " (0.6×)."
+                          ]
+                      , H.li_ [styleInline_ "margin: 0.28em 0"]
+                          [ strong "Low JIT overhead: "
+                          , "full ", tt "mhs", " self-compile compiles "
+                          , strong "16,294 fns", " in ", strong "0.25s (7.1%)"
+                          , " (", strong "2.7×", " of GHC); ", tt "nfib 38"
+                          , ": ", strong "383 Mnfib/s", "."
+                          ]
+                      , H.li_ [styleInline_ "margin: 0.28em 0"]
+                          [ strong "GHC stays ahead on: "
+                          , "big-integer math (", tt "imath", " vs. GMP: 14–69×) & unboxed float/array loops ("
+                          , tt "pic", ", ", tt "sphere", ", ", tt "para", ": "
+                          , H.span_ [styleInline_ "white-space: nowrap"] ["31–57×"]
+                          , ")."
+                          ]
+                      , H.li_ [styleInline_ "margin: 0.28em 0"]
+                          [ strong "Exact semantics: "
+                          , strong "0 mismatches", " across all 64 "
+                          , tt "nofib", " programs."
+                          ]
+                      ]
+                  ]
+              ]
+          ]
+      ]
 
   , bookmark 'c' $ titleSlide "Conclusions" ""
 
@@ -1463,4 +1506,137 @@ heapBumpSVG =
           , S.line_ [ SP.x1_ (ms rxEnd), SP.y1_ "386", SP.x2_ (ms rxEnd), SP.y2_ "410"
                     , SP.stroke_ "#b33", SP.strokeWidth_ "8" ]
           , svgText midX 454 "middle" "#b33" "62" "bold" "k = 4, run = 4  (cleared at once)"
+          ]
+
+-----------------------------------------------------------------------------
+-- Benchmark result table & chart
+
+benchResultsSlide :: Bool -> Slide
+benchResultsSlide showGhc =
+  slide "Benchmark results"
+    [ benchTable showGhc
+    , H.div_ [styleInline_ "font-size: 0.63em; color: #555; margin-top: 0.28em; line-height: 1.3"]
+        [ para
+            ( [ "Apple M6 (ARM64), MicroHs 0.18.7.0 (", tt "imath", ")" ]
+              ++ (if showGhc then [ ", GHC 9.14.2 (", tt "-O2", "; ", tt "gmhs", ": ", tt "-O", ", 1.36s)" ] else [])
+              ++ [ ". Median of 3 interleaved runs; "
+                 , tt "nofib", " rows are geometric means across 62 programs (excluding "
+                 , tt "atom", " & ", tt "mkhprog", ", where combinator sharing skips repeated work)."
+                 ]
+            )
+        ]
+    ]
+
+benchTable :: Bool -> Html
+benchTable showGhc =
+  H.div_ [styleInline_ "font-size: 0.70em"]
+    [ H.table_ [styleInline_ "width: 100%; border-collapse: separate; border-spacing: 0; margin: 0.2em 0"]
+        [ H.thead_ []
+            [ H.tr_ []
+                [ thL "Benchmark"
+                , thR False "JIT speedup"
+                , thR False "Range / time"
+                , thR (not showGhc) "mhs / GHC"
+                , thR (not showGhc) "JIT / GHC"
+                ]
+            ]
+        , H.tbody_ []
+            [ row False [tt "nofib", " / imaginary (14)"] "3.18×" "1.44 – 8.89×"   "19.6×" "6.2×"
+            , row False [tt "nofib", " / spectral (33)"]  "3.76×" "1.32 – 10.37×"  "20.9×" "5.6×"
+            , row False [tt "nofib", " / real (15)"]      "3.01×" "1.10 – 6.90×"   "15.7×" "5.2×"
+            , row True  [tt "nofib", " overall (62)"]     "3.43×" "1.10 – 10.37×"  "19.2×" "5.6×"
+            , row False [tt "nfib 38"]                    "7.08×" "2.34s → 0.33s"  "22.3×" "3.2×"
+            , row False [tt "mhs", " self-compile (", tt "base.pkg", ")"]
+                                                          "2.63×" "5.10s → 1.94s"  "—"     "—"
+            , row False [tt "mhs", " self-compile (from source)"]
+                                                          "3.19×" "11.60s → 3.64s" "8.5×"  "2.7×"
+            ]
+        ]
+    ]
+  where
+    vis hidden = if hidden then "visibility: hidden; " else ""
+    thL s = H.th_ [styleInline_ "text-align: left; padding: 0.21em 0.7em 0.21em 0.35em; color: #b33; border-bottom: 0.08em solid #b33"] [text s]
+    thR hidden s = H.th_ [styleInline_ (vis hidden <> "text-align: right; padding: 0.21em 0.45em; color: #b33; border-bottom: 0.08em solid #b33; white-space: nowrap")] [text s]
+    row hi lbl sp rng mg jg =
+      let bg     = if hi then "background: #fbeeec; " else ""
+          bdr    = if hi then "border-top: 0.07em solid #b33; border-bottom: 0.07em solid #b33; " else "border-bottom: 0.04em solid #ddd; "
+          wt     = if hi then "font-weight: 700; " else ""
+          numSt  = styleInline_ (bg <> bdr <> wt <> "text-align: right; padding: 0.21em 0.45em; font-variant-numeric: tabular-nums; white-space: nowrap")
+          ghcSt  = styleInline_ (vis (not showGhc) <> bg <> bdr <> wt <> "text-align: right; padding: 0.21em 0.45em; font-variant-numeric: tabular-nums; white-space: nowrap")
+          spSt   = styleInline_ (bg <> bdr <> "text-align: right; padding: 0.21em 0.45em; font-weight: 700; color: #b33; font-variant-numeric: tabular-nums; white-space: nowrap")
+          lblSt  = styleInline_ (bg <> bdr <> wt <> "text-align: left; padding: 0.21em 0.7em 0.21em 0.35em; white-space: nowrap")
+      in  H.tr_ []
+            [ H.td_ [lblSt] lbl
+            , H.td_ [spSt]  [text sp]
+            , H.td_ [numSt] [text rng]
+            , H.td_ [ghcSt] [text mg]
+            , H.td_ [ghcSt] [text jg]
+            ]
+
+-- | Horizontal bar chart of top JIT speedups over the interpreter.
+benchBarSVG :: Html
+benchBarSVG =
+  H.div_ [P.class_ "graph"]
+    [ S.svg_
+        [ SP.viewBox_ "0 0 1040 875"
+        , styleInline_ "width: 100%"
+        ]
+        ( gridAndAxis
+          ++ concatMap drawBar (zip [0 :: Int ..] bars)
+          ++ geomeanLine
+        )
+    ]
+  where
+    barX  = 315 :: Int
+    scale = 52  :: Double  -- px per 1x
+    y0    = 24  :: Int
+    rowH  = 86  :: Int
+    barH  = 50  :: Int
+    axisY = y0 + length bars * rowH + 10
+    bars :: [(MisoString, Double, MisoString)]
+    bars =
+      [ ("last-piece",   10.37, "10.4×")
+      , ("queens",        8.89,  "8.9×")
+      , ("boyer",         8.13,  "8.1×")
+      , ("life",          7.56,  "7.6×")
+      , ("nfib 38",       7.08,  "7.1×")
+      , ("infer",         6.90,  "6.9×")
+      , ("wheel-sieve1",  6.77,  "6.8×")
+      , ("ansi",          5.91,  "5.9×")
+      ]
+    px :: Double -> Int
+    px v = barX + round (v * scale)
+    gridAndAxis =
+      concatMap tick [0, 2, 4, 6, 8, 10 :: Int]
+      ++ [ S.line_ [ SP.x1_ (ms barX), SP.y1_ (ms (y0 - 12))
+                   , SP.x2_ (ms barX), SP.y2_ (ms axisY)
+                   , SP.stroke_ "#555", SP.strokeWidth_ "4" ]
+         , S.line_ [ SP.x1_ (ms barX), SP.y1_ (ms axisY)
+                   , SP.x2_ (ms (px 11.0)), SP.y2_ (ms axisY)
+                   , SP.stroke_ "#555", SP.strokeWidth_ "4" ]
+         ]
+    tick k =
+      let x = px (fromIntegral k)
+      in  [ S.line_ [ SP.x1_ (ms x), SP.y1_ (ms (y0 - 8))
+                    , SP.x2_ (ms x), SP.y2_ (ms axisY)
+                    , SP.stroke_ "#e6e5de", SP.strokeWidth_ "3" ]
+          , svgText x (axisY + 34) "middle" "#666" "36" "normal" (ms k <> "×")
+          ]
+    drawBar (i, (name, val, lbl)) =
+      let y  = y0 + i * rowH
+          cy = y + barH `div` 2
+          w  = round (val * scale) :: Int
+          bx = barX + w
+      in  [ svgText (barX - 20) cy "end" "#222" "40" "normal" name
+          , S.rect_ [ SP.x_ (ms barX), SP.y_ (ms y)
+                    , P.width_ (ms w), P.height_ (ms barH)
+                    , SP.fill_ "#b33" ]
+          , svgText (bx + 16) cy "start" "#b33" "40" "bold" lbl
+          ]
+    geomeanLine =
+      let gx = px 3.43
+      in  [ S.line_ [ SP.x1_ (ms gx), SP.y1_ (ms (y0 - 12))
+                    , SP.x2_ (ms gx), SP.y2_ (ms axisY)
+                    , SP.stroke_ "#26b", SP.strokeWidth_ "6", SP.strokeDasharray_ "14 10" ]
+          , svgText gx (axisY + 96) "middle" "#26b" "36" "bold" "nofib geomean (3.43×)"
           ]
