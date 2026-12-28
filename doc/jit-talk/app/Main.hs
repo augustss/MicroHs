@@ -1343,7 +1343,10 @@ heapSingleSVG =
       let x  = x0 + i * cw
           cx = x + cw `div` 2
           isFirst = i == 2
-          cFill   = if isFirst then "#fbeeec" else if isFree then "#fdfdfb" else "#e8e7e0"
+          cFill
+            | isFirst   = "#fbeeec"
+            | isFree    = "#fdfdfb"
+            | otherwise = "#e8e7e0"
           cStroke = if isFirst then "#b33" else "#777"
           cSw     = if isFirst then "11" else "7"
           bFill   = if isFree then "#fbeeec" else "#f0f0eb"

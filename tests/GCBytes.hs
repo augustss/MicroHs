@@ -9,6 +9,7 @@ import Foreign.Storable
 import Mhs.MutArr
 import System.Directory
 import System.IO
+import System.Mem
 import System.Mem.Weak
 
 -- Memory allocated outside the cell heap (bytestrings, arrays, ForeignPtr
@@ -19,6 +20,7 @@ import System.Mem.Weak
 -- so their net allocation stays small and does not trigger a spurious GC.
 test :: String -> (Int -> IO Int) -> IO ()
 test name alloc = do
+  performGC
   key <- newIORef ()
   w <- mkWeakPtr key Nothing
   r <- newIORef 0

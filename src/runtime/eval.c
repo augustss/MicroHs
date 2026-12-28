@@ -2154,6 +2154,28 @@ mhs_rt_free(void *p)
   }
 }
 
+#if WANT_GMP
+static void *
+mhs_gmp_alloc(size_t s)
+{
+  return mmalloc(s);
+}
+
+static void *
+mhs_gmp_realloc(void *p, size_t old_s, size_t new_s)
+{
+  (void)old_s;
+  return mrealloc(p, new_s);
+}
+
+static void
+mhs_gmp_free(void *p, size_t s)
+{
+  (void)s;
+  FREE(p);
+}
+#endif  /* WANT_GMP */
+
 struct ioarray*
 arr_alloc(struct engine *eng, size_t sz, NODEPTR e)
 {
@@ -13139,6 +13161,10 @@ init_engine(struct engine *eng, const struct engine_params *params, BFILE *bf, b
 {
 #if WANT_ENGINES
   eng->init_bf = bf;
+#endif
+#if WANT_GMP
+  if (first)
+    mp_set_memory_functions(mhs_gmp_alloc, mhs_gmp_realloc, mhs_gmp_free);
 #endif
   eng->params = *params;
   eng->heap_size = eng->params.heap_size;
