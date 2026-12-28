@@ -124,17 +124,15 @@ instance NFData InstInfo where
 -- This is the dictionary expression, instance variables, instance context,
 -- and instance.
 type InstDictC  = (Expr, [IdKind], [EConstraint], EConstraint, [IFunDep])
--- This is the dictionary expression, instance context, and types.
--- An instance (C T1 ... Tn) has the type list [T1,...,Tn]
--- The types and constraint can be instantiated by providing a starting TRef
-data InstDict   = InstDict Expr (TRef -> ([EConstraint], [EType]))
+-- This is the dictionary expression, whether any quantified type variables
+-- are present (encoded as EUVar 0, 1, ...), instance context, and types.
+-- An instance (C T1 ... Tn) has the type list [T1,...,Tn].
+-- Quantified variables are shifted by a fresh TRef base when matching.
+data InstDict   = InstDict Expr Bool [EConstraint] [EType]
+  deriving (Show)
 
 instance NFData InstDict where
-  rnf (InstDict e f) = rnf e `seq` rnf (f 0)
-
-instance Show InstDict where
-  showsPrec p (InstDict e f) =
-    showParen (p > 10) $ showsPrec 11 e . showChar ' ' . showParen True (showString "\\999->" . shows (f 999))
+  rnf (InstDict e b ctx ts) = rnf e `seq` rnf b `seq` rnf ctx `seq` rnf ts
 
 -- All known type equalities, normalized into a substitution.
 type TypeEqTable = [(Ident, EType)]

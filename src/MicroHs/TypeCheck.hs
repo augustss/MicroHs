@@ -98,7 +98,7 @@ deleteModuleGlobTables mn insts g =
     isOwn _ = False
     delInsts (c, InstInfo m l fds) =
       let m' = M.fromList [ ie | ie@(_, e) <- M.toList m, not (isOwn e) ]
-          l' = [ d | d@(InstDict e _) <- l, not (isOwn e) ]
+          l' = [ d | d@(InstDict e _ _ _) <- l, not (isOwn e) ]
       in  if M.null m' && null l' then Nothing else Just (c, InstInfo m' l' fds)
 
 -- Keep only what the given modules have added to the global tables.
@@ -120,7 +120,7 @@ filterGlobTables mns insts g =
     isOwn _ = False
     keepInsts (c, InstInfo m l fds) =
       let m' = M.fromList [ ie | ie@(_, e) <- M.toList m, isOwn e ]
-          l' = [ d | d@(InstDict e _) <- l, isOwn e ]
+          l' = [ d | d@(InstDict e _ _ _) <- l, isOwn e ]
       in  if M.null m' && null l' then Nothing else Just (c, InstInfo m' l' fds)
 
 type Symbols = (SymTab, SymTab)
@@ -446,7 +446,7 @@ mergeInstInfo (InstInfo m1 l1 fds) (InstInfo m2 l2 _) =
 -- Approximate equality for dictionaries.
 -- The important thing is to avoid exact duplicates in the instance table.
 eqInstDict :: InstDict -> InstDict -> Bool
-eqInstDict (InstDict e _) (InstDict e' _) = eqExpr e e'
+eqInstDict (InstDict e _ _ _) (InstDict e' _ _ _) = eqExpr e e'
 
 -- Identifier should only be seen with it's qualified name.
 isInstId :: Ident -> Bool
@@ -487,25 +487,17 @@ addInstTable :: [InstDictC] -> T ()
 addInstTable ics = do
 --  tcTrace $ "addInstTable: " ++ show ics
   let
-    -- Change type variable to unique unification variables.
-    freshSubst u iks =
-      -- XXX
-      -- [u ..] is not portable between 64 and 32 bit since it uses
-      -- maxBound::Int which will differ between them.
-      -- XXX Using a function in InstInfo is not ideal.
-      zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks [u .. 100000000::Word]
-
-    mkInstInfo :: InstDictC -> T (Ident, InstInfo)
-    mkInstInfo (e, iks, ctx, ct, fds) = do
+    mkInstInfo :: InstDictC -> (Ident, InstInfo)
+    mkInstInfo (e, iks, ctx, ct, fds) =
       case (iks, ctx, getApp ct) of
-        ([], [], (c, [EVar i])) -> return (c, InstInfo (M.singleton i e) [] fds)
-        (_,  _,  (c, ts      )) -> return (c, InstInfo M.empty [InstDict e ii] fds)
-          where ii u =
-                  let ctx' = map (subst s) ctx
-                      ts'  = map (subst s) ts
-                      s    = freshSubst u iks
-                  in  (ctx', ts')
-  iis <- mapM mkInstInfo ics
+        ([], [], (c, [EVar i])) -> (c, InstInfo (M.singleton i e) [] fds)
+        (_,  _,  (c, ts      )) ->
+          let hasVars = not (null iks)
+              s = zipWith (\ ik j -> (idKindIdent ik, EUVar j)) iks (iterate (+ 1) 0)
+              ctx' = if hasVars then map (subst s) ctx else ctx
+              ts'  = if hasVars then map (subst s) ts  else ts
+          in  (c, InstInfo M.empty [InstDict e hasVars ctx' ts'] fds)
+    iis = map mkInstInfo ics
   it <- gets instTable
   putInstTable $ foldr (uncurry $ M.insertWith mergeInstInfo) it iis
 
@@ -3851,8 +3843,7 @@ showInstInfo :: InstInfo -> String
 showInstInfo (InstInfo m ds fds) = "InstInfo " ++ show (M.toList m) ++ " " ++ showListS showInstDict ds ++ show fds
 
 showInstDict :: InstDict -> String
-showInstDict (InstDict e ctxts) = showExpr e ++ " :: " ++ prettyShow (addConstraints ctx (tApps (mkIdent "_") ts))
-  where (ctx, ts) = ctxts 10000
+showInstDict (InstDict e _ ctx ts) = showExpr e ++ " :: " ++ prettyShow (addConstraints ctx (tApps (mkIdent "_") ts))
 
 showInstDef :: (Ident, InstInfo) -> String
 showInstDef (cls, InstInfo m ds _) = "instDef " ++ show cls ++ ": "
@@ -4121,7 +4112,7 @@ coercibleHeads iCls = do
   case M.lookup iCls it of
     Nothing -> return (const False)
     Just (InstInfo _ insts _) -> do
-      let hds = [ h | InstDict _ f <- insts, t : _ <- [snd (f 0)], Just h <- [tyConApp t] ]
+      let hds = [ h | InstDict _ _ _ (t : _) <- insts, Just h <- [tyConApp t] ]
       return (`elem` hds)
 
 solveInstCoercible :: SLoc -> Ident -> EType -> EType -> T (Maybe (Expr, [Goal], [Improve]))
@@ -4198,13 +4189,25 @@ findMatches :: TRef -> Bool -> SLoc -> [IFunDep] -> [InstDict] -> [EType] -> [(I
 findMatches _ False _ _ _ [EUVar _] = []
 findMatches uniq _ loc fds ds its =
  let rrr =
-       [ (length s, (de, map (substEUVar s) ctx, imp))
-       | (InstDict de ctxts) <- ds
-       , let (ctx, ts) = ctxts uniq
-       , Just (s, imp) <- [matchTypes loc ts its fds]
+       [ (length s, (de, map (substEUVar s . sh) ctx, imp))
+       | InstDict de hasVars ctx ts <- ds
+       , let sh = if hasVars then shiftEUVar uniq else id
+       , let ts' = if hasVars then map sh ts else ts
+       , Just (s, imp) <- [matchTypes loc ts' its fds]
        ]
  in --trace ("findMatches: " ++ showListS showInstDict ds ++ "; " ++ show its ++ "; " ++ show fds ++ "; " ++ show rrr)
     rrr
+
+-- Shift EUVar indices in a quantified InstDict by a fresh TRef base.
+shiftEUVar :: TRef -> EType -> EType
+shiftEUVar u = go
+  where
+    go t@(EVar _)        = t
+    go t@(ELit _ _)      = t
+    go (EApp f a)        = EApp (go f) (go a)
+    go (EUVar i)         = EUVar (u + i)
+    go (EForall b iks t) = EForall b iks (go t)
+    go _                 = impossible
 
 -- Do substitution for EUVar.
 -- XXX similar to derefUVar
