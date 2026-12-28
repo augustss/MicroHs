@@ -3,9 +3,13 @@
  */
 #include <conio.h>
 #include <io.h>
+#include <malloc.h>
 #include <stdlib.h>
 #include <windows.h>
 #include <string.h>
+
+static INLINE size_t mhs_malloc_size(void *p) { return _msize(p); }
+#define MALLOC_SIZE mhs_malloc_size
 
 /*
  * Find First Set

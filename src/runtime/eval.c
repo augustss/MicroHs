@@ -126,6 +126,52 @@ extern char L_jit_resume[];
 #if WANT_TIME || WANT_FILE_TIME
 #include <time.h>
 #endif
+#if !defined(RAW_MALLOC)
+#if defined(MALLOC)
+#define RAW_MALLOC MALLOC
+#undef MALLOC
+#else
+#define RAW_MALLOC malloc
+#endif
+#endif
+
+#if !defined(RAW_REALLOC)
+#if defined(REALLOC)
+#define RAW_REALLOC REALLOC
+#undef REALLOC
+#else
+#define RAW_REALLOC realloc
+#endif
+#endif
+
+#if !defined(RAW_CALLOC)
+#if defined(CALLOC)
+#define RAW_CALLOC CALLOC
+#undef CALLOC
+#else
+#define RAW_CALLOC calloc
+#endif
+#endif
+
+#if !defined(RAW_FREE)
+#if defined(FREE)
+#define RAW_FREE FREE
+#undef FREE
+#else
+#define RAW_FREE free
+#endif
+#endif
+
+static void *mhs_rt_malloc(size_t s);
+static void *mhs_rt_calloc(size_t n, size_t s);
+static void *mhs_rt_realloc(void *q, size_t s);
+static void  mhs_rt_free(void *p);
+
+#define MALLOC  mhs_rt_malloc
+#define CALLOC  mhs_rt_calloc
+#define REALLOC mhs_rt_realloc
+#define FREE    mhs_rt_free
+
 #if WANT_GMP
 #include <gmp.h>
 #endif  /* WANT_GMP */
@@ -232,22 +278,6 @@ typedef uintptr_t bits_t;       /* One word of bits */
 
 #if !defined(WANT_ARGS)
 #define WANT_ARGS 1
-#endif
-
-#if !defined(MALLOC)
-#define MALLOC malloc
-#endif
-
-#if !defined(REALLOC)
-#define REALLOC realloc
-#endif
-
-#if !defined(CALLOC)
-#define CALLOC calloc
-#endif
-
-#if !defined(FREE)
-#define FREE free
 #endif
 
 #if !defined(EXIT)
@@ -473,12 +503,17 @@ mhs_err_quiet(void)
 #if WANT_THREADS
 static once_flag this_engine_once = ONCE_FLAG_INIT;
 static tss_t     this_engine_key;
+static tss_t     eval_engine_key;
+static bool      this_engine_ready = false;
 
 static void
 init_this_engine_key(void)
 {
   if (tss_create(&this_engine_key, 0) != thrd_success)
     FATAL("tss_create");
+  if (tss_create(&eval_engine_key, 0) != thrd_success)
+    FATAL("tss_create");
+  this_engine_ready = true;
 }
 
 static INLINE struct engine *
@@ -493,6 +528,23 @@ set_this_engine(struct engine *eng)
 {
   call_once(&this_engine_once, init_this_engine_key);
   (void)tss_set(this_engine_key, eng);
+  (void)tss_set(eval_engine_key, eng);
+}
+
+/* Pool threads belong to an engine for callbacks, but are not its evaluator thread. */
+static INLINE void
+set_pool_engine(struct engine *eng)
+{
+  call_once(&this_engine_once, init_this_engine_key);
+  (void)tss_set(this_engine_key, eng);
+  (void)tss_set(eval_engine_key, 0);
+}
+
+/* Non-NULL only on an engine's evaluator OS thread; avoids call_once on malloc/free. */
+static INLINE struct engine *
+get_eval_engine(void)
+{
+  return this_engine_ready ? (struct engine *)tss_get(eval_engine_key) : 0;
 }
 #else  /* WANT_THREADS */
 static struct engine *this_engine;
@@ -507,6 +559,12 @@ static INLINE void
 set_this_engine(struct engine *eng)
 {
   this_engine = eng;
+}
+
+static INLINE struct engine *
+get_eval_engine(void)
+{
+  return this_engine;
 }
 #endif  /* WANT_THREADS */
 
@@ -1380,7 +1438,7 @@ struct ioarray {
   bool permanent;               /* this array should never be GC-ed */
   size_t marked;                /* marked during GC */
   size_t size;                  /* number of elements in the array */
-  NODEPTR array[];              /* actual size may be bigger */
+  NODEPTR *array;               /* separately allocated elements so ARR_TRUNC can realloc */
 };
 
 /* Call-site metadata for on-demand checkpointing of a suspended JIT frame on resched(). */
@@ -1697,7 +1755,7 @@ struct engine {
   NODEPTR           *stack_limit;   /* PUSH fails when stack_ptr reaches this */
   int                glob_slice;    /* reductions left until slice_end() */
   counter_t          num_free;
-  counter_t          gc_free_floor; /* free-cell floor for the -g soft GC limit; 0 disables (checked by asm slow paths) */
+  counter_t          gc_free_floor; /* collect when num_free is below this, see gc_update_free_floor() and ext_alloc_add(); 0 disables (checked by asm slow paths) */
   node              *cells;         /* All cells */
   bits_t            *free_map;      /* 1 bit per node, 0=free, 1=used */
   heapoffs_t         free_map_nwords;
@@ -1871,6 +1929,8 @@ struct engine {
   counter_t       num_bs_bytes;
   counter_t       num_bs_inuse;
   counter_t       num_bs_inuse_max;
+  size_t          ext_bytes;        /* net malloc'd bytes since the last GC */
+  size_t          ext_limit;        /* collect when ext_bytes reaches this (0 = not armed) */
 #if MAXSTACKDEPTH
   stackptr_t      max_stack_depth;
   counter_t       max_c_stack;
@@ -1991,12 +2051,116 @@ static struct engine_entry *engine_registry[ENGINE_HASH_BUCKETS];
 
 /***************************************/
 
+/* Memory outside the cell heap allocated via MALLOC/CALLOC/REALLOC.
+ * Collect when this much net memory has been allocated since the last GC,
+ * or more if there is much live data in the cell heap; see gc_update_free_floor(). */
+#if !defined(EXT_GC_BYTES)
+#define EXT_GC_BYTES (64 * 1024 * 1024)
+#endif
+
+static INLINE void
+ext_alloc_add(size_t sz)
+{
+  struct engine *eng = get_eval_engine();
+  if (eng && eng->ext_limit) {
+    if (UNLIKELY(sz >= eng->ext_limit || eng->ext_bytes >= eng->ext_limit - sz)) {
+      eng->ext_bytes = eng->ext_limit;
+      eng->gc_free_floor = eng->params.heap_size + 1;
+    } else {
+      eng->ext_bytes += sz;
+    }
+  }
+}
+
+#if defined(MALLOC_SIZE)
+static INLINE void
+ext_alloc_sub(size_t sz)
+{
+  struct engine *eng = get_eval_engine();
+  if (eng && eng->ext_limit) {
+    if (eng->ext_bytes > sz)
+      eng->ext_bytes -= sz;
+    else
+      eng->ext_bytes = 0;
+  }
+}
+
+static INLINE void
+ext_alloc_delta(size_t old_sz, size_t new_sz)
+{
+  if (new_sz > old_sz)
+    ext_alloc_add(new_sz - old_sz);
+  else if (old_sz > new_sz)
+    ext_alloc_sub(old_sz - new_sz);
+}
+#endif  /* defined(MALLOC_SIZE) */
+
+static void *
+mhs_rt_malloc(size_t s)
+{
+  void *p = RAW_MALLOC(s);
+  if (p) {
+#if defined(MALLOC_SIZE)
+    ext_alloc_add(MALLOC_SIZE(p));
+#else
+    ext_alloc_add(s);
+#endif
+  }
+  return p;
+}
+
+static void *
+mhs_rt_calloc(size_t n, size_t s)
+{
+  void *p = RAW_CALLOC(n, s);
+  if (p) {
+#if defined(MALLOC_SIZE)
+    ext_alloc_add(MALLOC_SIZE(p));
+#else
+    ext_alloc_add(n * s);
+#endif
+  }
+  return p;
+}
+
+static void *
+mhs_rt_realloc(void *q, size_t s)
+{
+#if defined(MALLOC_SIZE)
+  size_t old_sz = q ? MALLOC_SIZE(q) : 0;
+  void *p = RAW_REALLOC(q, s);
+  if (p) {
+    ext_alloc_delta(old_sz, MALLOC_SIZE(p));
+  } else if (s == 0 && q) {
+    ext_alloc_sub(old_sz);
+  }
+  return p;
+#else
+  void *p = RAW_REALLOC(q, s);
+  if (p)
+    ext_alloc_add(s);
+  return p;
+#endif
+}
+
+static void
+mhs_rt_free(void *p)
+{
+  if (p) {
+#if defined(MALLOC_SIZE)
+    ext_alloc_sub(MALLOC_SIZE(p));
+#endif
+    RAW_FREE(p);
+  }
+}
+
 struct ioarray*
 arr_alloc(struct engine *eng, size_t sz, NODEPTR e)
 {
-  if (sz > (SIZE_MAX - offsetof(struct ioarray, array)) / sizeof(NODEPTR))
+  if (sz > SIZE_MAX / sizeof(NODEPTR))
     ERR("ARR_ALLOC");
-  struct ioarray *arr = mmalloc(offsetof(struct ioarray, array) + sz * sizeof(NODEPTR));
+  struct ioarray *arr = mmalloc(sizeof(struct ioarray));
+  arr->array = mmalloc(sz * sizeof(NODEPTR));
   size_t i;
 
   arr->next = eng->array_root;
@@ -2015,7 +2179,8 @@ struct ioarray*
 arr_copy(struct engine *eng, struct ioarray *oarr)
 {
   size_t sz = oarr->size;
-  struct ioarray *arr = mmalloc(offsetof(struct ioarray, array) + sz * sizeof(NODEPTR));
+  struct ioarray *arr = mmalloc(sizeof(struct ioarray));
+  arr->array = mmalloc(sz * sizeof(NODEPTR));
 
   arr->next = eng->array_root;
   eng->array_root = arr;
@@ -2578,6 +2743,16 @@ gc_update_free_floor(struct engine *eng)
   counter_t soft   = (counter_t)eng->params.gc_soft_cells;
   if (thr < soft) thr = soft;
   eng->gc_free_floor = (soft && thr < usable) ? (usable - thr) : 0;
+
+  /* External (malloc'd) memory threshold before triggering GC.
+   * At least EXT_GC_BYTES (or 1.5x live cell heap if larger),
+   * capped at the usable cell heap size so a small -H lowers it too. */
+  size_t top = (size_t)usable * sizeof(struct node);
+  size_t lim = (size_t)live * sizeof(struct node);
+  lim += lim / 2;
+  if (lim < EXT_GC_BYTES) lim = EXT_GC_BYTES;
+  eng->ext_limit = (lim < top) ? lim : top;
+  eng->ext_bytes = 0;
 }
 
 /* Check that there are k nodes available, if not then GC.  The
@@ -2929,7 +3104,7 @@ static void
 ffi_worker(void *arg)
 {
   struct engine *eng = (struct engine *)arg;
-  set_this_engine(eng);
+  set_pool_engine(eng);
   mtx_lock(&eng->ffi_mtx);
   for (;;) {
     if (eng->ffi_stopping)
@@ -2961,7 +3136,7 @@ ffi_worker(void *arg)
     ffi_put(&eng->ffi_done, job);
     ffi_wake_evaluator(eng);
   }
-  set_this_engine(0);
+  set_pool_engine(0);
   eng->ffi_num_threads--;
   if (eng->ffi_stopping && eng->ffi_num_threads == 0)
     (void)cnd_signal(&eng->ffi_stopped);
@@ -6563,6 +6738,7 @@ gc(struct engine *eng)
     } else {
       *arrp = arr->next;        /* unlink */
       eng->num_arr_free++;
+      FREE(arr->array);
       FREE(arr);                /* and FREE */
     }
   }
@@ -10504,14 +10680,19 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_ARR_TRUNC:
     {
       CHECK(3);
-      size_t i = evalint(eng, STKARG(1));
+      value_t vi = evalint(eng, STKARG(1));
       NODEPTR a = evali(eng, STKARG(0));
       if (get_XTAG(a) != D_ARR)
         FATAL("bad ARR tag");
-      if (i > ARR(a)->size) {
+      struct ioarray *aarr = ARR(a);
+      if (vi < 0 || (size_t)vi > aarr->size) {
         ERR("ARR_TRUNC");
       }
-      ARR(a)->size = i;
+      size_t i = (size_t)vi;
+      if (i < aarr->size) {
+        aarr->size = i;
+        aarr->array = mrealloc(aarr->array, i * sizeof(NODEPTR));
+      }
       POPN(3);
       GOPAIRUNIT;
     }
@@ -13253,6 +13434,7 @@ free_engine_ex(struct engine *eng, bool clean)
 #endif
   for (struct ioarray *arr = eng->array_root; arr; ) {
     struct ioarray *next = arr->next;
+    FREE(arr->array);
     FREE(arr);
     arr = next;
   }

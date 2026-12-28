@@ -31,6 +31,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(MALLOC)
+#define MALLOC malloc
+#endif
+#if !defined(REALLOC)
+#define REALLOC realloc
+#endif
+#if !defined(FREE)
+#define FREE free
+#endif
+
 #define USE_IMATH_INTERNAL_TEMP_MACROS
 #include "macros.c"  // for temp value handling
 
@@ -336,7 +346,7 @@ mp_result mp_int_init(mp_int z) {
 }
 
 mp_int mp_int_alloc(void) {
-  mp_int out = malloc(sizeof(mpz_t));
+  mp_int out = MALLOC(sizeof(mpz_t));
 
   if (out != NULL) mp_int_init(out);
 
@@ -430,7 +440,7 @@ void mp_int_free(mp_int z) {
   assert(z != NULL);
 
   mp_int_clear(z);
-  free(z); /* note: NOT s_free() */
+  FREE(z); /* note: NOT s_free() */
 }
 
 mp_result mp_int_copy(mp_int a, mp_int c) {
@@ -1649,7 +1659,7 @@ static const mp_digit fill = (mp_digit)0xdeadbeefabad1dea;
 #endif
 
 static mp_digit* s_alloc(mp_size num) {
-  mp_digit* out = malloc(num * sizeof(mp_digit));
+  mp_digit* out = MALLOC(num * sizeof(mp_digit));
   assert(out != NULL);
 
 #if DEBUG
@@ -1666,14 +1676,14 @@ static mp_digit* s_realloc(mp_digit* old, mp_size osize, mp_size nsize) {
   for (mp_size ix = 0; ix < nsize; ++ix) new[ix] = fill;
   memcpy(new, old, osize * sizeof(mp_digit));
 #else
-  mp_digit* new = realloc(old, nsize * sizeof(mp_digit));
+  mp_digit* new = REALLOC(old, nsize * sizeof(mp_digit));
   assert(new != NULL);
 #endif
 
   return new;
 }
 
-static void s_free(void* ptr) { free(ptr); }
+static void s_free(void* ptr) { FREE(ptr); }
 
 static bool s_pad(mp_int z, mp_size min) {
   if (MP_ALLOC(z) < min) {

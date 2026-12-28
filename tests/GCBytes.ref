@@ -1,0 +1,8 @@
+replicate 67108864: collected
+hGet 67108864: collected
+array 67108864: collected
+buffer 67108864: collected
+Integer 67108864: collected
+alloca 67108864: not collected
+shrink 67108864: not collected
+64

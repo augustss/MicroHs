@@ -8,9 +8,9 @@ EVAL=../bin/mhseval +RTS -H1M -RTS
 TESTER=../bin/tester
 XTESTER=../bin/tester
 .PHONY: test nfib clean errtest alltest cache info
-.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback testengine testprocess testgcsoft testnoimppreludecold testdieexn
+.PHONY: testpreprocessorpaths testcpphost testcacheinstance testcombffi testjsbadparam testffithread testfficallback testengine testprocess testgcsoft testgcbytes testnoimppreludecold testdieexn
 
-alltest: cache info test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testengine testforexp testforimpexp testapplysp testpipenonblockio testprocess testpreprocessorpaths testcpphost testcacheinstance teststaticcache testgcsoft testnoimppreludecold testdieexn
+alltest: cache info test errtest testforimp testfordynamic testforimpforall testjsnative testcombffi testjsbadparam testffiname testffithread testfficallback testengine testforexp testforimpexp testapplysp testpipenonblockio testprocess testpreprocessorpaths testcpphost testcacheinstance teststaticcache testgcsoft testgcbytes testnoimppreludecold testdieexn
 
 cache:
 	rm -f .mhscache
@@ -46,6 +46,10 @@ teststaticcache:
 
 testgcsoft:
 	sh gc-soft.sh $(TMHS)
+
+# Memory outside the cell heap (bytestrings, arrays, ForeignPtrs, Integers) also triggers GC.
+testgcbytes:
+	MHSDIR=.. $(CRMHS) GCBytes -oGCBytes.exe && ./GCBytes.exe +RTS -H1M -RTS > GCBytes.out && diff GCBytes.ref GCBytes.out && rm -f GCBytes.exe GCBytes.out
 
 # The foreign imports listed in a .combffi file (the JavaScript imports get a number in their name).
 # The file is not text: in the C locale sed (on macOS) takes any bytes.

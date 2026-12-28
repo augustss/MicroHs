@@ -61,7 +61,7 @@ static inline char *mpz_get_str(char *str, int base, mpz_srcptr op) {
     int len = mp_int_string_len((mpz_ptr)op, actual_base);
     
     if (str == NULL) {
-        str = (char *)malloc(len);
+        str = (char *)MALLOC(len);
     }
     
     mp_int_to_string((mpz_ptr)op, actual_base, str, len);
@@ -163,10 +163,10 @@ static inline int mpz_cmp(mpz_srcptr op1, mpz_srcptr op2) {
 
 static inline double mpz_get_d(mpz_srcptr x) {
     int len = mp_int_string_len((mpz_ptr)x, 10);
-    char *buf = (char *)malloc(len);
+    char *buf = (char *)MALLOC(len);
     mp_int_to_string((mpz_ptr)x, 10, buf, len);
     double d = strtod(buf, NULL);
-    free(buf);
+    FREE(buf);
     return d;
 }
 
