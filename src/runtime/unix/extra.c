@@ -133,6 +133,26 @@ EM_ASYNC_JS(void, c_waitForFrame, (), {
     });
 });
 
+/* Fetch a URL using the browser Fetch API and save it to Emscripten MEMFS.
+ * Returns 0 on success, HTTP status (>0) on HTTP error, or -2 on network error.
+ */
+EM_ASYNC_JS(int, mhs_fetch_url, (const char *url_ptr, const char *dest_ptr), {
+    try {
+        const url = UTF8ToString(url_ptr);
+        const dest = UTF8ToString(dest_ptr);
+        const resp = await fetch(url);
+        if (!resp.ok) {
+            return resp.status || 1;
+        }
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        FS.writeFile(dest, buf);
+        return 0;
+    } catch (e) {
+        return -2;
+    }
+});
+#define HAVE_MHS_FETCH_URL 1
+
 #else  /* USE_WEB_INPUT */
 
 /*

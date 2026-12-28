@@ -654,7 +654,7 @@ A module `M.N` is looked for as the file `M/N.hs` (or `.lhs`, or `.hsc`, which i
 | `-aPATH` | Add `PATH` (colon separated) to the package search path |
 | `-a` | Clear the package search path |
 | `-PPKG` | Build package `PKG` from the given modules |
-| `-Q PKG [DIR]` | Install package `PKG`, optionally into `DIR` |
+| `-Q PKG [DIR]` | Install package `PKG` (local file, `http(s)://` URL, or `mhs:NAME`), optionally into `DIR` |
 | `-L[FILE\|PKG]` | List all modules of a package |
 | `-pFILE` | Preload a package |
 | `-tTARGET` | Select a target from `mhs.conf` (see [Targets](#targets)) |
@@ -698,6 +698,7 @@ With the `-C` flag the compiler writes its internal cache of compiled modules to
 * `MHSDIR` the directory where `lib/` and `src/runtime/` are expected to be.  By default this is found relative to the `mhs` binary.
 * `MHSCPPHS` command to use for `-XCPP`.  Defaults to the `cpphs` that comes with `mhs`, see [Preprocessor](#preprocessor).
 * `MHSHSC2HS` command to use for `.hsc` files.  Defaults to `hsc2hs`.
+* `MHSPKGURL` base URL for prebuilt packages installed via `mhs:NAME` or `:install`.  Overrides `packageRepoUrl` in `mhs.conf` (default `https://augustss.github.io/MicroHs-packages`).
 * `NO_COLOR` disables colored error messages.
 
 ## Interactive mode
@@ -725,6 +726,7 @@ Commands can be abbreviated to any unique prefix, e.g., `:t` for `:type`.
 | `:save [FILE]` | Save the current definitions to a file |
 | `:edit [FILE]` | Edit a file, or the location of the last error, and then reload |
 | `:find NAME` | Edit the file containing the definition of `NAME` |
+| `:install [PKG]` | Install a package (file, `http(s)://` URL, `mhs:NAME`, or bare `NAME`), or list available prebuilt packages if omitted |
 | `:! CMD` | Run a shell command |
 | `:set [OPT]` | Show the options, or set an option (see below) |
 | `:help`, `:?` | Show the commands |
@@ -820,7 +822,7 @@ node out.js
 ```
 The generated JavaScript file contains the WASM code embedded as a blob. Running via JavaScript/WASM is almost as fast as running natively.
 
-The `[mhs]` section of `mhs.conf` has the key `packageDbPath`, which is the default package search path.
+The `[mhs]` section of `mhs.conf` has the keys `packageDbPath` (the default package search path) and `packageRepoUrl` (the base URL for prebuilt packages, default `https://augustss.github.io/MicroHs-packages`, overridable via `MHSPKGURL`).
 
 ## Profiling
 
@@ -936,7 +938,12 @@ To avoid compiling everything from source every time, modules can be precompiled
 
 To build a package, use `mhs -Ppackage-name -opackage-name.pkg modules...`, where `modules...` are the modules to expose from the package.  Other modules that are needed are included automatically.
 
-To install a package, use `mhs -Q package-name.pkg [install-dir]`. If `install-dir` is left out, the package is installed in the default place.
+To install a package, use `mhs -Q PKG [install-dir]`, where `PKG` can be:
+* a local `.pkg` file, e.g., `mhs -Q package-name.pkg`
+* a URL (`http://...` or `https://...`), which downloads the `.pkg` file and installs it if all its dependencies are already installed (missing dependencies are an error)
+* `mhs:NAME` (or `mhs:NAME-VERSION`), which fetches the prebuilt package and any missing dependencies for the current `mhs` version from the package repository (`https://augustss.github.io/MicroHs-packages` by default)
+
+If `install-dir` is left out, the package is installed in the first writable directory in the package search path. On native systems fetching uses `curl`; in the web version (`web-mhs`) it uses the browser `fetch` API. Interactively, `:install PKG` does the same (bare `NAME` is treated as `mhs:NAME`, and `:install` with no argument lists available prebuilt packages).
 
 To list the modules in a package, use `mhs -Lpackage-name.pkg`.
 

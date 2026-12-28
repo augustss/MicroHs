@@ -14,6 +14,7 @@ import MicroHs.Ident(mkIdent, Ident, unIdent, isIdentChar, {-SLoc(..),-} slocIde
 import qualified MicroHs.IdentMap as M
 import MicroHs.List
 import MicroHs.Parse
+import MicroHs.PkgInstall(IndexEntry, installInteractive)
 import MicroHs.StateIO
 import MicroHs.SymTab(Entry(..), stEmpty, stKeysGlbU, stLookup)
 import MicroHs.Translate
@@ -47,7 +48,8 @@ data IState = IState {
   isCComp   :: (Int, TCState, TranslateMap),
   isHistory :: FilePath,
   isErrLine :: Int,
-  isErrFile :: FilePath
+  isErrFile :: FilePath,
+  isPkgIndex :: Maybe [IndexEntry]
   }
 
 -- To speed up interactive use, the state of the symbol table after
@@ -100,7 +102,7 @@ startIState flags mdls hist = do
                   , isSymbols = noSymbols, isStats = False, isCompStats = False
                   , isType = False, isColor = False
                   , isPrompt = "mhs> ", isPrompt2 = "mhs| ", isCComp = (-1, error "tcstate", translateMapEmpty)
-                  , isHistory = hist, isErrLine = 1, isErrFile = "" }
+                  , isHistory = hist, isErrLine = 1, isErrFile = "", isPkgIndex = Nothing }
 
 noSymbols :: Symbols
 noSymbols = (stEmpty, stEmpty)
@@ -266,6 +268,10 @@ commands =
     )
   , ("find NAME   find definition of NAME", \ line -> do
       finds line
+      return True
+    )
+  , ("install [P] install package (file, URL, or name; empty lists)", \ line -> do
+      installPkgCmd line
       return True
     )
   , ("help        this text", help
@@ -752,3 +758,13 @@ finds str = do
       reload
       return ()
     _ -> putStrLnI "Unknown location"
+
+installPkgCmd :: String -> I ()
+installPkgCmd line = do
+  flags <- gets isFlags
+  cash <- gets isCache
+  mindex <- gets isPkgIndex
+  res <- liftIO $ try $ installInteractive flags (getPkgs cash) mindex line
+  case res of
+    Left (e :: SomeException) -> err e
+    Right mindex' -> modify $ \ is -> is{ isPkgIndex = mindex' }

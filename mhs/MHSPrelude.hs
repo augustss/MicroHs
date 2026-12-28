@@ -43,6 +43,7 @@ module MHSPrelude(
   appendDot,
   wantGMP, wantImath, hasASM,
   compiledWithMhs,
+  mhsFetchURL,
   Int64,
   Word,
   HasCallStack,
@@ -100,6 +101,7 @@ import {-# SOURCE #-} Data.Typeable
 import Primitives(_wordSize, _isWindows)
 import Data.Text(Text)
 import Control.Exception(Exception, throw)
+import Foreign.C.String(CString, withCString)
 
 -- So we can detect mhs vs ghc
 _usingMhs :: Bool
@@ -130,6 +132,17 @@ hasASM = has_asm /= 0
 
 compiledWithMhs :: Bool
 compiledWithMhs = True
+
+-- Fetch a URL to a local file via the runtime (used on emscripten_web).
+-- Returns 0 on success, -1 if unsupported (caller should use curl),
+-- >0 for an HTTP error status, or -2 for a network/other error.
+foreign import ccall unsafe "mhs_fetch_url" c_fetch_url :: CString -> CString -> IO Int
+
+mhsFetchURL :: String -> FilePath -> IO Int
+mhsFetchURL url dst =
+  withCString url $ \ curl ->
+    withCString dst $ \ cdst ->
+      c_fetch_url curl cdst
 
 instance NFData (a -> b) where
   rnf f = seq f ()

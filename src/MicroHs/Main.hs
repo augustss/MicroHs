@@ -24,10 +24,10 @@ import MicroHs.Flags
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
 import MicroHs.Interactive
-import MicroHs.Lex(readInt)
 import MicroHs.List
 import MicroHs.MakeCArray
 import MicroHs.Package
+import MicroHs.PkgInstall
 import MicroHs.Translate
 import MicroHs.TypeCheck(TModule(..), showValueExport, showTypeExport, showTypeExportAssocs, TypeExport)
 --import MhsEval
@@ -127,7 +127,7 @@ longUsage = usage ++ "\nOptions:\n" ++ details
       \-PPKG              Build package PKG\n\
       \-pFILE             Pre-load package\n\
       \-pgmF CMD          Use CMD for the -F preprocessor\n\
-      \-Q PKG [DIR]       Install package PKG\n\
+      \-Q PKG [DIR]       Install package PKG (file, URL, or mhs:NAME)\n\
       \-q                 Decrease verbosity (flag can be repeated)\n\
       \-r                 Run directly\n\
       \-s                 Show compilation speed in lines/s\n\
@@ -288,14 +288,6 @@ mainNoCode flags amns = do
   t2 <- getTimeMilli
   when (verbose flags > 0) $
     putStrLn $ "Build time " ++ show (t2 - t1) ++ " ms"
-
-splitNameVer :: String -> (String, Version)
-splitNameVer s =
-  case span (\ c -> isDigit c || c == '.') (reverse s) of
-    (rver, '-':rname) | not (null is)  -> (reverse rname, makeVersion is)
-      where is = readVersion (reverse rver)
-    _ -> mhsError $ "package name not of the form name-version:" ++ show s
-  where readVersion = map readInt . words . map (\ c -> if c == '.' then ' ' else c)
 
 -- Take a file name of a package, or just a package name,
 -- return the full name of the package file.
@@ -521,39 +513,9 @@ mainCompileC flags pkgs infile = do
     putStrLn $ "C compilation         " ++ padLeft 6 (show (ct2-ct1)) ++ "ms"
 
 mainInstallPackage :: Flags -> [FilePath] -> IO ()
-mainInstallPackage flags [pkgfn, dir] = do
-  when (verbosityGT flags (-1)) $
-    putStrLn $ "Installing package " ++ pkgfn ++ " in " ++ dir
-  pkg <- readSerialized pkgfn
-  let pdir = dir </> packageDir
-      pkgout = unIdent (pkgName pkg) ++ "-" ++ showVersion (pkgVersion pkg) <.> packageSuffix
-  createDirectoryIfMissing True pdir
-  copyFileBS pkgfn (pdir </> pkgout)
-  let mk tm = do
-        let fn = dir </> moduleToFile (tModuleName tm) <.> packageTxtSuffix
-            dn = takeDirectory fn
-        when (verbosityGT flags 2) $
-          putStrLn $ "create " ++ fn
-        createDirectoryIfMissing True dn
-        writeFile fn pkgout
-  mapM_ mk (pkgExported pkg)
-mainInstallPackage flags [pkgfn] =
-  case pkgPaths flags of
-    [] -> mhsError "pkgPaths is empty"
-    frst:_ -> mainInstallPackage flags [pkgfn, frst]
+mainInstallPackage flags [pkgfn]      = void $ installPackageArg flags [] False Nothing Nothing pkgfn
+mainInstallPackage flags [pkgfn, dir] = void $ installPackageArg flags [] False (Just dir) Nothing pkgfn
 mainInstallPackage _ _ = mhsError usage
-
-findAllPackages :: Flags -> IO [(FilePath, [String])]
-findAllPackages flags = concat <$> mapM list (pkgPaths flags)
-  where list dir = do
-          let pdir = dir </> packageDir
-          ok <- doesDirectoryExist pdir
-          if ok then do
-            files <- getDirectoryContents pdir
-            let pkgs = [ b | f <- files, Just b <- [stripSuffix packageSuffix f] ]
-            return [(pdir, pkgs)]
-           else
-            return [(pdir, [])]
 
 mainListPackages :: Flags -> IO ()
 mainListPackages flags = mapM_ one =<< findAllPackages flags
@@ -637,6 +599,3 @@ expandEnv f ('$':cs) = do
   (repl ++) <$> expandEnv f rest
 expandEnv f (c:cs) =
   (c :) <$> expandEnv f cs
-
-copyFileBS :: FilePath -> FilePath -> IO ()
-copyFileBS src dst = BS.readFile src >>= BS.writeFile dst

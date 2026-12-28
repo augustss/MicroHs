@@ -296,6 +296,10 @@ typedef uintptr_t bits_t;       /* One word of bits */
 int GETRAW(void) { return -1; }
 #endif  /* !defined(GETRAW) */
 
+#if !defined(HAVE_MHS_FETCH_URL)
+int mhs_fetch_url(const char *url, const char *dest) { (void)url; (void)dest; return -1; }
+#endif  /* !defined(HAVE_MHS_FETCH_URL) */
+
 #if !defined(GETTIMEMICRO)
 value_t GETTIMEMICRO(void) { return 0; }
 #endif  /* !define(GETTIMEMICRO) */

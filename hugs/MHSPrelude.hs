@@ -203,6 +203,9 @@ hasASM = False
 compiledWithMhs :: Bool
 compiledWithMhs = False
 
+mhsFetchURL :: String -> FilePath -> IO Int
+mhsFetchURL _ _ = return (-1)
+
 -- A value of unknown type.
 type AnyType = Exts.Any
 

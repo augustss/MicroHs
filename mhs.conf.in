@@ -3,6 +3,9 @@
 --                 The path is expanded from the environment.
 --                 $MHSPKG is always the package directory relative
 --                 to the mhs binary, and $VERSION is the compiler version.
+--  packageRepoUrl base URL for prebuilt packages (default
+--                 https://augustss.github.io/MicroHs-packages,
+--                 overridable via the MHSPKGURL environment variable)
 [mhs]
 packageDbPath = "$MHSPKG:$HOME/.mcabal/mhs-$VERSION"
 

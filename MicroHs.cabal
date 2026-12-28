@@ -93,6 +93,7 @@ executable mhs
                        MicroHs.MakeCArray
                        MicroHs.Package
                        MicroHs.Parse
+                       MicroHs.PkgInstall
                        MicroHs.State
                        MicroHs.StateIO
                        MicroHs.SymTab
