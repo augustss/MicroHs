@@ -1739,7 +1739,29 @@ getUnsolved = do
   ctx <- gets (map snd . constraints)
   ctx' <- mapM derefUVar ctx
   putConstraints []
-  return $ nubBy eqEType ctx'
+  pruneSuperClasses ctx'
+
+-- Deduplicate constraints and drop any constraint entailed as a proper
+-- transitive superclass of another kept constraint.  Mostly to keep inferred
+-- types neat (e.g., Fractional a rather than (Fractional a, Num a)), with
+-- little runtime impact.
+pruneSuperClasses :: [EConstraint] -> T [EConstraint]
+pruneSuperClasses cs0 =
+  case nubBy eqEType cs0 of
+    cs@(_:_:_) -> do
+      let properSupers c = do
+            es <- expandDict (EVar dummyIdent) c
+            return [ cc | (_, [], [], cc, _) <- es, not (eqEType cc c) ]
+      csups <- mapM (\ c -> (\ sups -> (c, sups)) <$> properSupers c) cs
+      let keep [] = []
+          keep ((c, sups):rest) =
+            let rest' = keep rest
+            in  if any (any (eqEType c) . snd) rest' then
+                  rest'
+                else
+                  (c, sups) : filter (\ (c', _) -> not (any (eqEType c') sups)) rest'
+      return $ map fst (keep csups)
+    cs -> return cs
 
 addValueType :: EDef -> T ()
 addValueType adef = do
@@ -3276,8 +3298,8 @@ tcBindGrp' bs = do
        -- Generalize
        cs <- mapM (derefUVar . snd) =<< gets constraints
        -- find constraints involving the local tyvars
-       let ctx = nubBy eqEType $
-                 filter (\ c -> not $ null $ intersect qvs' (metaTvs [c])) cs
+       ctx <- pruneSuperClasses $
+              filter (\ c -> not $ null $ intersect qvs' (metaTvs [c])) cs
        let badCtx ct = maybe True ((/= 1) . length . snd) (getAppM ct)
                     || any (`notElem` qvs') (metaTvs [ct])
        if any badCtx ctx ||       -- temporary workaround for
@@ -3721,29 +3743,31 @@ expandDict' :: HasCallStack => [IdKind] -> [EConstraint] -> Expr -> EConstraint 
 expandDict' avks actx edict acc = do
   let
     (bvks, bctx, cc) = splitContext acc
-    (iCls, args) = getApp cc
     vks = avks ++ bvks
     ctx = actx ++ bctx
-  case getTupleConstr iCls of
-    Just _ -> do
-      concat <$> mapM (\ (i, a) -> expandDict' vks ctx (mkTupleSel i (length args) `EApp` edict) a) (zip [0..] args)
-    Nothing -> do
-      ct <- gets classTable
-      case M.lookup iCls ct of
+  case getAppM cc of
+    Nothing -> return [(edict, vks, ctx, cc, [])]
+    Just (iCls, args) ->
+      case getTupleConstr iCls of
+        Just _ ->
+          concat <$> mapM (\ (i, a) -> expandDict' vks ctx (mkTupleSel i (length args) `EApp` edict) a) (zip [0..] args)
         Nothing -> do
-          -- if iCls is a variable it's not in the class table, otherwise it's an error
-          when (isConIdent iCls) $
-            --impossible
-            -- XXX it seems we can get here, e.g., Control.Monad.Fail without Applicative import
-            impossiblePP (acc, iCls)
-          return [(edict, vks, ctx, cc, [])]
-        Just (ClassInfo iks sups _ _ fds) -> do
-          let
-            vs = map idKindIdent iks
-            sub = zip vs args
-            sups' = map (subst sub) sups
-          insts <- concat <$> mapM (\ (i, sup) -> expandDict' vks ctx (EVar (mkSuperSel iCls i) `EApp` edict) sup) (zip [1 ..] sups')
-          return $ (edict, vks, ctx, cc, fds) : insts
+          ct <- gets classTable
+          case M.lookup iCls ct of
+            Nothing -> do
+              -- if iCls is a variable it's not in the class table, otherwise it's an error
+              when (isConIdent iCls) $
+                --impossible
+                -- XXX it seems we can get here, e.g., Control.Monad.Fail without Applicative import
+                impossiblePP (acc, iCls)
+              return [(edict, vks, ctx, cc, [])]
+            Just (ClassInfo iks sups _ _ fds) -> do
+              let
+                vs = map idKindIdent iks
+                sub = zip vs args
+                sups' = map (subst sub) sups
+              insts <- concat <$> mapM (\ (i, sup) -> expandDict' vks ctx (EVar (mkSuperSel iCls i) `EApp` edict) sup) (zip [1 ..] sups')
+              return $ (edict, vks, ctx, cc, fds) : insts
 
 mkSuperSel :: HasCallStack =>
               Ident -> Int -> Ident
@@ -3800,7 +3824,8 @@ defaultOneTyVar tv = do
   old <- get             -- get entire old state
   let cvs = nub [ c | (_, EApp (EVar c) (EUVar tv')) <- constraints old, tv == tv' ]  -- all C v constraints
 --  traceM $ "defaultOneTyVar: cvs = " ++ show cvs
-  dvs <- getSuperClasses cvs                            -- add superclasses
+  dvs <- nub . concatMap (mapMaybe (\ (_, _, _, cc, _) -> fst <$> getAppM cc)) <$>
+         mapM (\ c -> expandDict (EVar dummyIdent) (EApp (EVar c) (EUVar tv))) cvs   -- add superclasses
 --  traceM $ "defaultOneTyVar: dvs = " ++ show dvs
   let oneCls c | Just ts <- M.lookup c (defaults old) =
         take 1 $ filter (\ t -> all (\ cc -> soluble cc t) cvs) ts
@@ -3817,26 +3842,6 @@ defaultOneTyVar tv = do
       setUVar tv ty
       solveConstraints
     _ -> return []        -- Nothing solved
-
--- The transitive closure of super-classes.
--- XXX Somewhat duplicated with expandDict
-getSuperClasses :: [Ident] -> T [Ident]
-getSuperClasses ais = do
-  ct <- gets classTable
-  let loop done [] = done
-      loop done (i:is) | i `elem` done = loop done is
-                       | otherwise = i :
-        case M.lookup i ct of
-          Nothing -> error $ "getSuperClasses: " ++ show i
-          Just (ClassInfo _ supers _ _ _) ->
-            loop (i:done) (concatMap flatten supers ++ is)
-      flatten a =
-        case getApp a of
-          (c, ts) ->
-            case getTupleConstr c of
-              Nothing -> [c]
-              Just _ -> concatMap flatten ts
-  return $ loop [] ais
 
 {-
 showInstInfo :: InstInfo -> String
