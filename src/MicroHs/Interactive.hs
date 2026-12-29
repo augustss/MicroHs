@@ -426,17 +426,15 @@ oneline aline = do
           [l] -> l
           ls' -> "{\n" ++ unlines (map ("  " ++) ls') ++ "}"
   stats <- gets isStats
-  let def lls = do
-        defTest <- tryCompile lls
+  let def ln = do
+        defTest <- tryCompileAuto ln
         case defTest of
-          Right _ -> do
-            updateLines (const lls)
+          Right _ -> updateLines (++ ln)
           Left  e -> err e
       expr ln = do
 --        t1 <- liftIO getTimeMilli
         flgs <- gets isFlags
-        ls <- gets isLines
-        exprTest <- tryCompile (ls ++ "\n" ++ mkItIO flgs stats ln)
+        exprTest <- tryCompileAuto ("\n" ++ mkItIO flgs stats ln)
         case exprTest of
           Right (m, _) -> do
             evalExpr ln m
@@ -445,27 +443,7 @@ oneline aline = do
             when (stats) $
               liftIO $ putStrLn $ "total " ++ show (t2 - t1) ++ "ms"
 -}
-          Left  e -> do
-            case fromException e of
-              Just (MhsUndefError _ _ i) | let u = unQualString i, i /= u -> do
-                -- We have an undefined qualified identifier.
-                -- Add a qualified import for the module (if it doesn't exist),
-                -- if that succeeds, rerun the expression.
-                let mdl = fromJust $ stripSuffix ("." ++ u) i
-                    imp = "import qualified " ++ mdl
-                if imp `elem` lines ls then
-                  -- Already imported
-                  err e
-                 else do
-                  let lls = ls ++ imp ++ "\n"
-                  defTest <- tryCompile lls
-                  case defTest of
-                    Right _ -> do
-                      -- Adding the import succeeded, so try again
-                      updateLines (const lls)
-                      expr ln
-                    Left  _ -> err e
-              _ -> err e
+          Left  e -> err e
   -- A small hack, if we import something we have already imported
   -- in exactly the same way, we just reload instead.  This is to avoid
   -- building up multiple imports.
@@ -475,13 +453,13 @@ oneline aline = do
     reload
    else
     -- First try to parse as a definition,
-    tryParse pTopModule (ls ++ line) def $ \ _ ->
+    tryParse pTopModule (ls ++ line) (const $ def line) $ \ _ ->
       -- if that fails, parse as an expression.
       tryParse pExprTop exprInput (const $ expr line) $ \ msg ->
         -- finally, try to strip an initial 'let' and parse as a definition
         let emsg = err' msg in
         case stripLet line of
-          Just line' -> tryParse pTopModule (ls ++ line') def $ const emsg
+          Just line' -> tryParse pTopModule (ls ++ line') (const $ def line') $ const emsg
           Nothing    -> emsg
 
 tryParse :: forall a . -- Show a =>
@@ -493,6 +471,36 @@ tryParse p s ok bad =
 
 tryCompile :: String -> I (Either SomeException ([LDef], TCState))
 tryCompile file = trySIO $ compile file
+
+-- Compile current lines plus a suffix, automatically adding qualified imports
+-- for undefined qualified identifiers (e.g. Data.Char.ord, Data.Ratio.Ratio).
+tryCompileAuto :: String -> I (Either SomeException ([LDef], TCState))
+tryCompileAuto extra = do
+  ls <- gets isLines
+  res <- tryCompile (ls ++ extra)
+  case res of
+    Right _ -> return res
+    Left  e ->
+      case fromException e of
+        Just (MhsUndefError _ _ i) | let u = unQualString i, i /= u -> do
+          -- We have an undefined qualified identifier.
+          -- Add a qualified import for the module (if it doesn't exist),
+          -- if that succeeds, retry compilation.
+          let mdl = fromJust $ stripSuffix ("." ++ u) i
+              imp = "import qualified " ++ mdl
+          if imp `elem` lines ls then
+            -- Already imported
+            return res
+           else do
+            let lls = ls ++ imp ++ "\n"
+            defTest <- tryCompile lls
+            case defTest of
+              Right _ -> do
+                -- Adding the import succeeded, so try again
+                updateLines (const lls)
+                tryCompileAuto extra
+              Left  _ -> return res
+        _ -> return res
 
 compile :: String -> I ([LDef], TCState)
 compile file = do
@@ -532,8 +540,7 @@ evalExpr ln cmdl = do
 
 showType :: String -> String -> I ()
 showType prefix line = do
-  ls <- gets isLines
-  res <- tryCompile (ls ++ "\n" ++ mkIt line)
+  res <- tryCompileAuto ("\n" ++ mkIt line)
   case res of
     Right (_, tcs) -> do
       case stLookup "" (mkIdent itName) (valueTable tcs) of
@@ -543,8 +550,7 @@ showType prefix line = do
 
 showKind :: String -> I ()
 showKind line = do
-  ls <- gets isLines
-  res <- tryCompile (ls ++ "\n" ++ mkTypeIt line)
+  res <- tryCompileAuto ("\n" ++ mkTypeIt line)
   case res of
     Right (_, tcs) -> do
       case stLookup "" (mkIdent itTypeName) (typeTable tcs) of
