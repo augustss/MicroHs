@@ -114,7 +114,7 @@ longUsage = usage ++ "\nOptions:\n" ++ details
       \-h                 Print usage\n\
       \--help             Print this message\n\
       \-Ixxx              Pass -Ixxx to cpphs\n\
-      \--info             Print information about the compiler, in the format of ghc --info\n\
+      \--info             Print information about the compiler\n\
       \-iPATH             Add PATH to module search path\n\
       \--interactive      Start interactive mode even with module arguments\n\
       \-l                 Show every time a module is loaded\n\
@@ -319,8 +319,7 @@ mainInfo flags = putStrLn $ " [" ++ intercalate "\n ," (map show info) ++ "\n ]"
       , ("Project version", mhsVersion)
       , ("Host platform", arch ++ "-unknown-" ++ os)
       , ("Target", target flags)
-      , ("Package search path", intercalate ":" $ pkgPaths flags)
-      ]
+      ] ++ [ ("Package directory", dir) | dir <- pkgPaths flags ]
 
 mainListPkg :: Flags -> FilePath -> IO ()
 mainListPkg flags "" = mainListPackages flags

@@ -642,7 +642,7 @@ A module `M.N` is looked for as the file `M/N.hs` (or `.lhs`, or `.hsc`, which i
 | `--help` | Print all flags |
 | `--version` | Print the version |
 | `--numeric-version` | Print just the version number |
-| `--info` | Print information about the compiler, as a list of pairs like `ghc --info` |
+| `--info` | Print information about the compiler, as a Haskell list of pairs |
 | `-v` | Increase verbosity (can be repeated) |
 | `-q` | Be quiet |
 | `-oFILE` | Output to `FILE`. If `FILE` ends in `.comb`, produce a combinator file. If it ends in `.c`, produce a C file. Otherwise compile the combinators together with the runtime system to produce an executable. Default is `out.comb`. |
