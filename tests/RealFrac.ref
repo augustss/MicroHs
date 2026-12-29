@@ -1,0 +1,19 @@
+(3,3,4,4,3,3,3)
+(5.0,5.0,5,5)
+Double before GC: ([],[])
+Float before GC: ([],[])
+Double after GC: ([],[])
+Float after GC: ([],[])
+truncD: dtoi
+floorD: \x1 -> dtoi (dfloor x1)
+ceilD: \x1 -> dtoi (dceil x1)
+roundD: \x1 -> dtoi (drint x1)
+truncF: ftoi
+truncD64: dtoI
+truncDW8: \x1 -> and 255 (dtoi x1)
+fromI64D: Itod
+fromW64D: Utod
+fromI64I: Itoi
+fromII64: itoI
+(Left arithmetic overflow,Left arithmetic overflow)
+True

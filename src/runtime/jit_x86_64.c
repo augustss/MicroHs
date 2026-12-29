@@ -76,8 +76,8 @@ static const struct { uint8_t code; const char *name; } ja_cond[JC_NUMCOND] = {
 };
 
 #define JA_TXT      96          /* max text length of one machine instruction */
-#define JA_MAXLINES 16          /* max machine instructions per jc_insn */
-#define JA_MAXBYTES 64          /* max bytes per jc_insn */
+#define JA_MAXLINES 24          /* max machine instructions per jc_insn */
+#define JA_MAXBYTES 96          /* max bytes per jc_insn */
 
 static const char *
 ja_regname(int r)
@@ -411,6 +411,18 @@ xa_jmp_short(struct xa_buf *b, int8_t rel)
   xa_b(b, 0xEB);
   xa_b(b, (uint8_t)rel);
   xa_end(b, "jmp +%d", (int)rel);
+}
+
+static void
+xa_patch_short(struct xa_buf *b, int jend, int line_idx, const char *mnem)
+{
+  int rel = b->len - jend;
+  if (rel < -128 || rel > 127)
+    jc_fail("short branch out of range");
+  if (b->out)
+    b->out[jend - 1] = (uint8_t)(int8_t)rel;
+  if (b->lines && line_idx < b->nlines)
+    snprintf(b->lines[line_idx].txt, JA_TXT, "%s +%d", mnem, rel);
 }
 
 static void
@@ -951,6 +963,76 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     }
     xa_mov_to_xmm(b, flt, i->a, XA_RCX);
     return;
+
+  case JI_FRINTZ:
+  case JI_FRINTM:
+  case JI_FRINTP:
+  case JI_FRINTN: {
+    /* Baseline SSE2 IEEE-754 trunc/floor/ceil/rint (exact, preserves -0.0/Inf/NaN). */
+    int xs = i->b, xd = i->a;
+    int xtmp = (xs != 1 && xd != 1) ? 1 : (xs != 2 && xd != 2) ? 2 : 0;
+    if (xd != xs)
+      xa_sse_rr(b, flt ? 0xF3 : 0xF2, 0x10, flt ? "movss" : "movsd", xd, xs);
+    xa_mov_from_xmm(b, flt, XA_RDX, xs);
+    if (flt) {
+      xa_mov32(b, XA_RCX, XA_RDX);
+      xa_shift_imm(b, false, 4, "shl", XA_RCX, 1);
+      xa_shift_imm(b, false, 5, "shr", XA_RCX, 24);
+      xa_alu32_ri(b, 7, "cmp", XA_RCX, 150);   /* 127 + 23 */
+    } else {
+      xa_mov64(b, XA_RCX, XA_RDX);
+      xa_shift_imm(b, true, 4, "shl", XA_RCX, 1);
+      xa_shift_imm(b, true, 5, "shr", XA_RCX, 53);
+      xa_alu32_ri(b, 7, "cmp", XA_RCX, 1075);  /* 1023 + 52 */
+    }
+    int l_big = b->nlines;
+    xa_jcc_short(b, 0x3, "ae", 0);
+    int j_big = b->len;
+    xa_begin(b);
+    xa_b(b, flt ? 0xF3 : 0xF2);
+    xa_rex(b, true, XA_RCX, 0, xs);
+    xa_b(b, 0x0F);
+    xa_b(b, i->op == JI_FRINTN ? 0x2D : 0x2C);
+    xa_modrm_reg(b, XA_RCX, xs);
+    xa_end(b, "%s rcx, xmm%d",
+           i->op == JI_FRINTN ? (flt ? "cvtss2si" : "cvtsd2si")
+                              : (flt ? "cvttss2si" : "cvttsd2si"), xs);
+    if (i->op == JI_FRINTM || i->op == JI_FRINTP) {
+      xa_cvtsi2fp(b, flt, xtmp, XA_RCX);
+      if (i->op == JI_FRINTM)
+        xa_sse_rr(b, flt ? 0 : 0x66, 0x2E, flt ? "ucomiss" : "ucomisd", xtmp, xs);
+      else
+        xa_sse_rr(b, flt ? 0 : 0x66, 0x2E, flt ? "ucomiss" : "ucomisd", xs, xtmp);
+      int l_adj = b->nlines;
+      xa_jcc_short(b, 0x6, "be", 0);
+      int j_adj = b->len;
+      xa_alu64_ri(b, i->op == JI_FRINTM ? 5 : 0, i->op == JI_FRINTM ? "sub" : "add", XA_RCX, 1);
+      xa_patch_short(b, j_adj, l_adj, "jbe");
+    }
+    xa_begin(b);
+    xa_rex(b, true, XA_RCX, 0, XA_RCX);
+    xa_b(b, 0x85);
+    xa_modrm_reg(b, XA_RCX, XA_RCX);
+    xa_end(b, "test rcx, rcx");
+    int l_zero = b->nlines;
+    xa_jcc_short(b, 0x4, "e", 0);
+    int j_zero = b->len;
+    xa_cvtsi2fp(b, flt, xd, XA_RCX);
+    int l_done = b->nlines;
+    xa_jmp_short(b, 0);
+    int j_done = b->len;
+    xa_patch_short(b, j_zero, l_zero, "je");
+    if (flt) {
+      xa_alu32_ri(b, 4, "and", XA_RDX, (int32_t)0x80000000u);
+    } else {
+      xa_shift_imm(b, true, 5, "shr", XA_RDX, 63);
+      xa_shift_imm(b, true, 4, "shl", XA_RDX, 63);
+    }
+    xa_mov_to_xmm(b, flt, xd, XA_RDX);
+    xa_patch_short(b, j_done, l_done, "jmp");
+    xa_patch_short(b, j_big, l_big, "jae");
+    return;
+  }
 
   case JI_SCVTF:
     xa_cvtsi2fp(b, flt, i->a, rb);

@@ -47,6 +47,7 @@ Catch
 DArith
 FArith
 RealFloat
+RealFrac
 Infix
 Class
 Eq

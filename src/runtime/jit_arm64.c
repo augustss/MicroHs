@@ -447,6 +447,22 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0x1E214000 | fty | ((uint32_t)i->b << 5) | i->a;
     TXT("fneg %s, %s", ja_fp(i->ty, i->a), ja_fp(i->ty, i->b));
     break;
+  case JI_FRINTN:
+    w = 0x1E244000 | fty | ((uint32_t)i->b << 5) | i->a;
+    TXT("frintn %s, %s", ja_fp(i->ty, i->a), ja_fp(i->ty, i->b));
+    break;
+  case JI_FRINTP:
+    w = 0x1E24C000 | fty | ((uint32_t)i->b << 5) | i->a;
+    TXT("frintp %s, %s", ja_fp(i->ty, i->a), ja_fp(i->ty, i->b));
+    break;
+  case JI_FRINTM:
+    w = 0x1E254000 | fty | ((uint32_t)i->b << 5) | i->a;
+    TXT("frintm %s, %s", ja_fp(i->ty, i->a), ja_fp(i->ty, i->b));
+    break;
+  case JI_FRINTZ:
+    w = 0x1E25C000 | fty | ((uint32_t)i->b << 5) | i->a;
+    TXT("frintz %s, %s", ja_fp(i->ty, i->a), ja_fp(i->ty, i->b));
+    break;
   case JI_SCVTF: case JI_UCVTF: /* F[i->a] := b, a 64 bit integer */
     w = (i->op == JI_SCVTF ? 0x9E220000 : 0x9E230000) | fty | (b << 5) | i->a;
     TXT("%s %s, x%u", i->op == JI_SCVTF ? "scvtf" : "ucvtf", ja_fp(i->ty, i->a), b);

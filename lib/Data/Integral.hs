@@ -7,6 +7,7 @@ import Control.Error
 import Data.Bool
 import Data.Enum_Class
 import Data.Eq
+import Data.Function((.))
 import Data.Integer_Type
 import Data.Num
 import Data.Ord
@@ -39,7 +40,7 @@ class (Real a, Enum a) => Integral a where
   divMod n d       =  if signum r == negate (signum d) then (q - 1, r + d) else qr
                         where qr@(q,r) = quotRem n d
   quotRem n d      = (quot n d, rem n d)
-  _fromIntegral x  = fromInteger (toInteger x)
+  _fromIntegral    = fromInteger . toInteger
   _gcd x y         =  gcd' (abs x) (abs y)
                         where gcd' a b = if b == 0 then a else gcd' b (a `rem` b)
 

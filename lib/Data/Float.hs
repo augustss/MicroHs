@@ -92,7 +92,7 @@ instance Enum Float where
   succ x = x + 1
   pred x = x - 1
   toEnum n = fromIntegral n
-  fromEnum = fromInteger . truncate
+  fromEnum = primFloatToInt
   -- NOTE: this intentionally differs from the Haskell Report.
   -- Use fractionalEnumFrom etc. to get the Report behavior.
   enumFrom = numericEnumFrom
@@ -109,10 +109,15 @@ instance Real Float where
       (m, e) -> toRational m * 2^^e
 
 instance RealFrac Float where
-  properFraction x =
-    let m = _floatToInteger x
-    in  primSeq m (fromInteger m, x - fromInteger m)
+  properFraction =
+    let tr = fromInteger . _floatToInteger
+    in  \ x ->
+          let n = tr x
+          in  primSeq n (n, x `primFloatSub` (primFloatTrunc x `primFloatAdd` 0.0))
   truncate = fromInteger . _floatToInteger
+  floor    = (fromInteger . _floatToInteger) . primFloatFloor
+  ceiling  = (fromInteger . _floatToInteger) . primFloatCeil
+  round    = (fromInteger . _floatToInteger) . primFloatRint
 
 instance Floating Float where
   pi     = 3.141592653589793

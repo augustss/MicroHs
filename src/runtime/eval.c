@@ -900,8 +900,10 @@ enum node_tag { D_NONE,
                 T_BINZ2, T_BINZ1, T_UNZ1,
                 T_ITOZ, T_UTOZ, T_I64TOZ, T_U64TOZ, T_FTOZ, T_DTOZ,
                 T_ISINT,
-                T_ITOF, T_I64TOF, T_FTOI, T_UTOF,
-                T_ITOD, T_I64TOD, T_DTOI, T_UTOD,
+                T_ITOF, T_I64TOF, T_U64TOF, T_FTOI, T_FTOI64, T_UTOF,
+                T_FTRUNC, T_FFLOOR, T_FCEIL, T_FRINT,
+                T_ITOD, T_I64TOD, T_U64TOD, T_DTOI, T_DTOI64, T_UTOD,
+                T_DTRUNC, T_DFLOOR, T_DCEIL, T_DRINT,
                 T_FTOD, T_DTOF,
                 T_ARR_ALLOC, T_ARR_COPY, T_ARR_SIZE, T_ARR_READ, T_ARR_WRITE, T_ARR_TRUNC, T_ARR_EQ,
                 T_RAISE, T_RNF,
@@ -1952,7 +1954,7 @@ struct engine {
 #endif  /* MAXSTACKDEPTH */
 #if GCRED
   counter_t       red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp;
-  counter_t       red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c, red_gck2, red_gcbb, red_gcz, red_gcr, red_ccb3, red_sel;
+  counter_t       red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c, red_gck2, red_gcbb, red_gcz, red_gcr, red_ccb3, red_sel, red_prim;
   counter_t       gc_post_max_depth;
   counter_t       gc_post_overflow;
   size_t          gc_post_len;
@@ -5440,8 +5442,16 @@ struct {
   { "d*", T_DMUL, 2, T_DMUL },
   { "d/", T_DDIV, 2 },
   { "dneg", T_DNEG, 1 },
+  { "dtrunc", T_DTRUNC, 1 },
+  { "dfloor", T_DFLOOR, 1 },
+  { "dceil", T_DCEIL, 1 },
+  { "drint", T_DRINT, 1 },
   { "itod", T_ITOD, 1 },
   { "Itod", T_I64TOD, 1 },
+#if WANT_INT64
+  { "Utod", T_U64TOD, 1 },
+  { "dtoI", T_DTOI64, 1 },
+#endif
   { "utod", T_UTOD, 1 },
   { "dtoi", T_DTOI, 1 },
   { "d==", T_DEQ, 2, T_DEQ },
@@ -5461,7 +5471,15 @@ struct {
   { "f*", T_FMUL, 2, T_FMUL },
   { "f/", T_FDIV, 2 },
   { "fneg", T_FNEG, 1 },
+  { "ftrunc", T_FTRUNC, 1 },
+  { "ffloor", T_FFLOOR, 1 },
+  { "fceil", T_FCEIL, 1 },
+  { "frint", T_FRINT, 1 },
   { "Itof", T_I64TOF, 1 },
+#if WANT_INT64
+  { "Utof", T_U64TOF, 1 },
+  { "ftoI", T_FTOI64, 1 },
+#endif
   { "itof", T_ITOF, 1 },
   { "utof", T_UTOF, 1 },
   { "ftoi", T_FTOI, 1 },
@@ -5732,6 +5750,136 @@ struct {
 #if GCRED
 static enum node_tag flip_ops[T_LAST_TAG+1];
 #endif
+
+#if GCRED || WANT_JIT
+/* Simplify unary primop composition f . g (and f (g x)) to a single primop
+ * (or T_I when it is the identity on the representation), avoiding intermediate
+ * Integer allocations and redundant conversions. */
+static INLINE enum node_tag
+compose_prim(enum node_tag f, enum node_tag g)
+{
+  (void)g;
+  switch (f) {
+#if WANT_GMP || WANT_IMATH
+  case T_ZTOI:
+    switch (g) {
+    case T_ITOZ:   case T_UTOZ:   return T_I;
+#if WANT_INT64
+    case T_I64TOZ:                return T_I64TOI;
+    case T_U64TOZ:                return T_U64TOU;
+#endif
+#if WANT_FLOAT32
+    case T_FTOZ:                  return T_FTOI;
+#endif
+#if WANT_FLOAT64
+    case T_DTOZ:                  return T_DTOI;
+#endif
+    default:                      return D_NONE;
+    }
+#if WANT_INT64
+  case T_ZTOI64:
+    switch (g) {
+    case T_ITOZ:                  return T_ITOI64;
+    case T_UTOZ:                  return T_UTOU64;
+    case T_I64TOZ: case T_U64TOZ: return T_I;
+#if WANT_FLOAT32
+    case T_FTOZ:                  return T_FTOI64;
+#endif
+#if WANT_FLOAT64
+    case T_DTOZ:                  return T_DTOI64;
+#endif
+    default:                      return D_NONE;
+    }
+#endif
+#if WANT_FLOAT32
+  case T_ZTOF:
+    switch (g) {
+    case T_ITOZ:                  return T_ITOF;
+    case T_UTOZ:                  return T_UTOF;
+#if WANT_INT64
+    case T_I64TOZ:                return T_I64TOF;
+    case T_U64TOZ:                return T_U64TOF;
+#endif
+    default:                      return D_NONE;
+    }
+#endif
+#if WANT_FLOAT64
+  case T_ZTOD:
+    switch (g) {
+    case T_ITOZ:                  return T_ITOD;
+    case T_UTOZ:                  return T_UTOD;
+#if WANT_INT64
+    case T_I64TOZ:                return T_I64TOD;
+    case T_U64TOZ:                return T_U64TOD;
+#endif
+    default:                      return D_NONE;
+    }
+#endif
+#if WANT_INT64
+  case T_I64TOZ:
+    return g == T_ITOI64 ? T_ITOZ : D_NONE;
+  case T_U64TOZ:
+    return g == T_UTOU64 ? T_UTOZ : D_NONE;
+#endif
+#if WANT_FLOAT32
+  case T_FTOZ:
+    return g == T_FTRUNC ? T_FTOZ : D_NONE;
+#endif
+#if WANT_FLOAT64
+  case T_DTOZ:
+    if (g == T_DTRUNC) return T_DTOZ;
+#if WANT_FLOAT32
+    if (g == T_FTOD) return T_FTOZ;
+#endif
+    return D_NONE;
+#endif
+#endif  /* WANT_GMP || WANT_IMATH */
+#if WANT_FLOAT64
+  case T_DTOI:
+    if (g == T_DTRUNC) return T_DTOI;
+#if WANT_FLOAT32
+    if (g == T_FTOD) return T_FTOI;
+#endif
+    return D_NONE;
+#if WANT_INT64
+  case T_DTOI64:
+    if (g == T_DTRUNC) return T_DTOI64;
+#if WANT_FLOAT32
+    if (g == T_FTOD) return T_FTOI64;
+#endif
+    return D_NONE;
+#endif
+#endif  /* WANT_FLOAT64 */
+#if WANT_FLOAT32
+  case T_FTOI:
+    return g == T_FTRUNC ? T_FTOI : D_NONE;
+#if WANT_INT64
+  case T_FTOI64:
+    return g == T_FTRUNC ? T_FTOI64 : D_NONE;
+#endif
+#endif  /* WANT_FLOAT32 */
+#if WANT_INT64
+  case T_I64TOI:
+  case T_U64TOU:
+    return (g == T_ITOI64 || g == T_UTOU64) ? T_I : D_NONE;
+#if WANT_FLOAT64
+  case T_I64TOD:
+    return g == T_ITOI64 ? T_ITOD : D_NONE;
+  case T_U64TOD:
+    return g == T_UTOU64 ? T_UTOD : D_NONE;
+#endif
+#if WANT_FLOAT32
+  case T_I64TOF:
+    return g == T_ITOI64 ? T_ITOF : D_NONE;
+  case T_U64TOF:
+    return g == T_UTOU64 ? T_UTOF : D_NONE;
+#endif
+#endif  /* WANT_INT64 */
+  default:
+    return D_NONE;
+  }
+}
+#endif  /* GCRED || WANT_JIT */
 
 /*
  * Use a hash table with open linear probing for the lookup of primpo names.
@@ -6541,14 +6689,57 @@ gc_reduce(struct engine *eng, NODEPTR n)
     gc_post_enqueue(eng, n);
     break;
   }
-  case T_B:
+  case T_B: {
+    NODEPTR x = indir(&ARG(fun));
     if (argt == T_I) {
       /* B x I --> x */
-      r = indir(&ARG(fun));
+      r = x;
       COUNT(eng->red_bxi);
       goto red;
     }
+    enum node_tag xt = get_XTAG(x);
+    enum node_tag c = compose_prim(xt, argt);
+    if (c != D_NONE) {
+      /* B f g --> c */
+      r = mk_TAG(c);
+      COUNT(eng->red_prim);
+      goto red;
+    }
+    if (xt == X_AP) {
+      NODEPTR xfun = indir(&FUN(x));
+      if (get_XTAG(xfun) == X_AP && get_XTAG(indir(&FUN(xfun))) == T_B) {
+        c = compose_prim(get_XTAG(indir(&ARG(x))), argt);
+        if (c != D_NONE) {
+          /* B (B h f) g --> h (if c == I) or B h c (in place, no allocation) */
+          COUNT(eng->red_prim);
+          if (c == T_I) {
+            r = indir(&ARG(xfun));
+            goto red;
+          }
+          FUN(n) = xfun;
+          ARG(n) = mk_TAG(c);
+          return NIL_NODEPTR;
+        }
+      }
+    }
+    if (argt == X_AP && funargt == X_AP) {
+      NODEPTR afun = indir(&FUN(arg));
+      if (get_XTAG(indir(&FUN(afun))) == T_B) {
+        c = compose_prim(xt, get_XTAG(indir(&ARG(afun))));
+        if (c != D_NONE) {
+          if (c == T_I) {
+            /* B f (B g h) --> h (since f . g == I) */
+            r = indir(&ARG(arg));
+            COUNT(eng->red_prim);
+            goto red;
+          }
+          /* B f (B g h) --> B c h (deferred post-mark; needs 1 cell). */
+          gc_post_enqueue(eng, n);
+        }
+      }
+    }
     break;
+  }
   case T_CCB:
     if (argt == T_I) {
       /* C'B x I --> x */
@@ -6745,6 +6936,22 @@ gc_reduce(struct engine *eng, NODEPTR n)
     }
     break;
   default:
+    if (argt == X_AP) {
+      enum node_tag c = compose_prim(funt, funargt);
+      if (c != D_NONE) {
+        NODEPTR x = indir(&ARG(arg));
+        COUNT(eng->red_prim);
+        if (c == T_I) {
+          /* f (g x) --> x */
+          r = x;
+          goto red;
+        }
+        /* f (g x) --> c x (in place, no allocation) */
+        FUN(n) = mk_TAG(c);
+        ARG(n) = x;
+        return NIL_NODEPTR;
+      }
+    }
     break;
   }
   return NIL_NODEPTR;
@@ -7338,10 +7545,11 @@ gc(struct engine *eng)
     eng->gc_post_max_depth = eng->gc_post_seen;
   if (eng->gc_post_len > 0) {
     /* Post-mark reductions that allocate 1-2 cells:
-     *   B' x y    --> B (x y)    (1 cell)
-     *   Z x y     --> K (x y)    (1 cell)
-     *   R x y     --> C y x      (1 cell)
-     *   C'B x y z --> B (x z) y  (2 cells)
+     *   B' x y      --> B (x y)    (1 cell)
+     *   Z x y       --> K (x y)    (1 cell)
+     *   R x y       --> C y x      (1 cell)
+     *   B f (B g h) --> B c h      (1 cell, where c = compose_prim(f, g))
+     *   C'B x y z   --> B (x z) y  (2 cells)
      */
     counter_t min_free = eng->params.heap_size / 25 + 64;
     for (size_t j = 0; j < eng->gc_post_len && eng->num_free > min_free; j++) {
@@ -7382,6 +7590,21 @@ gc(struct engine *eng)
         FUN(n) = cy;
         ARG(n) = x;
         COUNT(eng->red_gcr);
+      } else if (funfunt == T_B) {
+        NODEPTR arg = indir(&ARG(n));
+        if (get_XTAG(arg) != X_AP)
+          continue;
+        NODEPTR afun = indir(&FUN(arg));
+        if (get_XTAG(afun) != X_AP || get_XTAG(indir(&FUN(afun))) != T_B)
+          continue;
+        enum node_tag c = compose_prim(get_XTAG(indir(&ARG(fun))), get_XTAG(indir(&ARG(afun))));
+        if (c == D_NONE || c == T_I)
+          continue;
+        NODEPTR h = indir(&ARG(arg));
+        NODEPTR bc = gc_new_ap(eng, combB, mk_TAG(c));
+        FUN(n) = bc;
+        ARG(n) = h;
+        COUNT(eng->red_prim);
       } else if (funfunt == X_AP && get_XTAG(indir(&FUN(funfun))) == T_CCB) {
         NODEPTR y = indir(&ARG(fun));
         if (get_XTAG(y) == T_I)
@@ -10697,6 +10920,102 @@ new_mpz_d(struct engine *eng, double d)
 #endif  /* WANT_FLOAT64 || WANT_FLOAT32 */
 #endif  /* WANT_GMP || WANT_IMATH */
 
+#if WANT_FLOAT64
+static INLINE flt64_t mhs_dtrunc(flt64_t x) {
+#if WANT_MATH
+  return trunc(x);
+#else
+  if (!(x > -4503599627370496.0 && x < 4503599627370496.0))
+    return x;
+  int64_t n = (int64_t)x;
+  return n == 0 ? x * 0.0 : (flt64_t)n;
+#endif
+}
+static INLINE flt64_t mhs_dfloor(flt64_t x) {
+#if WANT_MATH
+  return floor(x);
+#else
+  if (!(x > -4503599627370496.0 && x < 4503599627370496.0))
+    return x;
+  int64_t n = (int64_t)x;
+  if ((flt64_t)n > x) n--;
+  return n == 0 ? x * 0.0 : (flt64_t)n;
+#endif
+}
+static INLINE flt64_t mhs_dceil(flt64_t x) {
+#if WANT_MATH
+  return ceil(x);
+#else
+  if (!(x > -4503599627370496.0 && x < 4503599627370496.0))
+    return x;
+  int64_t n = (int64_t)x;
+  if (x > (flt64_t)n) n++;
+  return n == 0 ? x * 0.0 : (flt64_t)n;
+#endif
+}
+static INLINE flt64_t mhs_drint(flt64_t x) {
+#if WANT_MATH
+  return rint(x);
+#else
+  if (!(x > -4503599627370496.0 && x < 4503599627370496.0))
+    return x;
+  int64_t n = (int64_t)x;
+  flt64_t r = x - (flt64_t)n;
+  if (r > 0.5 || (r == 0.5 && (n & 1))) n++;
+  else if (r < -0.5 || (r == -0.5 && (n & 1))) n--;
+  return n == 0 ? x * 0.0 : (flt64_t)n;
+#endif
+}
+#endif  /* WANT_FLOAT64 */
+
+#if WANT_FLOAT32
+static INLINE flt32_t mhs_ftrunc(flt32_t x) {
+#if WANT_MATH
+  return truncf(x);
+#else
+  if (!(x > -8388608.0f && x < 8388608.0f))
+    return x;
+  int32_t n = (int32_t)x;
+  return n == 0 ? x * 0.0f : (flt32_t)n;
+#endif
+}
+static INLINE flt32_t mhs_ffloor(flt32_t x) {
+#if WANT_MATH
+  return floorf(x);
+#else
+  if (!(x > -8388608.0f && x < 8388608.0f))
+    return x;
+  int32_t n = (int32_t)x;
+  if ((flt32_t)n > x) n--;
+  return n == 0 ? x * 0.0f : (flt32_t)n;
+#endif
+}
+static INLINE flt32_t mhs_fceil(flt32_t x) {
+#if WANT_MATH
+  return ceilf(x);
+#else
+  if (!(x > -8388608.0f && x < 8388608.0f))
+    return x;
+  int32_t n = (int32_t)x;
+  if (x > (flt32_t)n) n++;
+  return n == 0 ? x * 0.0f : (flt32_t)n;
+#endif
+}
+static INLINE flt32_t mhs_frint(flt32_t x) {
+#if WANT_MATH
+  return rintf(x);
+#else
+  if (!(x > -8388608.0f && x < 8388608.0f))
+    return x;
+  int32_t n = (int32_t)x;
+  flt32_t r = x - (flt32_t)n;
+  if (r > 0.5f || (r == 0.5f && (n & 1))) n++;
+  else if (r < -0.5f || (r == -0.5f && (n & 1))) n--;
+  return n == 0 ? x * 0.0f : (flt32_t)n;
+#endif
+}
+#endif  /* WANT_FLOAT32 */
+
 /* Reduce the primitive tag, which is at the head of the spine (n).
  * stk is the stack base of the calling evali. */
 ASM_EXTERN NOINLINE struct prim_res
@@ -10750,6 +11069,28 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 #endif
     }
 
+#if WANT_INT64
+  case T_U64TOF:
+    {
+    CHECK(1);
+    flt32_t rf = (flt32_t)(uint64_t)evalint64(eng, ARG(TOP(0)));
+    POP(1);
+    n = TOP(-1);
+    SETFLT(n, rf);
+    RET;
+    }
+
+  case T_FTOI64:
+    {
+    CHECK(1);
+    int64_t i = (int64_t)evalflt(eng, ARG(TOP(0)));
+    POP(1);
+    n = TOP(-1);
+    SETINT64(n, i);
+    RET;
+    }
+#endif
+
   case T_ITOF:
     {
     CHECK(1);
@@ -10777,6 +11118,22 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     POP(1);
     n = TOP(-1);
     SETINT(n, i);
+    RET;
+    }
+
+  case T_FTRUNC:
+  case T_FFLOOR:
+  case T_FCEIL:
+  case T_FRINT:
+    {
+    CHECK(1);
+    flt32_t xf = evalflt(eng, ARG(TOP(0)));
+    flt32_t rf = tag == T_FTRUNC ? mhs_ftrunc(xf) :
+                 tag == T_FFLOOR ? mhs_ffloor(xf) :
+                 tag == T_FCEIL  ? mhs_fceil(xf)  : mhs_frint(xf);
+    POP(1);
+    n = TOP(-1);
+    SETFLT(n, rf);
     RET;
     }
 
@@ -10836,6 +11193,26 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     SETDBL(n, rd);
     RET;
     }
+
+  case T_U64TOD:
+    {
+    CHECK(1);
+    flt64_t rd = (flt64_t)(uint64_t)evalint64(eng, ARG(TOP(0)));
+    POP(1);
+    n = TOP(-1);
+    SETDBL(n, rd);
+    RET;
+    }
+
+  case T_DTOI64:
+    {
+    CHECK(1);
+    int64_t i = (int64_t)evaldbl(eng, ARG(TOP(0)));
+    POP(1);
+    n = TOP(-1);
+    SETINT64(n, i);
+    RET;
+    }
 #endif
 
   case T_ITOD:
@@ -10865,6 +11242,22 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     POP(1);
     n = TOP(-1);
     SETINT(n, i);
+    RET;
+    }
+
+  case T_DTRUNC:
+  case T_DFLOOR:
+  case T_DCEIL:
+  case T_DRINT:
+    {
+    CHECK(1);
+    flt64_t xd = evaldbl(eng, ARG(TOP(0)));
+    flt64_t rd = tag == T_DTRUNC ? mhs_dtrunc(xd) :
+                 tag == T_DFLOOR ? mhs_dfloor(xd) :
+                 tag == T_DCEIL  ? mhs_dceil(xd)  : mhs_drint(xd);
+    POP(1);
+    n = TOP(-1);
+    SETDBL(n, rd);
     RET;
     }
 
@@ -15158,10 +15551,10 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter", flip=%"PRIcounter","
         " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter","
         " S'I=%"PRIcounter", B'I=%"PRIcounter", ZI=%"PRIcounter", ZK=%"PRIcounter", CI=%"PRIcounter", KI=%"PRIcounter","
-        " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter", K2=%"PRIcounter", B'2=%"PRIcounter", Z2=%"PRIcounter", R2=%"PRIcounter", sel=%"PRIcounter", C'B3=%"PRIcounter" (max=%"PRIcounter", ovf=%"PRIcounter")\n",
+        " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter", K2=%"PRIcounter", B'2=%"PRIcounter", Z2=%"PRIcounter", R2=%"PRIcounter", sel=%"PRIcounter", prim=%"PRIcounter", C'B3=%"PRIcounter" (max=%"PRIcounter", ovf=%"PRIcounter")\n",
         eng->red_a, eng->red_k, eng->red_i, eng->red_int, eng->red_flip, eng->red_bi, eng->red_bxi, eng->red_ccbi, eng->red_cc, eng->red_cci, eng->red_ccbbcp,
         eng->red_ssi, eng->red_bbi, eng->red_zi, eng->red_zk, eng->red_ci, eng->red_ki, eng->red_bk, eng->red_b_b, eng->red_c_c,
-        eng->red_gck2, eng->red_gcbb, eng->red_gcz, eng->red_gcr, eng->red_sel, eng->red_ccb3, eng->gc_post_max_depth, eng->gc_post_overflow);
+        eng->red_gck2, eng->red_gcbb, eng->red_gcz, eng->red_gcr, eng->red_sel, eng->red_prim, eng->red_ccb3, eng->gc_post_max_depth, eng->gc_post_overflow);
 #endif
 }
 #endif  /* WANT_STDIO */

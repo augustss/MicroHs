@@ -94,7 +94,7 @@ instance Enum Double where
   succ x = x + 1
   pred x = x - 1
   toEnum n = fromIntegral n
-  fromEnum = fromInteger . truncate
+  fromEnum = primDoubleToInt
   -- NOTE: this intentionally differs from the Haskell Report.
   -- Use fractionalEnumFrom etc. to get the Report behavior.
   enumFrom = numericEnumFrom
@@ -111,10 +111,15 @@ instance Real Double where
       (m, e) -> toRational m * 2^^e
 
 instance RealFrac Double where
-  properFraction x =
-    let m = _doubleToInteger x
-    in  primSeq m (fromInteger m, x - fromInteger m)
+  properFraction =
+    let tr = fromInteger . _doubleToInteger
+    in  \ x ->
+          let n = tr x
+          in  primSeq n (n, x `primDoubleSub` (primDoubleTrunc x `primDoubleAdd` 0.0))
   truncate = fromInteger . _doubleToInteger
+  floor    = (fromInteger . _doubleToInteger) . primDoubleFloor
+  ceiling  = (fromInteger . _doubleToInteger) . primDoubleCeil
+  round    = (fromInteger . _doubleToInteger) . primDoubleRint
 
 instance Floating Double where
   pi     = 3.141592653589793

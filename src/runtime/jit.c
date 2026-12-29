@@ -189,6 +189,7 @@ enum jc_iop {
   JI_FMOVFROM,                  /* a := the bits of F b */
   JI_FADD, JI_FSUB, JI_FMUL, JI_FDIV, /* F a := F b op F c */
   JI_FNEG,                      /* F a := - F b */
+  JI_FRINTZ, JI_FRINTM, JI_FRINTP, JI_FRINTN, /* F a := trunc/floor/ceil/rint(F b) */
   JI_SCVTF, JI_UCVTF,           /* F a := the signed, unsigned, integer b */
   JI_FCVTZS,                    /* a := F b as an integer, rounded towards 0 */
   JI_FCVT,                      /* F a := F b, which is of the other floating point type */
@@ -874,6 +875,23 @@ jc_dec(struct jc_exp *e)
     /* Anything else applied to arguments. */
     if (n == 0)
       return h;
+    if (n == 1) {
+      struct jc_exp *a = jc_dec(as[0]);
+      if (h->kind == JE_PRIM) {
+        enum node_tag f = jc_tag(h);
+        while (a->kind == JE_APP && a->a->kind == JE_PRIM) {
+          enum node_tag c = compose_prim(f, jc_tag(a->a));
+          if (c == D_NONE)
+            break;
+          if (c == T_I)
+            return a->b;
+          f = c;
+          h = jc_leaf(mk_TAG(c));
+          a = a->b;
+        }
+      }
+      return jc_app(h, a);
+    }
     for (int i = 0; i < n; i++)
       h = jc_app(h, jc_dec(as[i]));
     return h;
@@ -1077,7 +1095,7 @@ enum { JD_SQUOT, JD_SREM, JD_UQUOT, JD_UREM };
  * compiles to. */
 enum {
   JU_INT,                       /* code2 is the instruction */
-  JU_FNEG,
+  JU_FP1,                       /* code2 is the unary FP instruction */
   JU_FROM_SIGNED, JU_FROM_UNSIGNED, /* to floating point */
   JU_TO_INT,                    /* from floating point, of type ty2 */
   JU_FP_TO_FP,                  /* from type ty2 */
@@ -1138,14 +1156,24 @@ jc_prim(enum node_tag t)
   case T_INV:                    P(JP_ARITH1, JT_INT, JU_INT, JI_NOT);
   case T_NEG64:  case T_UNEG64:  P(JP_ARITH1, JT_INT64, JU_INT, JI_NEG);
   case T_INV64:                  P(JP_ARITH1, JT_INT64, JU_INT, JI_NOT);
-  case T_DNEG:                   P(JP_ARITH1, JT_DBL, JU_FNEG);
-  case T_FNEG:                   P(JP_ARITH1, JT_FLT, JU_FNEG);
+  case T_DNEG:                   P(JP_ARITH1, JT_DBL, JU_FP1, JI_FNEG);
+  case T_FNEG:                   P(JP_ARITH1, JT_FLT, JU_FP1, JI_FNEG);
+  case T_DTRUNC:                 P(JP_ARITH1, JT_DBL, JU_FP1, JI_FRINTZ);
+  case T_DFLOOR:                 P(JP_ARITH1, JT_DBL, JU_FP1, JI_FRINTM);
+  case T_DCEIL:                  P(JP_ARITH1, JT_DBL, JU_FP1, JI_FRINTP);
+  case T_DRINT:                  P(JP_ARITH1, JT_DBL, JU_FP1, JI_FRINTN);
+  case T_FTRUNC:                 P(JP_ARITH1, JT_FLT, JU_FP1, JI_FRINTZ);
+  case T_FFLOOR:                 P(JP_ARITH1, JT_FLT, JU_FP1, JI_FRINTM);
+  case T_FCEIL:                  P(JP_ARITH1, JT_FLT, JU_FP1, JI_FRINTP);
+  case T_FRINT:                  P(JP_ARITH1, JT_FLT, JU_FP1, JI_FRINTN);
   case T_ITOD:   case T_I64TOD:  P(JP_ARITH1, JT_DBL, JU_FROM_SIGNED);
-  case T_UTOD:                   P(JP_ARITH1, JT_DBL, JU_FROM_UNSIGNED);
+  case T_UTOD:   case T_U64TOD:  P(JP_ARITH1, JT_DBL, JU_FROM_UNSIGNED);
   case T_ITOF:   case T_I64TOF:  P(JP_ARITH1, JT_FLT, JU_FROM_SIGNED);
-  case T_UTOF:                   P(JP_ARITH1, JT_FLT, JU_FROM_UNSIGNED);
+  case T_UTOF:   case T_U64TOF:  P(JP_ARITH1, JT_FLT, JU_FROM_UNSIGNED);
   case T_DTOI:                   P(JP_ARITH1, JT_INT, JU_TO_INT, 0, JT_DBL);
+  case T_DTOI64:                 P(JP_ARITH1, JT_INT64, JU_TO_INT, 0, JT_DBL);
   case T_FTOI:                   P(JP_ARITH1, JT_INT, JU_TO_INT, 0, JT_FLT);
+  case T_FTOI64:                 P(JP_ARITH1, JT_INT64, JU_TO_INT, 0, JT_FLT);
   case T_DTOF:                   P(JP_ARITH1, JT_FLT, JU_FP_TO_FP, 0, JT_DBL);
   case T_FTOD:                   P(JP_ARITH1, JT_DBL, JU_FP_TO_FP, 0, JT_FLT);
   case T_ITOI64: case T_UTOU64:  P(JP_ARITH1, JT_INT64, JU_CAST);
@@ -1212,11 +1240,12 @@ jc_prim_arg_ty(enum node_tag op, struct jc_prim p, int arg_idx)
     case T_ITOD:   case T_UTOD:   case T_ITOF:   case T_UTOF:
     case T_ITOI64: case T_UTOU64: case T_TOFLT:
       return JT_INT;
-    case T_I64TOD: case T_I64TOF: case T_I64TOI: case T_U64TOU: case T_TODBL:
+    case T_I64TOD: case T_U64TOD: case T_I64TOF: case T_U64TOF:
+    case T_I64TOI: case T_U64TOU: case T_TODBL:
       return JT_INT64;
-    case T_DTOI:   case T_DTOF:   case T_FROMDBL:
+    case T_DTOI:   case T_DTOI64: case T_DTOF:   case T_FROMDBL:
       return JT_DBL;
-    case T_FTOI:   case T_FTOD:   case T_FROMFLT:
+    case T_FTOI:   case T_FTOI64: case T_FTOD:   case T_FROMFLT:
       return JT_FLT;
     default:
       return p.ty;
@@ -3609,9 +3638,9 @@ jc_expand(struct jc_block *b)
     case JU_INT:
       I_OP2(p.code2, JR_R0, JR_R0);
       break;
-    case JU_FNEG:
+    case JU_FP1:
       jc_if(JI_FMOVTO, ty, JF_0, JR_R0, 0);
-      jc_if(JI_FNEG, ty, JF_0, JF_0, 0);
+      jc_if(p.code2, ty, JF_0, JF_0, 0);
       jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
       break;
     case JU_FROM_SIGNED:

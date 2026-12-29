@@ -100,12 +100,24 @@ primFloatGE :: Float -> Float -> Bool
 primFloatGE = _primitive "f>="
 primFloatFromInt64 :: Int64 -> Float
 primFloatFromInt64 = _primitive "Itof"
+primFloatFromWord64 :: Word64 -> Float
+primFloatFromWord64 = _primitive "Utof"
 primFloatFromInt :: Int -> Float
 primFloatFromInt = _primitive "itof"
 primFloatFromWord :: Word -> Float
 primFloatFromWord = _primitive "utof"
 primFloatToInt :: Float -> Int
 primFloatToInt = _primitive "ftoi"
+primFloatToInt64 :: Float -> Int64
+primFloatToInt64 = _primitive "ftoI"
+primFloatTrunc :: Float -> Float
+primFloatTrunc = _primitive "ftrunc"
+primFloatFloor :: Float -> Float
+primFloatFloor = _primitive "ffloor"
+primFloatCeil :: Float -> Float
+primFloatCeil = _primitive "fceil"
+primFloatRint :: Float -> Float
+primFloatRint = _primitive "frint"
 
 primDoubleAdd :: Double -> Double -> Double
 primDoubleAdd  = _primitive "d+"
@@ -132,12 +144,24 @@ primDoubleGE :: Double -> Double -> Bool
 primDoubleGE = _primitive "d>="
 primDoubleFromInt64 :: Int64 -> Double
 primDoubleFromInt64 = _primitive "Itod"
+primDoubleFromWord64 :: Word64 -> Double
+primDoubleFromWord64 = _primitive "Utod"
 primDoubleFromInt :: Int -> Double
 primDoubleFromInt = _primitive "itod"
 primDoubleFromWord :: Word -> Double
 primDoubleFromWord = _primitive "utod"
 primDoubleToInt :: Double -> Int
 primDoubleToInt = _primitive "dtoi"
+primDoubleToInt64 :: Double -> Int64
+primDoubleToInt64 = _primitive "dtoI"
+primDoubleTrunc :: Double -> Double
+primDoubleTrunc = _primitive "dtrunc"
+primDoubleFloor :: Double -> Double
+primDoubleFloor = _primitive "dfloor"
+primDoubleCeil :: Double -> Double
+primDoubleCeil = _primitive "dceil"
+primDoubleRint :: Double -> Double
+primDoubleRint = _primitive "drint"
 
 primFloatToDouble :: Float -> Double
 primFloatToDouble = _primitive "ftod"
