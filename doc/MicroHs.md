@@ -1070,9 +1070,9 @@ Bracket abstraction (`Abstract`) removes all lambdas using `S`, `K`, and `I`. A 
 | `O`   | `O x y z w = w x y` | `B (B K) P` → `O` |
 | `Y`   | `Y x = x (Y x)` | recursive `let` |
 
-The runtime implements `Y x` by making the redex point to itself, so it builds a cyclic graph. A combinator that returns one of its arguments (e.g., `I`, `K`, and `A`) overwrites the redex with an indirection; the others overwrite it with the result, allocating cells for the new inner applications. The rewrites can increase the arity of an expression, so a few combinators also reduce when they have too few arguments, e.g., `B' x y = B (x y)` and `Z x y = K (x y)`. This keeps the sharing (full laziness) of the original code.
+The runtime implements `Y x` by making the redex point to itself, so it builds a cyclic graph. A combinator that returns one of its arguments (e.g., `I`, `K`, and `A`) overwrites the redex with an indirection; the others overwrite it with the result, allocating cells for the new inner applications. The rewrites can increase the arity of an expression, so the saturated `B'` and `Z` reductions update their 2-argument subexpression to share `x y`, while under-applied `B' x y` → `B (x y)`, `Z x y` → `K (x y)`, `K2 x y` → `K x`, `R x y` → `C y x`, and `C'B x y z` → `B (x z) y` are handled by GC reductions instead. This keeps the sharing (full laziness) of the original code.
 
-When the program has been loaded, the garbage collector also does some reductions that make the graph smaller, e.g., `I x` → `x` and `K x y` → `x`. A program can ask for this with `performGCWithReduction` from `System.Mem`.
+When the program has been loaded, the garbage collector also does reductions that make the graph smaller or preserve sharing, e.g., `I x` → `x`, `K x y` → `x`, `K2 x y` → `K x`, `B' x y` → `B (x y)`, `Z x y` → `K (x y)`, `R x y` → `C y x`, and `C'B x y z` → `B (x z) y`. A program can ask for this with `performGCWithReduction` from `System.Mem`.
 
 Besides combinators, the code contains literals, the data type combinators described below, and primitive operations such as `+`, `==`, `seq`, and the IO operations. The runtime lists them all in the `primops` table in `src/runtime/eval.c`.
 

@@ -80,8 +80,6 @@
 #define COMB_CONSTR0           ASM_MK_TAG(TAG_V_CONSTR)
 #define COMB_K                 ASM_MK_TAG(TAG_T_K)
 #define COMB_B                 ASM_MK_TAG(TAG_T_B)
-#define COMB_C                 ASM_MK_TAG(TAG_T_C)
-#define COMB_K2                ASM_MK_TAG(TAG_T_K2)
 #define COMB_IOBIND            ASM_MK_TAG(TAG_T_IO_BIND)
 
 #endif /* HAS_ASM */

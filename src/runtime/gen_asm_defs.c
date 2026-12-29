@@ -37,7 +37,7 @@ emit_defs(FILE *out)
     " * in src/runtime/eval.c:\n"
     " *   - enum node_tag values D_NONE..T_BSAPPENDDOT\n"
     " *   - pointer tag bit widths/values (PTR_TAG_*)\n"
-    " *   - fixed-layout prefix of struct engine (stack_ptr..heap_size, red_bb..red_ccb)\n"
+    " *   - fixed-layout prefix of struct engine (stack_ptr..heap_size)\n"
     " *   - struct node, struct case_arity, struct forptr, struct bytestring,\n"
     " *     struct final, enum fptype (FP_BSTR), struct jit_desc, struct jit_frame,\n"
     " *     struct prim_res, enum prim_next, enum rts_exn, BUMP_MAX_WORDS\n"
@@ -223,15 +223,6 @@ emit_defs(FILE *out)
   DEF(ASM_ENG_NEXT_SCAN_INDEX, offsetof(struct engine, next_scan_index));
   DEF(ASM_ENG_NUM_ALLOC,       offsetof(struct engine, num_alloc));
   DEF(ASM_ENG_HEAP_SIZE,       offsetof(struct engine, heap_size));
-#if GCRED
-  DEF(ASM_ENG_RED_BB,          offsetof(struct engine, red_bb));
-  DEF(ASM_ENG_RED_Z,           offsetof(struct engine, red_z));
-  DEF(ASM_ENG_RED_R,           offsetof(struct engine, red_r));
-  DEF(ASM_ENG_RED_K2,          offsetof(struct engine, red_k2));
-  DEF(ASM_ENG_RED_CCB,         offsetof(struct engine, red_ccb));
-#else
-#error "gen_asm_defs.c must be compiled with GCRED=1"
-#endif
 
   fprintf(out, "\n/* Struct layouts */\n");
   DEF(ASM_NODE_SIZE,           sizeof(struct node));

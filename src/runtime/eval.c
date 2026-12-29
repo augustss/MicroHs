@@ -1645,7 +1645,7 @@ static const struct rts_info rts_info_init = {
 #define BITS_PER_WORD (sizeof(bits_t) * 8)
 enum gc_red { gc_red_never, gc_red_startup, gc_red_pow2, gc_red_always };
 #if GCRED
-#define GC_CCB_MAX 256
+#define GC_POST_MAX 256
 #endif
 
 NORETURN void
@@ -1749,8 +1749,8 @@ struct engine {
    * WARNING: Do NOT reorder, change types of, or insert fields before the end of
    * this prefix without regenerating src/runtime/eval_asm_defs_<arch>.h via
    * `make gen-asm-defs` (verified by _Static_asserts when HAS_ASM=1).
-   * Keep this prefix free of OS/feature-dependent fields (except BUMP_ALLOC and
-   * the trailing GCRED counters) so offsets match across OSes and WANT_* configs.
+   * Keep this prefix free of OS/feature-dependent fields (except BUMP_ALLOC)
+   * so offsets match across OSes and WANT_* configs.
    */
   NODEPTR           *stack_ptr;     /* the top element */
 #if BUMP_ALLOC
@@ -1769,9 +1769,6 @@ struct engine {
   heapoffs_t         next_scan_index;
   counter_t          num_alloc;
   heapoffs_t         heap_size;     /* mirror of params.heap_size for asm */
-#if GCRED
-  counter_t          red_bb, red_z, red_r, red_k2, red_ccb;
-#endif  /* GCRED */
 
   struct engine_params params;      /* what the engine was created with */
   engine_id_t     id;               /* monotonic engine ID (MAIN_ENGINE_ID for the first) */
@@ -1910,7 +1907,7 @@ struct engine {
   counter_t       jit_code_bytes;   /* the size of their code */
   counter_t       jit_code_alloc;   /* the memory that is allocated for code now */
   counter_t       jit_micros;       /* the time spent in the compiler, in microseconds */
-  counter_t       num_jit_ccb3;     /* 3-arg C'B nodes rewritten before JIT compilation */
+  counter_t       num_jit_pap;      /* under-applied C'B/B'/Z nodes rewritten before JIT compilation */
   counter_t       num_thread_reap;
   counter_t       num_mvar_alloc;
   counter_t       num_mvar_free;
@@ -1946,12 +1943,12 @@ struct engine {
 #endif  /* MAXSTACKDEPTH */
 #if GCRED
   counter_t       red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp;
-  counter_t       red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c, red_ccb3;
-  counter_t       gc_ccb_max_depth;
-  counter_t       gc_ccb_overflow;
-  size_t          gc_ccb_len;
-  counter_t       gc_ccb_seen;
-  NODEPTR         gc_ccb_buf[GC_CCB_MAX];
+  counter_t       red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c, red_gck2, red_gcbb, red_gcz, red_gcr, red_ccb3;
+  counter_t       gc_post_max_depth;
+  counter_t       gc_post_overflow;
+  size_t          gc_post_len;
+  counter_t       gc_post_seen;
+  NODEPTR         gc_post_buf[GC_POST_MAX];
   int             do_gc_red;
 #endif  /* GCRED */
 #if WANT_SAMPLE
@@ -1976,12 +1973,6 @@ struct engine {
 #endif  /* WANT_JIT */
 #endif  /* WANT_SAMPLE */
 };
-
-#if GCRED
-#define GCRED_COUNT(x) COUNT(x)
-#else
-#define GCRED_COUNT(x) ((void)0)
-#endif
 
 /* The case arities of a virtual V_CASED, V_CASES, or V_LOOKS */
 static ALWAYS_INLINE struct case_arity *
@@ -5397,15 +5388,15 @@ struct {
   { "A", T_A, 2, T_K },
   { "S'", T_SS, 4 },
   { "P", T_P, 3 },
-  { "R", T_R, 2 },
+  { "R", T_R, 3 },
   { "I", T_I, 1 },
   { "S", T_S, 3 },
   { "U", T_U, 2 },
   { "Y", T_Y, 1 },
-  { "B'", T_BB, 2 },
-  { "Z", T_Z, 2 },
-  { "K2", T_K2, 2 },
-  { "C'B", T_CCB, 3 },
+  { "B'", T_BB, 4 },
+  { "Z", T_Z, 3 },
+  { "K2", T_K2, 3 },
+  { "C'B", T_CCB, 4 },
 /* primops */
   { "+", T_ADD, 2, T_ADD },
   { "-", T_SUB, 2, T_SUBR },
@@ -6043,11 +6034,23 @@ mark_mvar(struct engine *eng, struct mvar *mv)
 }
 
 #if GCRED
+static INLINE void
+gc_post_enqueue(struct engine *eng, NODEPTR n)
+{
+  eng->gc_post_seen++;
+  if (eng->gc_post_len < GC_POST_MAX)
+    eng->gc_post_buf[eng->gc_post_len++] = n;
+  else
+    eng->gc_post_overflow++;
+}
+
 /*
  * Try to do a reduction of the application node n during GC.
  * If one applies, n is turned into an indirection to the result, and the result is returned.
  * Otherwise NIL is returned.
- * All reductions just select an existing node or a combinator, so nothing is allocated.
+ * Most reductions select an existing node or rewrite n in place with no allocation;
+ * under-applied B' x y, Z x y, R x y, and C'B x y z (which allocate 1-2 cells)
+ * are queued in gc_post_buf and rewritten after marking completes.
  */
 static NOINLINE NODEPTR
 gc_reduce(struct engine *eng, NODEPTR n)
@@ -6072,6 +6075,94 @@ gc_reduce(struct engine *eng, NODEPTR n)
     r = indir(&ARG(fun));
     COUNT(eng->red_k);
     goto red;
+  case T_K2: {
+    /* K2 x y --> K x (in place, no allocation, drops y); K2 I y --> A */
+    NODEPTR x = indir(&ARG(fun));
+    COUNT(eng->red_gck2);
+    if (get_XTAG(x) == T_I) {
+      r = combA;
+      goto red;
+    }
+    FUN(n) = combK;
+    ARG(n) = x;
+    return NIL_NODEPTR;
+  }
+  case T_BB: {
+    NODEPTR x = indir(&ARG(fun));
+    if (get_XTAG(x) == T_I) {
+      /* B' I y --> B y (in place, no allocation) */
+      FUN(n) = combB;
+      ARG(n) = arg;
+      COUNT(eng->red_bbi);
+      return NIL_NODEPTR;
+    }
+    /* B' x y --> B (x y) (deferred post-mark; needs 1 cell). */
+    gc_post_enqueue(eng, n);
+    break;
+  }
+  case T_Z: {
+    NODEPTR x = indir(&ARG(fun));
+    enum node_tag xt = get_XTAG(x);
+    if (xt == T_I) {
+      /* Z I y --> K y (in place, no allocation) */
+      FUN(n) = combK;
+      ARG(n) = arg;
+      COUNT(eng->red_zi);
+      return NIL_NODEPTR;
+    }
+    if (xt == T_K) {
+      /* Z K y --> K2 y (in place, no allocation) */
+      FUN(n) = combK2;
+      ARG(n) = arg;
+      COUNT(eng->red_zk);
+      return NIL_NODEPTR;
+    }
+    /* Z x y --> K (x y) (deferred post-mark; needs 1 cell). */
+    gc_post_enqueue(eng, n);
+    break;
+  }
+  case T_R: {
+    /* R x y = C y x */
+    NODEPTR x = indir(&ARG(fun));
+    if (argt == T_I) {
+      /* R x I --> U x (in place, no allocation) */
+      FUN(n) = combU;
+      ARG(n) = x;
+      COUNT(eng->red_gcr);
+      return NIL_NODEPTR;
+    }
+    if (argt == T_C) {
+      /* R x C = C C x --> R x */
+      r = fun;
+      COUNT(eng->red_gcr);
+      goto red;
+    }
+    if (funargt == T_C) {
+      /* R x (C z) = C (C z) x --> z x (in place, no allocation) */
+      NODEPTR z = indir(&ARG(arg));
+      if (get_XTAG(z) == T_I) {
+        r = x;
+        COUNT(eng->red_gcr);
+        goto red;
+      }
+      if (is_AP(z)) {
+        FUN(n) = z;
+        ARG(n) = x;
+        COUNT(eng->red_gcr);
+        return NIL_NODEPTR;
+      }
+    }
+    if (flip_ops[argt] != D_NONE) {
+      /* R x op = C op x --> (flipped op) x (in place, no allocation) */
+      FUN(n) = mk_TAG(flip_ops[argt]);
+      ARG(n) = x;
+      COUNT(eng->red_gcr);
+      return NIL_NODEPTR;
+    }
+    /* R x y --> C y x (deferred post-mark; needs 1 cell). */
+    gc_post_enqueue(eng, n);
+    break;
+  }
   case T_B:
     if (argt == T_I) {
       /* B x I --> x */
@@ -6088,18 +6179,35 @@ gc_reduce(struct engine *eng, NODEPTR n)
       goto red;
     }
     break;
-  case X_AP:
+  case X_AP: {
+    enum node_tag fff = get_XTAG(indir(&FUN(funfun)));
+    if (fff == T_K2) {
+      /* K2 x y z --> x */
+      r = indir(&ARG(funfun));
+      COUNT(eng->red_gck2);
+      goto red;
+    }
+    if (fff == T_Z) {
+      /* Z x y z --> x y (in place, no allocation, drops z) */
+      NODEPTR x = indir(&ARG(funfun));
+      if (get_XTAG(x) == T_I) {
+        r = indir(&ARG(fun));
+        COUNT(eng->red_gcz);
+        goto red;
+      }
+      if (is_AP(x)) {
+        FUN(n) = x;
+        ARG(n) = indir(&ARG(fun));
+        COUNT(eng->red_gcz);
+        return NIL_NODEPTR;
+      }
+    }
     /* C'B x y z --> B (x z) y (deferred post-mark; needs 2 cells).
      * Skip y == I, since C'B x I --> x reduces fun directly. */
-    if (get_XTAG(indir(&FUN(funfun))) == T_CCB &&
-        get_XTAG(indir(&ARG(fun))) != T_I) {
-      eng->gc_ccb_seen++;
-      if (eng->gc_ccb_len < GC_CCB_MAX)
-        eng->gc_ccb_buf[eng->gc_ccb_len++] = n;
-      else
-        eng->gc_ccb_overflow++;
-    }
+    if (fff == T_CCB && get_XTAG(indir(&ARG(fun))) != T_I)
+      gc_post_enqueue(eng, n);
     break;
+  }
   default:
     break;
   }
@@ -6675,8 +6783,8 @@ gc(struct engine *eng)
   eng->gc_mark_time -= GETTIMEMILLI();
   mark_all_free(eng);
 #if GCRED
-  eng->gc_ccb_len = 0;
-  eng->gc_ccb_seen = 0;
+  eng->gc_post_len = 0;
+  eng->gc_post_seen = 0;
   if (eng->cur_parse_ctx) {
     eng->do_gc_red = 0;
   } else {
@@ -6803,35 +6911,68 @@ gc(struct engine *eng)
 
   eng->gc_scan_time -= GETTIMEMILLI();
 #if GCRED
-  if (eng->gc_ccb_seen > eng->gc_ccb_max_depth)
-    eng->gc_ccb_max_depth = eng->gc_ccb_seen;
-  if (eng->gc_ccb_len > 0) {
-    /* Post-mark C'B x y z --> B (x z) y reductions (each allocates 2 cells). */
+  if (eng->gc_post_seen > eng->gc_post_max_depth)
+    eng->gc_post_max_depth = eng->gc_post_seen;
+  if (eng->gc_post_len > 0) {
+    /* Post-mark reductions that allocate 1-2 cells:
+     *   B' x y    --> B (x y)    (1 cell)
+     *   Z x y     --> K (x y)    (1 cell)
+     *   R x y     --> C y x      (1 cell)
+     *   C'B x y z --> B (x z) y  (2 cells)
+     */
     counter_t min_free = eng->params.heap_size / 25 + 64;
-    for (size_t j = 0; j < eng->gc_ccb_len && eng->num_free > min_free; j++) {
-      NODEPTR n = eng->gc_ccb_buf[j];
+    for (size_t j = 0; j < eng->gc_post_len && eng->num_free > min_free; j++) {
+      NODEPTR n = eng->gc_post_buf[j];
       if (get_XTAG(n) != X_AP)
         continue;
       NODEPTR fun = indir(&FUN(n));
       if (get_XTAG(fun) != X_AP)
         continue;
       NODEPTR funfun = indir(&FUN(fun));
-      if (get_XTAG(funfun) != X_AP)
-        continue;
-      if (get_XTAG(indir(&FUN(funfun))) != T_CCB)
-        continue;
-      NODEPTR y = indir(&ARG(fun));
-      if (get_XTAG(y) == T_I)
-        continue;
-      NODEPTR x = indir(&ARG(funfun));
-      NODEPTR z = indir(&ARG(n));
-      NODEPTR xz = gc_new_ap(eng, x, z);
-      NODEPTR bxz = gc_new_ap(eng, combB, xz);
-      FUN(n) = bxz;
-      ARG(n) = y;
-      COUNT(eng->red_ccb3);
+      enum node_tag funfunt = get_XTAG(funfun);
+      if (funfunt == T_BB) {
+        NODEPTR x = indir(&ARG(fun));
+        if (get_XTAG(x) == T_I)
+          continue;
+        NODEPTR y = indir(&ARG(n));
+        NODEPTR xy = gc_new_ap(eng, x, y);
+        FUN(n) = combB;
+        ARG(n) = xy;
+        COUNT(eng->red_gcbb);
+      } else if (funfunt == T_Z) {
+        NODEPTR x = indir(&ARG(fun));
+        enum node_tag xt = get_XTAG(x);
+        if (xt == T_I || xt == T_K)
+          continue;
+        NODEPTR y = indir(&ARG(n));
+        NODEPTR xy = gc_new_ap(eng, x, y);
+        FUN(n) = combK;
+        ARG(n) = xy;
+        COUNT(eng->red_gcz);
+      } else if (funfunt == T_R) {
+        NODEPTR y = indir(&ARG(n));
+        enum node_tag yt = get_XTAG(y);
+        if (yt == T_I || yt == T_C || flip_ops[yt] != D_NONE)
+          continue;
+        NODEPTR x = indir(&ARG(fun));
+        NODEPTR cy = gc_new_ap(eng, combC, y);
+        FUN(n) = cy;
+        ARG(n) = x;
+        COUNT(eng->red_gcr);
+      } else if (funfunt == X_AP && get_XTAG(indir(&FUN(funfun))) == T_CCB) {
+        NODEPTR y = indir(&ARG(fun));
+        if (get_XTAG(y) == T_I)
+          continue;
+        NODEPTR x = indir(&ARG(funfun));
+        NODEPTR z = indir(&ARG(n));
+        NODEPTR xz = gc_new_ap(eng, x, z);
+        NODEPTR bxz = gc_new_ap(eng, combB, xz);
+        FUN(n) = bxz;
+        ARG(n) = y;
+        COUNT(eng->red_ccb3);
+      }
     }
-    eng->gc_ccb_len = 0;
+    eng->gc_post_len = 0;
     if (eng->num_marked > eng->max_num_marked)
       eng->max_num_marked = eng->num_marked;
   }
@@ -9784,22 +9925,13 @@ is_whnf(struct engine *eng, NODEPTR n)
   }
 }
 
-/* A case checks for as many arguments as the arity in primops[]; the
- * combinators that also reduce with fewer arguments check for more in their
- * other branch.  The arity of the other tags is in the node, see arity_virt. */
+/* A case checks for as many arguments as the arity in primops[].
+ * The arity of the other tags is in the node, see arity_virt. */
 static void
 check_arity(enum node_tag tag, int k)
 {
   if (tag <= T_FIRST_REAL_TAG || tag >= T_LAST_TAG || k == tag_arity[tag])
     return;
-  switch (tag) {
-  case T_BB: case T_Z: case T_R: case T_K2: case T_CCB:
-    if (k > tag_arity[tag])
-      return;
-    break;
-  default:
-    break;
-  }
 #if WANT_STDIO
   fprintf(stderr, "arity of %s: CHECK(%d), but primops[] says %d\n", TAGNAME(tag), k, (int)tag_arity[tag]);
 #endif
@@ -11879,13 +12011,6 @@ _Static_assert(offsetof(struct engine, free_map_nwords) == ASM_ENG_FREE_MAP_NWOR
 _Static_assert(offsetof(struct engine, next_scan_index) == ASM_ENG_NEXT_SCAN_INDEX, "ASM_ENG_NEXT_SCAN_INDEX (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, num_alloc) == ASM_ENG_NUM_ALLOC, "ASM_ENG_NUM_ALLOC (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, heap_size) == ASM_ENG_HEAP_SIZE, "ASM_ENG_HEAP_SIZE (run make gen-asm-defs)");
-#if GCRED
-_Static_assert(offsetof(struct engine, red_bb) == ASM_ENG_RED_BB, "ASM_ENG_RED_BB (run make gen-asm-defs)");
-_Static_assert(offsetof(struct engine, red_z) == ASM_ENG_RED_Z, "ASM_ENG_RED_Z (run make gen-asm-defs)");
-_Static_assert(offsetof(struct engine, red_r) == ASM_ENG_RED_R, "ASM_ENG_RED_R (run make gen-asm-defs)");
-_Static_assert(offsetof(struct engine, red_k2) == ASM_ENG_RED_K2, "ASM_ENG_RED_K2 (run make gen-asm-defs)");
-_Static_assert(offsetof(struct engine, red_ccb) == ASM_ENG_RED_CCB, "ASM_ENG_RED_CCB (run make gen-asm-defs)");
-#endif
 _Static_assert(offsetof(struct jit_desc, jd_code) == ASM_JIT_DESC_CODE, "JIT_DESC_CODE (run make gen-asm-defs)");
 _Static_assert(offsetof(struct jit_desc, jd_arity) == ASM_JIT_DESC_ARITY, "JIT_DESC_ARITY (run make gen-asm-defs)");
 _Static_assert(offsetof(struct jit_desc, jd_aux) == ASM_JIT_DESC_AUX, "JIT_DESC_AUX (run make gen-asm-defs)");
@@ -12215,18 +12340,14 @@ evali(struct engine *eng, NODEPTR an)
   case T_COMPILE:          CHKARG2; GOIND(y);                                             /* compile d x = *x */
   case T_Y:                CHKARG1; GOAP(x, n);                                           /* n@(Y x) = x n */
   case T_B:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP(x, mk_ap_node(p0, y, z)); }                              /* B x y z = x (y z) */
-  case T_BB:   if (!HASNARGS(4)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; GCRED_COUNT(eng->red_bb); GOAP(combB, mk_ap_node(p0, x, y));             /* B' x y = B (x y) */
-               } else {
-                 struct node *p0, *p1; ALLOC2(p0, p1);
+  /* Under-applied B' x y = B (x y) and Z x y = K (x y) rarely occur during
+   * evaluation, so they are handled by GC reductions (and JIT extraction) instead. */
+  case T_BB:   { struct node *p0, *p1; CHECK(4); ALLOC2(p0, p1);
                  NODEPTR bxy = TOP(1), p0n; p0n.node_ptr = p0; POPARG4;
                  FUN(bxy) = combB; ARG(bxy) = p0n;                                                                              /* share B' x y = B (x y) */
                  GOAP2_P(p0, x, y, mk_ap_node(p1, z, w));                                                                       /* B' x y z w = x y (z w) */
                }
-  case T_Z:    if (!HASNARGS(3)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; GCRED_COUNT(eng->red_z); GOAP(combK, mk_ap_node(p0, x, y));              /* Z x y = K (x y) */
-               } else {
-                 CHECK(3); NODEPTR zxy = TOP(1); POPARG3;
+  case T_Z:    { CHECK(3); NODEPTR zxy = TOP(1); POPARG3;
                  FUN(zxy) = combK; ARG(zxy) = n;                                                                                /* share Z x y = K (x y) */
                  GOAP(x, y);                                                                                                    /* Z x y z = x y */
                }
@@ -12235,20 +12356,14 @@ evali(struct engine *eng, NODEPTR an)
   case T_CC:   { struct node *p0, *p1; CHECK(4); ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, mk_ap_node(p1, y, w), z); }           /* C' x y z w = x (y w) z */
   t_p:
   case T_P:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP2_P(p0, z, x, y); }                                       /* P x y z = z x y */
-  case T_R:    if(!HASNARGS(3)) {
-                 struct node *p0; CHECK(2); ALLOC1(p0); POPARG2; GCRED_COUNT(eng->red_r); GOAP2_P(p0, combC, y, x);                       /* R x y = C y x */
-               } else {
-                 struct node *p0; ALLOC1(p0); POPARG3; GOAP2_P(p0, y, z, x);                                                   /* R x y z = y z x */
-               }
+  /* Under-applied R x y = C y x rarely occurs during evaluation,
+   * so it is handled by GC reductions instead. */
+  case T_R:    { struct node *p0; CHECK(3); ALLOC1(p0); POPARG3; GOAP2_P(p0, y, z, x); }                                       /* R x y z = y z x */
   case T_O:    { struct node *p0; CHECK(4); ALLOC1(p0); POPARG4; GOAP2_P(p0, w, x, y); }                                       /* O x y z w = w x y */
-  case T_K2:   if (!HASNARGS(3)) {
-                           CHKARG2; GCRED_COUNT(eng->red_k2); GOAP(combK, x); } else {               /* K2 x y = K x */
-                           CHKARG3; GOIND(x); }                                           /* K2 x y z = *x */
-  case T_CCB:  if (!HASNARGS(4)) {
-                 struct node *p0, *p1; CHECK(3); ALLOC2(p0, p1); POPARG3; GCRED_COUNT(eng->red_ccb); GOAP2_P(p0, combB, mk_ap_node(p1, x, z), y); /* C'B x y z = B (x z) y */
-               } else {
-                 struct node *p0, *p1; ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, z, mk_ap_node(p1, y, w));                       /* C'B x y z w = x z (y w) */
-               }
+  /* Under-applied K2 x y = K x and C'B x y z = B (x z) y rarely occur during
+   * evaluation, so they are handled by GC reductions (and JIT extraction) instead. */
+  case T_K2:   { CHKARG3; GOIND(x); }                                                           /* K2 x y z = *x */
+  case T_CCB:  { struct node *p0, *p1; CHECK(4); ALLOC2(p0, p1); POPARG4; GOAP2_P(p0, x, z, mk_ap_node(p1, y, w)); } /* C'B x y z w = x z (y w) */
 
     /*
      * Strict primitives require evaluating the arguments before we can proceed.
@@ -13961,8 +14076,8 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   PRINT("%"PCOMMA"15"PRIcounter" reductions (%"PCOMMA".1f Mred/s)\n", eng->num_reductions, eng->num_reductions / ((double)eng->run_time / 1000) / 1000000);
   PRINT("%"PCOMMA"15"PRIcounter" yields (%"PCOMMA""PRIcounter" resched)\n", eng->num_yield, eng->num_resched);
 #if WANT_JIT
-  PRINT("%"PCOMMA"15"PRIcounter" functions compiled (%"PCOMMA""PRIcounter" bytes of code, %"PCOMMA""PRIcounter" C'B3 rewrites)\n",
-        eng->num_jit_funs, eng->jit_code_bytes, eng->num_jit_ccb3);
+  PRINT("%"PCOMMA"15"PRIcounter" functions compiled (%"PCOMMA""PRIcounter" bytes of code, %"PCOMMA""PRIcounter" PAP rewrites)\n",
+        eng->num_jit_funs, eng->jit_code_bytes, eng->num_jit_pap);
 #endif  /* WANT_JIT */
   PRINT("%"PCOMMA"15"PRIcounter" array alloc\n", eng->num_arr_alloc);
   PRINT("%"PCOMMA"15"PRIcounter" array free\n", eng->num_arr_free);
@@ -14019,12 +14134,10 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter", flip=%"PRIcounter","
         " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter","
         " S'I=%"PRIcounter", B'I=%"PRIcounter", ZI=%"PRIcounter", ZK=%"PRIcounter", CI=%"PRIcounter", KI=%"PRIcounter","
-        " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter", C'B3=%"PRIcounter" (max=%"PRIcounter", ovf=%"PRIcounter")\n",
+        " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter", K2=%"PRIcounter", B'2=%"PRIcounter", Z2=%"PRIcounter", R2=%"PRIcounter", C'B3=%"PRIcounter" (max=%"PRIcounter", ovf=%"PRIcounter")\n",
         eng->red_a, eng->red_k, eng->red_i, eng->red_int, eng->red_flip, eng->red_bi, eng->red_bxi, eng->red_ccbi, eng->red_cc, eng->red_cci, eng->red_ccbbcp,
         eng->red_ssi, eng->red_bbi, eng->red_zi, eng->red_zk, eng->red_ci, eng->red_ki, eng->red_bk, eng->red_b_b, eng->red_c_c,
-        eng->red_ccb3, eng->gc_ccb_max_depth, eng->gc_ccb_overflow);
-  PRINT(" special reductions B'=%"PRIcounter" K2=%"PRIcounter" C'B=%"PRIcounter", Z=%"PRIcounter", R=%"PRIcounter"\n",
-        eng->red_bb, eng->red_k2, eng->red_ccb, eng->red_z, eng->red_r);
+        eng->red_gck2, eng->red_gcbb, eng->red_gcz, eng->red_gcr, eng->red_ccb3, eng->gc_post_max_depth, eng->gc_post_overflow);
 #endif
 }
 #endif  /* WANT_STDIO */

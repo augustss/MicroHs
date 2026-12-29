@@ -6,7 +6,7 @@
  * in src/runtime/eval.c:
  *   - enum node_tag values D_NONE..T_BSAPPENDDOT
  *   - pointer tag bit widths/values (PTR_TAG_*)
- *   - fixed-layout prefix of struct engine (stack_ptr..heap_size, red_bb..red_ccb)
+ *   - fixed-layout prefix of struct engine (stack_ptr..heap_size)
  *   - struct node, struct case_arity, struct forptr, struct bytestring,
  *     struct final, enum fptype (FP_BSTR), struct jit_desc, struct jit_frame,
  *     struct prim_res, enum prim_next, enum rts_exn, BUMP_MAX_WORDS
@@ -190,11 +190,6 @@
 #define ASM_ENG_NEXT_SCAN_INDEX    96
 #define ASM_ENG_NUM_ALLOC          104
 #define ASM_ENG_HEAP_SIZE          112
-#define ASM_ENG_RED_BB             120
-#define ASM_ENG_RED_Z              128
-#define ASM_ENG_RED_R              136
-#define ASM_ENG_RED_K2             144
-#define ASM_ENG_RED_CCB            152
 
 /* Struct layouts */
 #define ASM_NODE_SIZE              16

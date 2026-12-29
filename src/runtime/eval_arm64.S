@@ -153,15 +153,6 @@ SYM(\name):
     b.ne \fail
 .endm
 
-/* Increment a per-engine 64-bit GCRED counter (clobbers x9). */
-.macro INC_COUNTER off
-#if GCRED
-    ldr  x9, [reng, #\off]
-    add  x9, x9, #1
-    str  x9, [reng, #\off]
-#endif
-.endm
-
 /* =========================================================================
  * C-ABI entry point: NODEPTR evali(struct engine *eng, NODEPTR an)
  * ========================================================================= */
@@ -406,48 +397,32 @@ L_op_T_B:
     SETCELL rn, x1, x10               /* n  = (x p0) */
     b    L_evala_top
 
-/* B' x y z w = x y (z w)  |  B' x y = B (x y) */
+/* B' x y z w = x y (z w)
+ * Under-applied B' x y = B (x y) is handled by GC reductions instead. */
 L_op_T_BB:
-    sub  x8, rstk, rstack_ptr
-    cmp  x8, #(4 * 8)
-    b.lt L_op_T_BB_2
+    CHECK 4
     ALLOC2 T_BB
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), TOP(1) */
     ldr  x10, [rstack_ptr, #16]
-    ldr  x11, [rstack_ptr, #24]   /* TOP(2), n = TOP(3) */
+    ldr  x11, [rstack_ptr, #24]        /* TOP(2), n = TOP(3) */
     add  rstack_ptr, rstack_ptr, #16   /* POP(4 - 2) */
     ldr  rn,  [x8, #8]                 /* x */
     ldr  x12, [x9, #8]                 /* y */
     ldr  x13, [x10, #8]                /* z */
     ldr  x14, [x11, #8]                /* w */
-    SETCELL x13, x14, x2                /* p1 = (z w) */
+    SETCELL x13, x14, x2               /* p1 = (z w) */
     SETCELL rn, x12, x1                /* p0 = (x y) */
     mov  w15, #COMB_B
     SETCELL x15, x1, x9                /* TOP(1) = (B p0), share (x y) */
-    SETCELL x1, x2, x11               /* n  = (p0 p1) */
+    SETCELL x1, x2, x11                /* n  = (p0 p1) */
     str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
     b    L_evala_top
-L_op_T_BB_2:
-    cmp  x8, #(2 * 8)
-    b.lt L_evala_ret
-    ALLOC1 T_BB_2
-    INC_COUNTER ASM_ENG_RED_BB
-    ldr  x8, [rstack_ptr]
-    ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1) */
-    add  rstack_ptr, rstack_ptr, #8    /* POP(2 - 1) */
-    ldr  x10, [x8, #8]                 /* x */
-    ldr  x11, [x9, #8]                 /* y */
-    SETCELL x10, x11, x1                /* p0 = (x y) */
-    mov  rn_w, #COMB_B
-    SETCELL rn, x1, x9                /* n = (B p0) */
-    b    L_evala_top
 
-/* Z x y z = x y  |  Z x y = K (x y) */
+/* Z x y z = x y
+ * Under-applied Z x y = K (x y) is handled by GC reductions instead. */
 L_op_T_Z:
-    sub  x8, rstk, rstack_ptr
-    cmp  x8, #(3 * 8)
-    b.lt L_op_T_Z_2
+    CHECK 3
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), TOP(1) */
     ldr  x10, [rstack_ptr, #16]        /* n = TOP(2) */
@@ -457,20 +432,6 @@ L_op_T_Z:
     mov  w12, #COMB_K
     SETCELL x12, x10, x9               /* TOP(1) = (K n), share (x y) */
     SETCELL rn, x11, x10               /* n = (x y) */
-    b    L_evala_top
-L_op_T_Z_2:
-    cmp  x8, #(2 * 8)
-    b.lt L_evala_ret
-    ALLOC1 T_Z_2
-    INC_COUNTER ASM_ENG_RED_Z
-    ldr  x8, [rstack_ptr]
-    ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1) */
-    add  rstack_ptr, rstack_ptr, #8    /* POP(2 - 1) */
-    ldr  x10, [x8, #8]                 /* x */
-    ldr  x11, [x9, #8]                 /* y */
-    SETCELL x10, x11, x1                /* p0 = (x y) */
-    mov  rn_w, #COMB_K
-    SETCELL rn, x1, x9                /* n = (K p0) */
     b    L_evala_top
 
 /* C x y z = x z y  (also IO.>>=) */
@@ -524,11 +485,9 @@ L_op_T_P:
     str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
     b    L_evala_top
 
-/* R x y z = y z x  |  R x y = C y x */
+/* R x y z = y z x  (under-applied R x y = C y x is handled by GC reductions) */
 L_op_T_R:
-    sub  x8, rstk, rstack_ptr
-    cmp  x8, #(3 * 8)
-    b.lt L_op_T_R_2
+    CHECK 3
     ALLOC1 T_R
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), TOP(1) */
@@ -539,20 +498,6 @@ L_op_T_R:
     ldr  x12, [x10, #8]                /* z */
     SETCELL rn, x12, x1                /* p0 = (y z) */
     SETCELL x1, x11, x10               /* n  = (p0 x) */
-    str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
-    b    L_evala_top
-L_op_T_R_2:
-    cmp  x8, #(2 * 8)
-    b.lt L_evala_ret
-    ALLOC1 T_R_2
-    INC_COUNTER ASM_ENG_RED_R
-    ldr  x8, [rstack_ptr]
-    ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1); POP(2 - 2) */
-    ldr  x10, [x8, #8]                 /* x */
-    ldr  x11, [x9, #8]                 /* y */
-    mov  rn_w, #COMB_C
-    SETCELL rn, x11, x1                /* p0 = (C y) */
-    SETCELL x1, x10, x9                /* n  = (p0 x) */
     str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
     b    L_evala_top
 
@@ -572,65 +517,32 @@ L_op_T_O:
     str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
     b    L_evala_top
 
-/* K2 x y z = *x  |  K2 x y = K x */
+/* K2 x y z = *x  (under-applied K2 x y = K x is handled by GC reductions) */
 L_op_T_K2:
-    sub  x8, rstk, rstack_ptr
-    cmp  x8, #(3 * 8)
-    b.lt L_op_T_K2_2
+    CHECK 3
     ldr  x8, [rstack_ptr]              /* TOP(0) */
     ldr  x9, [rstack_ptr, #16]         /* n = TOP(2) */
     add  rstack_ptr, rstack_ptr, #24   /* POP(3) */
     ldr  rn, [x8, #8]                  /* x */
-    SETCELL rdind_tag, rn, x9           /* SETIND(n, x) */
-    b    L_evala_top
-L_op_T_K2_2:
-    cmp  x8, #(2 * 8)
-    b.lt L_evala_ret
-    INC_COUNTER ASM_ENG_RED_K2
-    ldr  x8, [rstack_ptr]
-    ldr  x9, [rstack_ptr, #8]          /* TOP(0), n = TOP(1) */
-    add  rstack_ptr, rstack_ptr, #8    /* POP(2 - 1) */
-    ldr  x10, [x8, #8]                 /* x */
-    mov  rn_w, #COMB_K
-    SETCELL rn, x10, x9                /* n = (K x) */
+    SETCELL rdind_tag, rn, x9          /* SETIND(n, x) */
     b    L_evala_top
 
-/* C'B x y z w = x z (y w)  |  C'B x y z = B (x z) y */
+/* C'B x y z w = x z (y w)  (under-applied C'B x y z = B (x z) y is handled by GC reductions) */
 L_op_T_CCB:
-    sub  x8, rstk, rstack_ptr
-    cmp  x8, #(4 * 8)
-    b.lt L_op_T_CCB_3
+    CHECK 4
     ALLOC2 T_CCB
     ldr  x8, [rstack_ptr]
     ldr  x9, [rstack_ptr, #8]          /* TOP(0), TOP(1) */
     ldr  x10, [rstack_ptr, #16]
-    ldr  x11, [rstack_ptr, #24]   /* TOP(2), n = TOP(3) */
+    ldr  x11, [rstack_ptr, #24]        /* TOP(2), n = TOP(3) */
     add  rstack_ptr, rstack_ptr, #16   /* POP(4 - 2) */
     ldr  rn,  [x8, #8]                 /* x */
     ldr  x12, [x9, #8]                 /* y */
     ldr  x13, [x10, #8]                /* z */
     ldr  x14, [x11, #8]                /* w */
-    SETCELL x12, x14, x2                /* p1 = (y w) */
+    SETCELL x12, x14, x2               /* p1 = (y w) */
     SETCELL rn, x13, x1                /* p0 = (x z) */
-    SETCELL x1, x2, x11               /* n  = (p0 p1) */
-    str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
-    b    L_evala_top
-L_op_T_CCB_3:
-    cmp  x8, #(3 * 8)
-    b.lt L_evala_ret
-    ALLOC2 T_CCB_3
-    INC_COUNTER ASM_ENG_RED_CCB
-    ldr  x8, [rstack_ptr]
-    ldr  x9, [rstack_ptr, #8]          /* TOP(0), TOP(1) */
-    ldr  x10, [rstack_ptr, #16]        /* n = TOP(2) */
-    add  rstack_ptr, rstack_ptr, #8    /* POP(3 - 2) */
-    ldr  x11, [x8, #8]                 /* x */
-    ldr  x12, [x9, #8]                 /* y */
-    ldr  x13, [x10, #8]                /* z */
-    SETCELL x11, x13, x2                /* p1 = (x z) */
-    mov  rn_w, #COMB_B
-    SETCELL rn, x2, x1                /* p0 = (B p1) */
-    SETCELL x1, x12, x10               /* n  = (p0 y) */
+    SETCELL x1, x2, x11                /* n  = (p0 p1) */
     str  x1,  [rstack_ptr]             /* TOP(0) = p0 */
     b    L_evala_top
 
@@ -1893,16 +1805,12 @@ DEF_ALLOC_STUB T_S,       L_alloc2_slow
 DEF_ALLOC_STUB T_SS,      L_alloc3_slow
 DEF_ALLOC_STUB T_B,       L_alloc1_slow
 DEF_ALLOC_STUB T_BB,      L_alloc2_slow
-DEF_ALLOC_STUB T_BB_2,    L_alloc1_slow
-DEF_ALLOC_STUB T_Z_2,     L_alloc1_slow
 DEF_ALLOC_STUB T_C,       L_alloc1_slow
 DEF_ALLOC_STUB T_CC,      L_alloc2_slow
 DEF_ALLOC_STUB T_P,       L_alloc1_slow
 DEF_ALLOC_STUB T_R,       L_alloc1_slow
-DEF_ALLOC_STUB T_R_2,     L_alloc1_slow
 DEF_ALLOC_STUB T_O,       L_alloc1_slow
 DEF_ALLOC_STUB T_CCB,     L_alloc2_slow
-DEF_ALLOC_STUB T_CCB_3,   L_alloc2_slow
 DEF_ALLOC_STUB T_IO_THEN, L_alloc2_slow
 DEF_ALLOC_STUB CONSTR2,   L_alloc1_slow
 DEF_ALLOC_STUB CASED2,    L_alloc1_slow
