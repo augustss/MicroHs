@@ -13,7 +13,7 @@ import Data.Floating
 import Data.Fractional
 import Data.Function
 import Data.Integer
-import Data.Integer.Internal(_integerToDouble, _wordToInteger, log2I)
+import Data.Integer.Internal(_integerToDouble, _doubleToInteger, _wordToInteger, log2I)
 import Data.Integral
 import Data.List
 import Data.Ord
@@ -112,11 +112,9 @@ instance Real Double where
 
 instance RealFrac Double where
   properFraction x =
-    case decodeFloat x of
-      (m, e) ->   -- x = m * 2^e
-        let m' | e < 0     = m `quot` 2^(-e)
-               | otherwise = m * 2^e
-        in  (fromInteger m', x - fromInteger m')
+    let m = _doubleToInteger x
+    in  primSeq m (fromInteger m, x - fromInteger m)
+  truncate = fromInteger . _doubleToInteger
 
 instance Floating Double where
   pi     = 3.141592653589793

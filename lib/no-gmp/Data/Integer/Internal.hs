@@ -4,7 +4,7 @@ module Data.Integer.Internal(
   Integer,
   zeroI, oneI, negOneI,
   eqI, neI, cmpI, ltI, leI, gtI, geI,
-  addI, subI, mulI, quotRemI,
+  addI, subI, mulI, quotI, remI, quotRemI, divI, modI, divModI, gcdI,
   negateI, absI,
   andI, orI, xorI,
   shiftLI, shiftRI,
@@ -13,6 +13,8 @@ module Data.Integer.Internal(
   _intToInteger,
   _integerToFloat,
   _integerToDouble,
+  _floatToInteger,
+  _doubleToInteger,
   _integerToInt,
   _wordToInteger,
   ) where
@@ -165,6 +167,36 @@ quotI :: Integer -> Integer -> Integer
 quotI x y =
   case quotRemI x y of
     (q, _) -> q
+
+remI :: Integer -> Integer -> Integer
+remI x y =
+  case quotRemI x y of
+    (_, r) -> r
+
+divModI :: Integer -> Integer -> (Integer, Integer)
+divModI n d =
+  let qr@(q, r) = quotRemI n d
+  in  if sgn r `eqI` negateI (sgn d) then (subI q oneI, addI r d) else qr
+  where
+    sgn (I _ []) = zeroI
+    sgn (I Plus _) = oneI
+    sgn (I Minus _) = negOneI
+
+divI :: Integer -> Integer -> Integer
+divI x y =
+  case divModI x y of
+    (q, _) -> q
+
+modI :: Integer -> Integer -> Integer
+modI x y =
+  case divModI x y of
+    (_, r) -> r
+
+gcdI :: Integer -> Integer -> Integer
+gcdI x y = go (absI x) (absI y)
+  where
+    go a b | isZero b  = a
+           | otherwise = go b (remI a b)
 
 -- Divide by a single digit.
 -- Does not return normalized numbers.

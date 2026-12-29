@@ -130,3 +130,37 @@ _integerToDouble (I sign ds) = sgn (loop ds)
       case sign of
         Plus  -> x
         Minus -> primDoubleNeg x
+
+_doubleToInteger :: Double -> Integer
+_doubleToInteger d =
+  let bits = primWord64FromDoubleRaw d
+      neg  = (bits `primWord64Shr` 63) `primWord64NE` (0 :: Word64)
+      expn = primWordToInt (primWord64ToWord ((bits `primWord64Shr` 52) `primWord64And` (0x7ff :: Word64)))
+      mant = (bits `primWord64And` (0x000fffffffffffff :: Word64)) `primWord64Or` (0x0010000000000000 :: Word64)
+  in  if expn `primIntEQ` (0x7ff :: Int) then
+        error "doubleToInteger: inf or NaN"
+      else if expn `primIntLT` (1023 :: Int) then
+        I Plus []
+      else
+        let shift = (expn `primIntSub` (1023 :: Int)) `primIntSub` (52 :: Int)
+            I _ ds = if shift `primIntLT` (0 :: Int) then
+                       _word64ToInteger (mant `primWord64Shr` primIntNeg shift)
+                     else
+                       let I _ ds0 = _word64ToInteger mant
+                           q = shift `primIntQuot` shiftD
+                           r = shift `primIntRem` shiftD
+                           rep :: Int -> [Digit] -> [Digit]
+                           rep n xs | n `primIntEQ` (0 :: Int) = xs
+                                    | True                     = (0 :: Digit) : rep (n `primIntSub` (1 :: Int)) xs
+                           shl :: Int -> [Digit] -> [Digit]
+                           shl k xs | k `primIntEQ` (0 :: Int) = xs
+                                    | True                     = go (0 :: Digit) xs
+                             where go ci [] = if ci `primWordEQ` (0 :: Digit) then [] else [ci]
+                                   go ci (x : xs') =
+                                     let v = (x `primWordShl` k) `primWordOr` ci
+                                     in  remMaxD v : go (quotMaxD v) xs'
+                       in  I Plus (rep q (shl r ds0))
+        in  if neg then I Minus ds else I Plus ds
+
+_floatToInteger :: Float -> Integer
+_floatToInteger f = _doubleToInteger (primFloatToDouble f)

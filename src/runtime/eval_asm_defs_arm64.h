@@ -4,7 +4,7 @@
  * This file is checked into git (not rebuilt during normal builds).
  * Regenerate it with `make gen-asm-defs` whenever any of the following change
  * in src/runtime/eval.c:
- *   - enum node_tag values D_NONE..T_BSAPPENDDOT
+ *   - enum node_tag values D_NONE..T_ZTOD
  *   - pointer tag bit widths/values (PTR_TAG_*)
  *   - fixed-layout prefix of struct engine (stack_ptr..heap_size)
  *   - struct node, struct case_arity, struct forptr, struct bytestring,
@@ -172,7 +172,39 @@
 #define TAG_T_DGE                  146
 #define TAG_T_BSAPPEND             147
 #define TAG_T_BSAPPENDDOT          148
-#define TAG_EVALA_LAST             TAG_T_BSAPPENDDOT
+#define TAG_T_ZADD                 149
+#define TAG_T_ZSUB                 150
+#define TAG_T_ZMUL                 151
+#define TAG_T_ZSUBR                152
+#define TAG_T_ZQUOT                153
+#define TAG_T_ZREM                 154
+#define TAG_T_ZDIV                 155
+#define TAG_T_ZMOD                 156
+#define TAG_T_ZQUOTREM             157
+#define TAG_T_ZDIVMOD              158
+#define TAG_T_ZGCD                 159
+#define TAG_T_ZAND                 160
+#define TAG_T_ZOR                  161
+#define TAG_T_ZXOR                 162
+#define TAG_T_ZEQ                  163
+#define TAG_T_ZNE                  164
+#define TAG_T_ZLT                  165
+#define TAG_T_ZLE                  166
+#define TAG_T_ZGT                  167
+#define TAG_T_ZGE                  168
+#define TAG_T_ZCMP                 169
+#define TAG_T_ZSHL                 170
+#define TAG_T_ZSHR                 171
+#define TAG_T_ZTSTBIT              172
+#define TAG_T_ZNEG                 173
+#define TAG_T_ZABS                 174
+#define TAG_T_ZPOPCOUNT            175
+#define TAG_T_ZLOG2                176
+#define TAG_T_ZTOI                 177
+#define TAG_T_ZTOI64               178
+#define TAG_T_ZTOF                 179
+#define TAG_T_ZTOD                 180
+#define TAG_EVALA_LAST             TAG_T_ZTOD
 
 /* struct engine fixed-layout prefix offsets */
 #define ASM_ENG_STACK_PTR          0

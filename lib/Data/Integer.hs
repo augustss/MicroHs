@@ -7,7 +7,6 @@ module Data.Integer(
   ) where
 import qualified Prelude()              -- do not import Prelude
 import Primitives(primSeq)
-import Control.Exception.Internal(throw, ArithException(DivideByZero))
 import Data.Bits.Base
 import Data.Bool
 import Data.Enum
@@ -61,18 +60,12 @@ instance Num Integer where
   _fromWord = _wordToInteger
 
 instance Integral Integer where
-  quot x y =
-    if y == 0 then throw DivideByZero else quotI x y
-  rem x y =
-    if y == 0 then throw DivideByZero else remI x y
-  div x y =
-    if y == 0 then throw DivideByZero else divI x y
-  mod x y =
-    if y == 0 then throw DivideByZero else modI x y
-  quotRem x y =
-    if y == 0 then throw DivideByZero else quotRemI x y
-  divMod x y =
-    if y == 0 then throw DivideByZero else divModI x y
+  quot = quotI
+  rem = remI
+  div = divI
+  mod = modI
+  quotRem = quotRemI
+  divMod = divModI
   toInteger x = x
   _gcd = gcdI
 

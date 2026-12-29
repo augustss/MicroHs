@@ -982,7 +982,7 @@ L_op_V_CASES:
  *   Evaluates y = ARG(TOP(1)) then x = ARG(TOP(0)) to data nodes, pops 2.
  *   Returns: rax = n (redex), r8 = xu, rcx = yu (the raw 64-bit words;
  *   the upper half of a Float is undefined). */
-.macro DEF_EVAL_BIN name, xtag, ytag
+.macro DEF_EVAL_BIN name, xtag, ytag, pop=1
 L_eval_\name:
     lea  rcx, [rstack_ptr + 2 * 8]
     cmp  rstk, rcx
@@ -1002,8 +1002,10 @@ L_eval_\name:
     jne  L_eval_\name\()_slow_x
     mov  r8,  [r8 + 8]                 /* xu */
     mov  rcx, [rcx + 8]                /* yu */
+.if \pop
     add  rstack_ptr, 16                /* POP(2) */
     mov  rax, r9                       /* n */
+.endif
     ret
 
 L_eval_\name\()_slow_x:
@@ -1018,8 +1020,10 @@ L_eval_\name\()_slow_x:
     jne  L_evala_err_\name\()0
     mov  r8, [rn + 8]                  /* xu */
     pop  rcx                           /* restore yu */
+.if \pop
     mov  rax, [rstack_ptr + 8]         /* reload redex n (GC-safe!) */
     add  rstack_ptr, 16                /* POP(2) */
+.endif
     ret
 
 L_eval_\name\()_slow_y:
@@ -1047,16 +1051,18 @@ L_eval_\name\()_slow_y:
     jne  L_evala_err_\name\()0
 4:  mov  r8, [rn + 8]                  /* unbox xu */
     pop  rcx                           /* restore yu */
+.if \pop
     mov  rax, [rstack_ptr + 8]         /* reload redex n (GC-safe!) */
     add  rstack_ptr, 16                /* POP(2) */
+.endif
     ret
 .endm
 
 /* The same for one argument:
  *   Checks 1 arg (else discards helper ret_pc and returns via L_evala_ret).
- *   Evaluates x = ARG(TOP(0)) to a data node, pops 1.
- *   Returns: rax = n (redex), r8 = xu. */
-.macro DEF_EVAL_UN name, xtag
+ *   Evaluates x = ARG(TOP(0)) to a data node, pops 1 (if pop != 0).
+ *   Returns: rax = n (redex, if pop != 0), r8 = xu. */
+.macro DEF_EVAL_UN name, xtag, pop=1
 L_eval_\name:
     lea  rcx, [rstack_ptr + 8]
     cmp  rstk, rcx
@@ -1068,8 +1074,10 @@ L_eval_\name:
     cmp  qword ptr [r8], ASM_MK_DATA_TAG(\xtag)
     jne  L_eval_\name\()_slow
     mov  r8, [r8 + 8]                  /* xu */
+.if \pop
     add  rstack_ptr, 8                 /* POP(1) */
     mov  rax, r9                       /* n */
+.endif
     ret
 
 L_eval_\name\()_slow:
@@ -1082,20 +1090,25 @@ L_eval_\name\()_slow:
     jne  L_evala_err_\name\()0
     mov  r8, [rn + 8]                  /* xu */
     add  rsp, 8
+.if \pop
     mov  rax, [rstack_ptr]             /* n = TOP(0) */
     add  rstack_ptr, 8                 /* POP(1) */
+.endif
     ret
 .endm
 
-DEF_EVAL_BIN binint,   TAG_D_INT,   TAG_D_INT
+DEF_EVAL_BIN binint,   TAG_D_INT,    TAG_D_INT
 DEF_EVAL_UN  unint,    TAG_D_INT
-DEF_EVAL_BIN binint64, TAG_D_INT64, TAG_D_INT64
-DEF_EVAL_BIN shint64,  TAG_D_INT64, TAG_D_INT      /* the shift count is an Int */
+DEF_EVAL_BIN binint64, TAG_D_INT64,  TAG_D_INT64
+DEF_EVAL_BIN shint64,  TAG_D_INT64,  TAG_D_INT     /* the shift count is an Int */
 DEF_EVAL_UN  unint64,  TAG_D_INT64
-DEF_EVAL_BIN binflt,   TAG_D_FLT32, TAG_D_FLT32
+DEF_EVAL_BIN binflt,   TAG_D_FLT32,  TAG_D_FLT32
 DEF_EVAL_UN  unflt,    TAG_D_FLT32
-DEF_EVAL_BIN bindbl,   TAG_D_DBL,   TAG_D_DBL
+DEF_EVAL_BIN bindbl,   TAG_D_DBL,    TAG_D_DBL
 DEF_EVAL_UN  undbl,    TAG_D_DBL
+DEF_EVAL_BIN binz,     TAG_D_FORPTR, TAG_D_FORPTR, 0
+DEF_EVAL_BIN shz,      TAG_D_FORPTR, TAG_D_INT,    0
+DEF_EVAL_UN  unz,      TAG_D_FORPTR,               0
 
 /* Shared Bool / Ordering return:
  *   Inputs: rax = n (redex), r8d = 0 (False/LT), 1 (True/EQ), or 2 (GT).
@@ -1664,6 +1677,37 @@ L_op_\name:
 DEF_BSAPPEND_OP T_BSAPPEND,    evala_bsappend
 DEF_BSAPPEND_OP T_BSAPPENDDOT, evala_bsappenddot
 
+/* Strict Integer primitives: evaluate arguments with L_evala (small C frame),
+ * leave args on rstack_ptr so GC in quotRem/divMod roots them, and call C. */
+L_op_binz:
+    call L_eval_binz
+    EV_SAVE
+    mov  rdi, reng
+    mov  rsi, r8                       /* struct forptr *xfp */
+    mov  rdx, rcx                      /* struct forptr *yfp */
+    call SYM(evala_binz)
+    EV_LOAD
+    EVALA_RET
+
+L_op_shz:
+    call L_eval_shz
+    EV_SAVE
+    mov  rdi, reng
+    mov  rsi, r8                       /* struct forptr *xfp */
+    mov  rdx, rcx                      /* value_t yi */
+    call SYM(evala_shz)
+    EV_LOAD
+    EVALA_RET
+
+L_op_unz:
+    call L_eval_unz
+    EV_SAVE
+    mov  rdi, reng
+    mov  rsi, r8                       /* struct forptr *xfp */
+    call SYM(evala_unz)
+    EV_LOAD
+    EVALA_RET
+
 /* =========================================================================
  * Cold C-call trampolines, JIT helpers & error handlers
  * ========================================================================= */
@@ -1839,6 +1883,11 @@ DEF_ARG_ERR bindbl1
 DEF_ARG_ERR undbl0
 DEF_ARG_ERR binbs0
 DEF_ARG_ERR binbs1
+DEF_ARG_ERR binz0
+DEF_ARG_ERR binz1
+DEF_ARG_ERR shz0
+DEF_ARG_ERR shz1
+DEF_ARG_ERR unz0
 
 /* =========================================================================
  * Assembly-ABI bump allocator slow paths & L_bump_refill_asm
@@ -2206,8 +2255,40 @@ L_evala_jt:
     .long L_op_T_DLE - L_evala_jt           /* 146: T_DLE */
     .long L_op_T_DGT - L_evala_jt           /* 147: T_DGT */
     .long L_op_T_DGE - L_evala_jt           /* 148: T_DGE */
-    .long L_op_T_BSAPPEND - L_evala_jt      /* 149: T_BSAPPEND */
-    .long L_op_T_BSAPPENDDOT - L_evala_jt   /* 150: T_BSAPPENDDOT */
+    .long L_op_T_BSAPPEND - L_evala_jt      /* 147: T_BSAPPEND */
+    .long L_op_T_BSAPPENDDOT - L_evala_jt   /* 148: T_BSAPPENDDOT */
+    .long L_op_binz - L_evala_jt            /* 149: T_ZADD */
+    .long L_op_binz - L_evala_jt            /* 150: T_ZSUB */
+    .long L_op_binz - L_evala_jt            /* 151: T_ZMUL */
+    .long L_op_binz - L_evala_jt            /* 152: T_ZSUBR */
+    .long L_op_binz - L_evala_jt            /* 153: T_ZQUOT */
+    .long L_op_binz - L_evala_jt            /* 154: T_ZREM */
+    .long L_op_binz - L_evala_jt            /* 155: T_ZDIV */
+    .long L_op_binz - L_evala_jt            /* 156: T_ZMOD */
+    .long L_op_binz - L_evala_jt            /* 157: T_ZQUOTREM */
+    .long L_op_binz - L_evala_jt            /* 158: T_ZDIVMOD */
+    .long L_op_binz - L_evala_jt            /* 159: T_ZGCD */
+    .long L_op_binz - L_evala_jt            /* 160: T_ZAND */
+    .long L_op_binz - L_evala_jt            /* 161: T_ZOR */
+    .long L_op_binz - L_evala_jt            /* 162: T_ZXOR */
+    .long L_op_binz - L_evala_jt            /* 163: T_ZEQ */
+    .long L_op_binz - L_evala_jt            /* 164: T_ZNE */
+    .long L_op_binz - L_evala_jt            /* 165: T_ZLT */
+    .long L_op_binz - L_evala_jt            /* 166: T_ZLE */
+    .long L_op_binz - L_evala_jt            /* 167: T_ZGT */
+    .long L_op_binz - L_evala_jt            /* 168: T_ZGE */
+    .long L_op_binz - L_evala_jt            /* 169: T_ZCMP */
+    .long L_op_shz - L_evala_jt             /* 170: T_ZSHL */
+    .long L_op_shz - L_evala_jt             /* 171: T_ZSHR */
+    .long L_op_shz - L_evala_jt             /* 172: T_ZTSTBIT */
+    .long L_op_unz - L_evala_jt             /* 173: T_ZNEG */
+    .long L_op_unz - L_evala_jt             /* 174: T_ZABS */
+    .long L_op_unz - L_evala_jt             /* 175: T_ZPOPCOUNT */
+    .long L_op_unz - L_evala_jt             /* 176: T_ZLOG2 */
+    .long L_op_unz - L_evala_jt             /* 177: T_ZTOI */
+    .long L_op_unz - L_evala_jt             /* 178: T_ZTOI64 */
+    .long L_op_unz - L_evala_jt             /* 179: T_ZTOF */
+    .long L_op_unz - L_evala_jt             /* 180: T_ZTOD */
 
 /* =========================================================================
  * Error message strings
@@ -2230,6 +2311,11 @@ RODATA_SECTION
 .Lstr_undbl0:      .asciz "UNDBL 0"
 .Lstr_binbs0:      .asciz "BINBS 0"
 .Lstr_binbs1:      .asciz "BINBS 1"
+.Lstr_binz0:       .asciz "BINZ 0"
+.Lstr_binz1:       .asciz "BINZ 1"
+.Lstr_shz0:        .asciz "SHZ 0"
+.Lstr_shz1:        .asciz "SHZ 1"
+.Lstr_unz0:        .asciz "UNZ 0"
 .Lstr_alloc_node:  .asciz "alloc_node"
 .Lstr_refill_map:  .asciz "bump_refill: free_map"
 

@@ -35,7 +35,7 @@ emit_defs(FILE *out)
     " * This file is checked into git (not rebuilt during normal builds).\n"
     " * Regenerate it with `make gen-asm-defs` whenever any of the following change\n"
     " * in src/runtime/eval.c:\n"
-    " *   - enum node_tag values D_NONE..T_BSAPPENDDOT\n"
+    " *   - enum node_tag values D_NONE..T_ZTOD\n"
     " *   - pointer tag bit widths/values (PTR_TAG_*)\n"
     " *   - fixed-layout prefix of struct engine (stack_ptr..heap_size)\n"
     " *   - struct node, struct case_arity, struct forptr, struct bytestring,\n"
@@ -205,7 +205,39 @@ emit_defs(FILE *out)
   DEF(TAG_T_DGE,              T_DGE);
   DEF(TAG_T_BSAPPEND,         T_BSAPPEND);
   DEF(TAG_T_BSAPPENDDOT,      T_BSAPPENDDOT);
-  fprintf(out, "#define %-26s TAG_T_BSAPPENDDOT\n", "TAG_EVALA_LAST");
+  DEF(TAG_T_ZADD,             T_ZADD);
+  DEF(TAG_T_ZSUB,             T_ZSUB);
+  DEF(TAG_T_ZMUL,             T_ZMUL);
+  DEF(TAG_T_ZSUBR,            T_ZSUBR);
+  DEF(TAG_T_ZQUOT,            T_ZQUOT);
+  DEF(TAG_T_ZREM,             T_ZREM);
+  DEF(TAG_T_ZDIV,             T_ZDIV);
+  DEF(TAG_T_ZMOD,             T_ZMOD);
+  DEF(TAG_T_ZQUOTREM,         T_ZQUOTREM);
+  DEF(TAG_T_ZDIVMOD,          T_ZDIVMOD);
+  DEF(TAG_T_ZGCD,             T_ZGCD);
+  DEF(TAG_T_ZAND,             T_ZAND);
+  DEF(TAG_T_ZOR,              T_ZOR);
+  DEF(TAG_T_ZXOR,             T_ZXOR);
+  DEF(TAG_T_ZEQ,              T_ZEQ);
+  DEF(TAG_T_ZNE,              T_ZNE);
+  DEF(TAG_T_ZLT,              T_ZLT);
+  DEF(TAG_T_ZLE,              T_ZLE);
+  DEF(TAG_T_ZGT,              T_ZGT);
+  DEF(TAG_T_ZGE,              T_ZGE);
+  DEF(TAG_T_ZCMP,             T_ZCMP);
+  DEF(TAG_T_ZSHL,             T_ZSHL);
+  DEF(TAG_T_ZSHR,             T_ZSHR);
+  DEF(TAG_T_ZTSTBIT,          T_ZTSTBIT);
+  DEF(TAG_T_ZNEG,             T_ZNEG);
+  DEF(TAG_T_ZABS,             T_ZABS);
+  DEF(TAG_T_ZPOPCOUNT,        T_ZPOPCOUNT);
+  DEF(TAG_T_ZLOG2,            T_ZLOG2);
+  DEF(TAG_T_ZTOI,             T_ZTOI);
+  DEF(TAG_T_ZTOI64,           T_ZTOI64);
+  DEF(TAG_T_ZTOF,             T_ZTOF);
+  DEF(TAG_T_ZTOD,             T_ZTOD);
+  fprintf(out, "#define %-26s TAG_T_ZTOD\n", "TAG_EVALA_LAST");
 
   fprintf(out, "\n/* struct engine fixed-layout prefix offsets */\n");
   DEF(ASM_ENG_STACK_PTR,       offsetof(struct engine, stack_ptr));

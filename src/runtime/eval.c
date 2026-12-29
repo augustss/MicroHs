@@ -841,9 +841,9 @@ wantOverflow(void)
 /***************************************/
 
 /* All node tags for nodes with a payload.
- * WARNING: Tags D_NONE..T_BSAPPENDDOT (0..150) MUST be kept in sync with
- * eval_asm_defs_<arch>.h (rebuild with `make gen-asm-defs`) and eval_arm64.S
- * (jump table order and tag values). */
+ * WARNING: Tags D_NONE..T_ZTOD (0..180) MUST be kept in sync with
+ * eval_asm_defs_<arch>.h (rebuild with `make gen-asm-defs`) and eval_arm64.S /
+ * eval_x86_64.S (jump table order and tag values). */
 
 enum node_tag { D_NONE,
                 X_AP,           /* if we need to indicate an AP node */
@@ -880,6 +880,13 @@ enum node_tag { D_NONE,
                 T_FADD, T_FSUB, T_FMUL, T_FDIV, T_FNEG, T_FEQ, T_FNE, T_FLT, T_FLE, T_FGT, T_FGE,
                 T_DADD, T_DSUB, T_DMUL, T_DDIV, T_DNEG, T_DEQ, T_DNE, T_DLT, T_DLE, T_DGT, T_DGE,
                 T_BSAPPEND, T_BSAPPENDDOT,
+                T_ZADD, T_ZSUB, T_ZMUL, T_ZSUBR,
+                T_ZQUOT, T_ZREM, T_ZDIV, T_ZMOD, T_ZQUOTREM, T_ZDIVMOD, T_ZGCD,
+                T_ZAND, T_ZOR, T_ZXOR,
+                T_ZEQ, T_ZNE, T_ZLT, T_ZLE, T_ZGT, T_ZGE, T_ZCMP,
+                T_ZSHL, T_ZSHR, T_ZTSTBIT,
+                T_ZNEG, T_ZABS, T_ZPOPCOUNT, T_ZLOG2,
+                T_ZTOI, T_ZTOI64, T_ZTOF, T_ZTOD,
                 T_ITOI64, T_I64TOI, T_UTOU64, T_U64TOU,
                 T_FPADD, T_FP2P, T_FPNEW, T_FPFIN,
                 T_FP2BS, T_BS2FP,
@@ -890,6 +897,8 @@ enum node_tag { D_NONE,
                 T_BINFLT2, T_BINFLT1, T_UNFLT1,
                 T_BINDBL2, T_BINDBL1, T_UNDBL1,
                 T_BINBS2, T_BINBS1,
+                T_BINZ2, T_BINZ1, T_UNZ1,
+                T_ITOZ, T_UTOZ, T_I64TOZ, T_U64TOZ, T_FTOZ, T_DTOZ,
                 T_ISINT,
                 T_ITOF, T_I64TOF, T_FTOI, T_UTOF,
                 T_ITOD, T_I64TOD, T_DTOI, T_UTOD,
@@ -2700,6 +2709,9 @@ void pp(struct engine *eng, FILE*, NODEPTR);
 #define combUNDBL1          mk_TAG(T_UNDBL1)
 #define combBINBS1          mk_TAG(T_BINBS1)
 #define combBINBS2          mk_TAG(T_BINBS2)
+#define combBINZ1           mk_TAG(T_BINZ1)
+#define combBINZ2           mk_TAG(T_BINZ2)
+#define combUNZ1            mk_TAG(T_UNZ1)
 #define combTHROWTO         mk_TAG(T_IO_THROWTO)
 #define combCATCHR          mk_TAG(T_CATCHR)
 #define combFP2P            mk_TAG(T_FP2P)
@@ -5660,6 +5672,55 @@ struct {
   { "utoU", T_UTOU64, 1 },
   { "Utou", T_U64TOU, 1 },
 #endif  /* WANT_INT64 */
+#if WANT_GMP || WANT_IMATH
+  { "z+", T_ZADD, 2, T_ZADD },
+  { "z-", T_ZSUB, 2, T_ZSUBR },
+  { "z*", T_ZMUL, 2, T_ZMUL },
+  { "zsubtract", T_ZSUBR, 2, T_ZSUB },
+  { "zquot", T_ZQUOT, 2 },
+  { "zrem", T_ZREM, 2 },
+  { "zdiv", T_ZDIV, 2 },
+  { "zmod", T_ZMOD, 2 },
+  { "zquotRem", T_ZQUOTREM, 2 },
+  { "zdivMod", T_ZDIVMOD, 2 },
+  { "zgcd", T_ZGCD, 2, T_ZGCD },
+  { "zand", T_ZAND, 2, T_ZAND },
+  { "zor", T_ZOR, 2, T_ZOR },
+  { "zxor", T_ZXOR, 2, T_ZXOR },
+  { "z==", T_ZEQ, 2, T_ZEQ },
+  { "z/=", T_ZNE, 2, T_ZNE },
+  { "z<", T_ZLT, 2, T_ZGT },
+  { "z<=", T_ZLE, 2, T_ZGE },
+  { "z>", T_ZGT, 2, T_ZLT },
+  { "z>=", T_ZGE, 2, T_ZLE },
+  { "zcmp", T_ZCMP, 2 },
+  { "zshl", T_ZSHL, 2 },
+  { "zshr", T_ZSHR, 2 },
+  { "ztstbit", T_ZTSTBIT, 2 },
+  { "zneg", T_ZNEG, 1 },
+  { "zabs", T_ZABS, 1 },
+  { "zpopcount", T_ZPOPCOUNT, 1 },
+  { "zlog2", T_ZLOG2, 1 },
+  { "ztoi", T_ZTOI, 1 },
+  { "itoz", T_ITOZ, 1 },
+  { "utoz", T_UTOZ, 1 },
+#if WANT_INT64
+  { "ztoI", T_ZTOI64, 1 },
+  { "Itoz", T_I64TOZ, 1 },
+  { "Utoz", T_U64TOZ, 1 },
+#endif  /* WANT_INT64 */
+#if WANT_FLOAT32
+  { "ztof", T_ZTOF, 1 },
+  { "ftoz", T_FTOZ, 1 },
+#endif  /* WANT_FLOAT32 */
+#if WANT_FLOAT64
+  { "ztod", T_ZTOD, 1 },
+  { "dtoz", T_DTOZ, 1 },
+#endif  /* WANT_FLOAT64 */
+  { "binz2", T_BINZ2, 0 },
+  { "binz1", T_BINZ1, 0 },
+  { "unz1", T_UNZ1, 0 },
+#endif  /* WANT_GMP || WANT_IMATH */
   { "tick", D_TICK, 1 },           /* fake op */
   { "D_", V_CASED, 0 },
   { "L_", V_LOOKD, 0 },
@@ -10383,6 +10444,259 @@ static engine_id_t start_new_engine(struct engine *creator, value_t heap_sz, val
                                     NODEPTR args_list, int argc, struct bytestring code_bs);
 #endif
 
+#if WANT_GMP || WANT_IMATH
+void
+free_mpz(void *p)
+{
+  /*  printf("free_mpz %p\n", p);*/
+  mpz_clear(p);                 /* free any extra storage */
+  FREE(p);                      /* and free the mpz itself */
+}
+
+static INLINE struct forptr *
+new_mpz_raw(struct engine *eng, mpz_ptr p)
+{
+  struct forptr *fp = mkForPtrP(eng, p);
+  fp->finalizer->final = (HsFunPtr)free_mpz;
+  fp->finalizer->fptype = FP_MPZ;
+  return fp;
+}
+
+/* Allocate and initialize a GMP/IMath integer (to 0) */
+struct forptr *
+new_mpz(struct engine *eng)
+{
+  mpz_ptr p = mmalloc(sizeof(*p));
+  mpz_init(p);
+  return new_mpz_raw(eng, p);
+}
+
+intptr_t
+mpz_get_si_(mpz_t op)
+{
+  uintptr_t r = mpz_get_ui(op);
+  if (mpz_sgn(op) < 0) {
+    r = -r;
+  }
+  return (intptr_t)r;
+}
+
+#if WANT_INT64 && (WORD_SIZE < 64 || LONG_MAX < INT64_MAX)
+/* GMP lacks 64 bit support on 32 bit platforms, and where long is 32 bits (LLP64) */
+void
+mpz_init_set_ui64(mpz_t rop, uint64_t op)
+{
+  mpz_init_set_ui(rop, op >> 32);
+  mpz_mul_2exp(rop, rop, 32);
+  mpz_add_ui(rop, rop, op & 0xffffffff);
+}
+void
+mpz_init_set_si64(mpz_t rop, int64_t op)
+{
+  if (op >= 0) {
+    mpz_init_set_ui64(rop, (uint64_t)op);
+  } else {
+    mpz_init_set_ui64(rop, -(uint64_t)op);
+    mpz_neg(rop, rop);
+  }
+}
+int64_t
+mpz_get_si64(mpz_t op)
+{
+  mpz_t t;
+  mpz_init_set(t, op);
+  mpz_tdiv_q_2exp(t, t, 32);
+  uint64_t hi = mpz_get_ui(t);
+  uint64_t lo = mpz_get_ui(op);
+  mpz_clear(t);
+  uint64_t r = (hi << 32) | lo;
+  if (mpz_sgn(op) < 0) {
+    r = -r;
+  }
+  return r;
+}
+#endif  /* WANT_INT64 && (WORD_SIZE < 64 || LONG_MAX < INT64_MAX) */
+#if WORD_SIZE == 64 && LONG_MAX >= INT64_MAX
+#define mpz_init_set_ui64 mpz_init_set_ui
+#define mpz_init_set_si64 mpz_init_set_si
+#define mpz_get_si64 mpz_get_si_
+#endif
+
+#if WANT_INT64 || WANT_FLOAT64 || WANT_FLOAT32 || (WORD_SIZE == 64 && LONG_MAX < INT64_MAX)
+static struct forptr *
+new_mpz_ui64(struct engine *eng, uint64_t u)
+{
+  mpz_ptr p = mmalloc(sizeof(*p));
+#if WORD_SIZE == 64 && LONG_MAX >= INT64_MAX
+  mpz_init_set_ui(p, u);
+#else
+  mpz_init_set_ui(p, (unsigned long)(u >> 32));
+  mpz_mul_2exp(p, p, 32);
+  mpz_add_ui(p, p, (unsigned long)(u & 0xffffffffULL));
+#endif
+  return new_mpz_raw(eng, p);
+}
+#endif
+
+#if WANT_INT64 || (WORD_SIZE == 64 && LONG_MAX < INT64_MAX)
+static struct forptr *
+new_mpz_si64(struct engine *eng, int64_t s)
+{
+  mpz_ptr p = mmalloc(sizeof(*p));
+#if WORD_SIZE == 64 && LONG_MAX >= INT64_MAX
+  mpz_init_set_si(p, s);
+#else
+  if (s >= 0) {
+    mpz_init_set_ui(p, (unsigned long)((uint64_t)s >> 32));
+    mpz_mul_2exp(p, p, 32);
+    mpz_add_ui(p, p, (unsigned long)((uint64_t)s & 0xffffffffULL));
+  } else {
+    uint64_t mag = -(uint64_t)s;
+    mpz_init_set_ui(p, (unsigned long)(mag >> 32));
+    mpz_mul_2exp(p, p, 32);
+    mpz_add_ui(p, p, (unsigned long)(mag & 0xffffffffULL));
+    mpz_neg(p, p);
+  }
+#endif
+  return new_mpz_raw(eng, p);
+}
+#endif
+
+static struct forptr *
+new_mpz_si(struct engine *eng, value_t s)
+{
+#if WORD_SIZE == 64 && LONG_MAX < INT64_MAX
+  return new_mpz_si64(eng, (int64_t)s);
+#else
+  mpz_ptr p = mmalloc(sizeof(*p));
+  mpz_init_set_si(p, (long)s);
+  return new_mpz_raw(eng, p);
+#endif
+}
+
+static struct forptr *
+new_mpz_ui(struct engine *eng, uvalue_t u)
+{
+#if WORD_SIZE == 64 && LONG_MAX < INT64_MAX
+  return new_mpz_ui64(eng, (uint64_t)u);
+#else
+  mpz_ptr p = mmalloc(sizeof(*p));
+  mpz_init_set_ui(p, (unsigned long)u);
+  return new_mpz_raw(eng, p);
+#endif
+}
+
+static value_t
+mpz_get_value(mpz_ptr a)
+{
+#if WANT_INT64 && WORD_SIZE == 64 && LONG_MAX < INT64_MAX
+  return (value_t)mpz_get_si64(a);
+#else
+  return (value_t)mpz_get_si_(a);
+#endif
+}
+
+static value_t
+mpz_popcount_signed(mpz_ptr a)
+{
+  if (mpz_sgn(a) < 0) {
+    mpz_t neg_a;
+    mpz_init(neg_a);
+    mpz_neg(neg_a, a);
+    value_t r = -(value_t)mpz_popcount(neg_a);
+    mpz_clear(neg_a);
+    return r;
+  }
+  return (value_t)mpz_popcount(a);
+}
+
+#if WANT_GMP && (WANT_FLOAT64 || WANT_FLOAT32)
+/* GMP's mpz_get_d truncates toward zero; round to nearest even per IEEE-754. */
+static double
+mpz_get_ieee(mpz_srcptr x, int prec, int max_bits)
+{
+  int sgn = mpz_sgn(x);
+  if (sgn == 0)
+    return 0.0;
+  size_t bits = mpz_sizeinbase(x, 2);
+  if ((int)bits <= prec)
+    return mpz_get_d(x);
+  if ((int)bits > max_bits)
+    return sgn < 0 ? -INFINITY : INFINITY;
+  mp_bitcnt_t shift = bits - (size_t)prec;
+  mpz_t q;
+  mpz_init(q);
+  if (sgn < 0)
+    mpz_neg(q, x);
+  else
+    mpz_set(q, x);
+  int half = mpz_tstbit(q, shift - 1);
+  int sticky = (shift > 1) && (mpz_scan1(q, 0) < shift - 1);
+  mpz_tdiv_q_2exp(q, q, shift);
+  int odd = mpz_tstbit(q, 0);
+  double d = mpz_get_d(q);  /* exact: q has prec <= 53 bits */
+  mpz_clear(q);
+  if (half && (sticky || odd))
+    d += 1.0;               /* exact: 2^(prec-1) <= d <= 2^prec */
+  d = ldexp(d, (int)shift);
+  return sgn < 0 ? -d : d;
+}
+#endif
+
+#if WANT_FLOAT64
+static flt64_t
+mpz_get_flt64(mpz_ptr a)
+{
+#if WANT_GMP
+  return mpz_get_ieee(a, 53, 1024);
+#else
+  return mpz_get_d(a);
+#endif
+}
+#endif  /* WANT_FLOAT64 */
+
+#if WANT_FLOAT32
+static flt32_t
+mpz_get_flt32(mpz_ptr a)
+{
+#if WANT_GMP
+  return (flt32_t)mpz_get_ieee(a, 24, 128);
+#else
+  return (flt32_t)mpz_get_d(a);
+#endif
+}
+#endif  /* WANT_FLOAT32 */
+
+#if WANT_FLOAT64 || WANT_FLOAT32
+/* Exact truncation of a finite IEEE-754 double toward zero to an Integer. */
+static struct forptr *
+new_mpz_d(struct engine *eng, double d)
+{
+  uint64_t bits;
+  memcpy(&bits, &d, sizeof(bits));
+  int neg = (int)(bits >> 63);
+  int exp = (int)((bits >> 52) & 0x7ff);
+  if (exp == 0x7ff)
+    raise_rts(eng, exn_overflow);
+  if (exp < 1023)
+    return new_mpz(eng);        /* |d| < 1.0 -> 0 */
+  uint64_t mant = (bits & 0x000fffffffffffffULL) | 0x0010000000000000ULL;
+  int shift = exp - 1023 - 52;
+  if (shift < 0) {
+    mant >>= -shift;
+    shift = 0;
+  }
+  struct forptr *fp = new_mpz_ui64(eng, mant);
+  mpz_ptr p = fp->payload.bs_array;
+  if (shift > 0)
+    mpz_mul_2exp(p, p, (mp_bitcnt_t)shift);
+  if (neg)
+    mpz_neg(p, p);
+  return fp;
+}
+#endif  /* WANT_FLOAT64 || WANT_FLOAT32 */
+#endif  /* WANT_GMP || WANT_IMATH */
+
 /* Reduce the primitive tag, which is at the head of the spine (n).
  * stk is the stack base of the calling evali. */
 ASM_EXTERN NOINLINE struct prim_res
@@ -10646,6 +10960,110 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     PUSH(combUNINT64_1);
     GOTOP(n);
 #endif  /* WANT_INT64 && !HAS_ASM */
+
+#if (WANT_GMP || WANT_IMATH) && !HAS_ASM
+  case T_ZADD:
+  case T_ZSUB:
+  case T_ZMUL:
+  case T_ZSUBR:
+  case T_ZQUOT:
+  case T_ZREM:
+  case T_ZDIV:
+  case T_ZMOD:
+  case T_ZQUOTREM:
+  case T_ZDIVMOD:
+  case T_ZGCD:
+  case T_ZAND:
+  case T_ZOR:
+  case T_ZXOR:
+  case T_ZEQ:
+  case T_ZNE:
+  case T_ZLT:
+  case T_ZLE:
+  case T_ZGT:
+  case T_ZGE:
+  case T_ZCMP:
+  case T_ZSHL:
+  case T_ZSHR:
+  case T_ZTSTBIT:
+    CHECK(2);
+    n = ARG(TOP(1));
+    PUSH(combBINZ2);
+    GOTOP(n);
+  case T_ZNEG:
+  case T_ZABS:
+  case T_ZPOPCOUNT:
+  case T_ZLOG2:
+  case T_ZTOI:
+  case T_ZTOI64:
+  case T_ZTOF:
+  case T_ZTOD:
+    CHECK(1);
+    n = ARG(TOP(0));
+    PUSH(combUNZ1);
+    GOTOP(n);
+#endif  /* (WANT_GMP || WANT_IMATH) && !HAS_ASM */
+
+#if WANT_GMP || WANT_IMATH
+  case T_ITOZ:
+    CHECK(1);
+    xi = evalint(eng, ARG(TOP(0)));
+    POP(1);
+    n = TOP(-1);
+    SETFORPTR(n, new_mpz_si(eng, xi));
+    RET;
+  case T_UTOZ:
+    CHECK(1);
+    xi = evalint(eng, ARG(TOP(0)));
+    POP(1);
+    n = TOP(-1);
+    SETFORPTR(n, new_mpz_ui(eng, (uvalue_t)xi));
+    RET;
+#if WANT_INT64
+  case T_I64TOZ:
+    {
+      CHECK(1);
+      int64_t x64 = evalint64(eng, ARG(TOP(0)));
+      POP(1);
+      n = TOP(-1);
+      SETFORPTR(n, new_mpz_si64(eng, x64));
+      RET;
+    }
+  case T_U64TOZ:
+    {
+      CHECK(1);
+      uint64_t u64 = (uint64_t)evalint64(eng, ARG(TOP(0)));
+      POP(1);
+      n = TOP(-1);
+      SETFORPTR(n, new_mpz_ui64(eng, u64));
+      RET;
+    }
+#endif  /* WANT_INT64 */
+#if WANT_FLOAT32
+  case T_FTOZ:
+    {
+      CHECK(1);
+      double xd = (double)evalflt(eng, ARG(TOP(0)));
+      xfp = new_mpz_d(eng, xd);
+      POP(1);
+      n = TOP(-1);
+      SETFORPTR(n, xfp);
+      RET;
+    }
+#endif  /* WANT_FLOAT32 */
+#if WANT_FLOAT64
+  case T_DTOZ:
+    {
+      CHECK(1);
+      double xd = evaldbl(eng, ARG(TOP(0)));
+      xfp = new_mpz_d(eng, xd);
+      POP(1);
+      n = TOP(-1);
+      SETFORPTR(n, xfp);
+      RET;
+    }
+#endif  /* WANT_FLOAT64 */
+#endif  /* WANT_GMP || WANT_IMATH */
 
 
     /* Convert between different types. */
@@ -11935,6 +12353,150 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   RET;
 }
 
+#if WANT_GMP || WANT_IMATH
+/* Shared Integer primop execution for both HAS_ASM (evala_*) and !HAS_ASM (evalprimret).
+ * TOP(0)..TOP(npop-1) are still on eng->stack_ptr on entry so any GCCHECK(2) for
+ * quotRem/divMod roots x, y, and the redex n. */
+static struct prim_res
+do_binz(struct engine *eng, enum node_tag op, struct forptr *xfp, struct forptr *yfp, int npop)
+{
+#if SANITY
+  if (xfp->finalizer->fptype != FP_MPZ)
+    FATAL("BINZ 0");
+  if (yfp->finalizer->fptype != FP_MPZ)
+    FATAL("BINZ 1");
+#endif
+  mpz_ptr x = xfp->payload.bs_array;
+  mpz_ptr y = yfp->payload.bs_array;
+  NODEPTR n;
+
+  if (op == T_ZQUOTREM || op == T_ZDIVMOD) {
+    if (mpz_sgn(y) == 0)
+      raise_rts(eng, exn_dividebyzero);
+    GCCHECK(2);                 /* qnode + rnode; x, y, and redex remain rooted on stack */
+    POP(npop);
+    n = TOP(-1);
+    struct forptr *qfp = new_mpz(eng);
+    struct forptr *rfp = new_mpz(eng);
+    if (op == T_ZQUOTREM)
+      mpz_tdiv_qr(qfp->payload.bs_array, rfp->payload.bs_array, x, y);
+    else
+      mpz_fdiv_qr(qfp->payload.bs_array, rfp->payload.bs_array, x, y);
+    NODEPTR qnode = alloc_node(eng, D_FORPTR);
+    FORPTR(qnode) = qfp;
+    NODEPTR rnode = alloc_node(eng, D_FORPTR);
+    FORPTR(rnode) = rfp;
+    set_COMPACT2(n, 0, qnode, rnode);
+    GOTOP(n);
+  }
+
+  POP(npop);
+  n = TOP(-1);
+  switch (op) {
+  case T_ZEQ:  GOBOOL(mpz_cmp(x, y) == 0);
+  case T_ZNE:  GOBOOL(mpz_cmp(x, y) != 0);
+  case T_ZLT:  GOBOOL(mpz_cmp(x, y) <  0);
+  case T_ZLE:  GOBOOL(mpz_cmp(x, y) <= 0);
+  case T_ZGT:  GOBOOL(mpz_cmp(x, y) >  0);
+  case T_ZGE:  GOBOOL(mpz_cmp(x, y) >= 0);
+  case T_ZCMP: { int c = mpz_cmp(x, y); GOIND(c < 0 ? combLT : c > 0 ? combGT : combEQ); }
+  case T_ZQUOT:
+  case T_ZREM:
+  case T_ZDIV:
+  case T_ZMOD:
+    if (mpz_sgn(y) == 0)
+      raise_rts(eng, exn_dividebyzero);
+    break;
+  default:
+    break;
+  }
+
+  struct forptr *rfp = new_mpz(eng);
+  mpz_ptr r = rfp->payload.bs_array;
+  switch (op) {
+  case T_ZADD:  mpz_add(r, x, y); break;
+  case T_ZSUB:  mpz_sub(r, x, y); break;
+  case T_ZMUL:  mpz_mul(r, x, y); break;
+  case T_ZSUBR: mpz_sub(r, y, x); break;
+  case T_ZQUOT: mpz_tdiv_q(r, x, y); break;
+  case T_ZREM:  mpz_tdiv_r(r, x, y); break;
+  case T_ZDIV:  mpz_fdiv_q(r, x, y); break;
+  case T_ZMOD:  mpz_fdiv_r(r, x, y); break;
+  case T_ZGCD:  mpz_gcd(r, x, y); break;
+  case T_ZAND:  mpz_and(r, x, y); break;
+  case T_ZOR:   mpz_ior(r, x, y); break;
+  case T_ZXOR:  mpz_xor(r, x, y); break;
+  default:
+    FATAL("BINZ");
+  }
+  SETFORPTR(n, rfp);
+  RET;
+}
+
+static struct prim_res
+do_shz(struct engine *eng, enum node_tag op, struct forptr *xfp, value_t yi, int npop)
+{
+#if SANITY
+  if (xfp->finalizer->fptype != FP_MPZ)
+    FATAL("SHZ 0");
+#endif
+  mpz_ptr x = xfp->payload.bs_array;
+  POP(npop);
+  NODEPTR n = TOP(-1);
+  if (op == T_ZTSTBIT)
+    GOBOOL(yi >= 0 && mpz_tstbit(x, (mp_bitcnt_t)yi) != 0);
+
+  struct forptr *rfp = new_mpz(eng);
+  mpz_ptr r = rfp->payload.bs_array;
+  switch (op) {
+  case T_ZSHL: mpz_mul_2exp(r, x, (mp_bitcnt_t)yi); break;
+  case T_ZSHR: mpz_fdiv_q_2exp(r, x, (mp_bitcnt_t)yi); break;
+  default:
+    FATAL("SHZ");
+  }
+  SETFORPTR(n, rfp);
+  RET;
+}
+
+static struct prim_res
+do_unz(struct engine *eng, enum node_tag op, struct forptr *xfp, int npop)
+{
+#if SANITY
+  if (xfp->finalizer->fptype != FP_MPZ)
+    FATAL("UNZ 0");
+#endif
+  mpz_ptr x = xfp->payload.bs_array;
+  POP(npop);
+  NODEPTR n = TOP(-1);
+  switch (op) {
+  case T_ZNEG:
+    { struct forptr *rfp = new_mpz(eng); mpz_neg(rfp->payload.bs_array, x); SETFORPTR(n, rfp); RET; }
+  case T_ZABS:
+    { struct forptr *rfp = new_mpz(eng); mpz_abs(rfp->payload.bs_array, x); SETFORPTR(n, rfp); RET; }
+  case T_ZPOPCOUNT:
+    SETINT(n, mpz_popcount_signed(x)); RET;
+  case T_ZLOG2:
+    SETINT(n, (value_t)(mpz_sizeinbase(x, 2) - 1)); RET;
+  case T_ZTOI:
+    SETINT(n, mpz_get_value(x)); RET;
+#if WANT_INT64
+  case T_ZTOI64:
+    SETINT64(n, mpz_get_si64(x)); RET;
+#endif
+#if WANT_FLOAT32
+  case T_ZTOF:
+    SETFLT(n, mpz_get_flt32(x)); RET;
+#endif
+#if WANT_FLOAT64
+  case T_ZTOD:
+    SETDBL(n, mpz_get_flt64(x)); RET;
+#endif
+  default:
+    FATAL("UNZ");
+  }
+}
+#endif  /* WANT_GMP || WANT_IMATH */
+
 #if HAS_ASM
 /* bs++ and bs++. for eval_asm.S; the arguments are evaluated and popped. */
 ASM_EXTERN NOINLINE NODEPTR
@@ -11951,6 +12513,50 @@ evala_bsappenddot(struct engine *eng, NODEPTR n, size_t xlen, size_t ylen, void 
   struct bytestring xbs = { xlen, 0, x }, ybs = { ylen, 0, y };
   SETBSTR(n, mkForPtrFree(eng, bsappenddot(xbs, ybs)));
   return n;
+}
+
+/* Strict Integer primitives for eval_asm.S; arguments are evaluated in assembly
+ * and TOP(0)..TOP(k-1) remain on the stack so GC in quotRem/divMod roots them. */
+ASM_EXTERN NOINLINE NODEPTR
+evala_binz(struct engine *eng, struct forptr *xfp, struct forptr *yfp)
+{
+#if WANT_GMP || WANT_IMATH
+  NODEPTR p = FUN(TOP(0));
+  while (get_XTAG(p) == D_IND)
+    p = get_IND(p);
+  return do_binz(eng, get_XTAG(p), xfp, yfp, 2).n;
+#else
+  (void)eng; (void)xfp; (void)yfp;
+  FATAL("evala_binz: no GMP/IMath");
+#endif
+}
+
+ASM_EXTERN NOINLINE NODEPTR
+evala_shz(struct engine *eng, struct forptr *xfp, value_t yi)
+{
+#if WANT_GMP || WANT_IMATH
+  NODEPTR p = FUN(TOP(0));
+  while (get_XTAG(p) == D_IND)
+    p = get_IND(p);
+  return do_shz(eng, get_XTAG(p), xfp, yi, 2).n;
+#else
+  (void)eng; (void)xfp; (void)yi;
+  FATAL("evala_shz: no GMP/IMath");
+#endif
+}
+
+ASM_EXTERN NOINLINE NODEPTR
+evala_unz(struct engine *eng, struct forptr *xfp)
+{
+#if WANT_GMP || WANT_IMATH
+  NODEPTR p = FUN(TOP(0));
+  while (get_XTAG(p) == D_IND)
+    p = get_IND(p);
+  return do_unz(eng, get_XTAG(p), xfp, 1).n;
+#else
+  (void)eng; (void)xfp;
+  FATAL("evala_unz: no GMP/IMath");
+#endif
 }
 #else  /* HAS_ASM */
 
@@ -12281,6 +12887,56 @@ evalprimret(struct engine *eng, NODEPTR n, enum node_tag tag)
       SETBSTR(n, mkForPtrFree(eng, rbs));
       RET;
 
+#if WANT_GMP || WANT_IMATH
+    case T_BINZ2:
+      n = ARG(TOP(1));
+      TOP(0) = combBINZ1;
+      GOTOP(n);
+
+    case T_BINZ1:
+      /* First argument */
+#if SANITY
+      if (get_XTAG(n) != D_FORPTR || FORPTR(n)->finalizer->fptype != FP_MPZ)
+        FATAL("BINZ 0");
+#endif  /* SANITY */
+      {
+        struct forptr *xfp = FORPTR(n);
+        /* Second argument */
+        y = ARG(TOP(2));
+        while (get_XTAG(y) == D_IND)
+          y = get_IND(y);
+        p = FUN(TOP(1));
+        while (get_XTAG(p) == D_IND)
+          p = get_IND(p);
+        enum node_tag op = get_XTAG(p);
+        if (op == T_ZSHL || op == T_ZSHR || op == T_ZTSTBIT) {
+#if SANITY
+          if (get_XTAG(y) != D_INT)
+            FATAL("SHZ 1");
+#endif  /* SANITY */
+          return do_shz(eng, op, xfp, GETVALUE(y), 3);
+        }
+#if SANITY
+        if (get_XTAG(y) != D_FORPTR || FORPTR(y)->finalizer->fptype != FP_MPZ)
+          FATAL("BINZ 1");
+#endif  /* SANITY */
+        return do_binz(eng, op, xfp, FORPTR(y), 3);
+      }
+
+    case T_UNZ1:
+#if SANITY
+      if (get_XTAG(n) != D_FORPTR || FORPTR(n)->finalizer->fptype != FP_MPZ)
+        FATAL("UNZ 0");
+#endif  /* SANITY */
+      {
+        struct forptr *xfp = FORPTR(n);
+        p = FUN(TOP(1));
+        while (get_XTAG(p) == D_IND)
+          p = get_IND(p);
+        return do_unz(eng, get_XTAG(p), xfp, 2);
+      }
+#endif  /* WANT_GMP || WANT_IMATH */
+
   default:
     FATAL1("evalprimret %s", TAGNAME(tag));
   }
@@ -12392,6 +13048,7 @@ _Static_assert(T_NEG == TAG_T_NEG && T_CTZ == TAG_T_CTZ && T_SEQ == TAG_T_SEQ &&
 _Static_assert(T_BSEQ == TAG_T_BSEQ && T_BSNE == TAG_T_BSNE && T_BSLT == TAG_T_BSLT && T_BSLE == TAG_T_BSLE && T_BSGT == TAG_T_BSGT && T_BSGE == TAG_T_BSGE && T_BSCMP == TAG_T_BSCMP, "T_BS tags (run make gen-asm-defs)");
 _Static_assert(T_ADD64 == TAG_T_ADD64 && T_UCMP64 == TAG_T_UCMP64 && T_FADD == TAG_T_FADD && T_FGE == TAG_T_FGE, "T_ tags 3 (run make gen-asm-defs)");
 _Static_assert(T_DADD == TAG_T_DADD && T_DGE == TAG_T_DGE && T_BSAPPEND == TAG_T_BSAPPEND && T_BSAPPENDDOT == TAG_T_BSAPPENDDOT, "T_ tags 4 (run make gen-asm-defs)");
+_Static_assert(T_ZADD == TAG_T_ZADD && T_ZCMP == TAG_T_ZCMP && T_ZSHL == TAG_T_ZSHL && T_ZTSTBIT == TAG_T_ZTSTBIT && T_ZNEG == TAG_T_ZNEG && T_ZTOD == TAG_T_ZTOD, "T_Z tags (run make gen-asm-defs)");
 _Static_assert(D_INT64 == TAG_D_INT64 && D_DBL == TAG_D_DBL && D_FLT32 == TAG_D_FLT32, "D_ tags 2 (run make gen-asm-defs)");
 _Static_assert(offsetof(struct forptr, finalizer) == ASM_FORPTR_FINALIZER, "FORPTR_FINALIZER (run make gen-asm-defs)");
 _Static_assert(offsetof(struct forptr, payload) + offsetof(struct bytestring, bs_size) == ASM_FORPTR_BS_SIZE, "FORPTR_BS_SIZE (run make gen-asm-defs)");
@@ -13171,6 +13828,11 @@ evali(struct engine *eng, NODEPTR an)
 #endif  /* WANT_FLOAT64 */
     case T_BINBS2:
     case T_BINBS1:
+#if WANT_GMP || WANT_IMATH
+    case T_BINZ2:
+    case T_BINZ1:
+    case T_UNZ1:
+#endif  /* WANT_GMP || WANT_IMATH */
       {
         EV_SAVE();
         struct prim_res pr = EVALPRIMRET(eng, n, tag);
@@ -15460,152 +16122,19 @@ from_t mhs_want_imath(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0
 from_t mhs_has_asm(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, HAS_ASM); }
 
 #if WANT_GMP || WANT_IMATH
-void
-free_mpz(void *p)
-{
-  /*  printf("free_mpz %p\n", p);*/
-  mpz_clear(p);                 /* free any extra storage */
-  FREE(p);                      /* and free the mpz itself */
-}
-
-/* Allocate an initialize a GMP integer */
-struct forptr *
-new_mpz(struct engine *eng)
-{
-#if 0
-  {
-    static int done = 0;
-    if (!done) {
-      printf("GMP\n");
-      done = 1;
-    }
-  }
-#endif
-  mpz_ptr p = mmalloc(sizeof(*p));
-  mpz_init(p);
-  struct forptr *fp = mkForPtrP(eng, p);
-  fp->finalizer->final = (HsFunPtr)free_mpz;
-  fp->finalizer->fptype = FP_MPZ;
-  /*  printf("new_mpz %p %p\n", p, fp); */
-  return fp;
-}
-
-intptr_t
-mpz_get_si_(mpz_t op)
-{
-  uintptr_t r = mpz_get_ui(op);
-  if (mpz_sgn(op) < 0) {
-    r = -r;
-  }
-  return (intptr_t)r;
-}
-
-#if 0
-void
-print_mpz(mpz_ptr p)
-{
-  mpz_out_str(stdout, 10, p);
-}
-#endif
-
-#if WANT_INT64 && (WORD_SIZE < 64 || LONG_MAX < INT64_MAX)
-/* GMP lacks 64 bit support on 32 bit platforms, and where long is 32 bits (LLP64) */
-void
-mpz_init_set_ui64(mpz_t rop, uint64_t op)
-{
-  mpz_init_set_ui(rop, op >> 32);
-  mpz_mul_2exp(rop, rop, 32);
-  mpz_add_ui(rop, rop, op & 0xffffffff);
-}
-void
-mpz_init_set_si64(mpz_t rop, int64_t op)
-{
-  if (op >= 0) {
-    mpz_init_set_ui64(rop, (uint64_t)op);
-  } else {
-    mpz_init_set_ui64(rop, -(uint64_t)op);
-    mpz_neg(rop, rop);
-  }
-}
-int64_t
-mpz_get_si64(mpz_t op)
-{
-  mpz_t t;
-  mpz_init_set(t, op);
-  mpz_tdiv_q_2exp(t, t, 32);
-  uint64_t hi = mpz_get_ui(t);
-  uint64_t lo = mpz_get_ui(op);
-  mpz_clear(t);
-  uint64_t r = (hi << 32) | lo;
-  if (mpz_sgn(op) < 0) {
-    r = -r;
-  }
-  return r;
-}
-#endif  /* WANT_INT64 */
-#if WORD_SIZE == 64 && LONG_MAX >= INT64_MAX
-#define mpz_init_set_ui64 mpz_init_set_ui
-#define mpz_init_set_si64 mpz_init_set_si
-#define mpz_get_si64 mpz_get_si_
-#endif
-
+/* Legacy FFI stubs for GMP/IMath functions (kept for bootstrapping existing combinator files). */
 from_t mhs_new_mpz(struct engine *eng, int s) { return mhs_from_ForPtr(eng, s, 0, new_mpz(eng)); }
 
-/* Stubs for GMP functions */
 from_t mhs_mpz_abs(struct engine *eng, int s) { mpz_abs(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
 from_t mhs_mpz_add(struct engine *eng, int s) { mpz_add(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_and(struct engine *eng, int s) { mpz_and(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_cmp(struct engine *eng, int s) { return mhs_from_Int(eng, s, 2, mpz_cmp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1))); }
 from_t mhs_mpz_gcd(struct engine *eng, int s) { mpz_gcd(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
-#if WANT_GMP && (WANT_FLOAT64 || WANT_FLOAT32)
-/* GMP's mpz_get_d truncates toward zero; round to nearest even per IEEE-754. */
-static double
-mpz_get_ieee(mpz_srcptr x, int prec, int max_bits)
-{
-  int sgn = mpz_sgn(x);
-  if (sgn == 0)
-    return 0.0;
-  size_t bits = mpz_sizeinbase(x, 2);
-  if ((int)bits <= prec)
-    return mpz_get_d(x);
-  if ((int)bits > max_bits)
-    return sgn < 0 ? -INFINITY : INFINITY;
-  mp_bitcnt_t shift = bits - (size_t)prec;
-  mpz_t q;
-  mpz_init(q);
-  if (sgn < 0)
-    mpz_neg(q, x);
-  else
-    mpz_set(q, x);
-  int half = mpz_tstbit(q, shift - 1);
-  int sticky = (shift > 1) && (mpz_scan1(q, 0) < shift - 1);
-  mpz_tdiv_q_2exp(q, q, shift);
-  int odd = mpz_tstbit(q, 0);
-  double d = mpz_get_d(q);  /* exact: q has prec <= 53 bits */
-  mpz_clear(q);
-  if (half && (sticky || odd))
-    d += 1.0;               /* exact: 2^(prec-1) <= d <= 2^prec */
-  d = ldexp(d, (int)shift);
-  return sgn < 0 ? -d : d;
-}
-#endif
 #if WANT_FLOAT64
-from_t mhs_mpz_get_d(struct engine *eng, int s) { return mhs_from_Double(eng, s, 1,
-#if WANT_GMP
-  mpz_get_ieee(mhs_to_Ptr(eng, s, 0), 53, 1024)
-#else
-  mpz_get_d(mhs_to_Ptr(eng, s, 0))
-#endif
-); }
+from_t mhs_mpz_get_d(struct engine *eng, int s) { return mhs_from_Double(eng, s, 1, mpz_get_flt64(mhs_to_Ptr(eng, s, 0))); }
 #endif  /* WANT_FLOAT64 */
 #if WANT_FLOAT32
-from_t mhs_mpz_get_f(struct engine *eng, int s) { return mhs_from_Float(eng, s, 1,
-#if WANT_GMP
-  (float)mpz_get_ieee(mhs_to_Ptr(eng, s, 0), 24, 128)
-#else
-  (float)mpz_get_d(mhs_to_Ptr(eng, s, 0))
-#endif
-); }
+from_t mhs_mpz_get_f(struct engine *eng, int s) { return mhs_from_Float(eng, s, 1, mpz_get_flt32(mhs_to_Ptr(eng, s, 0))); }
 #endif  /* WANT_FLOAT32 */
 #if WANT_INT64 && WORD_SIZE == 64 && LONG_MAX < INT64_MAX
 /* LLP64: Int and Word are wider than the long the GMP interface takes. */
@@ -15621,20 +16150,7 @@ from_t mhs_mpz_ior(struct engine *eng, int s) { mpz_ior(mhs_to_Ptr(eng, s, 0), m
 from_t mhs_mpz_mul(struct engine *eng, int s) { mpz_mul(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_mul_2exp(struct engine *eng, int s) { mpz_mul_2exp(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Int(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_neg(struct engine *eng, int s) { mpz_neg(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
-from_t mhs_mpz_popcount(struct engine *eng, int s) {
-  mpz_ptr a = mhs_to_Ptr(eng, s, 0);
-  from_t r;
-  if (mpz_sgn(a) < 0) {
-    mpz_t neg_a;
-    mpz_init(neg_a);
-    mpz_neg(neg_a, a);
-    r = mhs_from_Int(eng, s, 1, -mpz_popcount(neg_a));
-    mpz_clear(neg_a);
-  } else {
-    r = mhs_from_Int(eng, s, 1, mpz_popcount(a));
-  }
-  return r;
-}
+from_t mhs_mpz_popcount(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, mpz_popcount_signed(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_mpz_sub(struct engine *eng, int s) { mpz_sub(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_fdiv_q(struct engine *eng, int s) { mpz_fdiv_q(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
 from_t mhs_mpz_fdiv_r(struct engine *eng, int s) { mpz_fdiv_r(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Ptr(eng, s, 2)); return mhs_from_Unit(eng, s, 3); }
