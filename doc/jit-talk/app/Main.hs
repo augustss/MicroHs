@@ -57,6 +57,43 @@ deck =
           ]
       ]
 
+  , slide "What is MicroHs?"
+      [ H.div_ [styleInline_ "font-size: 0.82em"]
+          [ bullets
+              [ H.span_ []
+                  [ strong "A self-hosting Haskell compiler: "
+                  , "~16k lines of Haskell with ~95 GHC extensions ("
+                  , tt "RankNTypes", ", ", tt "GADTs", ", ", tt "FunctionalDependencies"
+                  , ", ", tt "PolyKinds", ", ", tt "DerivingVia", ", ", tt "PatternSynonyms", ", …)."
+                  ]
+              , H.span_ []
+                  [ strong "Simple target: "
+                  , "compiles Haskell to ", strong "untyped λ-calculus + primitives"
+                  , ", then bracket-abstracts to ", strong "combinators"
+                  , " — no optimizer or overloading specializer."
+                  ]
+              , H.span_ []
+                  [ strong "Small & portable: "
+                  , "the full self-hosting ", tt "mhs", " binary is ~700 KB; portable C runtime runs on Unix, Windows, WebAssembly, and microcontrollers."
+                  ]
+              , H.span_ []
+                  [ strong "Real-world features: "
+                  , "green threads (", tt "MVar", ", ", tt "STM", ", async exceptions), FFI, ", tt "base", " + ", tt "mcabal", ", and an interactive REPL."
+                  ]
+              , H.span_ []
+                  [ strong "The catch: "
+                  , "combinator graph reduction is simple and compact, but slow."
+                  ]
+              ]
+          ]
+      , flow
+          [ [strong "Haskell",     small "+ extensions"]
+          , [strong "λ-calculus",  small "+ primitives"]
+          , [strong "Combinators", small "compact graph"]
+          , [strong "C Runtime",   small "eval / JIT"]
+          ]
+      ]
+
   , bookmark '1' $ titleSlide "Compiling with combinators" ""
 
   , slideH [tt "SKI", " and ", tt "BC", " combinators"]
