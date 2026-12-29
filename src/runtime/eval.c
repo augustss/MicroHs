@@ -1943,7 +1943,7 @@ struct engine {
 #endif  /* MAXSTACKDEPTH */
 #if GCRED
   counter_t       red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp;
-  counter_t       red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c, red_gck2, red_gcbb, red_gcz, red_gcr, red_ccb3;
+  counter_t       red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c, red_gck2, red_gcbb, red_gcz, red_gcr, red_ccb3, red_sel;
   counter_t       gc_post_max_depth;
   counter_t       gc_post_overflow;
   size_t          gc_post_len;
@@ -6044,6 +6044,323 @@ gc_post_enqueue(struct engine *eng, NODEPTR n)
     eng->gc_post_overflow++;
 }
 
+#define GC_SEL_MAX_FIELDS 16
+#define GC_SEL_MAX_ARMS   16
+#define GC_SEL_MAX_STEPS  8
+
+static INLINE NODEPTR
+gc_skip_ind(NODEPTR n)
+{
+  while (n.node_bits && !is_VIRT(n) && FUN(n).node_bits == MK_DATA_TAG(D_IND))
+    n = ARG(n);
+  return n;
+}
+
+#if WANT_JIT
+static INLINE NODEPTR
+gc_skip_jit(NODEPTR p)
+{
+  for (int i = 0; i < 4 && p.node_bits && !is_VIRT(p) &&
+                  FUN(p).node_bits == MK_DATA_TAG(D_JIT) &&
+                  JIT(p)->jd_arity > 0 && !is_NIL(JIT(p)->jd_orig); i++)
+    p = gc_skip_ind(JIT(p)->jd_orig);
+  return p;
+}
+#endif
+
+/* Unpack a saturated constructor (virtual C_k_0, COMPACT2 C_0_2/C_1_2, or AP
+ * spine headed by V_CONSTR with exact arity <= max_fields).  Read-only. */
+static bool
+gc_unpack_constr(NODEPTR s, int *kp, int *np, NODEPTR *fields, int max_fields)
+{
+  if (is_NIL(s))
+    return false;
+  if (is_VIRT(s)) {
+    if (get_VIRT_TAG(s) != V_CONSTR)
+      return false;
+    int k, nn;
+    get_CON_info(s, &k, &nn);
+    if (nn != 0)
+      return false;
+    *kp = k;
+    *np = 0;
+    return true;
+  }
+  NODEPTR f = FUN(s);
+  if (!is_AP(f)) {
+    if (!is_COMPACT2_fun(f))
+      return false;
+    *kp = compact2_tag(s);
+    *np = 2;
+    fields[0] = compact2_e0(s);
+    fields[1] = compact2_e1(s);
+    return true;
+  }
+  NODEPTR rev[GC_SEL_MAX_FIELDS];
+  int d = 0;
+  NODEPTR p = s;
+  while (p.node_bits && !is_VIRT(p) && is_AP(FUN(p))) {
+    if (d >= max_fields)
+      return false;
+    rev[d++] = ARG(p);
+    p = gc_skip_ind(FUN(p));
+  }
+  if (!is_VIRT(p) || get_VIRT_TAG(p) != V_CONSTR)
+    return false;
+  int k, nn;
+  get_CON_info(p, &k, &nn);
+  if (d != nn)
+    return false;
+  for (int i = 0; i < nn; i++)
+    fields[i] = rev[nn - 1 - i];
+  *kp = k;
+  *np = nn;
+  return true;
+}
+
+/* Evaluate a pure selector or constant case arm applied to nn constructor
+ * fields args[0..nn-1] without allocating (handles I, K, A, K2, Z, and 0-field
+ * arms).  Returns the resulting NODEPTR or NIL_NODEPTR. */
+static NODEPTR
+gc_eval_selector_arm(NODEPTR arm, NODEPTR *args, int nn)
+{
+  for (int fuel = 0; fuel < 32; fuel++) {
+    arm = gc_skip_ind(arm);
+    if (nn == 0)
+      return arm;
+    enum node_tag t = get_XTAG(arm);
+    switch (t) {
+    case T_I:
+      return nn == 1 ? gc_skip_ind(args[0]) : NIL_NODEPTR;
+    case T_K:
+      return nn == 2 ? gc_skip_ind(args[0]) : NIL_NODEPTR;
+    case T_A:
+      return nn == 2 ? gc_skip_ind(args[1]) : NIL_NODEPTR;
+    case T_K2:
+      return nn == 3 ? gc_skip_ind(args[0]) : NIL_NODEPTR;
+    case X_AP: {
+      NODEPTR f = gc_skip_ind(FUN(arm));
+      NODEPTR a = ARG(arm);
+      switch (get_XTAG(f)) {
+      case T_I:
+        arm = a;
+        continue;
+      case T_K:
+        /* K a x0 x1.. = a x1.. */
+        arm = a;
+        args++;
+        nn--;
+        continue;
+      case T_K2:
+        /* K2 a x0 x1 x2.. = a x2.. */
+        if (nn < 2)
+          return NIL_NODEPTR;
+        arm = a;
+        args += 2;
+        nn -= 2;
+        continue;
+      case T_Z:
+        /* Z a x0 x1 x2.. = a x0 x2.. */
+        if (nn < 2)
+          return NIL_NODEPTR;
+        arm = a;
+        args[1] = args[0];
+        args++;
+        nn--;
+        continue;
+      case T_A:
+        /* A a x0 = x0 */
+        return nn == 1 ? gc_skip_ind(args[0]) : NIL_NODEPTR;
+      default:
+        return NIL_NODEPTR;
+      }
+    }
+    default:
+      return NIL_NODEPTR;
+    }
+  }
+  return NIL_NODEPTR;
+}
+
+/* Try to reduce a case selector (D_... f0..f{m-1} scrut, or E_... d f1..fm scrut)
+ * without allocating.  Read-only on scrut (so safe even if scrut is on the stack)
+ * and follows nested selectors up to GC_SEL_MAX_STEPS. */
+static NODEPTR
+gc_reduce_case(struct engine *eng, NODEPTR f, NODEPTR scrut, int *steps)
+{
+  NODEPTR rev_arms[GC_SEL_MAX_ARMS + 1];
+  int na = 0;
+  NODEPTR p = f;
+  while (p.node_bits && !is_VIRT(p) && is_AP(FUN(p))) {
+    if (na > GC_SEL_MAX_ARMS)
+      return NIL_NODEPTR;
+    rev_arms[na++] = ARG(p);
+    p = gc_skip_ind(FUN(p));
+  }
+  if (!is_VIRT(p))
+    return NIL_NODEPTR;
+  enum node_tag ht = get_VIRT_TAG(p);
+  if (ht != V_CASED && ht != V_CASES)
+    return NIL_NODEPTR;
+  struct case_arity *ca = get_case_arity(eng, p);
+  int expected = (ht == V_CASED) ? (int)ca->m : (int)ca->m + 1;
+  if (na != expected)
+    return NIL_NODEPTR;
+
+  NODEPTR s = gc_skip_ind(scrut);
+  int k, nn;
+  NODEPTR fields[GC_SEL_MAX_FIELDS];
+  while (!gc_unpack_constr(s, &k, &nn, fields, GC_SEL_MAX_FIELDS)) {
+    if (*steps >= GC_SEL_MAX_STEPS || is_NIL(s) || is_VIRT(s) || !is_AP(FUN(s)))
+      return NIL_NODEPTR;
+    (*steps)++;
+    NODEPTR sf = gc_skip_ind(FUN(s));
+#if WANT_JIT
+    sf = gc_skip_jit(sf);
+#endif
+    NODEPTR sr = gc_reduce_case(eng, sf, ARG(s), steps);
+    if (is_NIL(sr))
+      return NIL_NODEPTR;
+    s = gc_skip_ind(sr);
+  }
+
+  NODEPTR arm;
+  if (ht == V_CASED) {
+    if (k < 0 || k >= (int)ca->m || nn != (int)ca->arities[k])
+      return NIL_NODEPTR;
+    arm = rev_arms[na - 1 - k];
+  } else {
+    int lo = 0, hi = (int)ca->m;
+    int found = -1;
+    while (lo < hi) {
+      int mid = (lo + hi) / 2;
+      int ki = ca->tags[mid];
+      if (ki == k) {
+        found = mid;
+        break;
+      } else if (ki < k) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (found < 0)
+      return gc_skip_ind(rev_arms[na - 1]); /* default arm takes 0 args */
+    if (nn != (int)ca->arities[found])
+      return NIL_NODEPTR;
+    arm = rev_arms[na - 2 - found];
+  }
+  return gc_eval_selector_arm(arm, fields, nn);
+}
+
+/* Try to reduce B bf sel arg --> bf (sel arg) in place when sel arg is a case
+ * selector redex (bracket abstraction fuses g (fst/snd p) into B g (D_2 K/A) p).
+ * If reduced, increments red_sel and returns true; sets *ind_out to the target
+ * when bf == I (caller must redirect n), or NIL_NODEPTR when updated in place. */
+static bool
+gc_reduce_b_sel(struct engine *eng, NODEPTR n, NODEPTR fun, NODEPTR funfun, NODEPTR arg, NODEPTR *ind_out)
+{
+  NODEPTR sel = indir(&ARG(fun));
+  enum node_tag selt = get_XTAG(sel);
+#if WANT_JIT
+  if (selt != X_AP && selt != D_JIT)
+    return false;
+  NODEPTR sf = gc_skip_jit(sel);
+#else
+  if (selt != X_AP)
+    return false;
+  NODEPTR sf = sel;
+#endif
+  int steps = 0;
+  NODEPTR sr = gc_reduce_case(eng, sf, arg, &steps);
+  if (is_NIL(sr))
+    return false;
+  NODEPTR bf = indir(&ARG(funfun));
+  if (!is_AP(bf))
+    return false;
+  sr = gc_skip_ind(sr);
+  COUNT(eng->red_sel);
+  if (get_XTAG(bf) == T_I) {
+    *ind_out = sr;
+    return true;
+  }
+  FUN(n) = bf;
+  ARG(n) = sr;
+  *ind_out = NIL_NODEPTR;
+  return true;
+}
+
+/* Lightweight selector-only GC reduction for non-pow2 GCs.
+ * Avoids dereferencing ARG(n) unless FUN(n) looks like a case selector,
+ * D_JIT selector, or B f sel application, preserving MARK_PFQ throughput. */
+static NOINLINE NODEPTR
+gc_reduce_sel(struct engine *eng, NODEPTR n)
+{
+  NODEPTR f = FUN(n);
+  if (is_VIRT(f))
+    return NIL_NODEPTR;
+  if (FUN(f).node_bits == MK_DATA_TAG(D_IND))
+    f = indir(&FUN(n));
+  if (is_VIRT(f))
+    return NIL_NODEPTR;
+  NODEPTR ff = FUN(f);
+  NODEPTR r = NIL_NODEPTR;
+  if (!is_AP(ff)) {
+#if WANT_JIT
+    if (ff.node_bits == MK_DATA_TAG(D_JIT) && JIT(f)->jd_arity > 0 && !is_NIL(JIT(f)->jd_orig)) {
+      int steps = 0;
+      r = gc_reduce_case(eng, gc_skip_jit(f), indir(&ARG(n)), &steps);
+    }
+#endif
+  } else if (is_VIRT(ff)) {
+    if (get_VIRT_TAG(ff) == V_CASED) {
+      int steps = 0;
+      r = gc_reduce_case(eng, f, indir(&ARG(n)), &steps);
+    }
+  } else {
+    NODEPTR funfun = gc_skip_ind(ff);
+    if (!is_VIRT(funfun) && is_AP(FUN(funfun))) {
+      NODEPTR fffn = gc_skip_ind(FUN(funfun));
+      if (is_VIRT(fffn)) {
+        enum node_tag fff = get_VIRT_TAG(fffn);
+        if (fff == V_CASED || fff == V_CASES) {
+          int steps = 0;
+          r = gc_reduce_case(eng, f, indir(&ARG(n)), &steps);
+        } else if (fff == T_B) {
+          NODEPTR arg = indir(&ARG(n));
+          enum node_tag argt = get_XTAG(arg);
+          if (argt == V_CONSTR || argt == X_AP) {
+            NODEPTR ind;
+            if (gc_reduce_b_sel(eng, n, f, funfun, arg, &ind)) {
+              if (!is_NIL(ind)) {
+                r = ind;
+                goto red_counted;
+              }
+              return NIL_NODEPTR;
+            }
+          }
+        }
+      } else if (is_AP(FUN(fffn))) {
+        NODEPTR arg = indir(&ARG(n));
+        enum node_tag argt = get_XTAG(arg);
+        if (argt == V_CONSTR || (argt == X_AP && get_XTAG(gc_skip_ind(FUN(arg))) == V_CONSTR)) {
+          int steps = 0;
+          r = gc_reduce_case(eng, f, arg, &steps);
+        }
+      }
+    }
+  }
+  if (is_NIL(r))
+    return NIL_NODEPTR;
+  COUNT(eng->red_sel);
+ red_counted:
+  r = gc_skip_ind(r);
+  if (r.node_bits == n.node_bits)
+    return NIL_NODEPTR;
+  set_IND(n, r);
+  return r;
+}
+
 /*
  * Try to do a reduction of the application node n during GC.
  * If one applies, n is turned into an indirection to the result, and the result is returned.
@@ -6179,6 +6496,16 @@ gc_reduce(struct engine *eng, NODEPTR n)
       goto red;
     }
     break;
+  case V_CASED: {
+    /* 1-arm case selector: D_n arm scrut (tuples, single-constructor records) */
+    int steps = 0;
+    r = gc_reduce_case(eng, fun, arg, &steps);
+    if (!is_NIL(r)) {
+      COUNT(eng->red_sel);
+      goto red;
+    }
+    break;
+  }
   case X_AP: {
     enum node_tag fff = get_XTAG(indir(&FUN(funfun)));
     if (fff == T_K2) {
@@ -6206,6 +6533,26 @@ gc_reduce(struct engine *eng, NODEPTR n)
      * Skip y == I, since C'B x I --> x reduces fun directly. */
     if (fff == T_CCB && get_XTAG(indir(&ARG(fun))) != T_I)
       gc_post_enqueue(eng, n);
+    if (fff == T_B && (argt == V_CONSTR || argt == X_AP)) {
+      NODEPTR ind;
+      if (gc_reduce_b_sel(eng, n, fun, funfun, arg, &ind)) {
+        if (!is_NIL(ind)) {
+          r = ind;
+          goto red;
+        }
+        return NIL_NODEPTR;
+      }
+    }
+    /* 2-arm dense case, 1-arm sparse case, or multi-arm case on a WHNF constructor */
+    if (fff == V_CASED || fff == V_CASES ||
+        (fff == X_AP && (argt == V_CONSTR || funargt == V_CONSTR))) {
+      int steps = 0;
+      r = gc_reduce_case(eng, fun, arg, &steps);
+      if (!is_NIL(r)) {
+        COUNT(eng->red_sel);
+        goto red;
+      }
+    }
     break;
   }
   default:
@@ -6218,6 +6565,19 @@ gc_reduce(struct engine *eng, NODEPTR n)
     r = arg;
     COUNT(eng->red_i);
     goto red;
+#if WANT_JIT
+  case D_JIT:
+    /* Selector function that was JIT-compiled: look through jd_orig. */
+    if (JIT(fun)->jd_arity > 0 && !is_NIL(JIT(fun)->jd_orig)) {
+      int steps = 0;
+      r = gc_reduce_case(eng, gc_skip_jit(fun), arg, &steps);
+      if (!is_NIL(r)) {
+        COUNT(eng->red_sel);
+        goto red;
+      }
+    }
+    break;
+#endif
   case T_CC:
     if (argt == T_I) {
       /* C' I --> C */
@@ -6329,6 +6689,8 @@ gc_reduce(struct engine *eng, NODEPTR n)
   return NIL_NODEPTR;
 
  red:
+  /* Follow indirections so we never create a multi-node indirection cycle. */
+  r = gc_skip_ind(r);
   /* Don't create an indirection loop, e.g., for x = I x */
   if (r.node_bits == n.node_bits)
     return NIL_NODEPTR;
@@ -6473,7 +6835,7 @@ mark(struct engine *eng, NODEPTR *np)
   if (is_AP(f)) {
 #if GCRED
     if (h_gc_red) {
-      NODEPTR r = gc_reduce(eng, n);
+      NODEPTR r = (h_gc_red > 1) ? gc_reduce(eng, n) : (!is_VIRT(f) ? gc_reduce_sel(eng, n) : NIL_NODEPTR);
       if (!is_NIL(r)) {
         /* n is now an indirection to r.  Redirect this reference and mark r;
          * other references to n will be redirected when they are marked. */
@@ -6791,8 +7153,8 @@ gc(struct engine *eng)
     switch (eng->want_gc_red) {
     case gc_red_never:   eng->do_gc_red = 0; break;
     case gc_red_startup: eng->do_gc_red = 0; break;
-    case gc_red_pow2:    eng->do_gc_red = (eng->num_gc & (eng->num_gc - 1)) == 0; break;
-    case gc_red_always:  eng->do_gc_red = 1; break;
+    case gc_red_pow2:    eng->do_gc_red = ((eng->num_gc & (eng->num_gc - 1)) == 0) ? 2 : 1; break;
+    case gc_red_always:  eng->do_gc_red = 2; break;
     }
   }
   if (eng->do_gc_red) {
@@ -14134,10 +14496,10 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter", flip=%"PRIcounter","
         " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter","
         " S'I=%"PRIcounter", B'I=%"PRIcounter", ZI=%"PRIcounter", ZK=%"PRIcounter", CI=%"PRIcounter", KI=%"PRIcounter","
-        " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter", K2=%"PRIcounter", B'2=%"PRIcounter", Z2=%"PRIcounter", R2=%"PRIcounter", C'B3=%"PRIcounter" (max=%"PRIcounter", ovf=%"PRIcounter")\n",
+        " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter", K2=%"PRIcounter", B'2=%"PRIcounter", Z2=%"PRIcounter", R2=%"PRIcounter", sel=%"PRIcounter", C'B3=%"PRIcounter" (max=%"PRIcounter", ovf=%"PRIcounter")\n",
         eng->red_a, eng->red_k, eng->red_i, eng->red_int, eng->red_flip, eng->red_bi, eng->red_bxi, eng->red_ccbi, eng->red_cc, eng->red_cci, eng->red_ccbbcp,
         eng->red_ssi, eng->red_bbi, eng->red_zi, eng->red_zk, eng->red_ci, eng->red_ki, eng->red_bk, eng->red_b_b, eng->red_c_c,
-        eng->red_gck2, eng->red_gcbb, eng->red_gcz, eng->red_gcr, eng->red_ccb3, eng->gc_post_max_depth, eng->gc_post_overflow);
+        eng->red_gck2, eng->red_gcbb, eng->red_gcz, eng->red_gcr, eng->red_sel, eng->red_ccb3, eng->gc_post_max_depth, eng->gc_post_overflow);
 #endif
 }
 #endif  /* WANT_STDIO */
