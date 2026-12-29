@@ -35,6 +35,7 @@ import System.Cmd
 import System.Exit
 import System.FilePath
 import System.Directory
+import System.Info(arch, os)
 import System.IO
 import System.IO.Serialize
 import System.IO.TimeMilli
@@ -72,6 +73,7 @@ main = do
       let flags' = flags { preload = preload' }
       withArgs rargs $ reportErrors $
         case () of
+          _ | showInfo flags'                 -> mainInfo flags'
           _ | Just p <- listPkg flags'        -> mainListPkg flags' p
           _ | Just p <- buildPkg flags'       -> mainBuildPkg flags' p mdls
           _ | Just s <- evalArg flags'        -> mainEvalArg flags' s mdls
@@ -86,7 +88,7 @@ mHSPKG :: String
 mHSPKG = "MHSPKG"
 
 usage :: String
-usage = "Usage: mhs [-h|?] [--help] [--version] [--numeric-version] [-v] [-q] [-l] [-s] [-r] [-C[R|W][PATH]] [-XCPP] [-XNoImplicitPrelude] [-DDEF] [-IPATH] [-T] [-z] [-b64] [-iPATH] [-oFILE] [-a[PATH]] [-L[FILE|PKG]] [-PPKG] [-Q PKG [DIR]] [-pFILE] [-tTARGET] [-optc OPTION] [-optl OPTION] [--interactive] [-eEXPR] [-ECMD] [-ddump-PASS] [--embed-packages PKG:...] [--embed-ffis PKG:...] [MODULENAME...|FILE] [-- ARG...]"
+usage = "Usage: mhs [-h|?] [--help] [--version] [--numeric-version] [--info] [-v] [-q] [-l] [-s] [-r] [-C[R|W][PATH]] [-XCPP] [-XNoImplicitPrelude] [-DDEF] [-IPATH] [-T] [-z] [-b64] [-iPATH] [-oFILE] [-a[PATH]] [-L[FILE|PKG]] [-PPKG] [-Q PKG [DIR]] [-pFILE] [-tTARGET] [-optc OPTION] [-optl OPTION] [--interactive] [-eEXPR] [-ECMD] [-ddump-PASS] [--embed-packages PKG:...] [--embed-ffis PKG:...] [MODULENAME...|FILE] [-- ARG...]"
 
 longUsage :: String
 longUsage = usage ++ "\nOptions:\n" ++ details
@@ -112,6 +114,7 @@ longUsage = usage ++ "\nOptions:\n" ++ details
       \-h                 Print usage\n\
       \--help             Print this message\n\
       \-Ixxx              Pass -Ixxx to cpphs\n\
+      \--info             Print information about the compiler, in the format of ghc --info\n\
       \-iPATH             Add PATH to module search path\n\
       \--interactive      Start interactive mode even with module arguments\n\
       \-l                 Show every time a module is loaded\n\
@@ -182,6 +185,7 @@ decodeArgs f mdls (arg:args) =
                 -> decodeArgs f{iPrint = Just s} mdls args'
     "-F"        -> decodeArgs f{doF = True} mdls args
     "--stdin"   -> decodeArgs f{useStdin = True} mdls args
+    "--info"    -> decodeArgs f{showInfo = True} mdls args
     "--interactive"   -> decodeArgs f{interactive = True} mdls args
     "--embed-ffis" | s : args' <- args
                 -> decodeArgs f{embedFFIs = embedFFIs f ++ splitColonPath s} mdls args'
@@ -305,6 +309,18 @@ findAPackage flags pkgnm = do
       [] -> mhsError $ "Package not found: " ++ show pkgnm
       [s] -> return s
       ss -> mhsError $ "Package is ambigous: " ++ show (pkgnm, ss)
+
+mainInfo :: Flags -> IO ()
+mainInfo flags = putStrLn $ " [" ++ intercalate "\n ," (map show info) ++ "\n ]"
+  where
+    info :: [(String, String)]
+    info =
+      [ ("Project name", "MicroHs")
+      , ("Project version", mhsVersion)
+      , ("Host platform", arch ++ "-unknown-" ++ os)
+      , ("Target", target flags)
+      , ("Package search path", intercalate ":" $ pkgPaths flags)
+      ]
 
 mainListPkg :: Flags -> FilePath -> IO ()
 mainListPkg flags "" = mainListPackages flags
