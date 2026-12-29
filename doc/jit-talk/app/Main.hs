@@ -35,7 +35,16 @@ sub s = H.sub_ [] [text s]
 
 deck :: [Slide]
 deck =
-  [ bookmark '0' $
+  [ Slide "title"
+      [ H.img_
+          [ P.src_ "adm3a-vax.jpg"
+          , P.alt_ "Anachronistic candlelit study with an ADM-3A terminal and a VAX-11/780"
+          , styleInline_ "position: absolute; inset: 0; width: 100%; height: 100%; max-height: none; object-fit: cover; z-index: 1;"
+          ]
+      ]
+      []
+
+  , bookmark '0' $
     titleSlideWith
       []
       "Combinators, Just in Time"
@@ -1118,27 +1127,27 @@ deck =
                   [ H.ul_ [styleInline_ "padding-left: 1.15em; margin: 0.35em 0"]
                       [ H.li_ [styleInline_ "margin: 0.28em 0"]
                           [ strong "Symbolic & list code: "
-                          , "5–10× faster; ", strong "1.3–3×", " of GHC ("
-                          , tt "ansi", ", ", tt "life", ", ", tt "infer"
+                          , "5–14× faster; ", strong "1.3–3×", " of GHC ("
+                          , tt "ansi", ", ", tt "linear", ", ", tt "life", ", ", tt "infer"
                           , "), beating GHC on ", tt "wheel-sieve2", " (0.4×) & ", tt "eff/CSD", " (0.6×)."
                           ]
                       , H.li_ [styleInline_ "margin: 0.28em 0"]
                           [ strong "Low JIT overhead: "
                           , "full ", tt "mhs", " self-compile compiles "
-                          , strong "16,294 fns", " in ", strong "0.25s (7.1%)"
+                          , strong "19,456 fns", " in ", strong "0.31s (8.5%)"
                           , " (", strong "2.7×", " of GHC); ", tt "nfib 38"
-                          , ": ", strong "383 Mnfib/s", "."
+                          , ": ", strong "384 Mnfib/s", "."
                           ]
                       , H.li_ [styleInline_ "margin: 0.28em 0"]
                           [ strong "GHC stays ahead on: "
-                          , "big-integer math (", tt "imath", " vs. GMP: 14–69×) & unboxed float/array loops ("
+                          , "big-integer math (", tt "imath", " vs. GMP: 14–43×; ", tt "power", ": 127×) & unboxed float/array loops ("
                           , tt "pic", ", ", tt "sphere", ", ", tt "para", ": "
-                          , H.span_ [styleInline_ "white-space: nowrap"] ["31–57×"]
+                          , H.span_ [styleInline_ "white-space: nowrap"] ["32–35×"]
                           , ")."
                           ]
                       , H.li_ [styleInline_ "margin: 0.28em 0"]
                           [ strong "Exact semantics: "
-                          , strong "0 mismatches", " across all 64 "
+                          , strong "0 mismatches", " across all 65 "
                           , tt "nofib", " programs."
                           ]
                       ]
@@ -1517,10 +1526,10 @@ benchResultsSlide showGhc =
     [ benchTable showGhc
     , H.div_ [styleInline_ "font-size: 0.63em; color: #555; margin-top: 0.28em; line-height: 1.3"]
         [ para
-            ( [ "Apple M6 (ARM64), MicroHs 0.18.7.0 (", tt "imath", ")" ]
-              ++ (if showGhc then [ ", GHC 9.14.2 (", tt "-O2", "; ", tt "gmhs", ": ", tt "-O", ", 1.36s)" ] else [])
+            ( [ "Apple M6 (ARM64), MicroHs 0.18.8.0 (", tt "imath", ")" ]
+              ++ (if showGhc then [ ", GHC 9.14.2 (", tt "-O2", "; ", tt "gmhs", ": ", tt "-O", ", 1.37s)" ] else [])
               ++ [ ". Median of 3 interleaved runs; "
-                 , tt "nofib", " rows are geometric means across 62 programs (excluding "
+                 , tt "nofib", " rows are geometric means across 63 programs (excluding "
                  , tt "atom", " & ", tt "mkhprog", ", where combinator sharing skips repeated work)."
                  ]
             )
@@ -1541,15 +1550,15 @@ benchTable showGhc =
                 ]
             ]
         , H.tbody_ []
-            [ row False [tt "nofib", " / imaginary (14)"] "3.18×" "1.44 – 8.89×"   "19.6×" "6.2×"
-            , row False [tt "nofib", " / spectral (33)"]  "3.76×" "1.32 – 10.37×"  "20.9×" "5.6×"
-            , row False [tt "nofib", " / real (15)"]      "3.01×" "1.10 – 6.90×"   "15.7×" "5.2×"
-            , row True  [tt "nofib", " overall (62)"]     "3.43×" "1.10 – 10.37×"  "19.2×" "5.6×"
-            , row False [tt "nfib 38"]                    "7.08×" "2.34s → 0.33s"  "22.3×" "3.2×"
+            [ row False [tt "nofib", " / imaginary (14)"] "3.07×" "1.25 – 9.36×"   "18.3×" "6.0×"
+            , row False [tt "nofib", " / spectral (34)"]  "3.31×" "1.23 – 7.46×"   "19.2×" "5.8×"
+            , row False [tt "nofib", " / real (15)"]      "3.30×" "1.10 – 14.48×"  "14.8×" "4.5×"
+            , row True  [tt "nofib", " overall (63)"]     "3.25×" "1.10 – 14.48×"  "17.9×" "5.5×"
+            , row False [tt "nfib 38"]                    "6.84×" "2.25s → 0.33s"  "22.1×" "3.2×"
             , row False [tt "mhs", " self-compile (", tt "base.pkg", ")"]
-                                                          "2.63×" "5.10s → 1.94s"  "—"     "—"
+                                                          "2.54×" "4.74s → 1.87s"  "—"     "—"
             , row False [tt "mhs", " self-compile (from source)"]
-                                                          "3.19×" "11.60s → 3.64s" "8.5×"  "2.7×"
+                                                          "3.17×" "11.58s → 3.65s" "8.5×"  "2.7×"
             ]
         ]
     ]
@@ -1588,31 +1597,31 @@ benchBarSVG =
     ]
   where
     barX  = 315 :: Int
-    scale = 52  :: Double  -- px per 1x
+    scale = 40  :: Double  -- px per 1x
     y0    = 24  :: Int
     rowH  = 86  :: Int
     barH  = 50  :: Int
     axisY = y0 + length bars * rowH + 10
     bars :: [(MisoString, Double, MisoString)]
     bars =
-      [ ("last-piece",   10.37, "10.4×")
-      , ("queens",        8.89,  "8.9×")
-      , ("boyer",         8.13,  "8.1×")
-      , ("life",          7.56,  "7.6×")
-      , ("nfib 38",       7.08,  "7.1×")
-      , ("infer",         6.90,  "6.9×")
-      , ("wheel-sieve1",  6.77,  "6.8×")
-      , ("ansi",          5.91,  "5.9×")
+      [ ("eff/VSD",      14.48, "14.5×")
+      , ("queens",        9.36,  "9.4×")
+      , ("eff/CSD",       8.51,  "8.5×")
+      , ("boyer",         7.46,  "7.5×")
+      , ("life",          7.16,  "7.2×")
+      , ("nfib 38",       6.84,  "6.8×")
+      , ("rfib",          6.83,  "6.8×")
+      , ("infer",         6.67,  "6.7×")
       ]
     px :: Double -> Int
     px v = barX + round (v * scale)
     gridAndAxis =
-      concatMap tick [0, 2, 4, 6, 8, 10 :: Int]
+      concatMap tick [0, 3, 6, 9, 12, 15 :: Int]
       ++ [ S.line_ [ SP.x1_ (ms barX), SP.y1_ (ms (y0 - 12))
                    , SP.x2_ (ms barX), SP.y2_ (ms axisY)
                    , SP.stroke_ "#555", SP.strokeWidth_ "4" ]
          , S.line_ [ SP.x1_ (ms barX), SP.y1_ (ms axisY)
-                   , SP.x2_ (ms (px 11.0)), SP.y2_ (ms axisY)
+                   , SP.x2_ (ms (px 15.5)), SP.y2_ (ms axisY)
                    , SP.stroke_ "#555", SP.strokeWidth_ "4" ]
          ]
     tick k =
@@ -1634,9 +1643,9 @@ benchBarSVG =
           , svgText (bx + 16) cy "start" "#b33" "40" "bold" lbl
           ]
     geomeanLine =
-      let gx = px 3.43
+      let gx = px 3.25
       in  [ S.line_ [ SP.x1_ (ms gx), SP.y1_ (ms (y0 - 12))
                     , SP.x2_ (ms gx), SP.y2_ (ms axisY)
                     , SP.stroke_ "#26b", SP.strokeWidth_ "6", SP.strokeDasharray_ "14 10" ]
-          , svgText gx (axisY + 96) "middle" "#26b" "36" "bold" "nofib geomean (3.43×)"
+          , svgText gx (axisY + 96) "middle" "#26b" "36" "bold" "nofib geomean (3.25×)"
           ]
