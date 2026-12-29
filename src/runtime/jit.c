@@ -5540,6 +5540,55 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
   return best;
 }
 
+/* Rewrite 3-arg C'B x y z nodes in the extracted graph in place to B (x z) y,
+ * so that x z becomes a shared heap node (and JX_REDEX when saturated) rather
+ * than being inlined inside \w -> x z (y w).  Skips permanent nodes and nodes
+ * currently on the evaluation stack. */
+static bool
+jc_rewrite_ccb(struct engine *eng)
+{
+  bool changed = false;
+  for (int i = 0; i < jx_n; i++) {
+    if (jx[i].kind != JX_COPY)
+      continue;
+    NODEPTR n = jx[i].orig;
+    if (is_VIRT(n) || LABEL(n) < eng->heap_start)
+      continue;
+    if (get_XTAG(n) != X_AP)
+      continue;
+    NODEPTR fun = jx_skip_ind(FUN(n));
+    if (get_XTAG(fun) != X_AP)
+      continue;
+    NODEPTR funfun = jx_skip_ind(FUN(fun));
+    if (get_XTAG(funfun) != X_AP)
+      continue;
+    if (get_XTAG(jx_skip_ind(FUN(funfun))) != T_CCB)
+      continue;
+    bool on_stk = false;
+    for (NODEPTR *sp = eng->stack_ptr; sp < eng->stack_bot; sp++) {
+      if (jx_skip_ind(*sp).node_bits == n.node_bits) {
+        on_stk = true;
+        break;
+      }
+    }
+    if (on_stk)
+      continue;
+    if (jc_nodes + 2 > JC_MAX_NODES / 2)
+      break;
+    NODEPTR x = jx_skip_ind(ARG(funfun));
+    NODEPTR y = jx_skip_ind(ARG(fun));
+    NODEPTR z = jx_skip_ind(ARG(n));
+    NODEPTR xz = new_ap(eng, x, z);
+    NODEPTR bxz = new_ap(eng, combB, xz);
+    jc_nodes += 2;
+    FUN(n) = bxz;
+    ARG(n) = y;
+    COUNT(eng->num_jit_ccb3);
+    changed = true;
+  }
+  return changed;
+}
+
 /* Compile the function f, which must be evaluated, to machine code.
  * Returns the compiled function, or f if it is not a function, i.e., a
  * partial application, or cannot be compiled.
@@ -5609,18 +5658,25 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
   }
   if (extracted) {
     jc_nodes = 0;
-    if (setjmp(jc_failed) == 0) {
-      res = jc_compile();
-      if (!is_NIL(res) && kind_counts) {
-        for (int i = 0; i < jx_n; i++)
-          kind_counts[jx[i].kind]++;
-      }
-    } else {
-      if (jc_debug)
-        fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
-      res = NIL_NODEPTR;
+    for (int pass = 0; pass < 4 && jc_rewrite_ccb(eng); pass++) {
+      extracted = jx_extract(eng, target, JC_LIMIT, !find_root);
+      if (!extracted)
+        break;
     }
-    jc_free_all();
+    if (extracted) {
+      if (setjmp(jc_failed) == 0) {
+        res = jc_compile();
+        if (!is_NIL(res) && kind_counts) {
+          for (int i = 0; i < jx_n; i++)
+            kind_counts[jx[i].kind]++;
+        }
+      } else {
+        if (jc_debug)
+          fprintf(stderr, "JIT: cannot compile: %s\n", jc_why);
+        res = NIL_NODEPTR;
+      }
+      jc_free_all();
+    }
   }
   if (out_root)
     *out_root = target;

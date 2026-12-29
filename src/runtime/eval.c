@@ -1644,6 +1644,9 @@ static const struct rts_info rts_info_init = {
 
 #define BITS_PER_WORD (sizeof(bits_t) * 8)
 enum gc_red { gc_red_never, gc_red_startup, gc_red_pow2, gc_red_always };
+#if GCRED
+#define GC_CCB_MAX 256
+#endif
 
 NORETURN void
 memerr(void)
@@ -1907,6 +1910,7 @@ struct engine {
   counter_t       jit_code_bytes;   /* the size of their code */
   counter_t       jit_code_alloc;   /* the memory that is allocated for code now */
   counter_t       jit_micros;       /* the time spent in the compiler, in microseconds */
+  counter_t       num_jit_ccb3;     /* 3-arg C'B nodes rewritten before JIT compilation */
   counter_t       num_thread_reap;
   counter_t       num_mvar_alloc;
   counter_t       num_mvar_free;
@@ -1942,7 +1946,12 @@ struct engine {
 #endif  /* MAXSTACKDEPTH */
 #if GCRED
   counter_t       red_a, red_k, red_i, red_int, red_flip, red_bi, red_bxi, red_ccbi, red_cc, red_cci, red_ccbbcp;
-  counter_t       red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c;
+  counter_t       red_ssi, red_bbi, red_zi, red_zk, red_ci, red_ki, red_bk, red_b_b, red_c_c, red_ccb3;
+  counter_t       gc_ccb_max_depth;
+  counter_t       gc_ccb_overflow;
+  size_t          gc_ccb_len;
+  counter_t       gc_ccb_seen;
+  NODEPTR         gc_ccb_buf[GC_CCB_MAX];
   int             do_gc_red;
 #endif  /* GCRED */
 #if WANT_SAMPLE
@@ -6051,7 +6060,8 @@ gc_reduce(struct engine *eng, NODEPTR n)
   NODEPTR arg = indir(&ARG(n));
   enum node_tag funt = get_XTAG(fun);
   enum node_tag argt = get_XTAG(arg);
-  enum node_tag funfunt = funt == X_AP ? get_XTAG(indir(&FUN(fun))) : D_NONE;
+  NODEPTR funfun = funt == X_AP ? indir(&FUN(fun)) : NIL_NODEPTR;
+  enum node_tag funfunt = funt == X_AP ? get_XTAG(funfun) : D_NONE;
   enum node_tag funargt = argt == X_AP ? get_XTAG(indir(&FUN(arg))) : D_NONE;
   NODEPTR r;
 
@@ -6080,6 +6090,18 @@ gc_reduce(struct engine *eng, NODEPTR n)
       r = indir(&ARG(fun));
       COUNT(eng->red_ccbi);
       goto red;
+    }
+    break;
+  case X_AP:
+    /* C'B x y z --> B (x z) y (deferred post-mark; needs 2 cells).
+     * Skip y == I, since C'B x I --> x reduces fun directly. */
+    if (get_XTAG(indir(&FUN(funfun))) == T_CCB &&
+        get_XTAG(indir(&ARG(fun))) != T_I) {
+      eng->gc_ccb_seen++;
+      if (eng->gc_ccb_len < GC_CCB_MAX)
+        eng->gc_ccb_buf[eng->gc_ccb_len++] = n;
+      else
+        eng->gc_ccb_overflow++;
     }
     break;
   default:
@@ -6608,6 +6630,45 @@ run_c_finalizers(struct final *fin)
    - Scan and free threads
    - Scan and free mvars
 */
+#if GCRED
+/* Allocate a single free cell directly from free_map during post-mark GC,
+ * leaving bump_ptr == bump_end == 0 as callers of gc_for() expect. */
+static INLINE struct node *
+gc_alloc_node_ptr(struct engine *eng)
+{
+  heapoffs_t i = eng->next_scan_index / BITS_PER_WORD;
+  bits_t word;
+  for (;;) {
+    if (UNLIKELY(i >= eng->free_map_nwords))
+      FATAL("gc_alloc_node_ptr: free_map");
+    word = eng->free_map[i];
+    if (word)
+      break;
+    i++;
+  }
+  int k = FFS(word) - 1;
+  heapoffs_t pos = i * BITS_PER_WORD + k;
+  if (UNLIKELY(pos >= eng->params.heap_size))
+    FATAL("gc_alloc_node_ptr: heap_size");
+  eng->free_map[i] = word & (word - 1);
+  eng->next_scan_index = pos + 1;
+  eng->num_marked++;
+  eng->num_free--;
+  COUNT(eng->num_alloc);
+  return HEAPREF(pos);
+}
+
+static INLINE NODEPTR
+gc_new_ap(struct engine *eng, NODEPTR f, NODEPTR a)
+{
+  NODEPTR n;
+  n.node_ptr = gc_alloc_node_ptr(eng);
+  FUN(n) = f;
+  ARG(n) = a;
+  return n;
+}
+#endif  /* GCRED */
+
 void
 gc(struct engine *eng)
 {
@@ -6630,6 +6691,8 @@ gc(struct engine *eng)
   eng->gc_mark_time -= GETTIMEMILLI();
   mark_all_free(eng);
 #if GCRED
+  eng->gc_ccb_len = 0;
+  eng->gc_ccb_seen = 0;
   if (eng->cur_parse_ctx) {
     eng->do_gc_red = 0;
   } else {
@@ -6755,6 +6818,40 @@ gc(struct engine *eng)
     ERR("heap exhausted");
 
   eng->gc_scan_time -= GETTIMEMILLI();
+#if GCRED
+  if (eng->gc_ccb_seen > eng->gc_ccb_max_depth)
+    eng->gc_ccb_max_depth = eng->gc_ccb_seen;
+  if (eng->gc_ccb_len > 0) {
+    /* Post-mark C'B x y z --> B (x z) y reductions (each allocates 2 cells). */
+    counter_t min_free = eng->params.heap_size / 25 + 64;
+    for (size_t j = 0; j < eng->gc_ccb_len && eng->num_free > min_free; j++) {
+      NODEPTR n = eng->gc_ccb_buf[j];
+      if (get_XTAG(n) != X_AP)
+        continue;
+      NODEPTR fun = indir(&FUN(n));
+      if (get_XTAG(fun) != X_AP)
+        continue;
+      NODEPTR funfun = indir(&FUN(fun));
+      if (get_XTAG(funfun) != X_AP)
+        continue;
+      if (get_XTAG(indir(&FUN(funfun))) != T_CCB)
+        continue;
+      NODEPTR y = indir(&ARG(fun));
+      if (get_XTAG(y) == T_I)
+        continue;
+      NODEPTR x = indir(&ARG(funfun));
+      NODEPTR z = indir(&ARG(n));
+      NODEPTR xz = gc_new_ap(eng, x, z);
+      NODEPTR bxz = gc_new_ap(eng, combB, xz);
+      FUN(n) = bxz;
+      ARG(n) = y;
+      COUNT(eng->red_ccb3);
+    }
+    eng->gc_ccb_len = 0;
+    if (eng->num_marked > eng->max_num_marked)
+      eng->max_num_marked = eng->num_marked;
+  }
+#endif
   /* Free unused arrays */
   for (struct ioarray **arrp = &eng->array_root; *arrp; ) {
     struct ioarray *arr = *arrp;
@@ -13259,13 +13356,15 @@ init_engine(struct engine *eng, const struct engine_params *params, BFILE *bf, b
 #endif
   }
 
-  /* GC unused stuff, nice for -o */
+  /* GC unused stuff, nice for -o.  Don't count these as low-memory GCs. */
   {
     enum gc_red oldred = eng->want_gc_red;
+    counter_t saved_gc = eng->num_gc;
     if (eng->want_gc_red != gc_red_never)
       eng->want_gc_red = gc_red_always;
     gc(eng);
     gc(eng);                      /* this finds some more GC reductions */
+    eng->num_gc = saved_gc;
     eng->want_gc_red = oldred;
   }
 }
@@ -13886,7 +13985,8 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   PRINT("%"PCOMMA"15"PRIcounter" reductions (%"PCOMMA".1f Mred/s)\n", eng->num_reductions, eng->num_reductions / ((double)eng->run_time / 1000) / 1000000);
   PRINT("%"PCOMMA"15"PRIcounter" yields (%"PCOMMA""PRIcounter" resched)\n", eng->num_yield, eng->num_resched);
 #if WANT_JIT
-  PRINT("%"PCOMMA"15"PRIcounter" functions compiled (%"PCOMMA""PRIcounter" bytes of code)\n", eng->num_jit_funs, eng->jit_code_bytes);
+  PRINT("%"PCOMMA"15"PRIcounter" functions compiled (%"PCOMMA""PRIcounter" bytes of code, %"PCOMMA""PRIcounter" C'B3 rewrites)\n",
+        eng->num_jit_funs, eng->jit_code_bytes, eng->num_jit_ccb3);
 #endif  /* WANT_JIT */
   PRINT("%"PCOMMA"15"PRIcounter" array alloc\n", eng->num_arr_alloc);
   PRINT("%"PCOMMA"15"PRIcounter" array free\n", eng->num_arr_free);
@@ -13943,9 +14043,10 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
   PRINT(" GC reductions A=%"PRIcounter", K=%"PRIcounter", I=%"PRIcounter", int=%"PRIcounter", flip=%"PRIcounter","
         " BI=%"PRIcounter", BxI=%"PRIcounter", C'BxI=%"PRIcounter", CC=%"PRIcounter", C'I=%"PRIcounter", C'BBCP=%"PRIcounter","
         " S'I=%"PRIcounter", B'I=%"PRIcounter", ZI=%"PRIcounter", ZK=%"PRIcounter", CI=%"PRIcounter", KI=%"PRIcounter","
-        " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter"\n",
+        " BK=%"PRIcounter", BB=%"PRIcounter", C_C=%"PRIcounter", C'B3=%"PRIcounter" (max=%"PRIcounter", ovf=%"PRIcounter")\n",
         eng->red_a, eng->red_k, eng->red_i, eng->red_int, eng->red_flip, eng->red_bi, eng->red_bxi, eng->red_ccbi, eng->red_cc, eng->red_cci, eng->red_ccbbcp,
-        eng->red_ssi, eng->red_bbi, eng->red_zi, eng->red_zk, eng->red_ci, eng->red_ki, eng->red_bk, eng->red_b_b, eng->red_c_c);
+        eng->red_ssi, eng->red_bbi, eng->red_zi, eng->red_zk, eng->red_ci, eng->red_ki, eng->red_bk, eng->red_b_b, eng->red_c_c,
+        eng->red_ccb3, eng->gc_ccb_max_depth, eng->gc_ccb_overflow);
   PRINT(" special reductions B'=%"PRIcounter" K4=%"PRIcounter" K3=%"PRIcounter" K2=%"PRIcounter" C'B=%"PRIcounter", Z=%"PRIcounter", R=%"PRIcounter"\n",
         eng->red_bb, eng->red_k4, eng->red_k3, eng->red_k2, eng->red_ccb, eng->red_z, eng->red_r);
 #endif
