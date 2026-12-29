@@ -97,8 +97,6 @@ emit_defs(FILE *out)
   DEF(TAG_T_U,                T_U);
   DEF(TAG_T_Z,                T_Z);
   DEF(TAG_T_K2,               T_K2);
-  DEF(TAG_T_K3,               T_K3);
-  DEF(TAG_T_K4,               T_K4);
   DEF(TAG_T_CCB,              T_CCB);
   DEF(TAG_T_ADD,              T_ADD);
   DEF(TAG_T_SUB,              T_SUB);
@@ -230,8 +228,6 @@ emit_defs(FILE *out)
   DEF(ASM_ENG_RED_Z,           offsetof(struct engine, red_z));
   DEF(ASM_ENG_RED_R,           offsetof(struct engine, red_r));
   DEF(ASM_ENG_RED_K2,          offsetof(struct engine, red_k2));
-  DEF(ASM_ENG_RED_K3,          offsetof(struct engine, red_k3));
-  DEF(ASM_ENG_RED_K4,          offsetof(struct engine, red_k4));
   DEF(ASM_ENG_RED_CCB,         offsetof(struct engine, red_ccb));
 #else
 #error "gen_asm_defs.c must be compiled with GCRED=1"

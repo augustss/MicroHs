@@ -8,27 +8,6 @@ k2 x y z = x
 f2 :: Int -> Int
 f2 = k2 1 2
 
-k3 :: Int -> Int -> Int -> Int -> Int
-k3 x y z w = x
-
-f3 :: Int -> Int
-f3 = k3 1 2 3
-
-f32 :: Int -> Int -> Int
-f32 = k3 1 2
-
-k4 :: Int -> Int -> Int -> Int -> Int -> Int
-k4 x y z w v = x
-
-f4 :: Int -> Int
-f4 = k4 1 2 3 4
-
-f42 :: Int -> Int -> Int -> Int
-f42 = k4 1 2
-
-f43 :: Int -> Int -> Int
-f43 = k4 1 2 3
-
 
 -----
 
@@ -71,13 +50,6 @@ main :: IO ()
 main = do
   cprint k2
   cprint f2
-  cprint k3
-  cprint f3
-  cprint f32
-  cprint k4
-  cprint f4
-  cprint f42
-  cprint f43
   --
   cprint k
   --

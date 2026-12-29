@@ -1065,8 +1065,6 @@ Bracket abstraction (`Abstract`) removes all lambdas using `S`, `K`, and `I`. A 
 | `U`   | `U x y = y x` | `C I` → `U` |
 | `Z`   | `Z x y z = x y` | `B K` → `Z` |
 | `K2`  | `K2 x y z = x` | `Z K` → `K2`, `K (K x)` → `K2 x` |
-| `K3`  | `K3 x y z w = x` | `Z K2` → `K3`, `K (K2 x)` → `K3 x` |
-| `K4`  | `K4 x y z w v = x` | `Z K3` → `K4`, `K (K3 x)` → `K4 x` |
 | `P`   | `P x y z = z x y` | `C (C I x) y` → `P x y`, `B C (C I)` → `P` |
 | `R`   | `R x y z = y z x` | `C C` → `R` |
 | `O`   | `O x y z w = w x y` | `B (B K) P` → `O` |
@@ -1134,7 +1132,7 @@ and the component number `i` is selected by
 ```
 \ d -> d (\ x1 ... xn -> xi)
 ```
-After bracket abstraction a selector is just a few combinators. For example, `pure`, which is the second of the six components of `Applicative`, is `U (K K4)`.
+After bracket abstraction a selector is just a few combinators. For example, `pure`, which is the second of the six components of `Applicative`, is `U (K (Z (Z K2)))`.
 
 ## Runtime
 

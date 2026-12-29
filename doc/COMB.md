@@ -3,7 +3,7 @@
 The compiler outputs a program as a combinator graph in a simple text format. The same format is used by the runtime for serializing any value, e.g., by `hSerialize` and `hDeserialize` in `System.IO.Serialize`. Since the code is a graph rather than a tree, the format can express sharing and cycles.
 
 A file has three parts:
-* a header line with the format version, e.g., `v9.3`, which must match the runtime's version exactly
+* a header line with the format version, e.g., `v9.4`, which must match the runtime's version exactly
 * a line with the number of labels used, which the runtime uses to size its label table
 * the graph, followed by an end marker `}`
 
@@ -85,14 +85,14 @@ main = (f, g)
 
 produces
 ```
-v9.3
+v9.4
 3
 A C_0_2 _0 @_1 @:2 @
 A S' C_0_2 @_0 @_0 @:1 @
 A I :0 @
 _2 @@@ }
 ```
-- The format version is 9.3, and the file uses 3 labels.
+- The format version is 9.4, and the file uses 3 labels.
 - The label 2 is defined as `C_0_2 _0 _1`, i.e., the pair `(f, g)`.  It is the first argument of `A`, which throws it away.
 - The label 1 is defined as `S' C_0_2 _0 _0`, i.e., `g`. `A` throws this away too.
 - The label 0 is defined as `I`, i.e., `f`. `A` throws this away too.

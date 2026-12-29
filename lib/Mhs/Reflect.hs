@@ -98,7 +98,7 @@ hReflect h = do
 
 -- This must agree with the version in src/runtime/eval.c.
 combVersion :: String
-combVersion = "v9.3"
+combVersion = "v9.4"
 
 -- | Parse a serialized value, including the header, and the names
 -- of the definitions, if present.
@@ -259,8 +259,6 @@ combinator c =
     "U"   -> r 2 $ \ [x, y] -> y @@ x
     "Z"   -> r 3 $ \ [x, y, _] -> x @@ y
     "K2"  -> r 3 $ \ [x, _, _] -> x
-    "K3"  -> r 4 $ \ [x, _, _, _] -> x
-    "K4"  -> r 5 $ \ [x, _, _, _, _] -> x
     "P"   -> r 3 $ \ [x, y, z] -> z @@ x @@ y
     "R"   -> r 3 $ \ [x, y, z] -> y @@ z @@ x
     "O"   -> r 4 $ \ [x, y, _, w] -> w @@ x @@ y

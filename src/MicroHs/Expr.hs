@@ -373,7 +373,7 @@ data Lit
 -- To keep this canonical, a name must never be put in POther if it
 -- has a constructor; use mkPrimOp to convert a name.
 data PrimOp
-  = PS | PK | PI | PB | PC | PS' | PB' | PC' | PA | PU | PY | PZ | PP | PR | PO | PK2 | PK3 | PK4 | PC'B
+  = PS | PK | PI | PB | PC | PS' | PB' | PC' | PA | PU | PY | PZ | PP | PR | PO | PK2 | PC'B
   | PCon Int Int            -- C_k_n,      constructor k with n fields
   | PCaseD [Int]            -- D_a0_..._a{m-1}, dense case, ak is the number of fields of constructor k
   | PCaseS [(Int, Int)]     -- E_k1_n1_..._km_nm, sparse case, with arms for constructors ki with ni fields
@@ -390,7 +390,7 @@ instance NFData PrimOp where
 -- The named combinators.
 namedPrimOps :: [(String, PrimOp)]
 namedPrimOps =
-  [ (primOpName p, p) | p <- [PS, PK, PI, PB, PC, PS', PB', PC', PA, PU, PY, PZ, PP, PR, PO, PK2, PK3, PK4, PC'B] ]
+  [ (primOpName p, p) | p <- [PS, PK, PI, PB, PC, PS', PB', PC', PA, PU, PY, PZ, PP, PR, PO, PK2, PC'B] ]
 
 -- Convert a primitive name, e.g., from _primitive.
 -- Only the named combinators are recognized, the others (C_k_n etc.)
@@ -421,8 +421,6 @@ primOpName p =
     PR   -> "R"
     PO   -> "O"
     PK2  -> "K2"
-    PK3  -> "K3"
-    PK4  -> "K4"
     PC'B -> "C'B"
     PCon k n  -> "C_" ++ show k ++ "_" ++ show n
     PCaseD as -> 'D' : concatMap (('_' :) . show) as

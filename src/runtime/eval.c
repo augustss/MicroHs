@@ -265,7 +265,7 @@ extern const int num_ffi;
 #endif
 
 
-#define VERSION "v9.3\n"
+#define VERSION "v9.4\n"
 
 #define PRIvalue PRIdPTR
 #define PRIuvalue PRIuPTR
@@ -864,7 +864,7 @@ enum node_tag { D_NONE,
                 /* Regular tags */
                 T_S, T_K, T_I, T_B, T_C,
                 T_A, T_Y, T_SS, T_BB, T_CC, T_P, T_R, T_O, T_U, T_Z,
-                T_K2, T_K3, T_K4, T_CCB,
+                T_K2, T_CCB,
                 T_ADD, T_SUB, T_MUL, T_QUOT, T_REM, T_SUBR,
                 T_UADD, T_USUB, T_UMUL, T_UQUOT, T_UREM, T_USUBR,
                 T_AND, T_OR, T_XOR, T_SHL, T_SHR, T_ASHR,
@@ -1770,7 +1770,7 @@ struct engine {
   counter_t          num_alloc;
   heapoffs_t         heap_size;     /* mirror of params.heap_size for asm */
 #if GCRED
-  counter_t          red_bb, red_z, red_r, red_k2, red_k3, red_k4, red_ccb;
+  counter_t          red_bb, red_z, red_r, red_k2, red_ccb;
 #endif  /* GCRED */
 
   struct engine_params params;      /* what the engine was created with */
@@ -2685,8 +2685,6 @@ void pp(struct engine *eng, FILE*, NODEPTR);
 #define combZ               mk_TAG(T_Z)
 #define combU               mk_TAG(T_U)
 #define combK2              mk_TAG(T_K2)
-#define combK3              mk_TAG(T_K3)
-#define combK4              mk_TAG(T_K4)
 #define combBB              mk_TAG(T_BB)
 #define combCC              mk_TAG(T_CC)
 #define combP               mk_TAG(T_P)
@@ -5407,8 +5405,6 @@ struct {
   { "B'", T_BB, 2 },
   { "Z", T_Z, 2 },
   { "K2", T_K2, 2 },
-  { "K3", T_K3, 2 },
-  { "K4", T_K4, 2 },
   { "C'B", T_CCB, 3 },
 /* primops */
   { "+", T_ADD, 2, T_ADD },
@@ -6161,18 +6157,6 @@ gc_reduce(struct engine *eng, NODEPTR n)
     if (argt == T_K) {
       /* Z K --> K2 */
       r = combK2;
-      COUNT(eng->red_zk);
-      goto red;
-    }
-    if (argt == T_K2) {
-      /* Z K2 --> K3 */
-      r = combK3;
-      COUNT(eng->red_zk);
-      goto red;
-    }
-    if (argt == T_K3) {
-      /* Z K3 --> K4 */
-      r = combK4;
       COUNT(eng->red_zk);
       goto red;
     }
@@ -9809,7 +9793,7 @@ check_arity(enum node_tag tag, int k)
   if (tag <= T_FIRST_REAL_TAG || tag >= T_LAST_TAG || k == tag_arity[tag])
     return;
   switch (tag) {
-  case T_BB: case T_Z: case T_R: case T_K2: case T_K3: case T_K4: case T_CCB:
+  case T_BB: case T_Z: case T_R: case T_K2: case T_CCB:
     if (k > tag_arity[tag])
       return;
     break;
@@ -11900,8 +11884,6 @@ _Static_assert(offsetof(struct engine, red_bb) == ASM_ENG_RED_BB, "ASM_ENG_RED_B
 _Static_assert(offsetof(struct engine, red_z) == ASM_ENG_RED_Z, "ASM_ENG_RED_Z (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, red_r) == ASM_ENG_RED_R, "ASM_ENG_RED_R (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, red_k2) == ASM_ENG_RED_K2, "ASM_ENG_RED_K2 (run make gen-asm-defs)");
-_Static_assert(offsetof(struct engine, red_k3) == ASM_ENG_RED_K3, "ASM_ENG_RED_K3 (run make gen-asm-defs)");
-_Static_assert(offsetof(struct engine, red_k4) == ASM_ENG_RED_K4, "ASM_ENG_RED_K4 (run make gen-asm-defs)");
 _Static_assert(offsetof(struct engine, red_ccb) == ASM_ENG_RED_CCB, "ASM_ENG_RED_CCB (run make gen-asm-defs)");
 #endif
 _Static_assert(offsetof(struct jit_desc, jd_code) == ASM_JIT_DESC_CODE, "JIT_DESC_CODE (run make gen-asm-defs)");
@@ -12262,12 +12244,6 @@ evali(struct engine *eng, NODEPTR an)
   case T_K2:   if (!HASNARGS(3)) {
                            CHKARG2; GCRED_COUNT(eng->red_k2); GOAP(combK, x); } else {               /* K2 x y = K x */
                            CHKARG3; GOIND(x); }                                           /* K2 x y z = *x */
-  case T_K3:   if (!HASNARGS(4)) {
-                           CHKARG2; GCRED_COUNT(eng->red_k3); GOAP(combK2, x); } else {              /* K3 x y = K2 x */
-                           CHKARG4; GOIND(x); }                                           /* K3 x y z w = *x */
-  case T_K4:   if (!HASNARGS(5)) {
-                           CHKARG2; GCRED_COUNT(eng->red_k4); GOAP(combK3, x); } else {              /* K4 x y = K3 x */
-                           CHKARG5; GOIND(x); }                                           /* K4 x y z w v = *x */
   case T_CCB:  if (!HASNARGS(4)) {
                  struct node *p0, *p1; CHECK(3); ALLOC2(p0, p1); POPARG3; GCRED_COUNT(eng->red_ccb); GOAP2_P(p0, combB, mk_ap_node(p1, x, z), y); /* C'B x y z = B (x z) y */
                } else {
@@ -14047,8 +14023,8 @@ print_stats(struct engine *eng, size_t file_size, heapoffs_t start_size, counter
         eng->red_a, eng->red_k, eng->red_i, eng->red_int, eng->red_flip, eng->red_bi, eng->red_bxi, eng->red_ccbi, eng->red_cc, eng->red_cci, eng->red_ccbbcp,
         eng->red_ssi, eng->red_bbi, eng->red_zi, eng->red_zk, eng->red_ci, eng->red_ki, eng->red_bk, eng->red_b_b, eng->red_c_c,
         eng->red_ccb3, eng->gc_ccb_max_depth, eng->gc_ccb_overflow);
-  PRINT(" special reductions B'=%"PRIcounter" K4=%"PRIcounter" K3=%"PRIcounter" K2=%"PRIcounter" C'B=%"PRIcounter", Z=%"PRIcounter", R=%"PRIcounter"\n",
-        eng->red_bb, eng->red_k4, eng->red_k3, eng->red_k2, eng->red_ccb, eng->red_z, eng->red_r);
+  PRINT(" special reductions B'=%"PRIcounter" K2=%"PRIcounter" C'B=%"PRIcounter", Z=%"PRIcounter", R=%"PRIcounter"\n",
+        eng->red_bb, eng->red_k2, eng->red_ccb, eng->red_z, eng->red_r);
 #endif
 }
 #endif  /* WANT_STDIO */

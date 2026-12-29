@@ -637,8 +637,7 @@ jc_comb_arity(enum node_tag t)
   case T_S: case T_B: case T_C: case T_Z: case T_K2:
   case T_P: case T_R:                               return 3;
   case T_SS: case T_BB: case T_CC: case T_CCB:
-  case T_K3: case T_O:                              return 4;
-  case T_K4:                                        return 5;
+  case T_O:                                         return 4;
   default:                                          return 0;
   }
 }
@@ -663,8 +662,6 @@ jc_rule(enum node_tag t, struct jc_exp **as)
   case T_U:   return AP(y, x);
   case T_Z:   return AP(x, y);
   case T_K2:  return x;
-  case T_K3:  return x;
-  case T_K4:  return x;
   case T_P:   return AP(AP(z, x), y);
   case T_R:   return AP(AP(y, z), x);
   case T_O:   return AP(AP(w, x), y);

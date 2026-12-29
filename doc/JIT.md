@@ -119,7 +119,7 @@ partial-application subgraph (up to `JC_LIMIT = 4000` application nodes):
 - Shared subgraphs with more than `JC_INLINE = 10` application nodes become
   named definitions (`struct jc_def`); smaller shared nodes are inlined.
 - Combinator expressions (`S`, `K`, `I`, `B`, `C`, `S'`, `B'`, `C'`, `P`, `R`,
-  `O`, `U`, `Z`, `Y`, `K2..K4`, `C'B`, `V_CASED`, `V_CASES`, `V_CONSTR`,
+  `O`, `U`, `Z`, `Y`, `K2`, `C'B`, `V_CASED`, `V_CASES`, `V_CONSTR`,
   primops) are symbolically reduced into a first-order lambda calculus
   (`struct jc_exp`: variables, lambdas, applications, literals, primitives,
   constructors, `case`, non-recursive `let`, recursive `letrec`, FFI, ticks).

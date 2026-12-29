@@ -595,52 +595,6 @@ L_op_T_K2_2:
     SETCELL rn, x10, x9                /* n = (K x) */
     b    L_evala_top
 
-/* K3 x y z w = *x  |  K3 x y = K2 x */
-L_op_T_K3:
-    sub  x8, rstk, rstack_ptr
-    cmp  x8, #(4 * 8)
-    b.lt L_op_T_K3_2
-    ldr  x8, [rstack_ptr]              /* TOP(0) */
-    ldr  x9, [rstack_ptr, #24]         /* n = TOP(3) */
-    add  rstack_ptr, rstack_ptr, #32   /* POP(4) */
-    ldr  rn, [x8, #8]                  /* x */
-    SETCELL rdind_tag, rn, x9
-    b    L_evala_top
-L_op_T_K3_2:
-    cmp  x8, #(2 * 8)
-    b.lt L_evala_ret
-    INC_COUNTER ASM_ENG_RED_K3
-    ldr  x8, [rstack_ptr]
-    ldr  x9, [rstack_ptr, #8]
-    add  rstack_ptr, rstack_ptr, #8
-    ldr  x10, [x8, #8]
-    mov  rn_w, #COMB_K2
-    SETCELL rn, x10, x9
-    b    L_evala_top
-
-/* K4 x y z w v = *x  |  K4 x y = K3 x */
-L_op_T_K4:
-    sub  x8, rstk, rstack_ptr
-    cmp  x8, #(5 * 8)
-    b.lt L_op_T_K4_2
-    ldr  x8, [rstack_ptr]              /* TOP(0) */
-    ldr  x9, [rstack_ptr, #32]         /* n = TOP(4) */
-    add  rstack_ptr, rstack_ptr, #40   /* POP(5) */
-    ldr  rn, [x8, #8]                  /* x */
-    SETCELL rdind_tag, rn, x9
-    b    L_evala_top
-L_op_T_K4_2:
-    cmp  x8, #(2 * 8)
-    b.lt L_evala_ret
-    INC_COUNTER ASM_ENG_RED_K4
-    ldr  x8, [rstack_ptr]
-    ldr  x9, [rstack_ptr, #8]
-    add  rstack_ptr, rstack_ptr, #8
-    ldr  x10, [x8, #8]
-    mov  rn_w, #COMB_K3
-    SETCELL rn, x10, x9
-    b    L_evala_top
-
 /* C'B x y z w = x z (y w)  |  C'B x y z = B (x z) y */
 L_op_T_CCB:
     sub  x8, rstk, rstack_ptr
@@ -2064,9 +2018,7 @@ L_evala_jt:
     .short L_op_T_U - L_evala            /* 37: T_U */
     .short L_op_T_Z - L_evala            /* 38: T_Z */
     .short L_op_T_K2 - L_evala           /* 39: T_K2 */
-    .short L_op_T_K3 - L_evala           /* 40: T_K3 */
-    .short L_op_T_K4 - L_evala           /* 41: T_K4 */
-    .short L_op_T_CCB - L_evala          /* 42: T_CCB */
+    .short L_op_T_CCB - L_evala          /* 40: T_CCB */
     .short L_op_T_ADD - L_evala          /* 43: T_ADD */
     .short L_op_T_SUB - L_evala          /* 44: T_SUB */
     .short L_op_T_MUL - L_evala          /* 45: T_MUL */

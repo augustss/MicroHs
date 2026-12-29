@@ -7,7 +7,7 @@ import Data.Generics.Uniplate.Data
 
 infixl :@
 data Exp
-  = S | S' | K | A | U | I | Y | B | B' | Z | C | C' | P | R | O | K2 | K3 | K4 | C'B
+  = S | S' | K | A | U | I | Y | B | B' | Z | C | C' | P | R | O | K2 | C'B
   | Add | Sub | Lt
   | Exp :@ Exp | Int Integer | Label Int Exp | Ref Int | Tick String | Vx | Vy | Vz | Vw | Vv | Vu
   deriving (Show, Read, Data, Eq, Ord)
@@ -28,8 +28,6 @@ reduce (((P :@ x) :@ y) :@ z) = (z :@ x) :@ y
 reduce (((R :@ x) :@ y) :@ z) = (y :@ z) :@ x
 reduce ((((O :@ x) :@ y) :@ z) :@ w) = (w :@ x) :@ y
 reduce (((K2 :@ x) :@ _y) :@ _z) = x
-reduce ((((K3 :@ x) :@ _y) :@ _z) :@ _w) = x
-reduce (((((K4 :@ x) :@ _y) :@ _z) :@ _w) :@ _v) = x
 reduce ((((C'B :@ x) :@ y) :@ z) :@ w) = (x :@ z) :@ (y :@ w)
 reduce (Label _ e) = e
 reduce (Tick _ :@ e) = e
@@ -56,8 +54,6 @@ parseExp ('S':'\'':cs) = (S', cs)
 parseExp ('C':'\'':cs) = (C', cs)
 parseExp ('B':'\'':cs) = (B', cs)
 parseExp ('K':'2':cs) = (K2, cs)
-parseExp ('K':'3':cs) = (K3, cs)
-parseExp ('K':'4':cs) = (K4, cs)
 parseExp ('S':cs) = (S, cs)
 parseExp ('K':cs) = (K, cs)
 parseExp ('A':cs) = (A, cs)

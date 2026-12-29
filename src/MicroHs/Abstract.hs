@@ -28,8 +28,6 @@ import MicroHs.Expr(Lit(..), PrimOp(..))
 -- R  x y z   = y z x                 A
 -- O  x y z w = w x y                 A
 -- K2 x y z   = x                     *
--- K3 x y z w = x                     *
--- K4 x y z w v = x                   *
 -- C'B x y z w = x z (y w)            A
 --
 
@@ -81,18 +79,6 @@ isZ :: Exp -> Bool
 isZ ae =
   case ae of
     Lit (LPrim PZ) -> True
-    _ -> False
-
-isK2 :: Exp -> Bool
-isK2 ae =
-  case ae of
-    Lit (LPrim PK2) -> True
-    _ -> False
-
-isK3 :: Exp -> Bool
-isK3 ae =
-  case ae of
-    Lit (LPrim PK3) -> True
     _ -> False
 
 cI :: Exp
@@ -426,10 +412,6 @@ improveT ae =
           Lit (LPrim PC'B)
         else if isZ ff && isK aa then
           Lit (LPrim PK2)
-        else if isZ ff && isK2 aa then
-          Lit (LPrim PK3)
-        else if isZ ff && isK3 aa then
-          Lit (LPrim PK4)
         else
           let
             def =
@@ -454,12 +436,7 @@ improveT ae =
 
 
 kApp :: Exp -> Exp -> Exp
-kApp f@(Lit (LPrim PK)) a@(App (Lit (LPrim k)) x) =
-  case k of
-    PK  -> App (Lit (LPrim PK2)) x
-    PK2 -> App (Lit (LPrim PK3)) x
-    PK3 -> App (Lit (LPrim PK4)) x
-    _   -> App f a
+kApp (Lit (LPrim PK)) (App (Lit (LPrim PK)) x) = App (Lit (LPrim PK2)) x
 kApp f a = App f a
 
 {-
@@ -540,9 +517,7 @@ reduce e = red e []
     red f (x:y:z:w:as)   | isPrim PB'  f && xxx "B'" = red x (y : App z w : as)
                          | isPrim PC'  f && xxx "C'" = red x (App y w : z : as)
                          | isPrim PO   f && xxx "O" = red w (x : y : as)
-                         | isPrim PK3  f && xxx "K3" = red x as
                          | isPrim PC'B f && xxx "C'B" = red x (z : App y w : as)
-    red f (x:_:_:_:_:as) | isPrim PK4  f && xxx "K4" = red x as
 
     red f as                              = foldl App f as
 
