@@ -4317,7 +4317,7 @@ checkConstraints = do
         EApp (EApp (EVar eq) a) e | eq == identTypeEq -> mismatchError (getSLoc i) (a, e)
         _ -> do
           c <- head <$> niceTypes [t']
-          tcError (getSLoc i) $ "no instance for (" ++ showTypeUser c ++ ")"
+          tcError (getSLoc i) $ missingInstance c
 {-
       is <- gets instTable
       traceM $ "Cannot satisfy constraint: " ++ unlines (map (\ (xi, ii) -> show xi ++ ":\n  " ++ showInstInfo ii) (M.toList is))
@@ -4328,6 +4328,11 @@ checkConstraints = do
       cs' <- gets constraints
       traceM (show (length cs, length cs'))
 -}
+
+missingInstance :: EConstraint -> String
+missingInstance (EApp (EApp (EApp (EVar cls) (ELit _ (LStr fld))) rty) _)
+  | unIdent cls == nameSetField || unIdent cls == nameHasField = "record type " ++ showTypeUser rty ++ " has no field " ++ fld
+missingInstance c = "no instance for (" ++ showTypeUser c ++ ")"
 
 -- Add a type equality constraint.
 addEqConstraint :: SLoc -> EType -> EType -> T ()
