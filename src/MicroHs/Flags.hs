@@ -27,6 +27,7 @@ data Flags = Flags {
   base64     :: Bool,       -- base64 encode generated combinators
   buildPkg   :: Maybe FilePath, -- build a package
   listPkg    :: Maybe FilePath, -- list package contents
+  showInfo   :: Bool,       -- print information about the compiler
   pkgPaths   :: [FilePath], -- package search path
   installPkg :: Bool,       -- install a package
   preload    :: [String],   -- packages to preload
@@ -74,6 +75,7 @@ defaultFlags = Flags {
   base64     = False,
   buildPkg   = Nothing,
   listPkg    = Nothing,
+  showInfo   = False,
   pkgPaths   = [],
   installPkg = False,
   preload    = [],
