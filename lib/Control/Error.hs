@@ -4,6 +4,7 @@ module Control.Error(
   error, _errorLoc,
   undefined, _undefinedLoc,
   errorWithoutStackTrace,
+  _arithOverflow,
   ) where
 import qualified Prelude()              -- do not import Prelude
 import Data.Char_Type
@@ -28,3 +29,6 @@ _undefinedLoc l = throw (ErrorCallWithLocation "undefined" l)
 -- Error without location
 errorWithoutStackTrace :: forall a . String -> a
 errorWithoutStackTrace = _errorLoc ""
+
+_arithOverflow :: forall a . a
+_arithOverflow = throw Overflow

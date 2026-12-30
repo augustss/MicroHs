@@ -138,7 +138,7 @@ _doubleToInteger d =
       expn = primWordToInt (primWord64ToWord ((bits `primWord64Shr` 52) `primWord64And` (0x7ff :: Word64)))
       mant = (bits `primWord64And` (0x000fffffffffffff :: Word64)) `primWord64Or` (0x0010000000000000 :: Word64)
   in  if expn `primIntEQ` (0x7ff :: Int) then
-        error "doubleToInteger: inf or NaN"
+        _arithOverflow
       else if expn `primIntLT` (1023 :: Int) then
         I Plus []
       else

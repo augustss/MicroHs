@@ -5,3 +5,4 @@ import qualified Prelude()              -- do not import Prelude
 import Data.Char_Type
 
 error :: forall a . String -> a
+_arithOverflow :: forall a . a
