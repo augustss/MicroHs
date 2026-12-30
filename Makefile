@@ -57,7 +57,7 @@ MHSINCNP= -i $(MHSGMP) -imhs -isrc -ilib -ilib/libmhs
 MHSINC=$(MHSINCNP)
 MAINMODULE=MicroHs.Main
 #
-.PHONY:	clean bootstrap bootstrapjit gen-asm-defs install ghcgen newmhs newmhsz cachelib timecompile exampletest cachetest runtest runtestmhs everytest everytestmhs nfibtest info install minstall installmsg
+.PHONY:	clean bootstrap bootstrapjit gen-asm-defs install ghcgen newmhs newmhsz cachelib timecompile exampletest cachetest runtest runtestmhs everytest everytestmhs nfibtest info install minstall installmsg upload
 
 all:	bin/mhs libexec/cpphs bin/mcabal
 
@@ -480,3 +480,13 @@ testhugs: newmhs
 	bin/hmhs $(MHSINC) $(MAINMODULE) -ohugs-mhs.comb
 	bin/mhs  $(MHSINC) $(MAINMODULE) -omhs-mhs.comb
 	cmp hugs-mhs.comb mhs-mhs.comb
+
+upload:
+	rm -rf ~/.mcabal
+	make clean
+	make USECPPHS=cpphs preparedist
+	make install
+	mcabal install canvhs
+	(cd web-mhs; make clean; make)
+	git commit -a -m Regen
+	git push

@@ -730,7 +730,7 @@ static const unsigned char data[] = {
 const unsigned char *combexpr = data;
 const int combexprlen = 14517;
 static const struct ffi_entry imp_table[] = {
-{ 0,0 }
+{ 0, 0, 0, 0, 0 }
 };
 const struct ffi_entry *xffi_table = imp_table;
 static struct ffe_entry exp_table[] = {
