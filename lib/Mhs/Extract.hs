@@ -216,10 +216,11 @@ data Info = Info
   , vConstr, vCaseD, vCaseS
   , forPtrFinalizer, forPtrPayload, finalFpType, fpBstr :: Int
   , jitDescRefs :: Int            -- offset of jd_refs in struct jit_desc
+  , ffiEntrySize :: Int           -- sizeof(struct ffi_entry)
   }
 
 rtsInfoVersion :: Int
-rtsInfoVersion = 3
+rtsInfoVersion = 4
 
 -- The unsafePerformIO is safe: rts_info is a static struct in the runtime,
 -- which is filled in before any Haskell code runs, and then never changes.
@@ -243,7 +244,7 @@ info = unsafePerformIO $ do
   [names, arities, cases, ffi, nffi, xffi] <- mapM ptr [4 .. 9]
   [ind, i, i64, dbl, flt, ptr', funptr, fp, arr, thid, mvar, weak, ccall, baddyn, tick,
    con, cased, cases',
-   fin, fppayload, fptype, bstr, jdrefs] <- mapM int [10 .. 32]
+   fin, fppayload, fptype, bstr, jdrefs, ffisz] <- mapM int [10 .. 33]
   return Info
     { wordBytes = ws, nodeSize = size, payload = pl
     , tagNames = names, tagArities = arities, caseArities = cases
@@ -253,7 +254,7 @@ info = unsafePerformIO $ do
     , dCCall = ccall, dBadDyn = baddyn, dTick = tick
     , vConstr = con, vCaseD = cased, vCaseS = cases'
     , forPtrFinalizer = fin, forPtrPayload = fppayload, finalFpType = fptype, fpBstr = bstr
-    , jitDescRefs = jdrefs
+    , jitDescRefs = jdrefs, ffiEntrySize = ffisz
     }
 
 tagName :: Int -> IO String
@@ -265,16 +266,16 @@ tagArity :: Int -> IO Int
 tagArity t = fromIntegral <$> (peekElemOff (castPtr (tagArities info)) t :: IO Word8)
 
 -- The name and arity of FFI function i, see FFI_IX.
--- An entry of the table is three words: the name, the arity, and the function.
 ffiEntry :: Int -> IO (String, Int)
 ffiEntry i = do
   let ws = wordBytes info
+      sz = ffiEntrySize info
   num <- fromIntegral <$> (peek (castPtr (numFfi info)) :: IO CInt)
   e <- if i < num then
-         return (ffiTable info `plusPtr` (i * 3 * ws))
+         return (ffiTable info `plusPtr` (i * sz))
        else do
          x <- peek (castPtr (xffiTable info)) :: IO (Ptr ())
-         return (x `plusPtr` ((i - num) * 3 * ws))
+         return (x `plusPtr` ((i - num) * sz))
   name <- peek (castPtr e) >>= peekCString
   arity <- peekByteOff e ws :: IO CInt
   return (name, fromIntegral arity)

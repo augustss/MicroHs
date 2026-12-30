@@ -42,10 +42,27 @@ typedef void (*HsFunPtr)(void);
 
 typedef int from_t;
 typedef from_t (*funptr_t)(struct engine *, int);
+/*
+ * Direct-call type descriptor (ffi_sig) for simple unsafe C functions:
+ *   ffi_sig[0]        = return type
+ *   ffi_sig[1..arity] = argument types (0..arity-1)
+ * Type codes:
+ *   'd'  double                (D_DBL)
+ *   'f'  float                 (D_FLT32)
+ *   'i'  int                   (32-bit signed, boxed as D_INT)
+ *   'u'  unsigned int          (32-bit unsigned, boxed as D_INT)
+ *   'I'  intptr_t / uintptr_t  (word-sized, boxed as D_INT)
+ *   'L'  int64_t / uint64_t    (64-bit, boxed as D_INT64)
+ *   'p'  void *                (D_PTR)
+ *   'v'  void                  (return type only: ())
+ * NULL ffi_sig / ffi_cfunc means use the general ffi_fun adapter.
+ */
 struct ffi_entry {
   const char *ffi_name;
   int         ffi_arity;
   funptr_t    ffi_fun;
+  const char *ffi_sig;
+  HsFunPtr    ffi_cfunc;
 };
 extern const struct ffi_entry *xffi_table;
 

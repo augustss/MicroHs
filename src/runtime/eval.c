@@ -1587,8 +1587,8 @@ struct forptr {
  * and tags needed to make sense of them.  Every field is a word, so field i
  * is at offset i * sizeof(void*), and the Haskell code knows them by their
  * positions; change the version when they change.  It also relies on the
- * layout of struct case_arity and struct ffi_entry: three words each, with
- * the fields in order.
+ * layout of struct case_arity (three words) and the prefix of struct ffi_entry
+ * (ffi_name, ffi_arity, stride = ffi_entry_size).
  */
 struct rts_info {
   uintptr_t                version;
@@ -1614,10 +1614,11 @@ struct rts_info {
   uintptr_t                fp_bstr;           /* FP_BSTR */
   /* JIT code, see lib/Mhs/Compile.hs */
   uintptr_t                jit_desc_refs;     /* offsetof(struct jit_desc, jd_refs) */
+  uintptr_t                ffi_entry_size;    /* sizeof(struct ffi_entry) */
 };
 
 static const struct rts_info rts_info_init = {
-  3,
+  4,
   sizeof(struct node), offsetof(struct node, uarg),
   T_LAST_TAG, tag_names, tag_arity, 0 /* set per-engine */, ffi_table, &num_ffi, &xffi_table,
   D_IND, D_INT, D_INT64, D_DBL, D_FLT32, D_PTR, D_FUNPTR, D_FORPTR,
@@ -1626,6 +1627,7 @@ static const struct rts_info rts_info_init = {
   offsetof(struct forptr, finalizer), offsetof(struct forptr, payload),
   offsetof(struct final, fptype), FP_BSTR,
   offsetof(struct jit_desc, jd_refs),
+  sizeof(struct ffi_entry),
 };
 
 #define MAIN_THREAD 1
@@ -11898,8 +11900,8 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     rnf(eng, xi, STKARG(1)); POPN(2); GOIND(combUnit);
 
   case T_IO_PERFORMIO:
-    GCCHECK(2);
     if (eng->doing_rnf) rnf_abort(eng);
+    GCCHECK(2);
     CHKARG1;
     /* Conjure up a new world and evaluate the io with that world, finally selecting the result */
     /* PERFORMIO io  -->  io World K */
@@ -16663,41 +16665,41 @@ const struct ffi_entry ffi_table[] = {
   { "GETBOOTTIMEMICRO", 0, mhs_GETBOOTTIMEMICRO},
 #if WANT_MATH
 #if WANT_FLOAT64
-  { "acos", 1, mhs_acos},
-  { "asin", 1, mhs_asin},
-  { "atan", 1, mhs_atan},
-  { "atan2", 2, mhs_atan2},
-  { "cos", 1, mhs_cos},
-  { "exp", 1, mhs_exp},
-  { "log", 1, mhs_log},
-  { "sin", 1, mhs_sin},
-  { "sqrt", 1, mhs_sqrt},
-  { "tan", 1, mhs_tan},
-  { "scalbn", 2, mhs_scalbn},
-  { "pow", 2, mhs_pow},
+  { "acos",   1, mhs_acos,   "dd",  (HsFunPtr)acos},
+  { "asin",   1, mhs_asin,   "dd",  (HsFunPtr)asin},
+  { "atan",   1, mhs_atan,   "dd",  (HsFunPtr)atan},
+  { "atan2",  2, mhs_atan2,  "ddd", (HsFunPtr)atan2},
+  { "cos",    1, mhs_cos,    "dd",  (HsFunPtr)cos},
+  { "exp",    1, mhs_exp,    "dd",  (HsFunPtr)exp},
+  { "log",    1, mhs_log,    "dd",  (HsFunPtr)log},
+  { "sin",    1, mhs_sin,    "dd",  (HsFunPtr)sin},
+  { "sqrt",   1, mhs_sqrt,   "dd",  (HsFunPtr)sqrt},
+  { "tan",    1, mhs_tan,    "dd",  (HsFunPtr)tan},
+  { "scalbn", 2, mhs_scalbn, "ddi", (HsFunPtr)scalbn},
+  { "pow",    2, mhs_pow,    "ddd", (HsFunPtr)pow},
 #endif  /* WANT_FLOAT64 */
 #if WANT_FLOAT32
-  { "acosf", 1, mhs_acosf},
-  { "asinf", 1, mhs_asinf},
-  { "atanf", 1, mhs_atanf},
-  { "atan2f", 2, mhs_atan2f},
-  { "cosf", 1, mhs_cosf},
-  { "expf", 1, mhs_expf},
-  { "logf", 1, mhs_logf},
-  { "sinf", 1, mhs_sinf},
-  { "sqrtf", 1, mhs_sqrtf},
-  { "tanf", 1, mhs_tanf},
-  { "scalbnf", 2, mhs_scalbnf},
-  { "powf", 2, mhs_powf},
+  { "acosf",   1, mhs_acosf,   "ff",  (HsFunPtr)acosf},
+  { "asinf",   1, mhs_asinf,   "ff",  (HsFunPtr)asinf},
+  { "atanf",   1, mhs_atanf,   "ff",  (HsFunPtr)atanf},
+  { "atan2f",  2, mhs_atan2f,  "fff", (HsFunPtr)atan2f},
+  { "cosf",    1, mhs_cosf,    "ff",  (HsFunPtr)cosf},
+  { "expf",    1, mhs_expf,    "ff",  (HsFunPtr)expf},
+  { "logf",    1, mhs_logf,    "ff",  (HsFunPtr)logf},
+  { "sinf",    1, mhs_sinf,    "ff",  (HsFunPtr)sinf},
+  { "sqrtf",   1, mhs_sqrtf,   "ff",  (HsFunPtr)sqrtf},
+  { "tanf",    1, mhs_tanf,    "ff",  (HsFunPtr)tanf},
+  { "scalbnf", 2, mhs_scalbnf, "ffi", (HsFunPtr)scalbnf},
+  { "powf",    2, mhs_powf,    "fff", (HsFunPtr)powf},
 #endif  /* WANT_FLOAT32 */
 #endif  /* WANT_MATH */
 #if WANT_FLOAT64
-  { "poke_flt64", 2, mhs_poke_flt64 },
-  { "peek_flt64", 1, mhs_peek_flt64 },
+  { "poke_flt64", 2, mhs_poke_flt64, "vpd", (HsFunPtr)poke_flt64 },
+  { "peek_flt64", 1, mhs_peek_flt64, "dp",  (HsFunPtr)peek_flt64 },
 #endif  /* WANT_FLOAT64 */
 #if WANT_FLOAT32
-  { "poke_flt32", 2, mhs_poke_flt32 },
-  { "peek_flt32", 1, mhs_peek_flt32 },
+  { "poke_flt32", 2, mhs_poke_flt32, "vpf", (HsFunPtr)poke_flt32 },
+  { "peek_flt32", 1, mhs_peek_flt32, "fp",  (HsFunPtr)peek_flt32 },
 #endif  /* WANT_FLOAT32 */
 
 #if defined(__EMSCRIPTEN__)
@@ -16783,73 +16785,80 @@ const struct ffi_entry ffi_table[] = {
   { "realloc", 2, mhs_realloc},
   { "free", 1, mhs_free},
   { "&free", 0, mhs_addr_free},
-  { "iswindows", 0, mhs_iswindows},
-  { "ismacos", 0, mhs_ismacos},
-  { "islinux", 0, mhs_islinux},
-  { "ismingw", 0, mhs_ismingw},
-  { "wantOverflow", 0, mhs_wantOverflow},
-  { "malloc", 1, mhs_malloc},
-  { "memcpy", 3, mhs_memcpy},
-  { "memmove", 3, mhs_memmove},
-  { "memset", 3, mhs_memset},
-  { "strlen", 1, mhs_strlen},
-  { "strcpy", 2, mhs_strcpy},
-  { "peekPtr", 1, mhs_peekPtr},
-  { "peekWord", 1, mhs_peekWord},
-  { "pokePtr", 2, mhs_pokePtr},
-  { "pokeWord", 2, mhs_pokeWord},
+  { "iswindows",    0, mhs_iswindows,    "I",    (HsFunPtr)iswindows},
+  { "ismacos",      0, mhs_ismacos,      "I",    (HsFunPtr)ismacos},
+  { "islinux",      0, mhs_islinux,      "I",    (HsFunPtr)islinux},
+  { "ismingw",      0, mhs_ismingw,      "I",    (HsFunPtr)ismingw},
+  { "wantOverflow", 0, mhs_wantOverflow, "I",    (HsFunPtr)wantOverflow},
+  { "malloc",       1, mhs_malloc},
+  { "memcpy",       3, mhs_memcpy,       "vppI", (HsFunPtr)memcpy},
+  { "memmove",      3, mhs_memmove,      "vppI", (HsFunPtr)memmove},
+  { "memset",       3, mhs_memset,       "vpiI", (HsFunPtr)memset},
+  { "strlen",       1, mhs_strlen,       "Ip",   (HsFunPtr)strlen},
+  { "strcpy",       2, mhs_strcpy,       "vpp",  (HsFunPtr)strcpy},
+  { "peekPtr",      1, mhs_peekPtr,      "pp",   (HsFunPtr)peekPtr},
+  { "peekWord",     1, mhs_peekWord,     "Ip",   (HsFunPtr)peekWord},
+  { "pokePtr",      2, mhs_pokePtr,      "vpp",  (HsFunPtr)pokePtr},
+  { "pokeWord",     2, mhs_pokeWord,     "vpI",  (HsFunPtr)pokeWord},
 
-  { "peek_uint8", 1, mhs_peek_uint8},
-  { "poke_uint8", 2, mhs_poke_uint8},
-  { "peek_uint16", 1, mhs_peek_uint16},
-  { "poke_uint16", 2, mhs_poke_uint16},
-  { "peek_uint32", 1, mhs_peek_uint32},
-  { "poke_uint32", 2, mhs_poke_uint32},
+  { "peek_uint8",   1, mhs_peek_uint8,   "Ip",   (HsFunPtr)peek_uint8},
+  { "poke_uint8",   2, mhs_poke_uint8,   "vpI",  (HsFunPtr)poke_uint8},
+  { "peek_uint16",  1, mhs_peek_uint16,  "Ip",   (HsFunPtr)peek_uint16},
+  { "poke_uint16",  2, mhs_poke_uint16,  "vpI",  (HsFunPtr)poke_uint16},
+  { "peek_uint32",  1, mhs_peek_uint32,  "Ip",   (HsFunPtr)peek_uint32},
+  { "poke_uint32",  2, mhs_poke_uint32,  "vpI",  (HsFunPtr)poke_uint32},
 #if WANT_INT64
-  { "peek_uint64", 1, mhs_peek_uint64},
-  { "poke_uint64", 2, mhs_poke_uint64},
+  { "peek_uint64",  1, mhs_peek_uint64,  "Lp",   (HsFunPtr)peek_uint64},
+  { "poke_uint64",  2, mhs_poke_uint64,  "vpL",  (HsFunPtr)poke_uint64},
 #endif  /* WANT_INT64 */
-  { "peek_uint", 1, mhs_peek_uint},
-  { "poke_uint", 2, mhs_poke_uint},
+  { "peek_uint",    1, mhs_peek_uint,    "Ip",   (HsFunPtr)peek_uint},
+  { "poke_uint",    2, mhs_poke_uint,    "vpI",  (HsFunPtr)poke_uint},
 
-  { "peek_int8", 1, mhs_peek_int8},
-  { "poke_int8", 2, mhs_poke_int8},
-  { "peek_int16", 1, mhs_peek_int16},
-  { "poke_int16", 2, mhs_poke_int16},
-  { "peek_int32", 1, mhs_peek_int32},
-  { "poke_int32", 2, mhs_poke_int32},
+  { "peek_int8",    1, mhs_peek_int8,    "Ip",   (HsFunPtr)peek_int8},
+  { "poke_int8",    2, mhs_poke_int8,    "vpI",  (HsFunPtr)poke_int8},
+  { "peek_int16",   1, mhs_peek_int16,   "Ip",   (HsFunPtr)peek_int16},
+  { "poke_int16",   2, mhs_poke_int16,   "vpI",  (HsFunPtr)poke_int16},
+  { "peek_int32",   1, mhs_peek_int32,   "Ip",   (HsFunPtr)peek_int32},
+  { "poke_int32",   2, mhs_poke_int32,   "vpI",  (HsFunPtr)poke_int32},
 #if WANT_INT64
-  { "peek_int64", 1, mhs_peek_int64},
-  { "poke_int64", 2, mhs_poke_int64},
+  { "peek_int64",   1, mhs_peek_int64,   "Lp",   (HsFunPtr)peek_int64},
+  { "poke_int64",   2, mhs_poke_int64,   "vpL",  (HsFunPtr)poke_int64},
 #endif  /* WANT_INT64 */
-  { "peek_int", 1, mhs_peek_int},
-  { "poke_int", 2, mhs_poke_int},
-  { "peek_char", 1, mhs_peek_char},
-  { "poke_char", 2, mhs_poke_char},
-  { "peek_schar", 1, mhs_peek_schar},
-  { "poke_schar", 2, mhs_poke_schar},
-  { "peek_uchar", 1, mhs_peek_uchar},
-  { "poke_uchar", 2, mhs_poke_uchar},
-  { "peek_short", 1, mhs_peek_short},
-  { "poke_short", 2, mhs_poke_short},
-  { "peek_ushort", 1, mhs_peek_ushort},
-  { "poke_ushort", 2, mhs_poke_ushort},
-  { "peek_llong", 1, mhs_peek_llong},
-  { "peek_long", 1, mhs_peek_long},
-  { "peek_ullong", 1, mhs_peek_ullong},
-  { "peek_ulong", 1, mhs_peek_ulong},
-  { "peek_size_t", 1, mhs_peek_size_t},
-  { "poke_llong", 2, mhs_poke_llong},
-  { "poke_long", 2, mhs_poke_long},
-  { "poke_ullong", 2, mhs_poke_ullong},
-  { "poke_ulong", 2, mhs_poke_ulong},
-  { "poke_size_t", 2, mhs_poke_size_t},
-  { "peek_wchar", 1, mhs_peek_wchar},
-  { "poke_wchar", 2, mhs_poke_wchar},
-  { "peek_useconds", 1, mhs_peek_useconds},
-  { "poke_useconds", 2, mhs_poke_useconds},
-  { "peek_suseconds", 1, mhs_peek_suseconds},
-  { "poke_suseconds", 2, mhs_poke_suseconds},
+  { "peek_int",     1, mhs_peek_int,     "Ip",   (HsFunPtr)peek_int},
+  { "poke_int",     2, mhs_poke_int,     "vpI",  (HsFunPtr)poke_int},
+  { "peek_char",    1, mhs_peek_char,    "Ip",   (HsFunPtr)peek_char},
+  { "poke_char",    2, mhs_poke_char,    "vpI",  (HsFunPtr)poke_char},
+  { "peek_schar",   1, mhs_peek_schar,   "Ip",   (HsFunPtr)peek_schar},
+  { "poke_schar",   2, mhs_poke_schar,   "vpI",  (HsFunPtr)poke_schar},
+  { "peek_uchar",   1, mhs_peek_uchar,   "Ip",   (HsFunPtr)peek_uchar},
+  { "poke_uchar",   2, mhs_poke_uchar,   "vpI",  (HsFunPtr)poke_uchar},
+  { "peek_short",   1, mhs_peek_short,   "Ip",   (HsFunPtr)peek_short},
+  { "poke_short",   2, mhs_poke_short,   "vpI",  (HsFunPtr)poke_short},
+  { "peek_ushort",  1, mhs_peek_ushort,  "Ip",   (HsFunPtr)peek_ushort},
+  { "poke_ushort",  2, mhs_poke_ushort,  "vpI",  (HsFunPtr)poke_ushort},
+#if WANT_INT64
+  { "peek_llong",   1, mhs_peek_llong,   "Lp",   (HsFunPtr)peek_llong},
+  { "poke_llong",   2, mhs_poke_llong,   "vpL",  (HsFunPtr)poke_llong},
+  { "peek_ullong",  1, mhs_peek_ullong,  "Lp",   (HsFunPtr)peek_ullong},
+  { "poke_ullong",  2, mhs_poke_ullong,  "vpL",  (HsFunPtr)poke_ullong},
+#else
+  { "peek_llong",   1, mhs_peek_llong},
+  { "poke_llong",   2, mhs_poke_llong},
+  { "peek_ullong",  1, mhs_peek_ullong},
+  { "poke_ullong",  2, mhs_poke_ullong},
+#endif
+  { "peek_long",    1, mhs_peek_long,    "Ip",   (HsFunPtr)peek_long},
+  { "peek_ulong",   1, mhs_peek_ulong,   "Ip",   (HsFunPtr)peek_ulong},
+  { "peek_size_t",  1, mhs_peek_size_t,  "Ip",   (HsFunPtr)peek_size_t},
+  { "poke_long",    2, mhs_poke_long,    "vpI",  (HsFunPtr)poke_long},
+  { "poke_ulong",   2, mhs_poke_ulong,   "vpI",  (HsFunPtr)poke_ulong},
+  { "poke_size_t",  2, mhs_poke_size_t,  "vpI",  (HsFunPtr)poke_size_t},
+  { "peek_wchar",   1, mhs_peek_wchar,   "Ip",   (HsFunPtr)peek_wchar},
+  { "poke_wchar",   2, mhs_poke_wchar,   "vpI",  (HsFunPtr)poke_wchar},
+  { "peek_useconds",  1, mhs_peek_useconds,  "Ip",  (HsFunPtr)peek_useconds},
+  { "poke_useconds",  2, mhs_poke_useconds,  "vpI", (HsFunPtr)poke_useconds},
+  { "peek_suseconds", 1, mhs_peek_suseconds, "Ip",  (HsFunPtr)peek_suseconds},
+  { "poke_suseconds", 2, mhs_poke_suseconds, "vpI", (HsFunPtr)poke_suseconds},
   { "sizeof_char", 0, mhs_sizeof_char},
   { "sizeof_short", 0, mhs_sizeof_short},
   { "sizeof_int", 0, mhs_sizeof_int},

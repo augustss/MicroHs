@@ -68,7 +68,7 @@ makeFFI _ forExps exclude dss =
       map (\ imp -> jsGuard imp (mkHdr imp)) imps ++
       ["static const struct ffi_entry imp_table[] = {"] ++
       map (\ imp -> jsGuard imp (mkEntry imp)) imps ++
-      ["{ 0,0 }",
+      ["{ 0, 0, 0, 0, 0 }",
        "};",
        "const struct ffi_entry *xffi_table = imp_table;"
       ] ++
@@ -129,14 +129,58 @@ inRuntime (ie, n, _, _) = ffiName ie n `elem` runtimeFFI
 impModule :: (ImpEnt, String, EType, IdentModule) -> IdentModule
 impModule (_, _, _, m) = m
 
+-- Direct-call signature for simple unsafe static C functions, matching
+-- struct ffi_entry (mhsffi.h): sig[0] = return type, sig[1..] = arg types.
+directArgCode :: EType -> Maybe Char
+directArgCode (EApp (EVar ptr) _) | ptr == identPtr = Just 'p'
+directArgCode (EVar i) = lookup (unIdent i)
+  [ ("Primitives.Double", 'd')
+  , ("Primitives.Float",  'f')
+  , ("Primitives.Int",    'I')
+  , ("Primitives.Word",   'I')
+  , ("Primitives.Int64",  'L')
+  , ("Primitives.Word64", 'L')
+  , ("System.IO.Handle",  'p')
+  ]
+directArgCode _ = Nothing
+
+directRetCode :: EType -> Maybe Char
+directRetCode t | isUnit t  = Just 'v'
+                | otherwise = directArgCode t
+
+directSig :: ImpEnt -> EType -> Maybe ([EType], EType, String)
+directSig (ImpStatic _ IFunc _) t = do
+  let (as, ior) = getArrows (dropForall t)
+      r = checkIO ior
+  rc  <- directRetCode r
+  acs <- mapM directArgCode as
+  return (as, r, rc : acs)
+directSig _ _ = Nothing
+
+mkDirect :: String -> String -> [EType] -> EType -> String
+mkDirect f fn as r =
+  let params = if null as then "void"
+               else intercalate ", " (zipWith (\ a i -> cTypeName a ++ " _a" ++ show i) as [0::Int ..])
+      args   = intercalate ", " [ "_a" ++ show i | i <- [0 .. length as - 1] ]
+      call   = fn ++ "(" ++ args ++ ")"
+      body | isUnit r                    = call ++ ";"
+           | directArgCode r == Just 'p' = "return (void *)(" ++ call ++ ");"
+           | otherwise                   = "return " ++ call ++ ";"
+  in  "static " ++ cTypeName r ++ " mhs_dir_" ++ f ++ "(" ++ params ++ ") { " ++ body ++ " }"
+
 mkEntry :: (ImpEnt, String, EType, IdentModule) -> String
-mkEntry (ie, f, t, _) = "{ \"" ++ ffiName ie f ++ "\", " ++ ar ++ ", " ++ fun ++ "},"
+mkEntry (ie, f, t, _) =
+  "{ \"" ++ ffiName ie f ++ "\", " ++ ar ++ ", " ++ fun ++ dir ++ "},"
   where (ar, fun) =
           case ie of
             ImpStatic _ IPtr _ -> ("0",            "mhs_addr_" ++ f)
             ImpThread _        -> (show (arity t), "mhsthr_" ++ f)
             ImpWrapper         -> undefined
             _                  -> (show (arity t), "mhs_" ++ f)
+        dir =
+          case directSig ie t of
+            Just (_, _, sig) -> ", \"" ++ sig ++ "\", (HsFunPtr)mhs_dir_" ++ f
+            Nothing          -> ", 0, 0"
 
 unThread :: ImpEnt -> ImpEnt
 unThread (ImpThread ie) = ie
@@ -200,7 +244,11 @@ mkHdr (ImpStatic _ IPtr fn, f, iot, _) =
               Nothing -> errorMessage (getSLoc r) "foreign & must be Ptr/FunPtr"
       body = "return " ++ mkRet r 0 (s ++ "&" ++ fn)
   in  mkMhsFun ("addr_" ++ f) body
-mkHdr (ImpStatic _ IFunc fn, f, t, _) = mkCall False f (staticCall fn t)
+mkHdr (ie@(ImpStatic _ IFunc fn), f, t, _) =
+  mkCall False f (staticCall fn t) ++
+  case directSig ie t of
+    Just (as, r, _) -> "\n" ++ mkDirect f fn as r
+    Nothing         -> ""
 mkHdr (ImpThread (ImpStatic _ IFunc fn), f, t, _) = mkCall True f (staticCall fn t)
 mkHdr (ImpDynamic, f, t, _) = mkCall False f (dynamicCall t)
 mkHdr (ImpThread ImpDynamic, f, t, _) = mkCall True f (dynamicCall t)

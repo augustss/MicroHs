@@ -136,9 +136,9 @@ enum { JF_0, JF_1 };            /* the floating point registers */
  * A Word or a Char is like an Int, and uses the same primitives, except for
  * the unsigned ones; a Word64 is like an Int64.
  * An Int64 is computed like an Int, but its value node has its own tag. */
-enum jc_ty { JT_INT, JT_INT64, JT_DBL, JT_FLT };
-static const char *const jc_tyname[] = { "INT", "INT64", "DBL", "FLT" };
-static const enum node_tag jc_tytag[] = { D_INT, D_INT64, D_DBL, D_FLT32 };
+enum jc_ty { JT_INT, JT_INT64, JT_DBL, JT_FLT, JT_PTR };
+static const char *const jc_tyname[] = { "INT", "INT64", "DBL", "FLT", "PTR" };
+static const enum node_tag jc_tytag[] = { D_INT, D_INT64, D_DBL, D_FLT32, D_PTR };
 
 /* The conditions of a branch, after a compare of integers, signed and
  * unsigned, and of floating point numbers.  The latter are false when an
@@ -193,7 +193,14 @@ enum jc_iop {
   JI_SCVTF, JI_UCVTF,           /* F a := the signed, unsigned, integer b */
   JI_FCVTZS,                    /* a := F b as an integer, rounded towards 0 */
   JI_FCVT,                      /* F a := F b, which is of the other floating point type */
-  JI_FCMP                       /* compare F a and F b */
+  JI_FCMP,                      /* compare F a and F b */
+  /* Direct unsafe C calls (IO.performIO (^foo ...)). */
+  JI_CHECK_RNF,                 /* branch to label imm if eng->doing_rnf != 0 (clobbers JR_T1) */
+  JI_EV_SAVE,                   /* flush pinned evaluator regs to eng before a C call */
+  JI_EV_LOAD,                   /* reload pinned evaluator regs from eng after a C call */
+  JI_CCALL_ARG,                 /* load C ABI arg a (ty='d'/'f'/'g') from JR_R0 (b=0) or C stack (b=1) */
+  JI_CCALL_CALL,                /* call C function imm64 (rel branch or scratch reg x16/r11) */
+  JI_CCALL_RET                  /* convert C return value of type ty ('d'/'f'/'i'/'u') into JR_R0 */
 };
 
 struct jc_insn {
@@ -1333,6 +1340,8 @@ static const char *const jc_hname[] = {
   B(ARITH2_IMM)                 /* R0 := R0 op imm, for the primitive a */ \
   B(ARITH2)                     /* R0 := lhs op rhs, for the primitive a; division uses l1 l2 l3 */ \
   B(ARITH1)                     /* R0 := op R0, for the primitive a */ \
+  B(CCALL)                      /* R0 := direct C call to ffi_entry imm; RNF abort stub at l1 */ \
+  B(RNF_ABORT)                  /* cold stub: enter T_IO_PERFORMIO via L_jit_evala to trigger rnf_abort */ \
   B(DIVIDE_BY_ZERO) \
   B(OVERFLOW) \
   B(CMP_OP)                     /* compare with the primitive a: */ \
@@ -1657,10 +1666,94 @@ jc_is_evaluated(struct jc_env *env, int v)
 /*****************************************************************************/
 /* What the code generator needs to know about an expression. */
 
-/* The type of an expression that jc_unboxed computes itself,
- * i.e., a literal or arithmetic. */
+/* Map a direct-FFI signature type character to its JIT scalar type, or -1 if unsupported. */
+static int
+jc_ffi_ty(char c)
+{
+  switch (c) {
+  case 'd': return JT_DBL;
+  case 'f': return JT_FLT;
+  case 'i': case 'u': case 'I': return JT_INT;
+  case 'L': return JT_INT64;
+  case 'p': return JT_PTR;
+  default:  return -1;
+  }
+}
+
+/* Match IO.performIO (^f a_0 ... a_{n-1}) where ^f has a direct C signature
+ * and function pointer supported by this JIT backend (all args in ABI regs). */
+#define JC_MAX_CCALL_ARGS 16
 static bool
-jc_unboxed_ty(struct jc_exp *e, int *ty)
+jc_direct_ffi(struct jc_env *env, struct jc_exp *e, const struct ffi_entry **out_fe,
+              struct jc_exp **out_args, int *out_n, int *out_ret_ty)
+{
+  enum node_tag op;
+  struct jc_exp *inner;
+  if (!jc_prim1(e, &op, &inner) || op != T_IO_PERFORMIO)
+    return false;
+  int n;
+  struct jc_exp *h = jc_head(inner, &n);
+  if (n > JC_MAX_CCALL_ARGS)
+    return false;
+  NODEPTR fnode;
+  if (h->kind == JE_FFI) {
+    fnode = h->node;
+  } else if (env && h->kind == JE_VAR) {
+    struct jc_env *ve = jc_lookup(env, h->var);
+    if (!ve || ve->kind != JN_REF || is_VIRT(ve->ref) ||
+        FUN(ve->ref).node_bits != MK_DATA_TAG(D_IO_CCALL))
+      return false;
+    fnode = ve->ref;
+  } else {
+    return false;
+  }
+  int ix = (int)GETVALUE(fnode);
+  const struct ffi_entry *fe = ix < num_ffi ? &ffi_table[ix] : &xffi_table[ix - num_ffi];
+  if (!fe->ffi_sig || !fe->ffi_cfunc || n != fe->ffi_arity)
+    return false;
+  const char *sig = fe->ffi_sig;
+  int rty = jc_ffi_ty(sig[0]);
+  if (rty < 0)
+    return false;
+  int ngpr = 0, nfp = 0;
+  for (int i = 0; i < n; i++) {
+    char c = sig[1 + i];
+    if (!c || jc_ffi_ty(c) < 0)
+      return false;
+    if (c == 'd' || c == 'f')
+      nfp++;
+    else
+      ngpr++;
+  }
+  if (sig[1 + n] != '\0')
+    return false;
+#if defined(__aarch64__)
+  if (ngpr > 8 || nfp > 8)
+    return false;
+#else
+  if (ngpr > 6 || nfp > 8)
+    return false;
+#endif
+  if (out_fe)
+    *out_fe = fe;
+  if (out_args) {
+    struct jc_exp *cur = inner;
+    for (int i = n - 1; i >= 0; i--) {
+      out_args[i] = cur->b;
+      cur = cur->a;
+    }
+  }
+  if (out_n)
+    *out_n = n;
+  if (out_ret_ty)
+    *out_ret_ty = rty;
+  return true;
+}
+
+/* The type of an expression that jc_unboxed computes itself,
+ * i.e., a literal, arithmetic, or a direct unsafe C call. */
+static bool
+jc_unboxed_ty(struct jc_env *env, struct jc_exp *e, int *ty)
 {
   enum node_tag op;
   struct jc_exp *a, *b;
@@ -1677,6 +1770,8 @@ jc_unboxed_ty(struct jc_exp *e, int *ty)
     *ty = p.ty;
     return true;
   }
+  if (jc_direct_ffi(env, e, 0, 0, 0, ty))
+    return true;
   return false;
 }
 
@@ -1784,7 +1879,7 @@ jc_boxed_safe_arith(struct jc_env *env, struct jc_exp *e)
 /* Conservative bottom-up strictness check: true if evaluating the expression
  * to WHNF is guaranteed to evaluate x to WHNF on every execution path. */
 static bool
-jc_strict_in(int x, struct jc_exp *e)
+jc_strict_in(struct jc_env *env, int x, struct jc_exp *e)
 {
   enum node_tag op;
   struct jc_exp *a, *b;
@@ -1795,12 +1890,22 @@ jc_strict_in(int x, struct jc_exp *e)
   case JE_APP:
     if (jc_prim2(e, &op, &a, &b) &&
         (op == T_SEQ || jc_is_arith2(p = jc_prim(op)) || p.cls == JP_CMP || p.cls == JP_ORD))
-      return jc_strict_in(x, a) || jc_strict_in(x, b);
+      return jc_strict_in(env, x, a) || jc_strict_in(env, x, b);
     if (jc_prim1(e, &op, &a) && jc_prim(op).cls == JP_ARITH1)
-      return jc_strict_in(x, a);
-    return jc_strict_in(x, e->a);
+      return jc_strict_in(env, x, a);
+    {
+      struct jc_exp *as[JC_MAX_CCALL_ARGS];
+      int n;
+      if (jc_direct_ffi(env, e, 0, as, &n, 0)) {
+        for (int i = 0; i < n; i++)
+          if (jc_strict_in(env, x, as[i]))
+            return true;
+        return false;
+      }
+    }
+    return jc_strict_in(env, x, e->a);
   case JE_CASE:
-    if (jc_strict_in(x, e->a))
+    if (jc_strict_in(env, x, e->a))
       return true;
     if (e->narms == 0 && !e->b)
       return false;
@@ -1808,13 +1913,13 @@ jc_strict_in(int x, struct jc_exp *e)
       for (int i = 0; i < e->arms[j].n; i++)
         if (e->arms[j].vars[i] == x)
           return false;
-      if (!jc_strict_in(x, e->arms[j].rhs))
+      if (!jc_strict_in(env, x, e->arms[j].rhs))
         return false;
     }
-    return !e->b || jc_strict_in(x, e->b);
+    return !e->b || jc_strict_in(env, x, e->b);
   case JE_LET1:
-    return (x != e->var && jc_strict_in(x, e->b)) ||
-           (jc_strict_in(x, e->a) && jc_strict_in(e->var, e->b));
+    return (x != e->var && jc_strict_in(env, x, e->b)) ||
+           (jc_strict_in(env, x, e->a) && jc_strict_in(env, e->var, e->b));
   default:
     return false;
   }
@@ -2310,6 +2415,32 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
     k->ty = p.ty;
     return env;
   }
+  {
+    const struct ffi_entry *fe;
+    struct jc_exp *as[JC_MAX_CCALL_ARGS];
+    int n, ret_ty;
+    if (jc_direct_ffi(env, e, &fe, as, &n, &ret_ty)) {
+      for (int i = 0; i < n; i++) {
+        int aty = jc_ffi_ty(fe->ffi_sig[1 + i]);
+        env = jc_unboxed_sd(arity, depth, env, as[i], aty, 0);
+        if (i + 1 < n) {
+          jc_emit_r(JB_SAVE, JR_R0);
+          jc_cg.cpush++;
+        }
+      }
+      int lrnf = jc_fresh_lbl();
+      k = jc_emit(JB_CCALL);
+      k->ty = (uint8_t)ret_ty;
+      k->imm = (uint64_t)(uintptr_t)fe;
+      k->l1 = lrnf;
+      jc_stub_l(JB_LABEL, lrnf);
+      struct jc_block *ra = jc_emit_to(&jc_cg.stubs, JB_RNF_ABORT);
+      ra->a = depth;
+      ra->b = jc_cg.cpush;
+      jc_cg.cpush -= (n > 0 ? n - 1 : 0);
+      return env;
+    }
+  }
   jc_to_r0(arity, depth, env, e);
   k = jc_emit(JB_EVAL_UNBOX);
   k->a = depth;
@@ -2330,7 +2461,7 @@ jc_fast_app(int arity, int depth, struct jc_env *env, int idx, struct jc_exp *e)
 {
   int ty;
   e = jc_unwrap_boxed_id(env, e);
-  if (jc_boxed_safe_arith(env, e) && jc_unboxed_ty(e, &ty)) {
+  if (jc_boxed_safe_arith(env, e) && jc_unboxed_ty(env, e, &ty)) {
     (void)jc_unboxed(arity, depth, env, e, ty);
     jc_emit_a(JB_STORE_VALUE, idx)->ty = (uint8_t)ty;
     return idx + 1;
@@ -2438,7 +2569,7 @@ jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e)
   case JE_APP: {
     int ck;
     struct jc_exp *c0, *c1;
-    if (jc_boxed_safe_arith(env, e) && jc_unboxed_ty(e, &ty)) {
+    if (jc_boxed_safe_arith(env, e) && jc_unboxed_ty(env, e, &ty)) {
       (void)jc_unboxed(arity, depth, env, e, ty);
       jc_box_r0(ty);
     } else if (jc_is_compact2(e, &ck, &c0, &c1)) {
@@ -2882,7 +3013,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_tail(loop, arity, depth, env, e->a);
       return;
     }
-    if (jc_unboxed_ty(e->a, &ty) && jc_strict_in(e->var, e->b)) {
+    if (jc_unboxed_ty(env, e->a, &ty) && jc_strict_in(env, e->var, e->b)) {
       /* If e->a is a literal or an integer identity op on a variable/literal,
        * reuse the already-boxed scalar node instead of unboxing and allocating
        * a fresh boxed cell. */
@@ -2964,7 +3095,7 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_emit_a(JB_TAIL_JUMP, JH_RET);
       return;
     }
-    if (jc_unboxed_ty(e, &ty)) {
+    if (jc_unboxed_ty(env, e, &ty)) {
       /* Return arithmetic: overwrite the redex with the value node. */
       (void)jc_unboxed(arity, depth, env, e, ty);
       k = jc_emit_a(JB_RETURN_VALUE, depth + arity);
@@ -3207,7 +3338,7 @@ jc_x_alloc1(struct jc_block *b)
 static void
 jc_x_store_value(int ty, int rb, int off)
 {
-  static const char *const names[] = { "D_INT", "D_INT64", "D_DBL", "D_FLT" };
+  static const char *const names[] = { "D_INT", "D_INT64", "D_DBL", "D_FLT", "D_PTR" };
   if (ty == JT_INT) {
     I_STORE(JR_DINT, rb, off);
   } else {
@@ -3870,6 +4001,51 @@ jc_expand(struct jc_block *b)
     break;
   }
 
+  case JB_CCALL: {
+    const struct ffi_entry *fe = (const struct ffi_entry *)(uintptr_t)b->imm;
+    const char *sig = fe->ffi_sig;
+    int n = fe->ffi_arity;
+    uint8_t idx[JC_MAX_CCALL_ARGS];
+    uint8_t kind[JC_MAX_CCALL_ARGS];
+    uint8_t ngpr = 0, nfp = 0;
+    for (int i = 0; i < n; i++) {
+      char c = sig[1 + i];
+      if (c == 'd' || c == 'f') {
+        kind[i] = (uint8_t)c;
+        idx[i] = nfp++;
+      } else {
+        kind[i] = 'g';
+        idx[i] = ngpr++;
+      }
+    }
+    /* Abort via T_IO_PERFORMIO if rnfNoErr is active (never call C under doing_rnf). */
+    jc_i(JI_CHECK_RNF, 0, 0, 0, b->l1);
+    /* Move last arg from JR_R0 first, then pop args n-2..0 from C stack. */
+    for (int i = n - 1; i >= 0; i--) {
+      struct jc_insn *ai = jc_insn(JI_CCALL_ARG);
+      ai->ty = kind[i];
+      ai->a = idx[i];
+      ai->b = (i == n - 1) ? 0 : 1;
+    }
+    jc_i(JI_EV_SAVE, 0, 0, 0, 0);
+    {
+      struct jc_insn *ci = jc_insn(JI_CCALL_CALL);
+      ci->imm64 = (uint64_t)(uintptr_t)fe->ffi_cfunc;
+      ci->cmt = fe->ffi_name;
+    }
+    jc_i(JI_EV_LOAD, 0, 0, 0, 0);
+    if (sig[0] == 'd' || sig[0] == 'f' || sig[0] == 'i' || sig[0] == 'u') {
+      struct jc_insn *ri = jc_insn(JI_CCALL_RET);
+      ri->ty = (uint8_t)sig[0];
+    }
+    break;
+  }
+  case JB_RNF_ABORT: {
+    jc_li(JR_R0, combPERFORMIO.node_bits, "IO.performIO");
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    break;
+  }
   case JB_DIVIDE_BY_ZERO:
     if (a > 0)
       jc_x_set_redex_raise(a - 1, exn_dividebyzero, "exn_div0");
@@ -4038,6 +4214,11 @@ jc_pp_block(FILE *f, struct jc_block *b)
   case JB_SELF_LOOP_PROLOGUE: case JB_SLOW_BLOCK: case JB_TAKE_BLOCK: case JB_BUMP: case JB_DROP: case JB_MOVE_ARGS:
     fprintf(f, "%s %d", name, b->a);
     break;
+  case JB_CCALL: {
+    const struct ffi_entry *fe = (const struct ffi_entry *)(uintptr_t)b->imm;
+    fprintf(f, "CCALL %s (%s) rnf=L%d", fe->ffi_name, fe->ffi_sig, b->l1);
+    break;
+  }
   default:
     fprintf(f, "%s", name);
     break;
@@ -5147,7 +5328,8 @@ jc_compile(void)
    * callers inline them anyway when extracted. */
   if (jc_min_work > 0 && jc_nred < jc_min_work &&
       !(e->kind == JE_VAR && ndefs > 0 && defs[0].var == e->var) &&
-      e->kind != JE_LETREC && jc_peel_lams(e, &body) > 0)
+      e->kind != JE_LETREC && jc_peel_lams(e, &body) > 0 &&
+      !jc_direct_ffi(0, body, 0, 0, 0, 0))
     jc_fail("too small");
   /* What is compiled, before the lambda lifting makes functions of its parts. */
   if (jc_debug & JD_DECOMPILE)

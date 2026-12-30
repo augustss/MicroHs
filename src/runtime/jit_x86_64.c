@@ -588,8 +588,10 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     return;
 
   case JI_JMP_ABS:
-  case JI_CALL_ABS: {
-    bool is_call = (i->op == JI_CALL_ABS);
+  case JI_CALL_ABS:
+  case JI_CCALL_CALL: {
+    bool is_call = (i->op == JI_CALL_ABS || i->op == JI_CCALL_CALL);
+    int tmpreg = (i->op == JI_CCALL_CALL) ? XA_R11 : XA_RSI;
     const char *mn = is_call ? "call" : "jmp";
     const char *sep = i->cmt[0] ? " ; " : "";
     int64_t rel = ja_base ? ((int64_t)(uintptr_t)i->imm64 - (int64_t)(ja_base + (uintptr_t)b->pc + 5)) : INT64_MAX;
@@ -599,16 +601,18 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
       xa_u32(b, (uint32_t)(int32_t)rel);
       xa_end(b, "%s 0x%"PRIx64"%s%s", mn, i->imm64, sep, i->cmt);
     } else {
-      /* Fallback when target is outside +/-2 GB: movabs rsi, imm64; call/jmp rsi. */
+      /* Fallback when target is outside +/-2 GB: use r11 for C calls so GPR
+       * arg rsi is preserved, or rsi for runtime helper calls/jumps. */
       xa_begin(b);
-      xa_rex(b, true, 0, 0, XA_RSI);
-      xa_b(b, (uint8_t)(0xB8 | (XA_RSI & 7)));
+      xa_rex(b, true, 0, 0, tmpreg);
+      xa_b(b, (uint8_t)(0xB8 | (tmpreg & 7)));
       xa_u64(b, i->imm64);
-      xa_end(b, "movabs rsi, 0x%"PRIx64"%s%s", i->imm64, sep, i->cmt);
+      xa_end(b, "movabs %s, 0x%"PRIx64"%s%s", xa_r64[tmpreg], i->imm64, sep, i->cmt);
       xa_begin(b);
+      xa_rex(b, false, 0, 0, tmpreg);
       xa_b(b, 0xFF);
-      xa_modrm_reg(b, is_call ? 2 : 4, XA_RSI);
-      xa_end(b, "%s rsi", mn);
+      xa_modrm_reg(b, is_call ? 2 : 4, tmpreg);
+      xa_end(b, "%s %s", mn, xa_r64[tmpreg]);
     }
     return;
   }
@@ -1085,6 +1089,78 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     xa_sse_rr(b, flt ? 0 : 0x66, 0x2E, flt ? "ucomiss" : "ucomisd", i->a, i->b);
     return;
 
+  case JI_CHECK_RNF: {
+    int off = (int)offsetof(struct engine, doing_rnf);
+    xa_begin(b);
+    xa_b(b, 0x80);
+    xa_b(b, 0xBD); /* cmp byte ptr [rbp + disp32], 0 */
+    xa_u32(b, (uint32_t)off);
+    xa_b(b, 0);
+    xa_end(b, "cmp byte ptr [rbp + 0x%x], 0 ; doing_rnf", off);
+    int32_t rel = b->pass2 ? (int32_t)(ja_labels[i->imm] - (b->pc + b->len + 6)) : 0;
+    xa_begin(b);
+    xa_b(b, 0x0F);
+    xa_b(b, 0x85);
+    xa_u32(b, (uint32_t)rel);
+    xa_end(b, "jne L%d", i->imm);
+    return;
+  }
+
+  case JI_EV_SAVE:
+    xa_store64(b, XA_RBP, (int)offsetof(struct engine, stack_ptr), XA_RBX);
+    xa_store64(b, XA_RBP, (int)offsetof(struct engine, bump_ptr), XA_R14);
+    xa_store64(b, XA_RBP, (int)offsetof(struct engine, bump_end), XA_R15);
+    return;
+
+  case JI_EV_LOAD:
+    xa_load64(b, XA_RBX, XA_RBP, (int)offsetof(struct engine, stack_ptr));
+    xa_load64(b, XA_R14, XA_RBP, (int)offsetof(struct engine, bump_ptr));
+    xa_load64(b, XA_R15, XA_RBP, (int)offsetof(struct engine, bump_end));
+    return;
+
+  case JI_CCALL_ARG: {
+    static const uint8_t xa_carg[6] = { XA_RDI, XA_RSI, XA_RDX, XA_RCX, XA_R8, XA_R9 };
+    if (i->b == 0) {
+      if (i->ty == 'd')
+        xa_mov_to_xmm(b, false, i->a, XA_RAX);
+      else if (i->ty == 'f')
+        xa_mov_to_xmm(b, true, i->a, XA_RAX);
+      else
+        xa_mov64(b, xa_carg[i->a], XA_RAX);
+    } else {
+      if (i->ty == 'd' || i->ty == 'f') {
+        bool f32 = (i->ty == 'f');
+        xa_begin(b);
+        xa_b(b, f32 ? 0xF3 : 0xF2);
+        xa_b(b, 0x0F);
+        xa_b(b, 0x10);
+        xa_b(b, (uint8_t)(0x04 | ((i->a & 7) << 3)));
+        xa_b(b, 0x24); /* SIB: [rsp] */
+        xa_end(b, "%s xmm%d, %s ptr [rsp]", f32 ? "movss" : "movsd", i->a, f32 ? "dword" : "qword");
+      } else {
+        xa_load64(b, xa_carg[i->a], XA_RSP, 0);
+      }
+      xa_alu64_ri(b, 0, "add", XA_RSP, 16);
+    }
+    return;
+  }
+
+  case JI_CCALL_RET:
+    if (i->ty == 'd') {
+      xa_mov_from_xmm(b, false, XA_RAX, 0);
+    } else if (i->ty == 'f') {
+      xa_mov_from_xmm(b, true, XA_RAX, 0);
+    } else if (i->ty == 'i') {
+      xa_begin(b);
+      xa_b(b, 0x48);
+      xa_b(b, 0x63);
+      xa_b(b, 0xC0);
+      xa_end(b, "movsxd rax, eax");
+    } else {
+      xa_mov32(b, XA_RAX, XA_RAX);
+    }
+    return;
+
   default:
     jc_fail("bad instruction");
   }
@@ -1138,7 +1214,8 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   ja_offs[n] = pc;
 
   for (int i = 0; i < n; i++)
-    if ((is[i].op == JI_B || is[i].op == JI_BCOND || is[i].op == JI_TBZW || is[i].op == JI_TBNZW) &&
+    if ((is[i].op == JI_B || is[i].op == JI_BCOND || is[i].op == JI_TBZW ||
+         is[i].op == JI_TBNZW || is[i].op == JI_CHECK_RNF) &&
         ja_labels[is[i].imm] < 0)
       jc_fail("missing label");
 

@@ -148,11 +148,18 @@ ja_size(const struct jc_insn *i, int pc)
     return ja_in_pool(i->imm64) ? 1 : ja_movimm(0, i->imm64, 0, 0);
   case JI_JMP_ABS:
   case JI_CALL_ABS:
+  case JI_CCALL_CALL:
     if (ja_rel26_ok(pc, i->imm64, NULL))
       return 1;
     return (ja_in_pool(i->imm64) ? 1 : ja_movimm(0, i->imm64, 0, 0)) + 1;
   case JI_UNLINK_JF:
+  case JI_CHECK_RNF:
     return 2;
+  case JI_EV_SAVE:
+  case JI_EV_LOAD:
+    return 4;
+  case JI_CCALL_ARG:
+    return (i->b == 0 && i->ty == 'g' && i->a == 0) ? 0 : 1;
   default:
     return 1;
   }
@@ -240,16 +247,18 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     TXT("blr x%u", a);
     break;
   case JI_JMP_ABS:
-  case JI_CALL_ABS: {
-    bool is_call = (i->op == JI_CALL_ABS);
+  case JI_CALL_ABS:
+  case JI_CCALL_CALL: {
+    bool is_call = (i->op == JI_CALL_ABS || i->op == JI_CCALL_CALL);
     int32_t rel;
     if (ja_rel26_ok(pc, i->imm64, &rel)) {
       ws[0] = (is_call ? 0x94000000u : 0x14000000u) | ((uint32_t)rel & 0x03FFFFFFu);
       TXT("%s 0x%"PRIx64"%s%s", is_call ? "bl" : "b", i->imm64, i->cmt[0] ? " ; " : "", i->cmt);
       return 1;
     }
-    /* Fallback when target is outside +/-128 MB: load into x2 (JR_R2) + blr/br x2. */
-    uint32_t r2 = ja_reg[JR_R2];
+    /* Fallback when target is outside +/-128 MB: use x16 (IP0) for C calls so
+     * GPR arg x2 is preserved, or x2 (JR_R2) for runtime helper calls/jumps. */
+    uint32_t r2 = (i->op == JI_CCALL_CALL) ? 16u : ja_reg[JR_R2];
     int n;
     if (ja_in_pool(i->imm64)) {
       int off = ja_poolstart + 2 * ja_pool_index(i->imm64) - pc;
@@ -479,6 +488,85 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0x1E202000 | fty | ((uint32_t)i->b << 16) | ((uint32_t)i->a << 5);
     TXT("fcmp %s, %s", ja_fp(i->ty, i->a), ja_fp(i->ty, i->b));
     break;
+  case JI_CHECK_RNF: {
+    _Static_assert(offsetof(struct engine, doing_rnf) < 4096, "doing_rnf fits in ARM64 ldrb imm12");
+    uint32_t off = (uint32_t)offsetof(struct engine, doing_rnf);
+    int loff = ja_labels[i->imm] - (pc + 1);
+    RANGE(loff >= -0x40000 && loff < 0x40000);
+    ws[0] = 0x39400000u | (off << 10) | (26u << 5) | 9u;
+    ws[1] = 0x35000000u | (((uint32_t)loff & 0x7FFFFu) << 5) | 9u;
+    if (txt) {
+      snprintf(txt[0], JA_TXT, "ldrb w9, [x26, #0x%x] ; doing_rnf", off);
+      snprintf(txt[1], JA_TXT, "cbnz w9, L%d", i->imm);
+    }
+    return 2;
+  }
+  case JI_EV_SAVE:
+  case JI_EV_LOAD: {
+    bool is_load = (i->op == JI_EV_LOAD);
+    uint32_t op64 = is_load ? 0xF9400000u : 0xF9000000u;
+    uint32_t op32 = is_load ? 0xB9400000u : 0xB9000000u;
+    const char *mn = is_load ? "ldr" : "str";
+    uint32_t osp = (uint32_t)offsetof(struct engine, stack_ptr);
+    uint32_t obp = (uint32_t)offsetof(struct engine, bump_ptr);
+    uint32_t obe = (uint32_t)offsetof(struct engine, bump_end);
+    uint32_t osl = (uint32_t)offsetof(struct engine, glob_slice);
+    ws[0] = op64 | ((osp / 8) << 10) | (26u << 5) | 20u;
+    ws[1] = op64 | ((obp / 8) << 10) | (26u << 5) | 23u;
+    ws[2] = op64 | ((obe / 8) << 10) | (26u << 5) | 24u;
+    ws[3] = op32 | ((osl / 4) << 10) | (26u << 5) | 22u;
+    if (txt) {
+      snprintf(txt[0], JA_TXT, "%s x20, [x26, #%u] ; EV_%s", mn, osp, is_load ? "LOAD" : "SAVE");
+      snprintf(txt[1], JA_TXT, "%s x23, [x26, #%u]", mn, obp);
+      snprintf(txt[2], JA_TXT, "%s x24, [x26, #%u]", mn, obe);
+      snprintf(txt[3], JA_TXT, "%s w22, [x26, #%u]", mn, osl);
+    }
+    return 4;
+  }
+  case JI_CCALL_ARG: {
+    uint32_t r = i->a;
+    if (i->b == 0) {
+      if (i->ty == 'd') {
+        w = 0x9E670000u | r;
+        TXT("fmov d%u, x0", r);
+      } else if (i->ty == 'f') {
+        w = 0x1E270000u | r;
+        TXT("fmov s%u, w0", r);
+      } else if (r == 0) {
+        return 0;
+      } else {
+        w = 0xAA0003E0u | r;
+        TXT("mov x%u, x0", r);
+      }
+    } else {
+      if (i->ty == 'd') {
+        w = 0xFC4107E0u | r;
+        TXT("ldr d%u, [sp], #16", r);
+      } else if (i->ty == 'f') {
+        w = 0xBC4107E0u | r;
+        TXT("ldr s%u, [sp], #16", r);
+      } else {
+        w = 0xF84107E0u | r;
+        TXT("ldr x%u, [sp], #16", r);
+      }
+    }
+    break;
+  }
+  case JI_CCALL_RET:
+    if (i->ty == 'd') {
+      w = 0x9E660000u;
+      TXT("fmov x0, d0");
+    } else if (i->ty == 'f') {
+      w = 0x1E260000u;
+      TXT("fmov w0, s0");
+    } else if (i->ty == 'i') {
+      w = 0x93407C00u;
+      TXT("sxtw x0, w0");
+    } else {
+      w = 0x2A0003E0u;
+      TXT("mov w0, w0");
+    }
+    break;
   default:
     jc_fail("bad instruction");
   }
@@ -511,7 +599,8 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
     ja_base = 0;
     int max_pc = 0, max_pool = 0;
     for (int i = 0; i < n; i++) {
-      if ((is[i].op == JI_LI || is[i].op == JI_JMP_ABS || is[i].op == JI_CALL_ABS) &&
+      if ((is[i].op == JI_LI || is[i].op == JI_JMP_ABS ||
+           is[i].op == JI_CALL_ABS || is[i].op == JI_CCALL_CALL) &&
           ja_in_pool(is[i].imm64))
         max_pool++;
       max_pc += ja_size(&is[i], max_pc);
@@ -531,7 +620,7 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
       ja_labels[is[i].imm] = pc;
     } else if (is[i].op == JI_LI && ja_in_pool(is[i].imm64)) {
       ja_pool_add(is[i].imm64, is[i].cmt);
-    } else if ((is[i].op == JI_JMP_ABS || is[i].op == JI_CALL_ABS) &&
+    } else if ((is[i].op == JI_JMP_ABS || is[i].op == JI_CALL_ABS || is[i].op == JI_CCALL_CALL) &&
                !ja_rel26_ok(pc, is[i].imm64, NULL) && ja_in_pool(is[i].imm64)) {
       ja_pool_add(is[i].imm64, is[i].cmt);
     }
@@ -541,7 +630,8 @@ ja_assemble(const struct jc_insn *is, int n, int nlabels, uint8_t **code)
   ja_total = pc;
   ja_poolstart = ja_npool ? pc + pc % 2 : pc;
   for (int i = 0; i < n; i++)
-    if ((is[i].op == JI_B || is[i].op == JI_BCOND || is[i].op == JI_TBZW || is[i].op == JI_TBNZW) &&
+    if ((is[i].op == JI_B || is[i].op == JI_BCOND || is[i].op == JI_TBZW ||
+         is[i].op == JI_TBNZW || is[i].op == JI_CHECK_RNF) &&
         ja_labels[is[i].imm] < 0)
       jc_fail("missing label");
 
