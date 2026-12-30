@@ -4,6 +4,7 @@ import Data.Word
 import System.Mem
 import Foreign.Ptr
 import Foreign.ForeignPtr
+import Foreign.ForeignPtr.Unsafe
 import Foreign.Concurrent as FC
 import Foreign.Marshal.Alloc
 import Foreign.Marshal.Utils
@@ -109,3 +110,30 @@ main = do
   r9 <- testStorable (CUIntMax 1000000000000)
   r10 <- testStorable (CSigAtomic 7)
   print [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10]
+
+  -- Partial application of withForeignPtr and shared touchForeignPtr must keep fp alive across GCs
+  finRef <- newIORef (0 :: Int)
+  fp4 <- mallocForeignPtr
+  withForeignPtr fp4 (`poke` (123 :: Int))
+  addForeignPtrConcFinalizer fp4 (modifyIORef' finRef (+ 1))
+  let use4 = withForeignPtr fp4
+      loop4 0 = return True
+      loop4 i = do
+        v <- use4 peek
+        performGC
+        f <- readIORef finRef
+        if v == 123 && f == 0 then loop4 (i - 1) else return False
+  loop4 (20 :: Int) >>= print
+  fp5 <- mallocForeignPtr
+  let p5 = unsafeForeignPtrToPtr fp5
+  poke p5 (456 :: Int)
+  finRef5 <- newIORef (0 :: Int)
+  addForeignPtrConcFinalizer fp5 (modifyIORef' finRef5 (+ 1))
+  let rd5 = peek p5 <* touchForeignPtr fp5
+      loop5 0 = return True
+      loop5 i = do
+        v <- rd5
+        performGC
+        f <- readIORef finRef5
+        if v == 456 && f == 0 then loop5 (i - 1) else return False
+  loop5 (20 :: Int) >>= print

@@ -91,7 +91,7 @@ withForeignPtr fp io = do
   return b
 
 touchForeignPtr :: ForeignPtr a -> IO ()
-touchForeignPtr fp = seq fp (return ())
+touchForeignPtr = primTouch
 
 castForeignPtr :: ForeignPtr a -> ForeignPtr b
 castForeignPtr = primUnsafeCoerce

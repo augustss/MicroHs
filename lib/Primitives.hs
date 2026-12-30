@@ -365,6 +365,9 @@ primArrEQ = _primitive "A.=="
 primGC :: Int -> IO ()
 primGC = _primitive "IO.gc"
 
+primTouch :: forall a . a -> IO ()
+primTouch = _primitive "IO.touch"
+
 primForeignPtrToPtr :: ForeignPtr a -> Ptr a
 primForeignPtrToPtr = _primitive "fp2p"
 

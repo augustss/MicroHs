@@ -996,7 +996,7 @@ enum node_tag { D_NONE,
                 T_IO_MKJITSTUB, T_IO_SETJITREF, T_IO_FFINODE, T_IO_PTRTONODE,
                 T_COMPILE,
                 T_IO_ENGINEID, T_IO_NEWENGINE, T_IO_SENDENGINE, T_IO_MAILBOX, T_IO_STDMVAR,
-                T_FPFINENV, T_FPFINALIZE,
+                T_FPFINENV, T_FPFINALIZE, T_IO_TOUCH,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -5687,6 +5687,7 @@ struct {
   { "IO.performIO", T_IO_PERFORMIO, 1 },
   { "IO.atomic", T_IO_ATOMIC, 2 },
   { "IO.gc", T_IO_GC, 2 },
+  { "IO.touch", T_IO_TOUCH, 2 },
   { "IO.stats", T_IO_STATS, 1 },
   { "IO.pp", T_IO_PP, 2 },
   { "nodeAddr", T_NODEADDR, 1 },
@@ -12421,6 +12422,12 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       gc(eng);
       eng->want_gc_red = oldred;
     }
+    POPN(2);
+    GOPAIRUNIT;
+
+  case T_IO_TOUCH:
+    CHECK(2);
+    (void)evali(eng, STKARG(0));
     POPN(2);
     GOPAIRUNIT;
 

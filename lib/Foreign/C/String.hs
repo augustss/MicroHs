@@ -209,4 +209,4 @@ getCString bs =
 withForeignPtr :: ForeignPtr a -> (Ptr a -> IO b) -> IO b
 withForeignPtr fp io =
   io (primForeignPtrToPtr fp) `primBind` \ b ->
-  primSeq fp (primReturn b)
+  primTouch fp `primThen` primReturn b
