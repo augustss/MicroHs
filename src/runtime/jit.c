@@ -1516,6 +1516,10 @@ static struct {
 static void
 jc_add_site(int resume_insn, int ret_insn, int depth, int cpush, int flags)
 {
+  if (cpush < 0 || cpush > UINT8_MAX)
+    jc_fail("too many saved values");
+  if (depth < 0 || depth > UINT16_MAX)
+    jc_fail("stack too deep");
   if (jc_cg.nsites >= jc_cg.maxsites) {
     int max = jc_cg.maxsites ? 2 * jc_cg.maxsites : 8;
     struct jc_site_rec *ss = jc_alloc((size_t)max * sizeof(struct jc_site_rec));
@@ -4536,6 +4540,8 @@ jc_fun(struct jc_env *base_env, int self, struct jc_exp *expr, NODEPTR orig, int
   jc_emit_to(&all, JB_STACK_OVERFLOW);
   jc_emit_to(&all, JB_TAIL_JUMP)->a = JH_STACKERR;
 
+  if (jc_cg.max_push < 0 || jc_cg.max_push > UINT16_MAX)
+    jc_fail("stack too deep");
   uint8_t *code;
   int nbytes = jc_assemble(all.head, &code);
   if (jc_debug & (JD_LIFT | JD_ABSTR | JD_ASM)) {
