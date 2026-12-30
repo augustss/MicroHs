@@ -10966,8 +10966,32 @@ mpz_popcount_signed(mpz_ptr a)
   return (value_t)mpz_popcount(a);
 }
 
-#if WANT_GMP && (WANT_FLOAT64 || WANT_FLOAT32)
-/* GMP's mpz_get_d truncates toward zero; round to nearest even per IEEE-754. */
+#if WANT_FLOAT64 || WANT_FLOAT32
+static INLINE double
+ieee_inf(void)
+{
+  uint64_t bits = 0x7ff0000000000000ULL;
+  double d;
+  memcpy(&d, &bits, sizeof(d));
+  return d;
+}
+
+/* Exact scaling d * 2^shift for positive normal double d (with 1 <= shift <= 971). */
+static INLINE double
+ieee_scale_pow2(double d, int shift)
+{
+  uint64_t bits;
+  memcpy(&bits, &d, sizeof(bits));
+  int exp = (int)((bits >> 52) & 0x7ff) + shift;
+  if (exp >= 0x7ff)
+    return ieee_inf();
+  bits = (bits & 0x800fffffffffffffULL) | ((uint64_t)exp << 52);
+  memcpy(&d, &bits, sizeof(d));
+  return d;
+}
+
+/* GMP's mpz_get_d truncates toward zero and imath's (float)mpz_get_d
+ * double-rounds via double; round directly to nearest-even per IEEE-754. */
 static double
 mpz_get_ieee(mpz_srcptr x, int prec, int max_bits)
 {
@@ -10975,17 +10999,15 @@ mpz_get_ieee(mpz_srcptr x, int prec, int max_bits)
   if (sgn == 0)
     return 0.0;
   size_t bits = mpz_sizeinbase(x, 2);
-  if ((int)bits <= prec)
+  if (bits <= (size_t)prec)
     return mpz_get_d(x);
-  if ((int)bits > max_bits)
-    return sgn < 0 ? -INFINITY : INFINITY;
+  if (bits > (size_t)max_bits)
+    return sgn < 0 ? -ieee_inf() : ieee_inf();
   mp_bitcnt_t shift = bits - (size_t)prec;
   mpz_t q;
-  mpz_init(q);
+  mpz_init_set(q, x);
   if (sgn < 0)
-    mpz_neg(q, x);
-  else
-    mpz_set(q, x);
+    mpz_neg(q, q);
   int half = mpz_tstbit(q, shift - 1);
   int sticky = (shift > 1) && (mpz_scan1(q, 0) < shift - 1);
   mpz_tdiv_q_2exp(q, q, shift);
@@ -10994,7 +11016,7 @@ mpz_get_ieee(mpz_srcptr x, int prec, int max_bits)
   mpz_clear(q);
   if (half && (sticky || odd))
     d += 1.0;               /* exact: 2^(prec-1) <= d <= 2^prec */
-  d = ldexp(d, (int)shift);
+  d = ieee_scale_pow2(d, (int)shift);
   return sgn < 0 ? -d : d;
 }
 #endif
@@ -11003,11 +11025,7 @@ mpz_get_ieee(mpz_srcptr x, int prec, int max_bits)
 static flt64_t
 mpz_get_flt64(mpz_ptr a)
 {
-#if WANT_GMP
   return mpz_get_ieee(a, 53, 1024);
-#else
-  return mpz_get_d(a);
-#endif
 }
 #endif  /* WANT_FLOAT64 */
 
@@ -11015,11 +11033,7 @@ mpz_get_flt64(mpz_ptr a)
 static flt32_t
 mpz_get_flt32(mpz_ptr a)
 {
-#if WANT_GMP
   return (flt32_t)mpz_get_ieee(a, 24, 128);
-#else
-  return (flt32_t)mpz_get_d(a);
-#endif
 }
 #endif  /* WANT_FLOAT32 */
 

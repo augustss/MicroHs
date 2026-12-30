@@ -247,6 +247,28 @@ static inline int mpz_tstbit(mpz_srcptr x, mp_bitcnt_t bitindex) {
     }
 }
 
+static inline mp_bitcnt_t mpz_scan1(mpz_srcptr x, mp_bitcnt_t starting_bit) {
+    /* Scan non-negative x for the lowest set bit >= starting_bit. */
+    if (mp_int_compare_zero((mpz_ptr)x) == 0)
+        return ~(mp_bitcnt_t)0;
+    mp_size digit_idx = (mp_size)(starting_bit / MP_DIGIT_BIT);
+    unsigned int bit_off = (unsigned int)(starting_bit % MP_DIGIT_BIT);
+    for (mp_size i = digit_idx; i < x->used; i++) {
+        mp_digit d = x->digits[i];
+        if (i == digit_idx)
+            d >>= bit_off;
+        if (d != 0) {
+            mp_bitcnt_t pos = (mp_bitcnt_t)i * MP_DIGIT_BIT + (i == digit_idx ? bit_off : 0);
+            while ((d & 1) == 0) {
+                d >>= 1;
+                pos++;
+            }
+            return pos;
+        }
+    }
+    return ~(mp_bitcnt_t)0;
+}
+
 static inline void mpz_and(mpz_ptr rop, mpz_srcptr op1, mpz_srcptr op2) {
     int s1 = mp_int_compare_zero((mpz_ptr)op1);
     int s2 = mp_int_compare_zero((mpz_ptr)op2);
