@@ -2744,6 +2744,7 @@ void pp(struct engine *eng, FILE*, NODEPTR);
 #define combK2              mk_TAG(T_K2)
 #define combBB              mk_TAG(T_BB)
 #define combCC              mk_TAG(T_CC)
+#define combCCB             mk_TAG(T_CCB)
 #define combP               mk_TAG(T_P)
 #define combR               mk_TAG(T_R)
 #define combIOBIND          mk_TAG(T_IO_BIND)
@@ -6893,6 +6894,12 @@ gc_reduce(struct engine *eng, NODEPTR n)
      * Skip y == I, since C'B x I --> x reduces fun directly. */
     if (fff == T_CCB && get_XTAG(indir(&ARG(fun))) != T_I)
       gc_post_enqueue(eng, n);
+    /* C' (C'B x) y z --> B (B (x z)) y (deferred post-mark; needs 3 cells). */
+    if (fff == T_CC) {
+      NODEPTR ffa = indir(&ARG(funfun));
+      if (get_XTAG(ffa) == X_AP && get_XTAG(indir(&FUN(ffa))) == T_CCB)
+        gc_post_enqueue(eng, n);
+    }
     if (fff == T_B && (argt == V_CONSTR || argt == X_AP)) {
       NODEPTR ind;
       if (gc_reduce_b_sel(eng, n, fun, funfun, arg, &ind)) {
@@ -6944,6 +6951,21 @@ gc_reduce(struct engine *eng, NODEPTR n)
       r = combC;
       COUNT(eng->red_cci);
       goto red;
+    }
+    {
+#if WANT_JIT
+      NODEPTR a = gc_skip_jit(arg);
+      if (get_XTAG(a) == X_AP && get_XTAG(indir(&FUN(a))) == T_C) {
+#else
+      NODEPTR a = arg;
+      if (funargt == T_C) {
+#endif
+        /* C' (C x) --> C'B x (in place, no allocation) */
+        FUN(n) = combCCB;
+        ARG(n) = indir(&ARG(a));
+        COUNT(eng->red_cc);
+        return NIL_NODEPTR;
+      }
     }
     break;
   case T_CCB:
@@ -7030,11 +7052,19 @@ gc_reduce(struct engine *eng, NODEPTR n)
       COUNT(eng->red_c_c);
       goto red;
     }
-    if (funargt == T_C) {
-      /* C (C x) --> x */
-      r = indir(&ARG(arg));
-      COUNT(eng->red_cc);
-      goto red;
+    {
+#if WANT_JIT
+      NODEPTR a = gc_skip_jit(arg);
+      if (get_XTAG(a) == X_AP && get_XTAG(indir(&FUN(a))) == T_C) {
+#else
+      NODEPTR a = arg;
+      if (funargt == T_C) {
+#endif
+        /* C (C x) --> x */
+        r = indir(&ARG(a));
+        COUNT(eng->red_cc);
+        goto red;
+      }
     }
     if (flip_ops[argt] != D_NONE) {
       /* C op --> flipped op */
@@ -7740,6 +7770,19 @@ gc(struct engine *eng)
         NODEPTR xz = gc_new_ap(eng, x, z);
         NODEPTR bxz = gc_new_ap(eng, combB, xz);
         FUN(n) = bxz;
+        ARG(n) = y;
+        COUNT(eng->red_ccb3);
+      } else if (funfunt == X_AP && get_XTAG(indir(&FUN(funfun))) == T_CC) {
+        NODEPTR ffa = indir(&ARG(funfun));
+        if (get_XTAG(ffa) != X_AP || get_XTAG(indir(&FUN(ffa))) != T_CCB)
+          continue;
+        NODEPTR x = indir(&ARG(ffa));
+        NODEPTR y = indir(&ARG(fun));
+        NODEPTR z = indir(&ARG(n));
+        NODEPTR xz = gc_new_ap(eng, x, z);
+        NODEPTR bxz = gc_new_ap(eng, combB, xz);
+        NODEPTR bbxz = gc_new_ap(eng, combB, bxz);
+        FUN(n) = bbxz;
         ARG(n) = y;
         COUNT(eng->red_ccb3);
       }

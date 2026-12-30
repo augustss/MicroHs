@@ -7,7 +7,7 @@ import Control.Error
 import Data.Bool
 import Data.Enum_Class
 import Data.Eq
-import Data.Function((.), seq)
+import Data.Function((.), const, flip, id, seq)
 import Data.Integer_Type
 import Data.Num
 import Data.Ord
@@ -62,22 +62,33 @@ odd n = not (even n)
 
 infixr 8 ^
 (^) :: forall a b . (Num a, Integral b) => a -> b -> a
-(^) = \ x0 y0 ->
-        if y0 < 0 then error "Data.Integral.^: negative exponent"
-        else if y0 == 0 then 1
-        else f x0 y0
-  where -- f : x0 ^ y0 == x ^ y
-        f :: a -> b -> a
-        f x y = x `seq`
-          if even y then f (x * x) (y `quot` 2)
-          else if y == 1 then x
-          else g (x * x) (y `quot` 2) x
-        -- g : x0 ^ y0 == (x ^ y) * z
-        g :: a -> b -> a -> a
-        g x y z = x `seq` z `seq`
-          if even y then g (x * x) (y `quot` 2) z
-          else if y == 1 then x * z
-          else g (x * x) (y `quot` 2) (x * z)
+(^) = flip pow
+  where
+    -- Exponent first so partial application to small constant exponents
+    -- (via C/C' combinator reductions) specializes directly to x*x / (x*x)*x
+    -- even when the exponent defaults to Integer.
+    pow :: b -> a -> a
+    pow y0
+      | y0 < 0    = const (error "Data.Integral.^: negative exponent")
+      | y0 == 0   = const 1
+      | y0 == 1   = id
+      | y0 == 2   = \ x -> x * x
+      | y0 == 3   = \ x -> (x * x) * x
+      | otherwise = \ x0 -> f x0 y0
+
+    -- f : x0 ^ y0 == x ^ y
+    f :: a -> b -> a
+    f x y = x `seq`
+      if even y then f (x * x) (y `quot` 2)
+      else if y == 1 then x
+      else g (x * x) (y `quot` 2) x
+
+    -- g : x0 ^ y0 == (x ^ y) * z
+    g :: a -> b -> a -> a
+    g x y z = x `seq` z `seq`
+      if even y then g (x * x) (y `quot` 2) z
+      else if y == 1 then x * z
+      else g (x * x) (y `quot` 2) (x * z)
 
 fromIntegral :: forall a b . (Integral a, Num b) => a -> b
 fromIntegral = _fromIntegral

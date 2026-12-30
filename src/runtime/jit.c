@@ -5894,11 +5894,16 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
   return best;
 }
 
-/* Rewrite under-applied B' x y -> B (x y), Z x y -> K (x y), and
- * C'B x y z -> B (x z) y nodes in the extracted graph in place, so that
- * x y / x z become shared heap nodes (and JX_REDEX when saturated) rather
- * than being inlined inside a lambda body.  Skips permanent nodes and nodes
- * currently on the evaluation stack. */
+/* Rewrite under-applied combinator PAPs in the extracted graph in place:
+ *   C (C x)        -> x            (0 cells, non-root)
+ *   C' (C x)       -> C'B x        (0 cells)
+ *   B' x y         -> B (x y)      (1 cell)
+ *   Z x y          -> K (x y)      (1 cell)
+ *   C'B x y z      -> B (x z) y    (2 cells)
+ *   C' (C'B x) y z -> B (B (x z)) y (3 cells)
+ * so that x y / x z become shared heap nodes (and JX_REDEX when saturated)
+ * rather than being inlined inside a lambda body.  Skips permanent nodes and
+ * nodes currently on the evaluation stack. */
 static bool
 jc_rewrite_pap(struct engine *eng)
 {
@@ -5912,27 +5917,44 @@ jc_rewrite_pap(struct engine *eng)
     if (get_XTAG(n) != X_AP)
       continue;
     NODEPTR fun = jx_skip_ind(FUN(n));
-    if (get_XTAG(fun) != X_AP)
-      continue;
-    NODEPTR funfun = jx_skip_ind(FUN(fun));
-    enum node_tag funfunt = get_XTAG(funfun);
-    int kind;                   /* 1 = B' x y, 2 = Z x y, 3 = C'B x y z */
-    if (funfunt == T_BB) {
-      if (get_XTAG(jx_skip_ind(ARG(fun))) == T_I)
-        continue;
-      kind = 1;
-    } else if (funfunt == T_Z) {
-      enum node_tag xt = get_XTAG(jx_skip_ind(ARG(fun)));
-      if (xt == T_I || xt == T_K)
-        continue;
-      kind = 2;
-    } else if (funfunt == X_AP && get_XTAG(jx_skip_ind(FUN(funfun))) == T_CCB) {
-      if (get_XTAG(jx_skip_ind(ARG(fun))) == T_I)
-        continue;
-      kind = 3;
-    } else {
-      continue;
+    enum node_tag funt = get_XTAG(fun);
+    NODEPTR arg = jx_skip_ind(ARG(n));
+    NODEPTR arg_orig = gc_skip_jit(arg);
+    enum node_tag arg_origt = get_XTAG(arg_orig);
+    NODEPTR funfun = NIL_NODEPTR;
+    NODEPTR ffa = NIL_NODEPTR;
+    int kind = 0;               /* 1=B'xy, 2=Zxy, 3=C'Bxyz, 4=C(Cx), 5=C'(Cx), 6=C'(C'Bx)yz */
+    if (funt == T_C && i > 0 && arg_origt == X_AP && get_XTAG(jx_skip_ind(FUN(arg_orig))) == T_C) {
+      kind = 4;
+    } else if (funt == T_CC && arg_origt == X_AP && get_XTAG(jx_skip_ind(FUN(arg_orig))) == T_C) {
+      kind = 5;
+    } else if (funt == X_AP) {
+      funfun = jx_skip_ind(FUN(fun));
+      enum node_tag funfunt = get_XTAG(funfun);
+      if (funfunt == T_BB) {
+        if (get_XTAG(jx_skip_ind(ARG(fun))) == T_I)
+          continue;
+        kind = 1;
+      } else if (funfunt == T_Z) {
+        enum node_tag xt = get_XTAG(jx_skip_ind(ARG(fun)));
+        if (xt == T_I || xt == T_K)
+          continue;
+        kind = 2;
+      } else if (funfunt == X_AP) {
+        enum node_tag fff = get_XTAG(jx_skip_ind(FUN(funfun)));
+        if (fff == T_CCB) {
+          if (get_XTAG(jx_skip_ind(ARG(fun))) == T_I)
+            continue;
+          kind = 3;
+        } else if (fff == T_CC) {
+          ffa = gc_skip_jit(jx_skip_ind(ARG(funfun)));
+          if (get_XTAG(ffa) == X_AP && get_XTAG(jx_skip_ind(FUN(ffa))) == T_CCB)
+            kind = 6;
+        }
+      }
     }
+    if (!kind)
+      continue;
     bool on_stk = false;
     for (NODEPTR *sp = eng->stack_ptr; sp < eng->stack_bot; sp++) {
       if (jx_skip_ind(*sp).node_bits == n.node_bits) {
@@ -5942,31 +5964,50 @@ jc_rewrite_pap(struct engine *eng)
     }
     if (on_stk)
       continue;
-    int need = kind == 3 ? 2 : 1;
+    int need = kind == 6 ? 3 : kind == 3 ? 2 : (kind == 1 || kind == 2) ? 1 : 0;
     if (jc_nodes + need > JC_MAX_NODES / 2)
       break;
     if (kind == 1) {
       NODEPTR x = jx_skip_ind(ARG(fun));
-      NODEPTR y = jx_skip_ind(ARG(n));
+      NODEPTR y = arg;
       NODEPTR xy = new_ap(eng, x, y);
       jc_nodes += 1;
       FUN(n) = combB;
       ARG(n) = xy;
     } else if (kind == 2) {
       NODEPTR x = jx_skip_ind(ARG(fun));
-      NODEPTR y = jx_skip_ind(ARG(n));
+      NODEPTR y = arg;
       NODEPTR xy = new_ap(eng, x, y);
       jc_nodes += 1;
       FUN(n) = combK;
       ARG(n) = xy;
-    } else {
+    } else if (kind == 3) {
       NODEPTR x = jx_skip_ind(ARG(funfun));
       NODEPTR y = jx_skip_ind(ARG(fun));
-      NODEPTR z = jx_skip_ind(ARG(n));
+      NODEPTR z = arg;
       NODEPTR xz = new_ap(eng, x, z);
       NODEPTR bxz = new_ap(eng, combB, xz);
       jc_nodes += 2;
       FUN(n) = bxz;
+      ARG(n) = y;
+    } else if (kind == 4) {
+      NODEPTR x = jx_skip_ind(ARG(arg_orig));
+      if (x.node_bits == n.node_bits)
+        continue;
+      set_IND(n, x);
+    } else if (kind == 5) {
+      NODEPTR x = jx_skip_ind(ARG(arg_orig));
+      FUN(n) = combCCB;
+      ARG(n) = x;
+    } else {
+      NODEPTR x = jx_skip_ind(ARG(ffa));
+      NODEPTR y = jx_skip_ind(ARG(fun));
+      NODEPTR z = arg;
+      NODEPTR xz = new_ap(eng, x, z);
+      NODEPTR bxz = new_ap(eng, combB, xz);
+      NODEPTR bbxz = new_ap(eng, combB, bxz);
+      jc_nodes += 3;
+      FUN(n) = bbxz;
       ARG(n) = y;
     }
     COUNT(eng->num_jit_pap);
