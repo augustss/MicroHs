@@ -20,10 +20,10 @@ info:
 	MHSDIR=.. $(CRMHS) -r Info
 
 test:	cache
-	MHSDIR=.. $(XTESTER) all.tests
+	MHSDIR=.. TMHS="$(CRMHS)" $(XTESTER) all.tests
 
 errtest: cache
-	MHSDIR=.. $(TESTER) err.tests
+	MHSDIR=.. TMHS="$(CRMHS)" $(TESTER) err.tests
 
 testpreprocessorpaths:
 	sh preprocessor-paths.sh $(CRMHS)

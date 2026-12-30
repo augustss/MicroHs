@@ -6,6 +6,7 @@ import System.Directory
 import System.Environment
 import System.Exit
 import System.IO
+import System.Info(os)
 import System.Process
 
 data Executor = XMhs | XCC | XEmscripten | XTCC
@@ -70,12 +71,13 @@ readRef fn  = readFileClean fn
 runOne :: String -> Executor -> TestSpec -> IO ()
 runOne _ exec ("", _, _, _, _) | exec /= XMhs = return ()   -- No program means interactive, don't run with emscripten
 runOne tmhs exec (prog, inRef, outRef, errRef, flags) = do
-  let xflags =
+  let runExe = if os == "windows" then "out.exe" else "./out.exe"
+      xflags =
         case exec of
           XMhs        -> flags
           XEmscripten -> filter (/= "-r") flags ++ ["-temscripten", "-oout.js",  "&&", "node", "out.js"]
-          XCC         -> filter (/= "-r") flags ++ [                "-oout.exe", "&&", "out.exe"]
-          XTCC        -> filter (/= "-r") flags ++ ["-ttcc",        "-oout.exe", "&&", "out.exe"]
+          XCC         -> filter (/= "-r") flags ++ [                "-oout.exe", "&&", runExe]
+          XTCC        -> filter (/= "-r") flags ++ ["-ttcc",        "-oout.exe", "&&", runExe]
       cmd = [tmhs, prog, "-a"] ++ xflags
       cmd' = unwords $ cmd ++ ["<", tmpIn, ">", tmpOut, "2>", tmpErr]
   infile <- readRef inRef
