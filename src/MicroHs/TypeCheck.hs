@@ -969,24 +969,24 @@ tLookupV i = do
     STNone | TCExpr <- tcm, isIdent "static" i -> tLookupV (mkBuiltin (getSLoc i) "_static")
     _ -> tLookup (msgTCMode tcm) i       -- generate the error normally
 
-tInst :: HasCallStack => Expr -> EType -> T (Expr, EType)
---tInst ae t | trace ("tInst: " ++ show (ae, t)) False = undefined
-tInst ae (EForall _ vks t) = do
+tInst :: HasCallStack => SLoc -> Expr -> EType -> T (Expr, EType)
+--tInst _ ae t | trace ("tInst: " ++ show (ae, t)) False = undefined
+tInst loc ae (EForall _ vks t) = do
   t' <- tInstForall vks t
-  tInst ae t'
-tInst ae at | Just (ctx, t) <- getImplies at = do
+  tInst loc ae t'
+tInst loc ae at | Just (ctx, t) <- getImplies at = do
   --tcTrace $ "tInst: addConstraint: " ++ show ae ++ ", " ++ show d ++ " :: " ++ show ctx
 {-
   if eqExpr ae eCannotHappen then
     -- XXX Gruesome hack.  This avoids adding constraints in cases like
     --  (C a => a) -> T `subsCheck` b
     undefined
-    --tInst ae t
+    --tInst loc ae t
    else do
 -}
-    d <- newDict (getSLoc ae) ctx
-    tInst (EApp ae d) t
-tInst ae at = return (ae, at)
+    d <- newDict loc ctx
+    tInst loc (EApp ae d) t
+tInst _ ae at = return (ae, at)
 
 tInstForall :: [IdKind] -> EType -> T EType
 tInstForall vks t =
@@ -3551,10 +3551,10 @@ subsCheckRho loc exp1 (EForall _ vs1 t1) (EForall _ vs2 t2) | length vs1 == leng
   unify loc (subst sub t1) t2
   return exp1
 subsCheckRho loc exp1 sigma1@EForall{} rho2 = do -- Rule SPEC
-  (exp1', rho1) <- tInst exp1 sigma1
+  (exp1', rho1) <- tInst loc exp1 sigma1
   subsCheckRho loc exp1' rho1 rho2
 subsCheckRho loc exp1 arho1 rho2 | Just _ <- getImplies arho1 = do
-  (exp1', rho1) <- tInst exp1 arho1
+  (exp1', rho1) <- tInst loc exp1 arho1
   subsCheckRho loc exp1' rho1 rho2
 subsCheckRho loc exp1 rho1 rho2 | Just (a2, r2) <- getArrow rho2 = do -- Rule FUN
   rho1' <- derefUVar rho1
@@ -3593,7 +3593,7 @@ instSigma loc e1 t1 (Check t2) = do
   subsCheckRho loc e1 t1 t2
 instSigma loc e1 t1 (Infer r) = do
   --tcTrace ("instSigma: Infer e1=" ++ show e1 ++ " t1=" ++ showEType t1 ++ " r=" ++ show r)
-  (e1', t1') <- tInst e1 t1
+  (e1', t1') <- tInst loc e1 t1
   --tcTrace ("instSigma: Infer " ++ showEType t1 ++ " ==> " ++ showEType t1')
   tSetRefType loc r t1'
   return e1'
