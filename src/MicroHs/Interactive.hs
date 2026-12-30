@@ -90,6 +90,8 @@ startIState flags mdls hist = do
   unless compiledWithMhs $ do
     --putStrLnI "WARNING: Not compiled with mhs, so limited functionality."
     mhsError "The interactive system currently only works with mhs"
+  -- Keep stdout unbuffered in the REPL so partial output before an exception is shown.
+  hSetBuffering stdout NoBuffering
   ccash <- getCached flags
   cash <- loadEmbedded flags ccash
   let startMdl = preamble ++ unlines (map ("import " ++) mdls)
