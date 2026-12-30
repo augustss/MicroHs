@@ -2060,7 +2060,7 @@ L_alloc1_slow:
     cmp  qword ptr [reng + ASM_ENG_NUM_FREE], 1
     jbe  2f
     mov  rax, [reng + ASM_ENG_NUM_FREE]
-    cmp  rax, [reng + ASM_ENG_GC_FREE_FLOOR]    /* -g soft GC limit, cf. ev_alloc1 */
+    cmp  rax, [reng + ASM_ENG_GC_FREE_FLOOR]    /* -g soft GC limit (0 while gc_depth > 0), cf. ev_alloc1 */
     jae  1f
 2:  mov  edi, 1
     call L_gc_for_asm

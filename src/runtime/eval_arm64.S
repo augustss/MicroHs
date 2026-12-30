@@ -1890,7 +1890,7 @@ L_alloc1_slow:
     ldr  x8, [reng, #ASM_ENG_NUM_FREE]
     cmp  x8, #1
     b.ls 2f
-    ldr  x9, [reng, #ASM_ENG_GC_FREE_FLOOR]   /* -g soft GC limit, cf. ev_alloc1 */
+    ldr  x9, [reng, #ASM_ENG_GC_FREE_FLOOR]   /* -g soft GC limit (0 while gc_depth > 0), cf. ev_alloc1 */
     cmp  x8, x9
     b.hs 1f
 2:  mov  x0, #1

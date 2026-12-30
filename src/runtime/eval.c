@@ -2143,7 +2143,8 @@ ext_alloc_add(size_t sz)
   if (eng && eng->ext_limit) {
     if (UNLIKELY(sz >= eng->ext_limit || eng->ext_bytes >= eng->ext_limit - sz)) {
       eng->ext_bytes = eng->ext_limit;
-      eng->gc_free_floor = eng->params.heap_size + 1;
+      if (!eng->gc_depth)
+        eng->gc_free_floor = eng->params.heap_size + 1;
     } else {
       eng->ext_bytes += sz;
     }
@@ -7522,6 +7523,9 @@ gc(struct engine *eng)
   int saved_errno = errno;
 #endif
   eng->gc_depth++;
+  /* Suppress soft-limit GC triggers (including in assembly slow paths, which
+   * check num_free < gc_free_floor directly) while a collection is running. */
+  eng->gc_free_floor = 0;
   //printf("****** GC ********\n");
 
   // gc_tot += stack_ptr+1;
@@ -7878,8 +7882,9 @@ gc(struct engine *eng)
     closeb(err);
   }
 #endif
-  gc_update_free_floor(eng);
   eng->gc_depth--;
+  if (!eng->gc_depth)
+    gc_update_free_floor(eng);
 }
 
 static INLINE
