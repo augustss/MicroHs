@@ -726,13 +726,73 @@ jc_fl_wrap(struct jc_fl_lets *ls, struct jc_exp *body)
   return body;
 }
 
+/* Does e contain any lambda-bound (JV_X) variable?
+ * Subexpressions with no JV_X came straight from the extracted heap graph,
+ * where every redex is already a shared JX_REDEX atom and every JX_COPY
+ * application (including applications of JX_CUT / JX_DATA functions) is a PAP. */
+static bool
+jc_has_xvar(struct jc_exp *e)
+{
+  if (!e)
+    return false;
+  switch (e->kind) {
+  case JE_VAR:    return (e->var >> 24) == JV_X;
+  case JE_APP:    return jc_has_xvar(e->a) || jc_has_xvar(e->b);
+  case JE_LAM:    return jc_has_xvar(e->a);
+  case JE_LET1:
+  case JE_LETREC: return jc_has_xvar(e->a) || jc_has_xvar(e->b);
+  case JE_CASE:
+    if (jc_has_xvar(e->a) || jc_has_xvar(e->b))
+      return true;
+    for (int i = 0; i < e->narms; i++)
+      if (jc_has_xvar(e->arms[i].rhs))
+        return true;
+    return false;
+  default:        return false;
+  }
+}
+
+/* Minimum number of arguments a heap node needs before its outermost head can
+ * reduce, or 0 if unknown / already a redex.  Used by jc_float_redexes to
+ * recognize partial applications of already-compiled (D_JIT) or combinator
+ * functions so PAPs are not needlessly floated as thunks. */
+static int
+jc_node_min_arity(NODEPTR p)
+{
+  int d = 0;
+  for (;;) {
+    p = jx_skip_ind(p);
+    if (is_VIRT(p)) {
+      int a = arity_virt(jc_eng, p);
+      return a < 0 ? 0 : (a > d ? a - d : 0);
+    }
+    NODEPTR f = FUN(p);
+    if (is_AP(f)) {
+      d++;
+      p = f;
+      continue;
+    }
+    if (f.node_bits == MK_DATA_TAG(D_JIT)) {
+      int a = (int)JIT(p)->jd_arity;
+      return a > d ? a - d : 0;
+    }
+    if (f.node_bits == MK_DATA_TAG(D_IO_CCALL)) {
+      int a = FFI_IX(GETVALUE(p)).ffi_arity + 1;
+      return a > d ? a - d : 0;
+    }
+    return 0;
+  }
+}
+
 /* Float non-PAP redexes out of a combinator expression e before it enters Y,
  * so thunks constructed outside a recursive loop keep the sharing they have
  * in the combinator graph (even when referenced only once syntactically
  * inside the loop, where bracket abstraction uses C/B/C' rather than S/S'). */
 static struct jc_exp *
-jc_float_redexes(struct jc_exp *e, struct jc_fl_lets *ls, bool bind_top)
+jc_float_redexes(struct jc_exp *e, struct jc_fl_lets *ls, bool bind_top, bool need_xvar)
 {
+  if (need_xvar && !jc_has_xvar(e))
+    return e;
   for (;;) {
     int n;
     struct jc_exp *h = jc_head(e, &n);
@@ -769,12 +829,20 @@ jc_float_redexes(struct jc_exp *e, struct jc_fl_lets *ls, bool bind_top)
       int a = arity_virt(jc_eng, h->node);
       is_pap = (a < 0 || n < a);
     } else if (h->kind == JE_FFI) {
-      is_pap = n < FFI_IX(GETVALUE(h->node)).ffi_arity;
+      is_pap = n < FFI_IX(GETVALUE(h->node)).ffi_arity + 1;
+    } else if (h->kind == JE_VAR) {
+      int kind = h->var >> 24;
+      if (kind != JV_X && kind != JV_REDEX && kind != JV_LIFT && kind != JV_FFI) {
+        int idx = h->var & 0xFFFFFF;
+        NODEPTR p = (kind == JV_WHNF || kind == JV_CYCLE || kind == JV_DEPTH) ? jx[idx].ref : jx[idx].orig;
+        int a = jc_node_min_arity(p);
+        is_pap = a > 0 && n < a;
+      }
     }
     if (is_pap || !bind_top) {
       struct jc_exp **as = jc_args(e, n, 0);
       for (int i = 0; i < n; i++)
-        as[i] = jc_float_redexes(as[i], ls, true);
+        as[i] = jc_float_redexes(as[i], ls, true, need_xvar);
       return jc_apps(h, as, n);
     }
     struct jc_exp *rhs = jc_dec(e);
@@ -826,8 +894,12 @@ jc_dec(struct jc_exp *e)
       continue;
     }
     if (ar > 0) {
-      /* Too few arguments, so eta expand. */
+      /* Too few arguments, so eta expand.  Float redexes out of the arguments
+       * already present so they stay shared across calls of the lambda. */
       jc_nred++;
+      struct jc_fl_lets ls = { 0, 0, 0 };
+      for (int i = 0; i < n; i++)
+        as[i] = jc_float_redexes(as[i], &ls, true, true);
       int k = ar - n;
       int v = jc_fresh(k);
       int *vs = jc_alloc((size_t)k * sizeof(int));
@@ -835,12 +907,12 @@ jc_dec(struct jc_exp *e)
         vs[i] = v + i;
         as[n + i] = jc_var(v + i);
       }
-      return jc_lams(vs, k, jc_dec(jc_rule(t, as)));
+      return jc_fl_wrap(&ls, jc_lams(vs, k, jc_dec(jc_rule(t, as))));
     }
     if (t == T_Y && n >= 1) {
       /* Y f = let r = f r in r.  Float redexes out of f so they stay shared across r. */
       struct jc_fl_lets ls = { 0, 0, 0 };
-      struct jc_exp *f = jc_float_redexes(as[0], &ls, false);
+      struct jc_exp *f = jc_float_redexes(as[0], &ls, false, false);
       int v = jc_fresh(1);
       struct jc_exp *r = jc_let(JE_LETREC, v, jc_dec(jc_app(f, jc_var(v))), 0);
       for (int i = 1; i < n; i++)
@@ -858,13 +930,18 @@ jc_dec(struct jc_exp *e)
       int first = t == V_CASES; /* the first arm */
       int need = first + m + 1;
       if (n < need) {
-        /* The scrutinee (and maybe arms) are missing, so eta expand. */
+        /* The scrutinee (and maybe arms) are missing, so eta expand.
+         * Float redexes out of the arguments already present so they stay
+         * shared across calls of the lambda. */
+        struct jc_fl_lets ls = { 0, 0, 0 };
+        for (int i = 0; i < n; i++)
+          as[i] = jc_float_redexes(as[i], &ls, true, true);
         int k = need - n;
         int v = jc_fresh(k);
         int *vs = jc_alloc((size_t)k * sizeof(int));
         for (int i = 0; i < k; i++)
           vs[i] = v + i;
-        return jc_lams(vs, k, jc_dec(jc_app_vars(e, vs, k)));
+        return jc_fl_wrap(&ls, jc_lams(vs, k, jc_dec(jc_app_vars(jc_apps(h, as, n), vs, k))));
       }
       struct jc_exp *c = jc_exp(JE_CASE);
       c->node = h->node;
