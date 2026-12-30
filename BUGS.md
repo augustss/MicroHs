@@ -38,3 +38,30 @@ main = do
   hPutStrLn stderr "all done"
   putStrLn "all done"
 ```
+
+## Deep recursion segfaults when `-K` is raised
+
+- **Introduced by:** `cd45b05c` (assembly evaluator `src/runtime/eval_arm64.S` / `src/runtime/eval_x86_64.S`).
+- **Status:** Open (present since v0.18.0.0).
+
+### Mechanism
+
+The assembly evaluator evaluates strict operands recursively with `bl L_evala` / `call L_evala`, consuming the OS C stack in lockstep with the MicroHs node stack. Only the node stack limit (`-K`) is checked; raising `-K` does not enlarge the C stack. Deep non-tail recursion (e.g. `sumR (x:xs) = x + sumR xs` over 400,000 elements) hits `ERR: stack overflow` at the default `-K`, and when `-K` is raised as suggested in `doc/MicroHs.md`, it overflows the C stack and dies with `SIGSEGV` without a diagnostic. The C evaluator (`bin/cmhs`) handles the same recursion with `-K5M`. Child engines (`Mhs.Engine`) crash the same way even at default `-K` due to the smaller pthread C stack (typically 1 MB on macOS).
+
+### Reproducer (`Ovf`)
+
+```haskell
+module Ovf(main) where
+import System.Environment
+
+sumR :: [Int] -> Int
+sumR []     = 0
+sumR (x:xs) = x + sumR xs
+
+main :: IO ()
+main = do
+  [a] <- getArgs
+  print (sumR [1 .. read a])
+```
+
+Running `./Ovf 400000 +RTS -K5M -RTS` segfaults (expected: `80000200000`).
