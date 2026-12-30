@@ -50,7 +50,7 @@ module System.Directory(
 --  , createFileLink
 --  , createDirectoryLink
 --  , removeDirectoryLink
---  , pathIsSymbolicLink
+  , pathIsSymbolicLink
 --  , getSymbolicLinkTarget
 
   , Permissions(..)
@@ -76,7 +76,7 @@ import Data.Int.Int64
 import Control.Exception(bracket, catch, IOException)
 import Control.Monad(when, filterM)
 import Data.Bits
-import System.FilePath(isPathSeparator, splitSearchPath, takeExtension, normalise, makeRelative, isAbsolute, (</>))
+import System.FilePath(isPathSeparator, splitSearchPath, takeExtension, normalise, makeRelative, isAbsolute, dropTrailingPathSeparator, (</>))
 import Data.Integer
 import Data.Maybe(listToMaybe)
 import Foreign.C.Error
@@ -107,6 +107,7 @@ foreign import ccall unsafe "get_file_atime"    c_getFileATime     :: CString ->
 foreign import ccall unsafe "rmdir"             c_rmdir            :: CString -> IO Int
 foreign import ccall unsafe "rename_path"       c_renamePath       :: CString -> CString -> Int -> IO Int
 foreign import ccall unsafe "canon_path"        c_canonPath        :: CString -> IO CString
+foreign import ccall unsafe "is_symlink"        c_isSymlink        :: CString -> IO Int
 
 
 -- XXX Use Foreign.C.Error
@@ -119,28 +120,53 @@ removeFile fn = throwErrnoIfMinus1_ "removeFile" $ withCAString fn c_remove
 removeDirectory :: FilePath -> IO ()
 removeDirectory d = throwErrnoIfMinus1_ "removeDirectory" $ withCAString d c_rmdir
 
+pathIsSymbolicLink :: FilePath -> IO Bool
+pathIsSymbolicLink p = do
+  r <- throwErrnoIfMinus1 "pathIsSymbolicLink" $
+         withCAString (dropTrailingPathSeparator p) c_isSymlink
+  return (r /= 0)
+
+removeSymLink :: FilePath -> IO ()
+removeSymLink p =
+  if _isWindows
+    then removeFile p `catch` \ (_ :: IOException) -> removeDirectory p
+    else removeFile p
+
 removeDirectoryRecursive :: FilePath -> IO ()
 removeDirectoryRecursive d = do
-  ds <- listDirectory d                  -- throws if d is not a directory
-  mapM_ removeRec [ d </> x | x <- ds ]
-  removeDirectory d
+  let d' = dropTrailingPathSeparator d
+  isSym <- pathIsSymbolicLink d'
+  when isSym $
+    ioError (errnoToIOError "removeDirectoryRecursive" eNOTDIR Nothing (Just d))
+  ds <- listDirectory d'                 -- throws if d is not a directory
+  mapM_ removeRec [ d' </> x | x <- ds ]
+  removeDirectory d'
   where
     removeRec p = do
-      isDir <- doesDirectoryExist p
-      if isDir then removeDirectoryRecursive p else removeFile p
+      isSym <- pathIsSymbolicLink p
+      if isSym then removeSymLink p
+       else do
+        isDir <- doesDirectoryExist p
+        if isDir then removeDirectoryRecursive p else removeFile p
 
 -- Removes the path whatever it is, ignoring all IO errors.
 removePathForcibly :: FilePath -> IO ()
-removePathForcibly p = rmRec p `catch` \ (_ :: IOException) -> return ()
+removePathForcibly p = rmRec (dropTrailingPathSeparator p)
   where
-    rmRec q = do
-      isDir <- doesDirectoryExist q
-      if isDir
-        then do
-          ds <- listDirectory q
-          mapM_ (rmRec . (q </>)) ds
-          removeDirectory q
-        else removeFile q                -- throws if it does not exist
+    ignoreIO act = act `catch` \ (_ :: IOException) -> return ()
+    rmRec q = ignoreIO $ do
+      isSym <- pathIsSymbolicLink q
+      if isSym
+        then removeSymLink q
+        else do
+          isDir <- doesDirectoryExist q
+          if isDir
+            then do
+              ignoreIO $ do
+                ds <- listDirectory q
+                mapM_ (rmRec . (q </>)) ds
+              ignoreIO $ removeDirectory q
+            else removeFile q
 
 -- Like POSIX rename(2); on Windows 'replace' allows overwriting an
 -- existing file (as POSIX does).

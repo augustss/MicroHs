@@ -16744,6 +16744,7 @@ from_t mhs_get_file_size(struct engine *eng, int s) { return mhs_from_Int64(eng,
 from_t mhs_rmdir(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, RMDIR(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_rename_path(struct engine *eng, int s) { return mhs_from_Int(eng, s, 3, rename_path(mhs_to_Ptr(eng, s, 0), mhs_to_Ptr(eng, s, 1), mhs_to_Int(eng, s, 2))); }
 from_t mhs_canon_path(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 1, canon_path(mhs_to_Ptr(eng, s, 0))); }
+from_t mhs_is_symlink(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, is_symlink(mhs_to_Ptr(eng, s, 0))); }
 #endif  /* WANT_DIR */
 #if WANT_FILE_TIME
 from_t mhs_get_file_mtime(struct engine *eng, int s) { return mhs_from_CTime(eng, s, 1, get_file_mtime(mhs_to_Ptr(eng, s, 0))); }
@@ -17063,6 +17064,7 @@ const struct ffi_entry ffi_table[] = {
   { "rmdir", 1, mhs_rmdir},
   { "rename_path", 3, mhs_rename_path},
   { "canon_path", 1, mhs_canon_path},
+  { "is_symlink", 1, mhs_is_symlink},
 #endif  /* WANT_DIR */
 #if WANT_FILE_TIME
   { "get_file_mtime", 1, mhs_get_file_mtime},

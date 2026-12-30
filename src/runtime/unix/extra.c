@@ -454,6 +454,15 @@ rename_path(const char *old, const char *new, int replace)
   return rename(old, new);
 }
 
+int
+is_symlink(const char *path)
+{
+  struct stat st;
+  if (lstat(path, &st) < 0)
+    return -1;
+  return S_ISLNK(st.st_mode) ? 1 : 0;
+}
+
 int64_t
 get_fd_size(int fd)
 {

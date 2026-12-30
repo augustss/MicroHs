@@ -371,6 +371,17 @@ rename_path(const char *old, const char *new, int replace)
   return rename(old, new);
 }
 
+int
+is_symlink(const char *path)
+{
+  DWORD attr = GetFileAttributesA(path);
+  if (attr == INVALID_FILE_ATTRIBUTES) {
+    errno = GetLastError() == ERROR_ACCESS_DENIED ? EACCES : ENOENT;
+    return -1;
+  }
+  return (attr & FILE_ATTRIBUTE_REPARSE_POINT) ? 1 : 0;
+}
+
 int64_t
 get_fd_size(int fd)
 {
