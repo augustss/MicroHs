@@ -2,7 +2,7 @@ module STM where
 import Control.Concurrent
 import Control.Concurrent.STM
 import Control.Exception (BlockedIndefinitelyOnSTM(..), ErrorCall(..), SomeException, catch)
-import Control.Monad (forM_, replicateM, replicateM_, unless)
+import Control.Monad (forM_, forever, replicateM, replicateM_, unless)
 
 main :: IO ()
 main = do
@@ -87,3 +87,13 @@ main = do
     writeTQueue tq (8 :: Int)
   (p, q) <- atomically $ (,) <$> takeTMVar tmv <*> readTQueue tq
   print (p, q)
+
+  -- 10. Killing a thread mid-transaction must not leak TVar locks
+  ktvs <- replicateM 4 (newTVarIO (0 :: Int))
+  let kbump = atomically $ forM_ ktvs $ \ t -> readTVar t >>= writeTVar t . (+ 1)
+  forM_ [1 .. 50 :: Int] $ \ i -> do
+    tid <- forkIO (forever kbump)
+    threadDelay (i `rem` 5 * 100)
+    killThread tid
+    kbump
+  putStrLn "kill ok"

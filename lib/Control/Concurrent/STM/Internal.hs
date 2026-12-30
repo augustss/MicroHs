@@ -484,15 +484,15 @@ clearEntries ((TVarAny (_,tvany)):xs) =
 commit :: TLOG -- ^ the transaction logs
        -> IO () 
 commit (TLOG tlog) =
- do
-   writeStartWithLog (TLOG tlog)       -- writeStart (interruptible while waiting on locks)
-   uninterruptibleMask_ $ do
-     writeClearWithLog (TLOG tlog)     -- clearWrite phase
-     sendRetryWithLog  (TLOG tlog)     -- sendRetry phase
-     writeTVWithLog    (TLOG tlog)     -- writeTV phase
-     writeTVnWithLog   (TLOG tlog)     -- writeTVn phase
-     writeEndWithLog   (TLOG tlog)     -- writeEnd phase
-     unlockTVWithLog   (TLOG tlog)     -- unlockTV phase
+  mask_ $ do
+    writeStartWithLog (TLOG tlog)       -- writeStart (interruptible while waiting on locks)
+    uninterruptibleMask_ $ do
+      writeClearWithLog (TLOG tlog)     -- clearWrite phase
+      sendRetryWithLog  (TLOG tlog)     -- sendRetry phase
+      writeTVWithLog    (TLOG tlog)     -- writeTV phase
+      writeTVnWithLog   (TLOG tlog)     -- writeTVn phase
+      writeEndWithLog   (TLOG tlog)     -- writeEnd phase
+      unlockTVWithLog   (TLOG tlog)     -- unlockTV phase
 
            
    
