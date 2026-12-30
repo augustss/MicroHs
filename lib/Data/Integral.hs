@@ -7,7 +7,7 @@ import Control.Error
 import Data.Bool
 import Data.Enum_Class
 import Data.Eq
-import Data.Function((.))
+import Data.Function((.), seq)
 import Data.Integer_Type
 import Data.Num
 import Data.Ord
@@ -62,12 +62,22 @@ odd n = not (even n)
 
 infixr 8 ^
 (^) :: forall a b . (Num a, Integral b, Ord b) => a -> b -> a
-x0 ^ y0 | y0 < 0    = error "Data.Integral.^: negative exponent"
-        | otherwise = pow x0 y0
-  -- This does not do the minimal number of multiplications, but it's simple.
-  where pow x y | y == 0    = 1
-                | even y    =     pow (x * x) (y `quot` 2)
-                | otherwise = x * pow (x * x) (y `quot` 2)
+(^) = \ x0 y0 ->
+        if y0 < 0 then error "Data.Integral.^: negative exponent"
+        else if y0 == 0 then 1
+        else f x0 y0
+  where -- f : x0 ^ y0 == x ^ y
+        f :: a -> b -> a
+        f x y = x `seq`
+          if even y then f (x * x) (y `quot` 2)
+          else if y == 1 then x
+          else g (x * x) (y `quot` 2) x
+        -- g : x0 ^ y0 == (x ^ y) * z
+        g :: a -> b -> a -> a
+        g x y z = x `seq` z `seq`
+          if even y then g (x * x) (y `quot` 2) z
+          else if y == 1 then x * z
+          else g (x * x) (y `quot` 2) (x * z)
 
 fromIntegral :: forall a b . (Integral a, Num b) => a -> b
 fromIntegral = _fromIntegral
