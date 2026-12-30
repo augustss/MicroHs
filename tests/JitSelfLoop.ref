@@ -1,0 +1,9 @@
+(0,0)
+ErrorCall:boom ErrorCall:boom
+DivideByZero DivideByZero
+Overflow Overflow
+200000
+caught UserInterrupt
+200000
+1400000
+(6,6)

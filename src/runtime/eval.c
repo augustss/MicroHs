@@ -1876,6 +1876,7 @@ struct engine {
   int             in_direct_callback; /* Nesting depth of synchronous callbacks from unsafe foreign calls */
   bool            doing_rnf;        /* This is a yucky hack */
   jmp_buf         rnf_skip;         /* rnf() without errors: give up evaluating a node */
+  struct jit_frame *rnf_jf;         /* jit_frame_top when rnf_skip was armed */
   struct rnf_state *cur_rnf;        /* the active rnf() calls, innermost first */
   struct parse_ctx *cur_parse_ctx;  /* the parse in progress, if any */
 
@@ -2961,10 +2962,20 @@ cleanup(struct engine *eng, struct mthread *mt, enum th_state ts)
   }
   eng->cur_handler = 0;
   eng->jit_frame_top = NULL;
+  eng->rnf_jf = NULL;
 }
 
 #if WANT_JIT
 static void jit_checkpoint_frames(struct engine *eng);
+static void jit_restore_self_loops(struct engine *eng, struct jit_frame *stop);
+
+/* Permanent D_INT node (< heap_start) for an RTS exception code, safe to embed
+ * directly in JIT code without a jd_refs slot. */
+static INLINE NODEPTR
+rts_exn_int(struct engine *eng, enum rts_exn e)
+{
+  return eng->intTable[e - LOW_INT];
+}
 #endif
 
 /* reschedule, does not return */
@@ -4604,6 +4615,16 @@ thread_intr(struct engine *eng, struct mthread *mt)
 #endif  /* THREAD_DEBUG */
 }
 
+NORETURN static void
+rnf_abort(struct engine *eng)
+{
+#if WANT_JIT
+  if (eng->jit_frame_top && eng->jit_frame_top != eng->rnf_jf)
+    jit_restore_self_loops(eng, eng->rnf_jf);
+#endif
+  longjmp(eng->rnf_skip, 1);
+}
+
 NORETURN void
 raise_exn(struct engine *eng, NODEPTR exn)
 {
@@ -4611,12 +4632,22 @@ raise_exn(struct engine *eng, NODEPTR exn)
   ffi_drop(eng->runq.mq_head);
 #endif
   if (eng->doing_rnf)
-    longjmp(eng->rnf_skip, 1);
+    rnf_abort(eng);
   /* Free bitmaps of any rnf() calls we are unwinding past. */
   while (eng->cur_rnf && eng->cur_rnf->rs_hdl == eng->cur_handler) {
     FREE(eng->cur_rnf->rs_done);
     eng->cur_rnf = eng->cur_rnf->rs_old;
   }
+#if WANT_JIT
+  {
+    struct jit_frame *stop = eng->cur_handler ? eng->cur_handler->hdl_jf : NULL;
+    if (eng->jit_frame_top && eng->jit_frame_top != stop) {
+      PUSH(exn);
+      jit_restore_self_loops(eng, stop);
+      exn = POPTOP();
+    }
+  }
+#endif
 #if THREAD_DEBUG
   if (thread_trace) {
     printf("raise_exn: %p\n", exn.node_ptr);
@@ -5123,6 +5154,41 @@ jit_find_site(struct engine *eng, const struct jit_frame *f, struct jit_desc **o
   return NULL;
 }
 
+/* Reconstruct the redex of a JIT self-loop frame as `self x_0 ... x_{arity-1}`.
+ * Used for JSF_YIELD in resched() and for all unwound self-loop frames on
+ * exception / rnf_abort unwinding (since JB_SELF_LOOP_PROLOGUE blackholed
+ * redex on entry). */
+static void
+jit_restore_self_loop_frame(struct engine *eng, const struct jit_frame *f,
+                            const struct jit_desc *jd, const struct jit_site *site)
+{
+  uint32_t arity = jd->jd_arity;
+  uint16_t depth = site->js_depth;
+  if (arity > 1)
+    eng_gc_check(eng, (size_t)(arity - 1));
+  NODEPTR *stk = f->jf_stk;
+  NODEPTR fn = stk[depth - 2];
+  for (uint32_t i = 0; i < arity - 1; i++)
+    fn = new_ap(eng, fn, stk[depth - 3 - i]);
+  NODEPTR redex = stk[depth - 1];
+  FUN(redex) = fn;
+  ARG(redex) = stk[depth - 2 - arity];
+}
+
+/* Restore the blackholed redex of every self-loop frame in [eng->jit_frame_top, stop)
+ * before unwinding via longjmp (raise_exn / rnf_abort). */
+static void
+jit_restore_self_loops(struct engine *eng, struct jit_frame *stop)
+{
+  for (struct jit_frame *f = eng->jit_frame_top; f && f != stop; f = f->jf_prev) {
+    struct jit_desc *jd = NULL;
+    const struct jit_site *site = jit_find_site(eng, f, &jd);
+    if (!site || !(site->js_flags & JSF_SELF_LOOP))
+      continue;
+    jit_restore_self_loop_frame(eng, f, jd, site);
+  }
+}
+
 /* Materialize all active JIT frames in eng->jit_frame_top into their heap redexes
  * (innermost to outermost) right before resched() discards both stacks. */
 static void
@@ -5135,15 +5201,7 @@ jit_checkpoint_frames(struct engine *eng)
       continue;
     uint32_t arity = jd->jd_arity;
     if (site->js_flags & JSF_YIELD) {
-      if (arity > 1)
-        eng_gc_check(eng, (size_t)(arity - 1));
-      NODEPTR *stk = f->jf_stk;
-      NODEPTR fn = stk[arity];
-      for (uint32_t i = 0; i < arity - 1; i++)
-        fn = new_ap(eng, fn, stk[arity - 1 - i]);
-      NODEPTR redex = stk[arity + 1];
-      FUN(redex) = fn;
-      ARG(redex) = stk[0];
+      jit_restore_self_loop_frame(eng, f, jd, site);
       continue;
     }
     bool self_loop = (site->js_flags & JSF_SELF_LOOP) != 0;
@@ -6013,6 +6071,13 @@ init_nodes(struct engine *eng)
 #if INTTABLE
   /* Allocate permanent Int nodes */
   for (int i = LOW_INT; i < HIGH_INT; i++) {
+    NODEPTR n = alloc_node(eng, D_INT);
+    eng->intTable[i - LOW_INT] = n;
+    SETVALUE(n, i);
+  }
+#elif WANT_JIT
+  /* Permanent Int nodes for RTS exceptions embedded by the JIT. */
+  for (int i = 0; i < exn_last; i++) {
     NODEPTR n = alloc_node(eng, D_INT);
     eng->intTable[i - LOW_INT] = n;
     SETVALUE(n, i);
@@ -10349,6 +10414,7 @@ rnf_rec(struct engine *eng, bits_t *done, NODEPTR n)
     NODEPTR *stk = eng->stack_ptr;
     struct handler *ohdl = eng->cur_handler;
     struct jit_frame *ojf = eng->jit_frame_top;
+    eng->rnf_jf = ojf;
     if (setjmp(eng->rnf_skip)) {
       eng->stack_ptr = stk;
       eng->jit_frame_top = ojf;
@@ -11629,7 +11695,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     RET;
 
   case T_BSFROMUTF8:
-    if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);
+    if (eng->doing_rnf) rnf_abort(eng);
     CHECK(1);
 
     xfp = evalbstr(eng, ARG(TOP(0)));
@@ -11640,7 +11706,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GOIND(mkStringU(eng, xfp->payload));
 
   case T_BSUNPACK:
-    if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);
+    if (eng->doing_rnf) rnf_abort(eng);
     CHECK(1);
     struct forptr *xfp = evalbstr(eng, ARG(TOP(0)));
     GCCHECK(strNodes(xfp->payload.bs_size));
@@ -11826,14 +11892,14 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
 
   case T_RNF:
-    if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);
+    if (eng->doing_rnf) rnf_abort(eng);
     CHECK(2);
     xi = evalint(eng, STKARG(0));
     rnf(eng, xi, STKARG(1)); POPN(2); GOIND(combUnit);
 
   case T_IO_PERFORMIO:
     GCCHECK(2);
-    if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);
+    if (eng->doing_rnf) rnf_abort(eng);
     CHKARG1;
     /* Conjure up a new world and evaluate the io with that world, finally selecting the result */
     /* PERFORMIO io  -->  io World K */
@@ -11957,7 +12023,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       //printf("  %s\n", FFI_IX(a).ffi_name);
       int arity = FFI_IX(a).ffi_arity;
       CHECK(arity + 1);           /* arity C arguments plus the World token */
-      if (eng->doing_rnf) longjmp(eng->rnf_skip, 1);   /* do not call C from rnf() without errors */
+      if (eng->doing_rnf) rnf_abort(eng);   /* do not call C from rnf() without errors */
       GCCHECK(1);                 /* room for placeholder */
       funptr_t f = FFI_IX(a).ffi_fun;
       PUSH(mkPtr(eng, 0));             /* placeholder for result, protected from GC */

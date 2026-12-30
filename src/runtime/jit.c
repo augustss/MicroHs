@@ -2180,7 +2180,7 @@ jc_unboxed_leaf(int depth, struct jc_env *env, struct jc_exp *e, int reg)
 }
 
 static void
-jc_emit_arith2(enum node_tag op, struct jc_prim p, int rhs_in_t0, int reg, struct jc_exp *rhs_exp)
+jc_emit_arith2(int depth, enum node_tag op, struct jc_prim p, int rhs_in_t0, int reg, struct jc_exp *rhs_exp)
 {
   struct jc_block *k = jc_emit_a(JB_ARITH2, (int)op);
   k->ty = p.ty;
@@ -2193,14 +2193,18 @@ jc_emit_arith2(enum node_tag op, struct jc_prim p, int rhs_in_t0, int reg, struc
     if (need_div0) {
       k->l1 = jc_fresh_lbl();
       jc_stub_l(JB_LABEL, k->l1);
-      jc_emit_to(&jc_cg.stubs, JB_DIVIDE_BY_ZERO);
+      struct jc_block *dbz = jc_emit_to(&jc_cg.stubs, JB_DIVIDE_BY_ZERO);
+      if (jc_cg.self_loop)
+        dbz->a = depth;
       jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_DIV0;
     }
     if (need_ovf) {
       k->l2 = jc_fresh_lbl();
       k->l3 = jc_fresh_lbl();
       jc_stub_l(JB_LABEL, k->l2);
-      jc_emit_to(&jc_cg.stubs, JB_OVERFLOW);
+      struct jc_block *ovf = jc_emit_to(&jc_cg.stubs, JB_OVERFLOW);
+      if (jc_cg.self_loop)
+        ovf->a = depth;
       jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_OVF;
     }
   }
@@ -2271,7 +2275,7 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
         return env;
       }
       jc_unboxed_leaf(depth, env, a, JR_T0);
-      jc_emit_arith2(op, p, 0, JR_T0, b);
+      jc_emit_arith2(depth, op, p, 0, JR_T0, b);
       return env;
     }
     env = jc_unboxed_sd(arity, depth, env, a, ty0, save_depth);
@@ -2283,21 +2287,21 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
     }
     if (jc_is_simple_rhs(env, b)) {
       jc_unboxed_leaf(depth, env, b, JR_T0);
-      jc_emit_arith2(op, p, 1, JR_R0, b);
+      jc_emit_arith2(depth, op, p, 1, JR_R0, b);
       return env;
     }
     if (jc_no_call(env, b) && save_depth < 2) {
       int sreg = save_depth == 0 ? JR_T2 : JR_T3;
       jc_emit_r(JB_SAVE, sreg);
       env = jc_unboxed_sd(arity, depth, env, b, ty1, save_depth + 1);
-      jc_emit_arith2(op, p, 0, sreg, b);
+      jc_emit_arith2(depth, op, p, 0, sreg, b);
       return env;
     }
     jc_emit_r(JB_SAVE, JR_R0);
     jc_cg.cpush++;
     env = jc_unboxed_sd(arity, depth, env, b, ty1, save_depth);
     jc_cg.cpush--;
-    jc_emit_arith2(op, p, 0, JR_R0, b);
+    jc_emit_arith2(depth, op, p, 0, JR_R0, b);
     return env;
   }
   if (jc_prim1(e, &op, &a) && (p = jc_prim(op)).cls == JP_ARITH1) {
@@ -3213,6 +3217,20 @@ jc_x_store_value(int ty, int rb, int off)
   I_STORE(JR_R0, rb, off + ARG_OFF);
 }
 
+/* Overwrite the redex at stk[redex_off] with AP(T_RAISE, rts_exn_int(exn)).
+ * Clobbers JR_T0, JR_T1, JR_T2.  Used to blackhole a self-loop redex on entry
+ * so it drops its initial arguments, and to update the redex before a direct
+ * JH_DIV0 / JH_OVF raise in case a shared redex is caught and re-evaluated. */
+static void
+jc_x_set_redex_raise(int redex_off, enum rts_exn exn, const char *cmt)
+{
+  I_LOAD(JR_T0, JR_STK, redex_off * WORD);
+  jc_li(JR_T1, mk_TAG(T_RAISE).node_bits, "raise");
+  jc_li(JR_T2, rts_exn_int(jc_eng, exn).node_bits, cmt);
+  I_STORE(JR_T1, JR_T0, 0);
+  I_STORE(JR_T2, JR_T0, ARG_OFF);
+}
+
 static void
 jc_expand(struct jc_block *b)
 {
@@ -3347,6 +3365,13 @@ jc_expand(struct jc_block *b)
       }
       I_ADDI(JR_STK, JR_STK, (a - 1) * WORD);
     }
+    /* Blackhole the redex (stk[a + 1]) so it does not retain the initial
+     * arguments across the loop (e.g. the head of a list consumed by foldl').
+     * Use AP(T_RAISE, exn_nontermination) rather than D_IND (which GC indir()
+     * would bypass) or AP(I, redex) (which T_I would turn into a D_IND cycle).
+     * Normal exit, resched() checkpointing, and exception/rnf unwinding all
+     * overwrite redex before it can be re-entered. */
+    jc_x_set_redex_raise(a + 1, exn_nontermination, "exn_nonterm");
     break;
   case JB_SLICE_CHECK:
     jc_i(JI_SUBSIW, JR_SLICE, JR_SLICE, 0, 1);
@@ -3844,6 +3869,15 @@ jc_expand(struct jc_block *b)
     I_ADDI(JR_STK, JR_STK, (cur - (2 + a)) * WORD);
     break;
   }
+
+  case JB_DIVIDE_BY_ZERO:
+    if (a > 0)
+      jc_x_set_redex_raise(a - 1, exn_dividebyzero, "exn_div0");
+    break;
+  case JB_OVERFLOW:
+    if (a > 0)
+      jc_x_set_redex_raise(a - 1, exn_overflow, "exn_ovf");
+    break;
 
   default:                      /* a block that is only there for the listing */
     break;
