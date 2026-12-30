@@ -61,7 +61,7 @@ odd :: forall a . (Integral a) => a -> Bool
 odd n = not (even n)
 
 infixr 8 ^
-(^) :: forall a b . (Num a, Integral b, Ord b) => a -> b -> a
+(^) :: forall a b . (Num a, Integral b) => a -> b -> a
 (^) = \ x0 y0 ->
         if y0 < 0 then error "Data.Integral.^: negative exponent"
         else if y0 == 0 then 1

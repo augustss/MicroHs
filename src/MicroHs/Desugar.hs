@@ -343,10 +343,11 @@ dsBinds ads ret =
   in loop mvs asccs
 
 -- Is this the binding of a dictionary that is built from other dictionaries,
--- by selecting a superclass or a constraint in a tuple of constraints, or by
--- applying an instance?  E.g.,
+-- by selecting a superclass or a constraint in a tuple of constraints, by
+-- applying an instance, or by building a tuple of dictionaries?  E.g.,
 --   dict$19 = (\ (_, $x) -> $x) adict$3
 --   dict$23 = inst$Data.Eq.Eq@(Data.List_Type.[]@a) adict$4
+--   dict$24 = (inst$Data.Ix.Ix@Primitives.Int, inst$Data.Ix.Ix@Primitives.Int)
 -- The type checker binds a solved constraint where it is solved, often
 -- inside a lambda.  As a let there, a method selection on it, e.g.,
 -- (+) dict$19, would be redone at every call of the lambda.  So these
@@ -359,6 +360,7 @@ dsBinds ads ret =
 isDictBind :: EBind -> Bool
 isDictBind (Fcn i [Eqn [] (EAlts [([], ae)] [])]) = isPrefixIdent dictPrefixDollar i && dict ae
   where dict (EVar _) = True
+        dict (ETuple es) = all dict es
         dict (EApp f e) = dfun f && dict e
         dict _ = False
         dfun (EVar s) = "$super" `isInfixOf` unIdent s || isPrefixIdent "inst$" s
