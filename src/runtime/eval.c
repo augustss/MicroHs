@@ -6360,6 +6360,14 @@ mark_mvar(struct engine *eng, struct mvar *mv)
     mark_thread(eng, mt);
 }
 
+static INLINE NODEPTR
+gc_skip_ind(NODEPTR n)
+{
+  while (n.node_bits && !is_VIRT(n) && FUN(n).node_bits == MK_DATA_TAG(D_IND))
+    n = ARG(n);
+  return n;
+}
+
 #if GCRED
 static INLINE void
 gc_post_enqueue(struct engine *eng, NODEPTR n)
@@ -6374,14 +6382,6 @@ gc_post_enqueue(struct engine *eng, NODEPTR n)
 #define GC_SEL_MAX_FIELDS 16
 #define GC_SEL_MAX_ARMS   16
 #define GC_SEL_MAX_STEPS  8
-
-static INLINE NODEPTR
-gc_skip_ind(NODEPTR n)
-{
-  while (n.node_bits && !is_VIRT(n) && FUN(n).node_bits == MK_DATA_TAG(D_IND))
-    n = ARG(n);
-  return n;
-}
 
 #if WANT_JIT
 static INLINE NODEPTR
@@ -7270,9 +7270,9 @@ mark(struct engine *eng, NODEPTR *np)
   if (f.node_bits > MK_DATA_TAG(D_JIT)) {
     /* Compact 1-cell C_0_2 / C_1_2: ufun = e0 | 1, uarg = e1 | k. */
     NODEPTR e0 = { .node_bits = f.node_bits & ~(tag_t)1 };
+    NODEPTR e1 = { .node_bits = ARG(n).node_bits & ~(tag_t)1 };
 #if MARK_PFQ > 0
     if (sp >= pfq_floor) {
-      NODEPTR e1 = { .node_bits = ARG(n).node_bits & ~(tag_t)1 };
       /* Push tail (e1) first, head (e0) last so lists drain head before tail
        * and stay O(1) stack depth. */
       if (!is_marked_used_fast(e1, h_cells, h_end, h_start, h_fmap))
@@ -7282,11 +7282,26 @@ mark(struct engine *eng, NODEPTR *np)
       goto fin;
     }
 #endif  /* MARK_PFQ */
-    if (!is_marked_used_fast(e0, h_cells, h_end, h_start, h_fmap)) {
-      PREFETCH_READ(e0.node_ptr);
-      MARK_PUSH_SLOT(&FUN(n));
+    if (is_marked_used_fast(e0, h_cells, h_end, h_start, h_fmap)) {
+      np = &ARG(n);
+      goto top;
     }
-    np = &ARG(n);
+    /* Plain step: mark a leaf second field (e.g., Int/Double/ByteString/Integer
+     * in a left-nested pair) inline, otherwise push tail (e1) and iterate into
+     * head (e0) so right-nested lists drain head before tail in O(1) stack depth. */
+    if (!is_marked_used_fast(e1, h_cells, h_end, h_start, h_fmap)) {
+      NODEPTR e1r = gc_skip_ind(e1);
+      enum node_tag t1 = e1r.node_bits ? get_XTAG(e1r) : D_NONE;
+      if (t1 >= D_INT && t1 <= D_FORPTR) {
+        eng->stack_ptr = sp;
+        mark(eng, &ARG(n));
+        sp = eng->stack_ptr;
+      } else {
+        PREFETCH_READ(e1.node_ptr);
+        MARK_PUSH_SLOT(&ARG(n));
+      }
+    }
+    np = &FUN(n);
     goto top;
   }
 
