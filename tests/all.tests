@@ -21,6 +21,7 @@ JitAuto = - - -r +RTS -j10,2 -RTS
 JitResched = - - -r +RTS -j10,2 -RTS
 JitSelfLoop = - - -r +RTS -j10,2 -RTS
 JitCCall = - - -r +RTS -j10,2 -RTS
+JitSeqDiv = - - -r +RTS -j10,2 -RTS
 FullLaziness
 StringTest
 LargeGetLine

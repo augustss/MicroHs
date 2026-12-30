@@ -1842,21 +1842,34 @@ jc_unwrap_boxed_id(struct jc_env *env, struct jc_exp *e)
   return e;
 }
 
+/* True if a JP_DIV primitive p with divisor b can never raise DivideByZero
+ * or Overflow: b is a non-zero literal, and for signed quot, b != -1. */
+static bool
+jc_safe_div_rhs(struct jc_prim p, struct jc_exp *b)
+{
+  return b->kind == JE_LIT && b->bits != 0 &&
+         (p.code != JD_SQUOT || b->bits != ~(uint64_t)0);
+}
+
 /* True if the unboxed value of the expression can be computed without
- * evaluating anything: it is a literal, an evaluated variable, or arithmetic
- * on such.  Not division, which can fail, and so must not be computed before
- * it is needed. */
+ * evaluating anything and without failing: a literal, an evaluated variable,
+ * or safe arithmetic (including division by a non-failing constant divisor)
+ * on such. */
 static bool
 jc_strict_safe(struct jc_env *env, struct jc_exp *e)
 {
   enum node_tag op;
   struct jc_exp *a, *b;
+  struct jc_prim p;
   if (e->kind == JE_LIT)
     return true;
   if (e->kind == JE_VAR)
     return jc_is_evaluated(env, e->var);
-  if (jc_prim2(e, &op, &a, &b) && jc_prim(op).cls == JP_ARITH2)
-    return jc_strict_safe(env, a) && jc_strict_safe(env, b);
+  if (jc_prim2(e, &op, &a, &b)) {
+    p = jc_prim(op);
+    if (p.cls == JP_ARITH2 || (p.cls == JP_DIV && jc_safe_div_rhs(p, b)))
+      return jc_strict_safe(env, a) && jc_strict_safe(env, b);
+  }
   if (jc_prim1(e, &op, &a) && jc_prim(op).cls == JP_ARITH1)
     return jc_strict_safe(env, a);
   return false;
@@ -1869,8 +1882,12 @@ jc_boxed_safe_arith(struct jc_env *env, struct jc_exp *e)
 {
   enum node_tag op;
   struct jc_exp *a, *b;
-  if (jc_prim2(e, &op, &a, &b))
-    return jc_prim(op).cls == JP_ARITH2 && jc_strict_safe(env, a) && jc_strict_safe(env, b);
+  struct jc_prim p;
+  if (jc_prim2(e, &op, &a, &b)) {
+    p = jc_prim(op);
+    return (p.cls == JP_ARITH2 || (p.cls == JP_DIV && jc_safe_div_rhs(p, b))) &&
+           jc_strict_safe(env, a) && jc_strict_safe(env, b);
+  }
   if (jc_prim1(e, &op, &a))
     return jc_prim(op).cls == JP_ARITH1 && jc_strict_safe(env, a);
   return false;
@@ -3362,6 +3379,28 @@ jc_x_set_redex_raise(int redex_off, enum rts_exn exn, const char *cmt)
   I_STORE(JR_T2, JR_T0, ARG_OFF);
 }
 
+/* Fast WHNF check on JR_R0 (clobbers JR_T1 only), branching to ldone if JR_R0
+ * is already in WHNF and to lslow (or falling through) otherwise:
+ *   - is_VIRT(R0) (bit 1 set): virtual tag (C_k_n, T_*; all arity >= 1) -> ldone
+ *   - (FUN(R0) & 1) == 0: AP node -> lslow
+ *   - FUN(R0) > MK_DATA_TAG(D_JIT): compact C_0_2 / C_1_2 -> ldone
+ *   - FUN(R0) in [MK_DATA_TAG(D_INT) .. MK_DATA_TAG(D_WEAK)]: value node -> ldone
+ *   - otherwise (D_IND, D_IO_CCALL, D_BADDYN, D_TICK, D_JIT): -> lslow */
+static void
+jc_x_whnf_check(int lslow, int ldone)
+{
+  _Static_assert(D_INT == D_IND + 1 && D_WEAK + 1 == D_IO_CCALL &&
+                 D_IO_CCALL < D_JIT, "D_INT..D_WEAK contiguous WHNF data tags");
+  jc_i2imm(JI_TBNZW, JR_R0, 0, ldone, 1);
+  I_LOAD(JR_T1, JR_R0, 0);
+  jc_i2imm(JI_TBZW, JR_T1, 0, lslow, 0);
+  I_CMPI(JR_T1, (int)MK_DATA_TAG(D_JIT));
+  I_BCOND(JC_HI, ldone);
+  jc_i(JI_SUBI, JR_T1, JR_T1, 0, (int)MK_DATA_TAG(D_INT));
+  I_CMPI(JR_T1, (int)(MK_DATA_TAG(D_WEAK) - MK_DATA_TAG(D_INT)));
+  I_BCOND(JC_LS, ldone);
+}
+
 static void
 jc_expand(struct jc_block *b)
 {
@@ -3850,7 +3889,11 @@ jc_expand(struct jc_block *b)
   }
 
   case JB_SEQ_DIRECT: {
+    int lslow = jc_fresh_lbl();
+    int ldone = jc_fresh_lbl();
     I_LOAD(JR_R0, JR_STK, a * WORD);
+    jc_x_whnf_check(lslow, ldone);
+    I_LABEL(lslow);
     int r_insn = jc_ninsns;
     I_CPUSH(JR_STK);
     jc_x_jit_evala(r_insn, b->l2, b->l3, JSF_SAVED_STK);
@@ -3861,13 +3904,19 @@ jc_expand(struct jc_block *b)
     I_LABEL(b->l1);
     I_MOV(JR_STK, JR_T1);
     I_STORE(JR_R0, JR_STK, a * WORD);
+    I_LABEL(ldone);
     break;
   }
   case JB_SEQ_EVAL: {
+    int lslow = jc_fresh_lbl();
+    int ldone = jc_fresh_lbl();
+    jc_x_whnf_check(lslow, ldone);
+    I_LABEL(lslow);
     int r_insn = jc_ninsns;
     I_CPUSH(JR_STK);
     jc_x_jit_evala(r_insn, b->a, b->b, JSF_SAVED_STK);
     I_CPOP(JR_STK);
+    I_LABEL(ldone);
     break;
   }
 
