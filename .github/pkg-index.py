@@ -2,7 +2,11 @@
 """Generate index.json and index.txt for a directory of MicroHs .pkg files.
 
 Usage:
-  python3 .github/pkg-index.py <mhs-exe> <pkg-dir>
+  python3 .github/pkg-index.py <mhs-exe> <pkg-dir> [<install-pkg-dir>]
+
+If <install-pkg-dir> is given (defaults to <pkg-dir>), sidecar native
+directories (<pkg-id>/include, cbits, jsbits) are checked there to detect
+packages that require C/native files not carried in the .pkg file.
 """
 
 import hashlib
@@ -12,10 +16,21 @@ import subprocess
 import sys
 
 
-def inspect_pkg(mhs_exe, pkg_path):
+def has_native_sidecars(install_pkg_dir, pkg_id):
+    pkg_subdir = os.path.join(install_pkg_dir, pkg_id)
+    for sub in ("include", "cbits", "jsbits"):
+        d = os.path.join(pkg_subdir, sub)
+        if os.path.isdir(d) and any(os.scandir(d)):
+            return True
+    return False
+
+
+def inspect_pkg(mhs_exe, pkg_path, install_pkg_dir):
     out = subprocess.check_output([mhs_exe, "-L" + pkg_path], text=True)
+    fname = os.path.basename(pkg_path)
+    pkg_id = fname[:-len(".pkg")] if fname.endswith(".pkg") else fname
     meta = {
-        "file": os.path.basename(pkg_path),
+        "file": fname,
         "name": "",
         "version": "",
         "compiler": "",
@@ -24,6 +39,7 @@ def inspect_pkg(mhs_exe, pkg_path):
         "depends": [],
         "linkerOpts": [],
         "exposedModules": [],
+        "hasC": False,
     }
     section = None
     for raw in out.splitlines():
@@ -53,6 +69,7 @@ def inspect_pkg(mhs_exe, pkg_path):
             mod = line.strip()
             if mod:
                 meta["exposedModules"].append(mod)
+    meta["hasC"] = bool(meta["linkerOpts"]) or has_native_sidecars(install_pkg_dir, pkg_id)
     return meta
 
 
@@ -65,15 +82,16 @@ def sha256_file(path):
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit("Usage: pkg-index.py <mhs-exe> <pkg-dir>")
+    if len(sys.argv) not in (3, 4):
+        sys.exit("Usage: pkg-index.py <mhs-exe> <pkg-dir> [<install-pkg-dir>]")
     mhs_exe, pkg_dir = sys.argv[1], sys.argv[2]
+    install_pkg_dir = sys.argv[3] if len(sys.argv) == 4 else pkg_dir
 
     pkg_files = sorted(f for f in os.listdir(pkg_dir) if f.endswith(".pkg"))
     if not pkg_files:
         sys.exit(f"No .pkg files found in {pkg_dir}")
 
-    packages = [inspect_pkg(mhs_exe, os.path.join(pkg_dir, f)) for f in pkg_files]
+    packages = [inspect_pkg(mhs_exe, os.path.join(pkg_dir, f), install_pkg_dir) for f in pkg_files]
     compiler = packages[0]["compiler"]
 
     index_json = os.path.join(pkg_dir, "index.json")
@@ -90,6 +108,7 @@ def main():
                         "sha256": p["sha256"],
                         "depends": p["depends"],
                         "linkerOpts": p["linkerOpts"],
+                        "hasC": p["hasC"],
                         "exposedModules": p["exposedModules"],
                     }
                     for p in packages
@@ -100,11 +119,12 @@ def main():
         )
         f.write("\n")
 
-    # Plain-text index: "<pkg-file> <dep1> <dep2> ..." per line (easy to parse in Haskell/sh).
+    # Plain-text index: "<pkg-file> [+c] <dep1> <dep2> ..." per line (easy to parse in Haskell/sh).
+    # "+c" marks packages that require C/native sidecar files or linker options not carried in .pkg.
     index_txt = os.path.join(pkg_dir, "index.txt")
     with open(index_txt, "w", encoding="utf-8") as f:
         for p in packages:
-            parts = [p["file"]] + p["depends"]
+            parts = [p["file"]] + (["+c"] if p["hasC"] else []) + p["depends"]
             f.write(" ".join(parts) + "\n")
 
     print(f"Indexed {len(packages)} packages for {compiler} in {pkg_dir}")

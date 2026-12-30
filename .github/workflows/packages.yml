@@ -64,7 +64,7 @@ jobs:
         OUTDIR="pkg-out/$MHS_VERSION"
         mkdir -p "$OUTDIR"
         cp "$PKGDIR"/*.pkg "$OUTDIR/"
-        python3 .github/pkg-index.py "$HOME/.mcabal/bin/mhs" "$OUTDIR"
+        python3 .github/pkg-index.py "$HOME/.mcabal/bin/mhs" "$OUTDIR" "$PKGDIR"
         ls -lh "$OUTDIR"
 
     - name: upload packages artifact

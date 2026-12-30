@@ -36,7 +36,8 @@ data IndexEntry = IndexEntry {
   ieFile :: String,    -- e.g. "containers-0.8.1.pkg"
   ieId   :: String,    -- e.g. "containers-0.8.1"
   ieName :: String,    -- e.g. "containers"
-  ieDeps :: [String]   -- e.g. ["base-0.18.6.0"]
+  ieDeps :: [String],  -- e.g. ["base-0.18.6.0"]
+  ieHasC :: Bool       -- True if package needs C/native files or linker opts not carried in .pkg
   }
 
 splitNameVerMaybe :: String -> Maybe (String, Version)
@@ -112,9 +113,11 @@ parseIndex = mapMaybe parseLine . lines
   where
     parseLine s =
       case words s of
-        fn : deps | Just pid <- stripSuffix packageSuffix fn
+        fn : rest | Just pid <- stripSuffix packageSuffix fn
                   , Just (nm, _) <- splitNameVerMaybe pid ->
-          Just IndexEntry{ ieFile = fn, ieId = pid, ieName = nm, ieDeps = deps }
+          let (flags, deps) = partition ("+" `isPrefixOf`) rest
+          in  Just IndexEntry{ ieFile = fn, ieId = pid, ieName = nm
+                             , ieDeps = deps, ieHasC = "+c" `elem` flags }
         _ -> Nothing
 
 listDirPackages :: FilePath -> IO [String]
@@ -257,6 +260,15 @@ installFromRepo flags loadedPkgs mdir mindex spec = do
         | ieId e == ieId target = isJust mdir || ieId e `notElem` avail
         | otherwise             = ieId e `notElem` avail
       toInstall = filter need plan
+      needC = filter ieHasC toInstall
+  -- TODO: We should really zip up the extra files (cbits, include, etc.) that
+  -- mcabal installs for a package and download/unpack those alongside the .pkg
+  -- file as well. That will not help for the interactive :install command,
+  -- but it will help for compiled code.
+  unless (null needC) $
+    mhsError $ "Cannot install " ++ ieId target ++ ": " ++
+               unwords (map ieId needC) ++
+               " requires C/native files not included in prebuilt .pkg files; install with mcabal instead"
   if null toInstall then
     when (verbosityGT flags (-1)) $
       putStrLn $ "Package " ++ ieId target ++ " is already installed"
@@ -310,7 +322,8 @@ installInteractive flags loadedPkgs mindex line =
 listRemotePackages :: Flags -> Maybe [IndexEntry] -> IO [IndexEntry]
 listRemotePackages flags mindex = do
   entries <- maybe (fetchPkgIndex flags) return mindex
-  let names = sort (map ieId entries)
+  let label e = if ieHasC e then ieId e ++ " (C)" else ieId e
+      names = sort (map label entries)
   putStrLn $ "Available packages for mhs-" ++ mhsVersion ++ " (" ++ show (length names) ++ "):"
   mapM_ putStrLn (formatColumns 78 names)
   return entries
