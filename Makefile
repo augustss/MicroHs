@@ -74,7 +74,8 @@ sanitizemhs:	ghcgen mhs.conf
 	$(CCEVAL) $(CCSANITIZE) generated/mhs.c $(CCLIBS) -o bin/mhssane
 
 bin/cmhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h mhs.conf #generated/mhs.c
-	$(CCEVAL) generated/mhs.c $(CCLIBS) -DWANT_ASM=0 -o bin/mhs
+	@mkdir -p bin
+	$(CCEVAL) generated/mhs.c $(CCLIBS) -DWANT_ASM=0 -o bin/cmhs
 
 # Compile mhs from distribution, with C compiler
 bin/mhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h mhs.conf #generated/mhs.c
