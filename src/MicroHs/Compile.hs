@@ -390,7 +390,7 @@ readModulePath flags suf mn = do
       mh <- openFileM fn ReadMode
       case mh of
         Nothing -> errorMessage (getSLoc mn) $ "File not found: " ++ show fn
-        Just h  -> readRest fn =<< hGetContents h
+        Just h  -> readRest fn . (if takeExtension fn `elem` [".lhs", ".lhs-boot"] then unlit fn else id) =<< hGetContents h
     _ -> do
       mh <- findModulePath flags suf mn
       case mh of
@@ -407,9 +407,8 @@ readModulePath flags suf mn = do
         Just (fn, h) -> readRest fn =<< hGetContents h
   where readRest :: FilePath -> String -> IO (Maybe (FilePath, String))
         readRest fn file = do
-          hasCPP <- hasLangCPP fn
           file' <-
-            if hasCPP || doCPP flags then do
+            if hasLangCPP file || doCPP flags then do
               runCPPString flags fn file
             else
               return file
@@ -422,41 +421,41 @@ readModulePath flags suf mn = do
               return file'
           return (Just (fn, file''))
 
--- Check if the file contains {-# LANGUAGE ... CPP ... #-}
-hasLangCPP :: FilePath -> IO Bool
-hasLangCPP fn = do
-  let isIdChar c = isAlphaNum c || c == '_'
-      atEnd [] = True
-      atEnd (c:_) = not (isIdChar c)
-      skipSpace = dropWhile isSpace
-      skipBlock :: Int -> String -> String
-      skipBlock _ []           = []
-      skipBlock n ('{':'-':cs) = skipBlock (n + 1) cs
-      skipBlock 1 ('-':'}':cs) = cs
-      skipBlock n ('-':'}':cs) = skipBlock (n - 1) cs
-      skipBlock n (_:cs)       = skipBlock n cs
-      skipPragma []               = []
-      skipPragma ('#':'-':'}':cs) = cs
-      skipPragma (_:cs)           = skipPragma cs
-      scanPragma [] = False
-      scanPragma ('#':'-':'}':cs) = scanTop cs
-      scanPragma (c:cs)
-        | isSpace c || c == ',' =
-            case dropWhile (\ x -> isSpace x || x == ',') cs of
-              'c':'p':'p':rest | atEnd rest -> True
-              rest -> scanPragma rest
-        | otherwise = scanPragma cs
-      scanTop [] = False
-      scanTop ('{':'-':'#':cs) =
-        case skipSpace cs of
-          'l':'a':'n':'g':'u':'a':'g':'e':rest@(c':_) | isSpace c' -> scanPragma rest
-          rest -> scanTop (skipPragma rest)
-      scanTop ('{':'-':cs) = scanTop (skipBlock 1 cs)
-      scanTop ('-':'-':cs) = scanTop (dropWhile (/= '\n') cs)
-      scanTop (c:cs)
-        | isSpace c = scanTop cs
-        | otherwise = False
-  scanTop . map toLower <$> readFile fn
+-- Check if the (already unlit) source text contains {-# LANGUAGE ... CPP ... #-}
+hasLangCPP :: String -> Bool
+hasLangCPP = scanTop . map toLower
+  where
+    isIdChar c = isAlphaNum c || c == '_'
+    atEnd [] = True
+    atEnd (c:_) = not (isIdChar c)
+    skipSpace = dropWhile isSpace
+    skipBlock :: Int -> String -> String
+    skipBlock _ []           = []
+    skipBlock n ('{':'-':cs) = skipBlock (n + 1) cs
+    skipBlock 1 ('-':'}':cs) = cs
+    skipBlock n ('-':'}':cs) = skipBlock (n - 1) cs
+    skipBlock n (_:cs)       = skipBlock n cs
+    skipPragma []               = []
+    skipPragma ('#':'-':'}':cs) = cs
+    skipPragma (_:cs)           = skipPragma cs
+    scanPragma [] = False
+    scanPragma ('#':'-':'}':cs) = scanTop cs
+    scanPragma (c:cs)
+      | isSpace c || c == ',' =
+          case dropWhile (\ x -> isSpace x || x == ',') cs of
+            'c':'p':'p':rest | atEnd rest -> True
+            rest -> scanPragma rest
+      | otherwise = scanPragma cs
+    scanTop [] = False
+    scanTop ('{':'-':'#':cs) =
+      case skipSpace cs of
+        'l':'a':'n':'g':'u':'a':'g':'e':rest@(c':_) | isSpace c' -> scanPragma rest
+        rest -> scanTop (skipPragma rest)
+    scanTop ('{':'-':cs) = scanTop (skipBlock 1 cs)
+    scanTop ('-':'-':cs) = scanTop (dropWhile (/= '\n') cs)
+    scanTop (c:cs)
+      | isSpace c = scanTop cs
+      | otherwise = False
 
 moduleToFile :: IdentModule -> FilePath
 moduleToFile mn = map (\ c -> if c == '.' then pathSeparator else c) (unIdent mn)
