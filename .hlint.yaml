@@ -79,6 +79,7 @@
 - ignore: {name: "Use <=", within: [JitCompile]}
 - ignore: {name: Redundant seq, within: [JitCompile]}
 - ignore: {name: Avoid lambda, within: [JitAuto]}
+- ignore: {name: Redundant id, within: [JitSeqDiv]}
 - ignore: {name: Redundant bang pattern, within: [RecPatFields]}
 
 - arguments:

@@ -6,6 +6,7 @@
 module JitSelfLoop(main) where
 import Control.Concurrent
 import Control.Exception
+import Control.Monad(void)
 import Data.Bits((.&.))
 import Data.IORef
 import Mhs.Compile(compile)
@@ -114,7 +115,7 @@ main = do
   -- Start with a sentinel element that signals once the loop is running.
   started <- newEmptyMVar
   let shared1 = cSumList 0 (unsafePerformIO (putMVar started () >> return 0) : replicate 200000 1)
-  tid1 <- forkIO (evaluate shared1 >> return ())
+  tid1 <- forkIO (void (evaluate shared1))
   takeMVar started
   throwTo tid1 ThreadKilled
   print shared1
@@ -133,7 +134,7 @@ main = do
 
   -- 3c. Shared arity-2 integer self-loop interrupted at JSF_YIELD.
   let shared3 = cSumMod 0 400000
-  tid3 <- forkIO (evaluate shared3 >> return ())
+  tid3 <- forkIO (void (evaluate shared3))
   yield
   throwTo tid3 ThreadKilled
   print shared3

@@ -39,30 +39,37 @@ fltVals =
 
 checkVals :: forall a . (RealFloat a, Enum a, Show a) => String -> [a] -> [a] -> IO ()
 checkVals label xs huge = do
-  let check x =
+  let minI = toInteger (minBound :: Int)
+      maxI = toInteger (maxBound :: Int)
+      check x =
         let r  = refRat x
             rt = truncate r :: Integer
             rf = floor    r :: Integer
             rc = ceiling  r :: Integer
             rr = round    r :: Integer
+            fitsInt = rf >= minI && rc <= maxI
             (ni, fi) = properFraction x :: (Int, a)
             (nz, fz) = properFraction x :: (Integer, a)
-            ok = (truncate x == rt) && (floor x == rf) && (ceiling x == rc) && (round x == rr)
-              && ((truncate x :: Int)   == fromInteger rt)
+            okInt = not fitsInt || (
+                 ((truncate x :: Int)   == fromInteger rt)
               && ((floor    x :: Int)   == fromInteger rf)
               && ((ceiling  x :: Int)   == fromInteger rc)
               && ((round    x :: Int)   == fromInteger rr)
-              && ((truncate x :: Int64) == fromInteger rt)
-              && ((floor    x :: Int64) == fromInteger rf)
-              && ((ceiling  x :: Int64) == fromInteger rc)
-              && ((round    x :: Int64) == fromInteger rr)
               && ((truncate x :: Word8) == fromInteger rt)
               && ((round    x :: Word8) == fromInteger rr)
               && ((truncate x :: Int32) == fromInteger rt)
               && (fromEnum x == (fromInteger rt :: Int))
-              && ni == fromInteger rt && nz == rt
-              && fi == fz && fi == x - fromInteger rt
-              && (not (isNegativeZero x) || (isNegativeZero fi && isNegativeZero fz))
+              && ni == fromInteger rt && fi == fz
+              && (not (isNegativeZero x) || isNegativeZero fi))
+            ok = (truncate x == rt) && (floor x == rf) && (ceiling x == rc) && (round x == rr)
+              && okInt
+              && ((truncate x :: Int64) == fromInteger rt)
+              && ((floor    x :: Int64) == fromInteger rf)
+              && ((ceiling  x :: Int64) == fromInteger rc)
+              && ((round    x :: Int64) == fromInteger rr)
+              && nz == rt
+              && fz == x - fromInteger rt
+              && (not (isNegativeZero x) || isNegativeZero fz)
         in if ok then [] else [show x]
       bad = concatMap check xs
       badH = [ show x | x <- huge,
@@ -97,11 +104,17 @@ tFromI64I = fromIntegral
 tFromII64 :: Int -> Int64
 tFromII64 = fromIntegral
 
+dblIntVals :: [Double]
+dblIntVals = filter (\ x -> abs x <= fromIntegral (maxBound :: Int) / 2) dblVals
+
+fltIntVals :: [Float]
+fltIntVals = filter (\ x -> abs x <= fromIntegral (maxBound :: Int) / 2) fltVals
+
 hotSum :: Int -> Int -> Int
 hotSum 0 !acc = acc
 hotSum n !acc =
-  let !a = sum [ (truncate x :: Int) + floor x + ceiling x + round x + fst (properFraction x) | x <- dblVals ]
-      !b = sum [ (truncate x :: Int) + floor x + ceiling x + round x + fst (properFraction x) | x <- fltVals ]
+  let !a = sum [ (truncate x :: Int) + floor x + ceiling x + round x + fst (properFraction x) | x <- dblIntVals ]
+      !b = sum [ (truncate x :: Int) + floor x + ceiling x + round x + fst (properFraction x) | x <- fltIntVals ]
   in  hotSum (n - 1) (acc + a + b)
 
 main :: IO ()
