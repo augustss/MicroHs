@@ -142,11 +142,13 @@ getEmbedPkgs ch = [ p | (Nothing, p) <- pkgs ch ]
 addPackage :: Maybe FilePath -> Package -> Cache -> Cache
 addPackage mf p c = c{
   pkgs = (mf, p) : pkgs c,
+  boots = filter ((`notElem` ms) . fst) (boots c),
   cache = foldr ins (cache c) (pkgExported p),
   others = pkgOther p ++ others c,
   tables = mergeGlobTables (pkgTables p) (tables c)
   }
   where ins t = M.insert (tModuleName t) (PkgMdl t)
+        ms = map tModuleName (pkgExported p ++ pkgOther p)
 
 -- The cache file starts with a line that says which compiler wrote it,
 -- followed by the serialized cache.  Deserializing does no type checking,
