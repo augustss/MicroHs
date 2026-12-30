@@ -125,7 +125,7 @@ lex loc ('.':cs@(d:_)) | isLower_ d =
 -- with '#': (#), (#>), or a section like (#> 1) or (# x).
 lex loc ('(':dcs@(d:cs))
   | d == '#' =
-    case hashClose (500::Int) (0::Int) $ lex (addCol loc 2) cs of
+    case hashClose (1000::Int) (0::Int) $ lex (addCol loc 2) cs of
       Just ts -> TSpec loc 'L' : ts
       Nothing -> TSpec loc '(' : lexOper (addCol loc 1) dcs
   | otherwise  = TSpec loc '(' : lex (addCol loc 1) dcs
@@ -137,15 +137,16 @@ lex loc ('(':dcs@(d:cs))
         -- be the one we are looking for.
         -- The reason for a matching distance is to avoid eagerly lexing
         -- the entire file, instead of streaming as we want.
-        hashClose 0 _  _ = Nothing          -- Not found within 500 tokens
+        hashClose 0 _  _ = Nothing          -- Not found within 1000 tokens
         hashClose _ _ [] = Nothing          -- No more tokens
         hashClose _ p  _ | p < 0 = Nothing  -- Mismatched paren
         hashClose _ 0 (TIdent l1 [] "#" : TSpec l2 ')' : ts) | addCol l1 1 == l2 =   -- Found adjacent # ) tokens
           Just $ TSpec l1 'R' : ts
         -- Without MagicHash, `(#q, r#)` has no space before `#)`, so `r#` was lexed as one
         -- identifier; split off the trailing `#` adjacent to `)` to close the unboxed tuple.
-        hashClose _ 0 (TIdent l1 qs s@(_:_:_) : TSpec l2 ')' : ts)
-          | last s == '#' && addCol l1 (sum [length q + 1 | q <- qs] + length s) == l2 =
+        -- Require an identifier (not an operator) so operators like `(#-#)` are not split.
+        hashClose _ 0 (TIdent l1 qs s@(c:_:_) : TSpec l2 ')' : ts)
+          | not (isOperChar c) && last s == '#' && addCol l1 (sum [length q + 1 | q <- qs] + length s) == l2 =
           Just $ TIdent l1 qs (init s) : TSpec (addCol l2 (-1)) 'R' : ts
         hashClose n p (t : ts) = (t:) <$> hashClose (n-1) (par t) ts
           where par (TSpec _ '(') = p+1
