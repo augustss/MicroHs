@@ -80,6 +80,10 @@ sumEven :: [Int] -> Int
 sumEven []     = 0
 sumEven (x:xs) = if x `rem` 2 == 0 then sumEven xs + x else sumEven xs
 
+-- Virtual pointer (e.g. []) held live in a JIT slot across preemption.
+virtSlot :: [Int] -> Int -> Int
+virtSlot acc n = if sumMod 0 n > 0 then sum (1 : acc) else 0
+
 -- Arity-0 CAF with slow scrutinee (tests arity-0 self clone and memoization).
 cafVal :: Int
 cafVal = case slowJust 300000 of
@@ -215,6 +219,8 @@ main = do
   print (cFour (sumMod 0 150000) 250000 250000 (sumMod 0 150000))
   print (cNested 250000 250000)
   print (cSumEven smallXs == sumEven smallXs)
+  let cVirtSlot = compile virtSlot
+  print (cVirtSlot [] 300000)
   writeIORef gcDone True
 
   writeIORef done True

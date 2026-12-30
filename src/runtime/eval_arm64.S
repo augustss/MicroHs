@@ -1662,7 +1662,7 @@ SYM(L_jit_resume):
     /* Follow any D_IND chain: GC may have replaced a shared small-Int node
      * with D_IND -> intTable without redirecting jd_refs[k] if already marked. */
 7:  cbz  x11, 8f
-    tbnz x11, #0, 8f                   /* virtual tag: cannot be D_IND */
+    tbnz x11, #1, 8f                   /* virtual tag (bit 1): cannot be D_IND */
     ldr  x12, [x11]
     cmp  x12, rdind_tag
     b.ne 8f

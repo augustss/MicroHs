@@ -1817,7 +1817,7 @@ SYM(L_jit_resume):
      * with D_IND -> intTable without redirecting jd_refs[k] if already marked. */
 7:  test r8, r8
     jz   8f
-    test r8b, 1                                /* virtual tag: cannot be D_IND */
+    test r8b, 2                                /* virtual tag (bit 1): cannot be D_IND */
     jnz  8f
     cmp  qword ptr [r8], DATA_TAG_IND
     jne  8f
