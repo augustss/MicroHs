@@ -15,5 +15,5 @@ fromI64D: Itod
 fromW64D: Utod
 fromI64I: Itoi
 fromII64: itoI
-(Left arithmetic overflow,Left arithmetic overflow)
+(Left arithmetic overflow,Left arithmetic overflow,Left arithmetic overflow,Left arithmetic overflow,Left arithmetic overflow,Left arithmetic overflow)
 True

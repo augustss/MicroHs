@@ -1097,14 +1097,14 @@ enum {
  * signed quot also when the result overflows (minBound by -1).
  * So they are only computed when the value is needed (see jc_strict_safe). */
 enum { JD_SQUOT, JD_SREM, JD_UQUOT, JD_UREM };
-/* The unary ones.  The conversions do what the C casts in the runtime do;
- * e.g., to an integer rounds towards 0, which is what (value_t) on a double
- * compiles to. */
+/* The unary ones.  Most cannot fail; JU_TO_INT matches double_to_int64_exact
+ * (wraps out-of-range finite values mod 2^64 and raises Overflow on NaN/Inf),
+ * so it is excluded from jc_strict_safe. */
 enum {
   JU_INT,                       /* code2 is the instruction */
   JU_FP1,                       /* code2 is the unary FP instruction */
   JU_FROM_SIGNED, JU_FROM_UNSIGNED, /* to floating point */
-  JU_TO_INT,                    /* from floating point, of type ty2 */
+  JU_TO_INT,                    /* from floating point, of type ty2 (may raise Overflow) */
   JU_FP_TO_FP,                  /* from type ty2 */
   JU_CAST,                      /* the same bits, as another type */
   JU_FROM_FLT                   /* the bits of a Float; the upper half of a Float is undefined */
@@ -1339,7 +1339,8 @@ static const char *const jc_hname[] = {
   B(SAVE)                       /* save R0, the first operand (on C stack if reg == R0, else reg) */ \
   B(ARITH2_IMM)                 /* R0 := R0 op imm, for the primitive a */ \
   B(ARITH2)                     /* R0 := lhs op rhs, for the primitive a; division uses l1 l2 l3 */ \
-  B(ARITH1)                     /* R0 := op R0, for the primitive a */ \
+  B(ARITH1)                     /* R0 := op R0, for the primitive a; JU_TO_INT uses l1 l2 */ \
+  B(TO_INT_SLOW)                /* cold stub for JU_TO_INT out-of-range/NaN/Inf; l1=ovf, l2=done */ \
   B(CCALL)                      /* R0 := direct C call to ffi_entry imm; RNF abort stub at l1 */ \
   B(RNF_ABORT)                  /* cold stub: enter T_IO_PERFORMIO via L_jit_evala to trigger rnf_abort */ \
   B(DIVIDE_BY_ZERO) \
@@ -1870,8 +1871,11 @@ jc_strict_safe(struct jc_env *env, struct jc_exp *e)
     if (p.cls == JP_ARITH2 || (p.cls == JP_DIV && jc_safe_div_rhs(p, b)))
       return jc_strict_safe(env, a) && jc_strict_safe(env, b);
   }
-  if (jc_prim1(e, &op, &a) && jc_prim(op).cls == JP_ARITH1)
-    return jc_strict_safe(env, a);
+  if (jc_prim1(e, &op, &a)) {
+    p = jc_prim(op);
+    if (p.cls == JP_ARITH1 && p.code != JU_TO_INT)
+      return jc_strict_safe(env, a);
+  }
   return false;
 }
 
@@ -1888,8 +1892,10 @@ jc_boxed_safe_arith(struct jc_env *env, struct jc_exp *e)
     return (p.cls == JP_ARITH2 || (p.cls == JP_DIV && jc_safe_div_rhs(p, b))) &&
            jc_strict_safe(env, a) && jc_strict_safe(env, b);
   }
-  if (jc_prim1(e, &op, &a))
-    return jc_prim(op).cls == JP_ARITH1 && jc_strict_safe(env, a);
+  if (jc_prim1(e, &op, &a)) {
+    p = jc_prim(op);
+    return p.cls == JP_ARITH1 && p.code != JU_TO_INT && jc_strict_safe(env, a);
+  }
   return false;
 }
 
@@ -2430,6 +2436,23 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
     env = jc_unboxed_sd(arity, depth, env, a, jc_prim_arg_ty(op, p, 0), save_depth);
     k = jc_emit_a(JB_ARITH1, (int)op);
     k->ty = p.ty;
+    if (p.code == JU_TO_INT) {
+      int lslow = jc_fresh_lbl();
+      int ldone = jc_fresh_lbl();
+      int lovf  = jc_fresh_lbl();
+      k->l1 = lslow;
+      k->l2 = ldone;
+      jc_stub_l(JB_LABEL, lslow);
+      struct jc_block *sb = jc_emit_to(&jc_cg.stubs, JB_TO_INT_SLOW);
+      sb->ty = p.ty2;
+      sb->l1 = lovf;
+      sb->l2 = ldone;
+      jc_stub_l(JB_LABEL, lovf);
+      struct jc_block *ovf = jc_emit_to(&jc_cg.stubs, JB_OVERFLOW);
+      if (jc_cg.self_loop)
+        ovf->a = depth;
+      jc_emit_to(&jc_cg.stubs, JB_TAIL_JUMP)->a = JH_OVF;
+    }
     return env;
   }
   {
@@ -3843,10 +3866,17 @@ jc_expand(struct jc_block *b)
       jc_if(p.code == JU_FROM_SIGNED ? JI_SCVTF : JI_UCVTF, ty, JF_0, JR_R0, 0);
       jc_if(JI_FMOVFROM, ty, JR_R0, JF_0, 0);
       break;
-    case JU_TO_INT:
+    case JU_TO_INT: {
+      bool is_flt = p.ty2 == JT_FLT;
       jc_if(JI_FMOVTO, p.ty2, JF_0, JR_R0, 0);
+      jc_i(JI_SHLI, JR_T0, JR_R0, 0, is_flt ? 33 : 1);
+      jc_i(JI_SHRI, JR_T0, JR_T0, 0, is_flt ? 56 : 53);
+      I_CMPI(JR_T0, is_flt ? 190 : 1086);
+      I_BCOND(JC_HS, b->l1);
       jc_if(JI_FCVTZS, p.ty2, JR_R0, JF_0, 0);
+      I_LABEL(b->l2);
       break;
+    }
     case JU_FP_TO_FP:
       jc_if(JI_FMOVTO, p.ty2, JF_0, JR_R0, 0);
       jc_if(JI_FCVT, ty, JF_0, JF_0, 0);
@@ -3859,6 +3889,33 @@ jc_expand(struct jc_block *b)
       break;
     }
     break;
+  case JB_TO_INT_SLOW: {
+    bool is_flt = ty == JT_FLT;
+    int lshift = jc_fresh_lbl();
+    I_CMPI(JR_T0, is_flt ? 255 : 2047);
+    I_BCOND(JC_EQ, b->l1);
+    I_CMPI(JR_T0, is_flt ? 214 : 1139);
+    I_BCOND(JC_LO, lshift);
+    jc_li(JR_R0, 0, "");
+    I_B(b->l2);
+    I_LABEL(lshift);
+    if (is_flt) {
+      jc_i(JI_SHLI, JR_T1, JR_R0, 0, 32);
+      jc_i(JI_SARI, JR_T1, JR_T1, 0, 63);
+    } else {
+      jc_i(JI_SARI, JR_T1, JR_R0, 0, 63);
+    }
+    jc_i(JI_SHLI, JR_R0, JR_R0, 0, is_flt ? 41 : 12);
+    jc_i(JI_SHRI, JR_R0, JR_R0, 0, is_flt ? 41 : 12);
+    jc_li(JR_R1, is_flt ? ((uint64_t)1 << 23) : ((uint64_t)1 << 52), is_flt ? "1<<23" : "1<<52");
+    I_OP3(JI_OR, JR_R0, JR_R0, JR_R1);
+    jc_i(JI_SUBI, JR_T0, JR_T0, 0, is_flt ? 150 : 1075);
+    I_OP3(JI_SHL, JR_R0, JR_R0, JR_T0);
+    I_OP3(JI_XOR, JR_R0, JR_R0, JR_T1);
+    I_OP3(JI_SUB, JR_R0, JR_R0, JR_T1);
+    I_B(b->l2);
+    break;
+  }
   case JB_CMP_IMM:
     if (b->imm < 4096)
       I_CMPI(JR_R0, (int)b->imm);

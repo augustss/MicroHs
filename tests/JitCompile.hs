@@ -195,8 +195,8 @@ convD i w l f = primDoubleFromInt i + primDoubleFromWord w + primDoubleFromInt64
 convF :: Int -> Word -> Int64 -> Double -> Float
 convF i w l d = primFloatFromInt i + primFloatFromWord w + primFloatFromInt64 l * 2 + primDoubleToFloat d * 4
 
--- Out of range values (and NaN) give what the C casts in the runtime give,
--- which depends on the machine.
+-- Out-of-range finite values wrap mod 2^64 (matching Integer conversion);
+-- NaN and +/-Inf raise ArithException Overflow.
 convI :: Double -> Float -> Int
 convI d f = primDoubleToInt d + primFloatToInt f * 3
 
@@ -205,8 +205,7 @@ convI64 i w l u =
   (primIntToInt64 i * 3, primWordToWord64 w * 3, primInt64ToInt l * 3, primWord64ToWord u * 3)
 
 -- The output has to be the same on every machine.  So a value that depends
--- on the size of a word, or on what the machine gives for a conversion that
--- is out of range, is not printed: it is compared with what the function
+-- on the size of a word is not printed: it is compared with what the function
 -- gives when it is not compiled.
 testConvs :: (Int -> Word -> Int64 -> Float -> Double) -> (Int -> Word -> Int64 -> Double -> Float) ->
              (Double -> Float -> Int) -> IO ()
@@ -214,12 +213,19 @@ testConvs cD cF cI = do
   print [cD 1 2 3 0.5, cD (-1) 4000000000 (-3000000000000) 1.5]
   print [cF 1 2 3 0.5, cF (-1) 4096 (-3) 1.5]
   print [cI 1.9 2.9, cI (-1.9) (-2.9)]
+  let tryI :: Int -> IO (Either ArithException Int)
+      tryI = try . evaluate
+      isLeft (Left _) = True
+      isLeft _        = False
+  ovfC <- mapM tryI [cI (0 / 0) 0, cI 0 (0 / 0), cI (1 / 0) 0, cI 0 (-1 / 0)]
+  ovfI <- mapM tryI [convI (0 / 0) 0, convI 0 (0 / 0), convI (1 / 0) 0, convI 0 (-1 / 0)]
   print ([cD (-1) maxBound (-3) 1.5e10, cD minBound 0 minBound (-0.25)] ==
          [convD (-1) maxBound (-3) 1.5e10, convD minBound 0 minBound (-0.25)],
          [cF (-1) maxBound (-3) 1.5e10, cF minBound 0 minBound (-0.25)] ==
          [convF (-1) maxBound (-3) 1.5e10, convF minBound 0 minBound (-0.25)],
-         [cI 1e30 0, cI (-1e30) 0, cI (0 / 0) 0, cI 0 (0 / 0), cI 0 1e30] ==
-         [convI 1e30 0, convI (-1e30) 0, convI (0 / 0) 0, convI 0 (0 / 0), convI 0 1e30])
+         [cI 1e30 0, cI (-1e30) 0, cI 1.5e19 0, cI (-1.5e19) 0, cI 0 1e30, cI 0 1.5e19] ==
+         [convI 1e30 0, convI (-1e30) 0, convI 1.5e19 0, convI (-1.5e19) 0, convI 0 1e30, convI 0 1.5e19]
+         && ovfC == ovfI && all isLeft ovfC)
 
 testConvI64 :: (Int -> Word -> Int64 -> Word64 -> (Int64, Word64, Int, Word)) -> IO ()
 testConvI64 c =

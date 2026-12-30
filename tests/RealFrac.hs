@@ -73,12 +73,24 @@ checkVals label xs huge = do
         in if ok then [] else [show x]
       bad = concatMap check xs
       badH = [ show x | x <- huge,
-               let r = refRat x,
-               truncate x /= (truncate r :: Integer) ||
-               floor    x /= (floor    r :: Integer) ||
-               ceiling  x /= (ceiling  r :: Integer) ||
-               round    x /= (round    r :: Integer) ||
-               properFraction x /= (truncate r :: Integer, 0) ]
+               let r = refRat x
+                   rt = truncate r :: Integer
+                   rf = floor    r :: Integer
+                   rc = ceiling  r :: Integer
+                   rr = round    r :: Integer,
+               truncate x /= rt ||
+               floor    x /= rf ||
+               ceiling  x /= rc ||
+               round    x /= rr ||
+               properFraction x /= (rt, 0) ||
+               (truncate x :: Int)    /= fromInteger rt ||
+               (truncate x :: Word)   /= fromInteger rt ||
+               (truncate x :: Int64)  /= fromInteger rt ||
+               (truncate x :: Word64) /= fromInteger rt ||
+               (floor    x :: Word)   /= fromInteger rf ||
+               (ceiling  x :: Word)   /= fromInteger rc ||
+               (round    x :: Word)   /= fromInteger rr ||
+               fromEnum x /= (fromInteger rt :: Int) ]
   putStrLn $ label ++ ": " ++ show (bad, badH)
 
 tTruncD :: Double -> Int
@@ -122,12 +134,14 @@ main = do
   -- Warm up reflected functions first so dictionary selections reduce before GC/JIT
   print (tTruncD 3.5, tFloorD 3.5, tCeilD 3.5, tRoundD 3.5, tTruncF 3.5, tTruncD64 3.5, tTruncDW8 3.5)
   print (tFromI64D 5, tFromW64D 5, tFromI64I 5, tFromII64 5)
-  checkVals "Double before GC" dblVals [1e20, -1e20, 1e30, -1e30, 1e100, -1e100]
-  checkVals "Float before GC"  fltVals [1e20, -1e20, 1e30, -1e30]
+  let hugeD = [9223372036854775808.0, -9223372036854775808.0, 1.5e19, -1.5e19, 1e20, -1e20, 1e30, -1e30, 1e100, -1e100]
+      hugeF = [9223372036854775808.0, -9223372036854775808.0, 1.5e19, -1.5e19, 1e20, -1e20, 1e30, -1e30]
+  checkVals "Double before GC" dblVals hugeD
+  checkVals "Float before GC"  fltVals hugeF
   performGCWithReduction
   performGCWithReduction
-  checkVals "Double after GC" dblVals [1e20, -1e20, 1e30, -1e30, 1e100, -1e100]
-  checkVals "Float after GC"  fltVals [1e20, -1e20, 1e30, -1e30]
+  checkVals "Double after GC" dblVals hugeD
+  checkVals "Float after GC"  fltVals hugeF
   let sh name f = reflect f >>= \p -> putStrLn (name ++ ": " ++ ppProg p)
   sh "truncD"   tTruncD
   sh "floorD"   tFloorD
@@ -142,7 +156,11 @@ main = do
   sh "fromII64" tFromII64
   r1 <- try (evaluate (truncate (1/0 :: Double) :: Integer)) :: IO (Either ArithException Integer)
   r2 <- try (evaluate (floor    (0/0 :: Double) :: Integer)) :: IO (Either ArithException Integer)
-  print (r1, r2)
+  r3 <- try (evaluate (tTruncD  (1/0)))                      :: IO (Either ArithException Int)
+  r4 <- try (evaluate (tFloorD  (0/0)))                      :: IO (Either ArithException Int)
+  r5 <- try (evaluate (tTruncF  (-1/0)))                     :: IO (Either ArithException Int)
+  r6 <- try (evaluate (tTruncD64 (0/0)))                     :: IO (Either ArithException Int64)
+  print (r1, r2, r3, r4, r5, r6)
   let !h1 = hotSum 1 0
       !h2 = hotSum 50 0
   print (h2 == 50 * h1)

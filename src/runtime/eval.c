@@ -11059,6 +11059,29 @@ new_mpz_d(struct engine *eng, double d)
 #endif  /* WANT_FLOAT64 || WANT_FLOAT32 */
 #endif  /* WANT_GMP || WANT_IMATH */
 
+#if WANT_FLOAT64 || WANT_FLOAT32
+/* Exact truncation of a finite IEEE-754 double toward zero, wrapped mod 2^64
+ * to match mpz_get_si64(new_mpz_d(eng, d)) without UB or Integer allocation.
+ * Raises exn_overflow on NaN and +/-Inf. */
+static INLINE int64_t
+double_to_int64_exact(struct engine *eng, double d)
+{
+  if (UNLIKELY(!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))) {
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    int neg = (int)(bits >> 63);
+    int exp = (int)((bits >> 52) & 0x7ff);
+    if (exp == 0x7ff)
+      raise_rts(eng, exn_overflow);
+    uint64_t mant = (bits & 0x000fffffffffffffULL) | 0x0010000000000000ULL;
+    int shift = exp - 1023 - 52;
+    uint64_t u = (shift >= 64 || shift < 0) ? 0 : (mant << shift);
+    return (int64_t)(neg ? -u : u);
+  }
+  return (int64_t)d;
+}
+#endif  /* WANT_FLOAT64 || WANT_FLOAT32 */
+
 #if WANT_FLOAT64
 static INLINE flt64_t mhs_dtrunc(flt64_t x) {
 #if WANT_MATH
@@ -11222,7 +11245,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_FTOI64:
     {
     CHECK(1);
-    int64_t i = (int64_t)evalflt(eng, ARG(TOP(0)));
+    int64_t i = double_to_int64_exact(eng, (double)evalflt(eng, ARG(TOP(0))));
     POP(1);
     n = TOP(-1);
     SETINT64(n, i);
@@ -11253,7 +11276,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_FTOI:
     {
     CHECK(1);
-    value_t i = (value_t)evalflt(eng, ARG(TOP(0)));
+    value_t i = (value_t)(uvalue_t)(uint64_t)double_to_int64_exact(eng, (double)evalflt(eng, ARG(TOP(0))));
     POP(1);
     n = TOP(-1);
     SETINT(n, i);
@@ -11346,7 +11369,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_DTOI64:
     {
     CHECK(1);
-    int64_t i = (int64_t)evaldbl(eng, ARG(TOP(0)));
+    int64_t i = double_to_int64_exact(eng, evaldbl(eng, ARG(TOP(0))));
     POP(1);
     n = TOP(-1);
     SETINT64(n, i);
@@ -11377,7 +11400,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_DTOI:
     {
     CHECK(1);
-    value_t i = (value_t)evaldbl(eng, ARG(TOP(0)));
+    value_t i = (value_t)(uvalue_t)(uint64_t)double_to_int64_exact(eng, evaldbl(eng, ARG(TOP(0))));
     POP(1);
     n = TOP(-1);
     SETINT(n, i);
