@@ -1793,14 +1793,22 @@ SYM(L_jit_resume):
 
     cmp  ecx, 1
     je   1f
-    mov  rdx, [rstack_ptr]                     /* pop AP(knode, c); spine args stay */
+    mov  r8, [rstack_ptr]                      /* pop AP(knode, c); spine args stay */
     add  rstack_ptr, 8
-    mov  rn, [rdx + 8]                         /* rn = c */
+    mov  rn, [r8 + 8]                          /* rn = c */
+    lea  rdx, [rdi + ASM_JIT_DESC_REFS]
     jmp  2f
-1:  mov  rdx, [rstack_ptr]                     /* peek redex = AP(knode, c) */
-    mov  rn, [rdx + 8]                         /* rn = c */
-2:  lea  rdx, [rdi + ASM_JIT_DESC_REFS]
-    movzx ecx, word ptr [rdi + ASM_JIT_DESC_AUX2] /* n_slots */
+1:  mov  r8, [rstack_ptr]                      /* peek redex = AP(knode, c) */
+    mov  rn, [r8 + 8]                          /* rn = c */
+    lea  rdx, [rdi + ASM_JIT_DESC_REFS]
+    movzx ecx, word ptr [rdi + ASM_JIT_DESC_AUX3] /* bit 15 = self_loop */
+    test ecx, 0x8000
+    jz   2f
+    mov  r9, [rdx]                             /* rts_exn_int(exn_nontermination) */
+    add  rdx, 8
+    mov  qword ptr [r8], ASM_MK_TAG_T_RAISE    /* re-blackhole redex to drop knode/jd_refs */
+    mov  [r8 + 8], r9
+2:  movzx ecx, word ptr [rdi + ASM_JIT_DESC_AUX2] /* n_slots */
     test ecx, ecx
     jz   4f
 3:  mov  r8, [rdx]
@@ -1819,8 +1827,8 @@ SYM(L_jit_resume):
     mov  [rstack_ptr], r8
     dec  ecx
     jnz  3b
-4:  movzx ecx, word ptr [rdi + ASM_JIT_DESC_AUX3] /* n_cpush */
-    test ecx, ecx
+4:  movzx ecx, word ptr [rdi + ASM_JIT_DESC_AUX3] /* n_cpush (low 15 bits) */
+    and  ecx, 0x7fff
     jz   6f
 5:  mov  r8, [rdx]                             /* D_INT64 node */
     add  rdx, 8

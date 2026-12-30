@@ -252,9 +252,10 @@
 #define ASM_PRIM_RES_SIZE          16
 #define ASM_PRIM_RES_NEXT          8
 
-/* enum rts_exn values */
+/* enum rts_exn values and blackhole tag */
 #define ASM_EXN_DIVIDEBYZERO       4
 #define ASM_EXN_OVERFLOW           7
+#define ASM_MK_TAG_T_RAISE         1006
 
 /* enum prim_next values */
 #define ASM_PRIM_TOP               0

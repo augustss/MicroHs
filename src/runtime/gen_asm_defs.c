@@ -285,9 +285,10 @@ emit_defs(FILE *out)
   DEF(ASM_PRIM_RES_SIZE,       sizeof(struct prim_res));
   DEF(ASM_PRIM_RES_NEXT,       offsetof(struct prim_res, next));
 
-  fprintf(out, "\n/* enum rts_exn values */\n");
+  fprintf(out, "\n/* enum rts_exn values and blackhole tag */\n");
   DEF(ASM_EXN_DIVIDEBYZERO,    exn_dividebyzero);
   DEF(ASM_EXN_OVERFLOW,        exn_overflow);
+  DEF(ASM_MK_TAG_T_RAISE,      mk_TAG(T_RAISE).node_bits);
 
   fprintf(out, "\n/* enum prim_next values */\n");
   DEF(ASM_PRIM_TOP,            PRIM_TOP);

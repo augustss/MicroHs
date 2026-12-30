@@ -5273,7 +5273,8 @@ jit_checkpoint_frames(struct engine *eng)
 
     NODEPTR *stk = f->jf_stk;
     NODEPTR c = f->jf_arg;
-    size_t nrefs = (size_t)n_slots + (size_t)ncpush;
+    size_t bh_off = self_loop ? 1u : 0u;
+    size_t nrefs = bh_off + (size_t)n_slots + (size_t)ncpush;
     struct jit_desc *kjd = mmalloc(sizeof(struct jit_desc) + nrefs * sizeof(NODEPTR));
     kjd->jd_code = (void *)L_jit_resume;
     kjd->jd_size = 0;
@@ -5284,8 +5285,10 @@ jit_checkpoint_frames(struct engine *eng)
     kjd->jd_aux = (char *)jd->jd_code + site->js_resume_off;
     kjd->jd_aux1 = (uint32_t)jd->jd_aux2 + arity + 1u;
     kjd->jd_aux2 = n_slots;
-    kjd->jd_aux3 = ncpush;
+    kjd->jd_aux3 = (uint16_t)ncpush | (self_loop ? 0x8000u : 0u);
 
+    if (self_loop)
+      kjd->jd_refs[0] = rts_exn_int(eng, exn_nontermination);
     NODEPTR redex;
     if (spine_args) {
       for (uint16_t j = 0; j < depth; j++)
@@ -5294,7 +5297,7 @@ jit_checkpoint_frames(struct engine *eng)
     } else {
       redex = stk[depth - 1];
       for (uint16_t j = 0; j < depth - 1; j++)
-        kjd->jd_refs[j] = stk[depth - 2 - j];
+        kjd->jd_refs[bh_off + j] = stk[depth - 2 - j];
       if (arity == 0 && kjd->jd_refs[0].node_bits == redex.node_bits) {
         NODEPTR sc = alloc_node(eng, D_JIT);
         JIT(sc) = jd;
@@ -5306,7 +5309,7 @@ jit_checkpoint_frames(struct engine *eng)
     for (uint8_t i = 0; i < ncpush; i++) {
       NODEPTR bn = alloc_node(eng, D_INT64);
       SETINT64VALUE(bn, (int64_t)csp[2 * (ncpush - 1 - i)]);
-      kjd->jd_refs[n_slots + i] = bn;
+      kjd->jd_refs[bh_off + n_slots + i] = bn;
     }
 
     kjd->jd_next = eng->all_jits;
@@ -13627,6 +13630,7 @@ _Static_assert(sizeof(struct case_arity) == ASM_CASE_ARITY_SIZE, "CASE_ARITY_SIZ
 _Static_assert(offsetof(struct case_arity, m) == ASM_CASE_ARITY_M && offsetof(struct case_arity, tags) == ASM_CASE_ARITY_TAGS, "CASE_ARITY offsets (run make gen-asm-defs)");
 _Static_assert(sizeof(struct prim_res) == 16 && offsetof(struct prim_res, next) == 8, "prim_res layout");
 _Static_assert(exn_dividebyzero == ASM_EXN_DIVIDEBYZERO && exn_overflow == ASM_EXN_OVERFLOW, "rts_exn (run make gen-asm-defs)");
+_Static_assert((((tag_t)T_RAISE << PTR_TAG_BITS) | PTR_TAG_TAG) == ASM_MK_TAG_T_RAISE, "ASM_MK_TAG_T_RAISE (run make gen-asm-defs)");
 _Static_assert(PRIM_TOP == ASM_PRIM_TOP && PRIM_RET == ASM_PRIM_RET, "prim_next (run make gen-asm-defs)");
 _Static_assert(BUMP_MAX_WORDS == ASM_BUMP_MAX_WORDS && BITS_PER_WORD == ASM_BITS_PER_WORD, "bump constants (run make gen-asm-defs)");
 _Static_assert(sizeof(heapoffs_t) == 8 && sizeof(counter_t) == 8 && sizeof(bits_t) == 8 && sizeof(int) == 4, "64-bit widths");

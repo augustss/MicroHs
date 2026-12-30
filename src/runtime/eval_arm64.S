@@ -1643,13 +1643,20 @@ SYM(L_jit_resume):
 
     cmp  w8, #1
     b.eq 1f
-    ldr  x9, [rstack_ptr], #8          /* pop AP(knode, c); the spine with the function's arguments stays */
-    ldr  rn, [x9, #8]                  /* rn = c */
+    ldr  x8, [rstack_ptr], #8          /* pop AP(knode, c); the spine with the function's arguments stays */
+    ldr  rn, [x8, #8]                  /* rn = c */
+    add  x9, x1, #ASM_JIT_DESC_REFS
     b    2f
-1:  ldr  x9, [rstack_ptr]              /* peek redex = AP(knode, c) */
-    ldr  rn, [x9, #8]                  /* rn = c */
-2:  add  x9, x1, #ASM_JIT_DESC_REFS
-    ldrh w10, [x1, #ASM_JIT_DESC_AUX2] /* n_slots */
+1:  ldr  x8, [rstack_ptr]              /* peek redex = AP(knode, c) */
+    ldr  rn, [x8, #8]                  /* rn = c */
+    add  x9, x1, #ASM_JIT_DESC_REFS
+    ldrh w10, [x1, #ASM_JIT_DESC_AUX3] /* bit 15 = self_loop */
+    tbz  w10, #15, 2f
+    ldr  x11, [x9], #8                 /* rts_exn_int(exn_nontermination) */
+    mov  x12, #ASM_MK_TAG_T_RAISE      /* re-blackhole redex to drop knode/jd_refs */
+    str  x12, [x8]
+    str  x11, [x8, #8]
+2:  ldrh w10, [x1, #ASM_JIT_DESC_AUX2] /* n_slots */
     cbz  w10, 4f
 3:  ldr  x11, [x9], #8
     /* Follow any D_IND chain: GC may have replaced a shared small-Int node
@@ -1664,7 +1671,8 @@ SYM(L_jit_resume):
 8:  str  x11, [rstack_ptr, #-8]!
     subs w10, w10, #1
     b.ne 3b
-4:  ldrh w10, [x1, #ASM_JIT_DESC_AUX3] /* n_cpush */
+4:  ldrh w10, [x1, #ASM_JIT_DESC_AUX3] /* n_cpush (low 15 bits) */
+    and  w10, w10, #0x7fff
     cbz  w10, 6f
 5:  ldr  x11, [x9], #8                 /* D_INT64 node */
     ldr  x11, [x11, #8]                /* raw 64-bit word */
