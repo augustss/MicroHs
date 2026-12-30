@@ -164,6 +164,14 @@ renamePath old new = renameWithPath old new True
 -- OK on Windows
 doesFileExist :: FilePath -> IO Bool
 doesFileExist fn = do
+  isDir <- doesDirectoryExist fn
+  if isDir then
+    return False
+   else
+    canOpenRead fn
+
+canOpenRead :: FilePath -> IO Bool
+canOpenRead fn = do
   mh <- openFileM fn ReadMode
   case mh of
     Nothing -> return False
@@ -171,8 +179,8 @@ doesFileExist fn = do
 
 doesPathExist :: FilePath -> IO Bool
 doesPathExist p = do
-  isFile <- doesFileExist p
-  if isFile then return True else doesDirectoryExist p
+  isDir <- doesDirectoryExist p
+  if isDir then return True else canOpenRead p
 
 -- Uses emulation in windows/extra.c
 doesDirectoryExist :: FilePath -> IO Bool
