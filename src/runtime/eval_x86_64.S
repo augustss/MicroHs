@@ -1805,7 +1805,17 @@ SYM(L_jit_resume):
     jz   4f
 3:  mov  r8, [rdx]
     add  rdx, 8
-    sub  rstack_ptr, 8
+    /* Follow any D_IND chain: GC may have replaced a shared small-Int node
+     * with D_IND -> intTable without redirecting jd_refs[k] if already marked. */
+7:  test r8, r8
+    jz   8f
+    test r8b, 1                                /* virtual tag: cannot be D_IND */
+    jnz  8f
+    cmp  qword ptr [r8], DATA_TAG_IND
+    jne  8f
+    mov  r8, [r8 + 8]
+    jmp  7b
+8:  sub  rstack_ptr, 8
     mov  [rstack_ptr], r8
     dec  ecx
     jnz  3b

@@ -73,6 +73,13 @@ sumLazy :: Int -> [Int] -> Int
 sumLazy acc []     = acc
 sumLazy acc (x:xs) = let a = acc + x in a `seq` sumLazy a xs
 
+-- Non-tail recursion over a list of small Ints: x is held in a JN_DIRECT slot
+-- across the recursive call while still referenced by its cons cell, so GC
+-- during preemption turns x into D_IND -> intTable.
+sumEven :: [Int] -> Int
+sumEven []     = 0
+sumEven (x:xs) = if x `rem` 2 == 0 then sumEven xs + x else sumEven xs
+
 -- Arity-0 CAF with slow scrutinee (tests arity-0 self clone and memoization).
 cafVal :: Int
 cafVal = case slowJust 300000 of
@@ -200,10 +207,14 @@ main = do
 
   -- GCs with reductions while multi-argument functions are suspended: what
   -- a continuation keeps must not be something that the GC reduces.
+  let cSumEven = compile sumEven
+      smallXs  = [ i `rem` 200 | i <- [1 .. 20000 :: Int] ]
+  _ <- evaluate (foldr seq () smallXs)
   gcDone <- newIORef False
   _ <- forkIO (gcSpinner gcDone)
   print (cFour (sumMod 0 150000) 250000 250000 (sumMod 0 150000))
   print (cNested 250000 250000)
+  print (cSumEven smallXs == sumEven smallXs)
   writeIORef gcDone True
 
   writeIORef done True

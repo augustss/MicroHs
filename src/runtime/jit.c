@@ -3687,7 +3687,8 @@ jc_expand(struct jc_block *b)
     /* The cell got the evaluated node, but a GC since then can have made
      * that node an indirection: it replaces a small Int by the shared one,
      * and it does not redirect a cell whose node it has already marked.
-     * (A slot of the stack is a root, and is always redirected.) */
+     * (A live stack slot is a root and is always redirected; L_jit_resume
+     * also chases D_IND when restoring checkpointed slots.) */
     I_LOAD(b->reg, JR_STK, a * WORD);
     I_LOAD(b->reg, b->reg, ARG_OFF);
     I_LABEL(b->l1);

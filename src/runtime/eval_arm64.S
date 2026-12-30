@@ -1652,7 +1652,16 @@ SYM(L_jit_resume):
     ldrh w10, [x1, #ASM_JIT_DESC_AUX2] /* n_slots */
     cbz  w10, 4f
 3:  ldr  x11, [x9], #8
-    str  x11, [rstack_ptr, #-8]!
+    /* Follow any D_IND chain: GC may have replaced a shared small-Int node
+     * with D_IND -> intTable without redirecting jd_refs[k] if already marked. */
+7:  cbz  x11, 8f
+    tbnz x11, #0, 8f                   /* virtual tag: cannot be D_IND */
+    ldr  x12, [x11]
+    cmp  x12, rdind_tag
+    b.ne 8f
+    ldr  x11, [x11, #8]
+    b    7b
+8:  str  x11, [rstack_ptr, #-8]!
     subs w10, w10, #1
     b.ne 3b
 4:  ldrh w10, [x1, #ASM_JIT_DESC_AUX3] /* n_cpush */
