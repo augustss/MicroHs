@@ -918,23 +918,20 @@ pOperCommaNoMinus = guardM pOperComma (/= mkIdent "-")
 pAExpr :: P Expr
 pAExpr = do
   ee <- pAExpr'
-  ps <- many (Left <$> pUpdate <|> Right <$> pSelect)
+  ps <- many (Left <$> pRecFields pExpr <|> Right <$> pSelect)
   let post e [] = e
       post e (Left us : r) = post (EUpdate e us) r
       post e r = let (ss, r') = span isRight r
                  in  post (EApp (ESelect (rights ss)) e) r'
   pure $ post ee ps
 
-pUpdate :: P [EField]
-pUpdate = pRecFields pExpr
-
 -- The {...} part of a record expression or pattern, given the parser for the field values.
 pRecFields :: P Expr -> P [EField]
-pRecFields pVal = pSpec '{' *> sepSEBy pEField comma <* pSpec '}'
+pRecFields pItem = pSpec '{' *> sepSEBy pEField comma <* pSpec '}'
   where
     pEField = do
-      fs <- (:) . unQualIdent <$> pLQIdentSym <*> many pSelect
-      EField fs <$> (equal *> pVal) <|> pure (EFieldPun fs)
+      fs <- (:) <$> pLQIdentSym <*> many pSelect
+      EField fs <$> (equal *> pItem) <|> pure (EFieldPun fs)
      <|>
       (EFieldWild <$ pSymbol "..")
 

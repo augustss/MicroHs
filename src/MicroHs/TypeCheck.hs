@@ -2628,7 +2628,7 @@ eGetField i = EApp (EVar iget) (eProxy i)
   where iget = mkBuiltin (getSLoc i) "getField"
 
 eProxy :: Ident -> Expr
-eProxy i = ESign proxy (EApp proxy (ELit loc (LStr (unIdent i))))
+eProxy i = ESign proxy (EApp proxy (ELit loc (LStr (unQualString $ unIdent i))))
   where proxy = EVar $ mkBuiltin loc "Proxy"
         loc = getSLoc i
 
@@ -2676,12 +2676,12 @@ dsEFieldsBind b = return b
 
 dsEField :: [EField] -> Expr -> EField -> T [EField]
 dsEField _ _ e@(EField _ _) = return [e]
-dsEField _ _ (EFieldPun is) = return [EField is $ EVar (last is)]
+dsEField _ _ (EFieldPun is) = return [EField is $ EVar (unQualIdent $ last is)]
 dsEField flds e EFieldWild = do
   let loc = getSLoc e
       ids = concatMap f flds  -- fields already present
-            where f (EField [i] _) = [i]
-                  f (EFieldPun [i]) = [i]
+            where f (EField [i] _) = [unQualIdent i]
+                  f (EFieldPun [i]) = [unQualIdent i]
                   f _ = []
   mc <- getExprCon e
   case mc of
@@ -2720,7 +2720,7 @@ dsRecCon :: (Ident -> Expr) -> Con -> Expr -> [EField] -> T Expr
 dsRecCon unset c e flds = do
   let ises = map unEField flds
       fs = conFields c
-      ies = map (first head) ises
+      ies = map (first (unQualIdent . head)) ises
       is = map fst ies
       as = map field fs
       field i = fromMaybe (unset i) $ lookup i ies
