@@ -215,7 +215,7 @@ static inline double mpz_get_d(mpz_srcptr x) {
     char *buf = (char *)MALLOC(len);
     mp_int_to_string((mpz_ptr)x, 10, buf, len);
     double d = strtod(buf, NULL);
-    FREE(buf);
+    FREE_SZ(buf, (size_t)len);
     return d;
 }
 

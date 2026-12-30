@@ -301,9 +301,9 @@ jx_select(void)
   int *newi = MALLOC(nsz * sizeof(int));   /* new index, -1 if dropped */
   bool *keep = CALLOC(nsz, sizeof(bool));  /* a copied node that is kept */
   if (!queue || !newi || !keep) {
-    FREE(queue);
-    FREE(newi);
-    FREE(keep);
+    FREE_SZ(queue, nsz * sizeof(int));
+    FREE_SZ(newi, nsz * sizeof(int));
+    FREE_SZ(keep, nsz * sizeof(bool));
     return false;
   }
   for (int i = 0; i < jx_n; i++)
@@ -348,9 +348,9 @@ jx_select(void)
   }
   jx_n = n;
   jx_copies = kept;
-  FREE(queue);
-  FREE(newi);
-  FREE(keep);
+  FREE_SZ(queue, nsz * sizeof(int));
+  FREE_SZ(newi, nsz * sizeof(int));
+  FREE_SZ(keep, nsz * sizeof(bool));
   return true;
 }
 
@@ -374,13 +374,14 @@ jx_extract(struct engine *eng, NODEPTR r, int limit, bool keep_cycles)
     struct jx_entry *new_jx = MALLOC(cap * sizeof(struct jx_entry));
     struct jx_slot *new_tbl = CALLOC((size_t)1 << bits, sizeof(struct jx_slot));
     if (!new_jx || !new_tbl) {
-      FREE(new_jx);
-      FREE(new_tbl);
+      FREE_SZ(new_jx, cap * sizeof(struct jx_entry));
+      FREE_SZ(new_tbl, ((size_t)1 << bits) * sizeof(struct jx_slot));
       return false;
     }
     if (jx) {
-      FREE(jx);
-      FREE(jx_table);
+      size_t old_cap = 3 * (size_t)JX_EXPLORE * jx_max_limit + 2;
+      FREE_SZ(jx, old_cap * sizeof(struct jx_entry));
+      FREE_SZ(jx_table, ((size_t)1 << jx_table_bits) * sizeof(struct jx_slot));
     }
     jx = new_jx;
     jx_table = new_tbl;

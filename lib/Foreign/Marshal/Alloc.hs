@@ -13,6 +13,7 @@ import Foreign.ForeignPtr_Type
 import Foreign.Storable
 
 foreign import ccall unsafe "free" c_free :: Ptr () -> IO ()
+foreign import ccall unsafe "free_bytes" c_free_bytes :: Ptr () -> CSize -> IO ()
 
 free :: forall a . Ptr a -> IO ()
 free p = c_free (castPtr p)
@@ -50,7 +51,7 @@ alloca :: forall a b . Storable a => (Ptr a -> IO b) -> IO b
 alloca = allocaBytesAligned (sizeOf (undefined :: a)) (alignment (undefined :: a))
 
 allocaBytes :: forall a b . Int -> (Ptr a -> IO b) -> IO b
-allocaBytes len = bracket (mallocBytes len) free
+allocaBytes len = bracket (mallocBytes len) (\ p -> c_free_bytes (castPtr p) (intToCSize len))
 
 allocaBytesAligned :: forall a b . Int -> Int -> (Ptr a -> IO b) -> IO b
 allocaBytesAligned size align io =

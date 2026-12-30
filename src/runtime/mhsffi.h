@@ -162,6 +162,7 @@ void       gc_check(struct engine *, size_t);
 void *     apply_sp(uvalue_t, void *);
 value_t    wantOverflow(void);
 int        mhs_fetch_url(const char *url, const char *dest);
+void       free_bytes(void *p, size_t s);
 
 /*
  * Foreign imports of C functions.

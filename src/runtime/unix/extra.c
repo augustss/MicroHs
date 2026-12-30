@@ -5,24 +5,6 @@
 #include <limits.h>             /* ULONG_MAX, ULLONG_MAX for the FFS selection */
 
 /*
- * Return the allocated size of a malloc'd block (p is non-NULL).
- * Used for external memory GC accounting.
- */
-#if defined(__APPLE__)
-#include <malloc/malloc.h>
-static inline size_t mhs_malloc_size(void *p) { return malloc_size(p); }
-#define MALLOC_SIZE mhs_malloc_size
-#elif defined(__FreeBSD__)
-#include <malloc_np.h>
-static inline size_t mhs_malloc_size(void *p) { return malloc_usable_size(p); }
-#define MALLOC_SIZE mhs_malloc_size
-#elif defined(__linux__) || defined(__EMSCRIPTEN__)
-#include <malloc.h>
-static inline size_t mhs_malloc_size(void *p) { return malloc_usable_size(p); }
-#define MALLOC_SIZE mhs_malloc_size
-#endif
-
-/*
  * Find First Set
  * This macro should be defined.
  * It returns the number of the least significant bit that is set.

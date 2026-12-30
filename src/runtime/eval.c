@@ -165,12 +165,15 @@ extern char L_jit_resume[];
 static void *mhs_rt_malloc(size_t s);
 static void *mhs_rt_calloc(size_t n, size_t s);
 static void *mhs_rt_realloc(void *q, size_t s);
-static void  mhs_rt_free(void *p);
+static void *mhs_rt_realloc_sz(void *q, size_t old_s, size_t new_s);
+static void  mhs_rt_free_sz(void *p, size_t s);
 
-#define MALLOC  mhs_rt_malloc
-#define CALLOC  mhs_rt_calloc
-#define REALLOC mhs_rt_realloc
-#define FREE    mhs_rt_free
+#define MALLOC     mhs_rt_malloc
+#define CALLOC     mhs_rt_calloc
+#define REALLOC    mhs_rt_realloc
+#define REALLOC_SZ mhs_rt_realloc_sz
+#define FREE       RAW_FREE
+#define FREE_SZ    mhs_rt_free_sz
 
 #if WANT_GMP
 #include <gmp.h>
@@ -384,6 +387,16 @@ mrealloc(void *q, size_t s)
   return p;
 }
 
+static void *
+mrealloc_sz(void *q, size_t old_s, size_t new_s)
+{
+  if (new_s == 0) new_s = 1;    /* avoid realloc() returning NULL */
+  void *p = REALLOC_SZ(q, old_s, new_s);
+  if (!p)
+    memerr();
+  return p;
+}
+
 void *
 mcalloc(size_t n, size_t s)
 {
@@ -505,6 +518,51 @@ mhs_err_quiet(void)
  * evaluator while running, or as one of its FFI pool threads).  NULL on
  * external OS threads, which fall back to glob_engine. */
 #if WANT_THREADS
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#define MHS_THREAD_LOCAL thread_local
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define MHS_THREAD_LOCAL _Thread_local
+#elif defined(thread_local)
+#define MHS_THREAD_LOCAL thread_local
+#elif defined(_MSC_VER)
+#define MHS_THREAD_LOCAL __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#define MHS_THREAD_LOCAL __thread
+#endif
+#endif
+
+#if WANT_THREADS && defined(MHS_THREAD_LOCAL)
+static MHS_THREAD_LOCAL struct engine *this_engine;
+static MHS_THREAD_LOCAL struct engine *eval_engine;
+
+static INLINE struct engine *
+get_this_engine(void)
+{
+  return this_engine;
+}
+
+static INLINE void
+set_this_engine(struct engine *eng)
+{
+  this_engine = eng;
+  eval_engine = eng;
+}
+
+/* Pool threads belong to an engine for callbacks, but are not its evaluator thread. */
+static INLINE void
+set_pool_engine(struct engine *eng)
+{
+  this_engine = eng;
+  eval_engine = 0;
+}
+
+/* Non-NULL only on an engine's evaluator OS thread. */
+static INLINE struct engine *
+get_eval_engine(void)
+{
+  return eval_engine;
+}
+#elif WANT_THREADS
 static once_flag this_engine_once = ONCE_FLAG_INIT;
 static tss_t     this_engine_key;
 static tss_t     eval_engine_key;
@@ -1450,10 +1508,11 @@ mk_ro_bytestring(size_t size, void *buf)
  */
 struct ioarray {
   struct ioarray *next;         /* all ioarrays are linked together */
-  bool permanent;               /* this array should never be GC-ed */
+  struct ioarray **prev;        /* pointer to link pointing to this node (O(1) relink on realloc) */
+  bool permanent;               /* this array should never be GC-ed or moved by realloc */
   size_t marked;                /* marked during GC */
   size_t size;                  /* number of elements in the array */
-  NODEPTR *array;               /* separately allocated elements so ARR_TRUNC can realloc */
+  NODEPTR array[];              /* actual size may be bigger */
 };
 
 /* Call-site metadata for on-demand checkpointing of a suspended JIT frame on resched(). */
@@ -2011,8 +2070,9 @@ find_case_arity(struct engine *eng, uint32_t m, const uint16_t *tags, const uint
   if (eng->num_case_arities >= eng->max_case_arities) {
     if (eng->num_case_arities >= MAX_CASE_ARITIES)
       ERR("too many case arities");
+    size_t old_sz = eng->max_case_arities * sizeof(struct case_arity);
     eng->max_case_arities = eng->max_case_arities ? 2 * eng->max_case_arities : 64;
-    eng->case_arities = mrealloc(eng->case_arities, eng->max_case_arities * sizeof(struct case_arity));
+    eng->case_arities = mrealloc_sz(eng->case_arities, old_sz, eng->max_case_arities * sizeof(struct case_arity));
   }
   struct case_arity *c = &eng->case_arities[eng->num_case_arities];
   c->m = m;
@@ -2090,7 +2150,6 @@ ext_alloc_add(size_t sz)
   }
 }
 
-#if defined(MALLOC_SIZE)
 static INLINE void
 ext_alloc_sub(size_t sz)
 {
@@ -2111,19 +2170,13 @@ ext_alloc_delta(size_t old_sz, size_t new_sz)
   else if (old_sz > new_sz)
     ext_alloc_sub(old_sz - new_sz);
 }
-#endif  /* defined(MALLOC_SIZE) */
 
 static void *
 mhs_rt_malloc(size_t s)
 {
   void *p = RAW_MALLOC(s);
-  if (p) {
-#if defined(MALLOC_SIZE)
-    ext_alloc_add(MALLOC_SIZE(p));
-#else
+  if (p)
     ext_alloc_add(s);
-#endif
-  }
   return p;
 }
 
@@ -2131,43 +2184,37 @@ static void *
 mhs_rt_calloc(size_t n, size_t s)
 {
   void *p = RAW_CALLOC(n, s);
-  if (p) {
-#if defined(MALLOC_SIZE)
-    ext_alloc_add(MALLOC_SIZE(p));
-#else
+  if (p)
     ext_alloc_add(n * s);
-#endif
-  }
   return p;
 }
 
 static void *
 mhs_rt_realloc(void *q, size_t s)
 {
-#if defined(MALLOC_SIZE)
-  size_t old_sz = q ? MALLOC_SIZE(q) : 0;
-  void *p = RAW_REALLOC(q, s);
-  if (p) {
-    ext_alloc_delta(old_sz, MALLOC_SIZE(p));
-  } else if (s == 0 && q) {
-    ext_alloc_sub(old_sz);
-  }
-  return p;
-#else
   void *p = RAW_REALLOC(q, s);
   if (p)
     ext_alloc_add(s);
   return p;
-#endif
+}
+
+static void *
+mhs_rt_realloc_sz(void *q, size_t old_s, size_t new_s)
+{
+  void *p = RAW_REALLOC(q, new_s);
+  if (p) {
+    ext_alloc_delta(q ? old_s : 0, new_s);
+  } else if (new_s == 0 && q) {
+    ext_alloc_sub(old_s);
+  }
+  return p;
 }
 
 static void
-mhs_rt_free(void *p)
+mhs_rt_free_sz(void *p, size_t s)
 {
   if (p) {
-#if defined(MALLOC_SIZE)
-    ext_alloc_sub(MALLOC_SIZE(p));
-#endif
+    ext_alloc_sub(s);
     RAW_FREE(p);
   }
 }
@@ -2182,28 +2229,28 @@ mhs_gmp_alloc(size_t s)
 static void *
 mhs_gmp_realloc(void *p, size_t old_s, size_t new_s)
 {
-  (void)old_s;
-  return mrealloc(p, new_s);
+  return mrealloc_sz(p, old_s, new_s);
 }
 
 static void
 mhs_gmp_free(void *p, size_t s)
 {
-  (void)s;
-  FREE(p);
+  FREE_SZ(p, s);
 }
 #endif  /* WANT_GMP */
 
 struct ioarray*
 arr_alloc(struct engine *eng, size_t sz, NODEPTR e)
 {
-  if (sz > SIZE_MAX / sizeof(NODEPTR))
+  if (sz > (SIZE_MAX - offsetof(struct ioarray, array)) / sizeof(NODEPTR))
     ERR("ARR_ALLOC");
-  struct ioarray *arr = mmalloc(sizeof(struct ioarray));
-  arr->array = mmalloc(sz * sizeof(NODEPTR));
+  struct ioarray *arr = mmalloc(offsetof(struct ioarray, array) + sz * sizeof(NODEPTR));
   size_t i;
 
   arr->next = eng->array_root;
+  arr->prev = &eng->array_root;
+  if (eng->array_root)
+    eng->array_root->prev = &arr->next;
   eng->array_root = arr;
   arr->marked = 0;
   arr->permanent = false;
@@ -2219,10 +2266,12 @@ struct ioarray*
 arr_copy(struct engine *eng, struct ioarray *oarr)
 {
   size_t sz = oarr->size;
-  struct ioarray *arr = mmalloc(sizeof(struct ioarray));
-  arr->array = mmalloc(sz * sizeof(NODEPTR));
+  struct ioarray *arr = mmalloc(offsetof(struct ioarray, array) + sz * sizeof(NODEPTR));
 
   arr->next = eng->array_root;
+  arr->prev = &eng->array_root;
+  if (eng->array_root)
+    eng->array_root->prev = &arr->next;
   eng->array_root = arr;
   arr->marked = 0;
   arr->permanent = false;
@@ -2456,8 +2505,9 @@ add_tick_table(struct engine *eng, struct bytestring name)
     eng->tick_index = 0;
   }
   if (eng->tick_index >= eng->tick_table_size) {
+    size_t old_sz = eng->tick_table_size * sizeof(struct tick_entry);
     eng->tick_table_size *= 2;
-    eng->tick_table = mrealloc(eng->tick_table, eng->tick_table_size * sizeof(struct tick_entry));
+    eng->tick_table = mrealloc_sz(eng->tick_table, old_sz, eng->tick_table_size * sizeof(struct tick_entry));
   }
   eng->tick_table[eng->tick_index].tick_name = name;
   eng->tick_table[eng->tick_index].tick_count = 0;
@@ -2626,8 +2676,9 @@ new_stableptr(struct engine *eng, NODEPTR n)
   }
   if (i == eng->sp_capacity) {
     /* table is full, so double its size */
+    size_t old_sz = eng->sp_capacity * sizeof(NODEPTR);
     eng->sp_capacity *= 2;
-    eng->sp_table = mrealloc(eng->sp_table, eng->sp_capacity * sizeof(NODEPTR));
+    eng->sp_table = mrealloc_sz(eng->sp_table, old_sz, eng->sp_capacity * sizeof(NODEPTR));
     for(size_t j = i; j < eng->sp_capacity; j++)
       eng->sp_table[j] = NIL_NODEPTR;
   }
@@ -2954,7 +3005,7 @@ cleanup(struct engine *eng, struct mthread *mt, enum th_state ts)
   CLEARSTK();                 /* reset stack */
   eng->doing_rnf = false;
   for (struct rnf_state *rs = eng->cur_rnf; rs; rs = rs->rs_old)
-    FREE(rs->rs_done);
+    FREE_SZ(rs->rs_done, eng->free_map_nwords * sizeof(bits_t));
   eng->cur_rnf = 0;
   /* free all error handlers */
   for (struct handler *h = eng->cur_handler; h; ) {
@@ -4637,7 +4688,7 @@ raise_exn(struct engine *eng, NODEPTR exn)
     rnf_abort(eng);
   /* Free bitmaps of any rnf() calls we are unwinding past. */
   while (eng->cur_rnf && eng->cur_rnf->rs_hdl == eng->cur_handler) {
-    FREE(eng->cur_rnf->rs_done);
+    FREE_SZ(eng->cur_rnf->rs_done, eng->free_map_nwords * sizeof(bits_t));
     eng->cur_rnf = eng->cur_rnf->rs_old;
   }
 #if WANT_JIT
@@ -7697,9 +7748,11 @@ gc(struct engine *eng)
       arr->marked = 0;
       arrp = &arr->next;
     } else {
-      *arrp = arr->next;        /* unlink */
+      struct ioarray *next = arr->next;
+      *arrp = next;             /* unlink */
+      if (next)
+        next->prev = arrp;
       eng->num_arr_free++;
-      FREE(arr->array);
       FREE(arr);                /* and FREE */
     }
   }
@@ -8372,14 +8425,15 @@ parse_string(BFILE *f)
   for(i = 0;;) {
     c = getb(f);
     if (c < 0) {
-      FREE(buffer);
+      FREE_SZ(buffer, sz);
       ERR("parse string EOF");
     }
     if (c == '"')
       break;
     if (i >= sz - 1) {
+      size_t old_sz = sz;
       sz *= 2;
-      buffer = mrealloc(buffer, sz);
+      buffer = mrealloc_sz(buffer, old_sz, sz);
     }
 #if 0
     if (c == '\\') {
@@ -8418,7 +8472,7 @@ parse_string(BFILE *f)
 #endif
   }
   buffer[i] = 0;    /* add a trailing 0 in case we need a C string, not counted in size */
-  buffer = mrealloc(buffer, i + 1);
+  buffer = mrealloc_sz(buffer, sz, i + 1);
   //printf("parse_string %d %s\n", (int)bs.size, (char*)bs.string);
   return mk_ro_bytestring(i, buffer);
 }
@@ -8805,7 +8859,7 @@ parse_top(struct engine *eng, BFILE *f, struct ffe_entry *ffe)
     eng->stack_ptr = ostack;
     eng->cur_parse_ctx = 0;
     if (pc->shared_table)
-      FREE(pc->shared_table);
+      FREE_SZ(pc->shared_table, pc->shared_table_size * sizeof(struct shared_entry));
     return NIL_NODEPTR;
   } else {
     checkversion(pc, f);
@@ -8826,7 +8880,7 @@ parse_top(struct engine *eng, BFILE *f, struct ffe_entry *ffe)
       }
     }
     eng->cur_parse_ctx = 0;
-    FREE(pc->shared_table);
+    FREE_SZ(pc->shared_table, pc->shared_table_size * sizeof(struct shared_entry));
     return n;
   }
 }
@@ -9357,16 +9411,16 @@ printb(struct engine *eng, BFILE *f, NODEPTR n, bool header)
   }
   if (setjmp(pb.ser_err)) {
     /* exception */
-    FREE(pb.marked_bits);
-    FREE(pb.shared_bits);
+    FREE_SZ(pb.marked_bits, eng->free_map_nwords * sizeof(bits_t));
+    FREE_SZ(pb.shared_bits, eng->free_map_nwords * sizeof(bits_t));
     raise_rts(eng, exn_serialize);
   } else {
     printrec(eng, f, &pb, n, !header);
     if (header) {
       putb('}', f);
     }
-    FREE(pb.marked_bits);
-    FREE(pb.shared_bits);
+    FREE_SZ(pb.marked_bits, eng->free_map_nwords * sizeof(bits_t));
+    FREE_SZ(pb.shared_bits, eng->free_map_nwords * sizeof(bits_t));
   }
 }
 
@@ -9411,8 +9465,8 @@ sample_dump(struct engine *eng, const char *name, NODEPTR n)
     printrec(eng, bf, &pb, n, false);
     putb('}', bf);
   }
-  FREE(pb.marked_bits);
-  FREE(pb.shared_bits);
+  FREE_SZ(pb.marked_bits, eng->free_map_nwords * sizeof(bits_t));
+  FREE_SZ(pb.shared_bits, eng->free_map_nwords * sizeof(bits_t));
   closeb(bf);
 }
 
@@ -9476,7 +9530,7 @@ sample_report(struct engine *eng)
             (int)k + 1, es[k].hits, 100.0 * es[k].hits / eng->num_samples, es[k].outer,
             (void *)get_node_ptr(es[k].node), head, nargs, name);
   }
-  FREE(es);
+  FREE_SZ(es, sz * sizeof(struct sample_entry));
 #if WANT_JIT
   if (jit_auto)
     jit_report(eng);
@@ -9669,8 +9723,9 @@ bsappbyte(struct forptr *fp, uint8_t b)
 {
   struct bytestring *bsp = &fp->payload;
   if (bsp->bs_size >= bsp->bs_capacity) {
+    size_t old_cap = bsp->bs_capacity;
     bsp->bs_capacity += bsp->bs_capacity / 2 + 2;
-    bsp->bs_array = mrealloc(bsp->bs_array, bsp->bs_capacity);
+    bsp->bs_array = mrealloc_sz(bsp->bs_array, old_cap, bsp->bs_capacity);
     adjforptr(fp);
   }
   ((uint8_t*)bsp->bs_array)[bsp->bs_size++] = b;
@@ -10248,8 +10303,9 @@ evalstring(struct engine *eng, NODEPTR n)
 
   for (offs = 0;;) {
     if (offs >= sz - 4) {
+      size_t old_sz = sz;
       sz *= 2;
-      buf = mrealloc(buf, sz);
+      buf = mrealloc_sz(buf, old_sz, sz);
     }
     PUSH(n);                    /* protect the list from GC */
     n = evali(eng, n);
@@ -10458,7 +10514,7 @@ rnf(struct engine *eng, value_t noerr, NODEPTR n)
   rnf_rec(eng, rs.rs_done, n);
   eng->doing_rnf = false;
   eng->cur_rnf = rs.rs_old;
-  FREE(rs.rs_done);
+  FREE_SZ(rs.rs_done, eng->free_map_nwords * sizeof(bits_t));
 }
 
 #if EXTRASANITY || WANT_EXTRACT
@@ -11776,7 +11832,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     GCCHECK(1);                 /* PAIR */
     struct bytestring *bsp = &xfp->payload;
     if (bsp->bs_size != bsp->bs_capacity) {
-      bsp->bs_array = mrealloc(bsp->bs_array, bsp->bs_size);
+      bsp->bs_array = mrealloc_sz(bsp->bs_array, bsp->bs_capacity, bsp->bs_size);
       adjforptr(xfp);           /* in case bs_array moved */
     }
     bsp->bs_capacity = 0;        /* mark as immutable */
@@ -12170,8 +12226,18 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       }
       size_t i = (size_t)vi;
       if (i < aarr->size) {
+        size_t old_sz = offsetof(struct ioarray, array) + aarr->size * sizeof(NODEPTR);
         aarr->size = i;
-        aarr->array = mrealloc(aarr->array, i * sizeof(NODEPTR));
+        if (!aarr->permanent) {
+          size_t new_sz = offsetof(struct ioarray, array) + i * sizeof(NODEPTR);
+          struct ioarray *naarr = mrealloc_sz(aarr, old_sz, new_sz);
+          if (naarr != aarr) {
+            ARR(a) = naarr;
+            *naarr->prev = naarr;
+            if (naarr->next)
+              naarr->next->prev = &naarr->next;
+          }
+        }
       }
       POPN(3);
       GOPAIRUNIT;
@@ -15139,7 +15205,6 @@ free_engine_ex(struct engine *eng, bool clean)
 #endif
   for (struct ioarray *arr = eng->array_root; arr; ) {
     struct ioarray *next = arr->next;
-    FREE(arr->array);
     FREE(arr);
     arr = next;
   }
@@ -16464,7 +16529,9 @@ from_t mhs_add_bwt_decompressor(struct engine *eng, int s) { return mhs_from_Ptr
 
 from_t mhs_calloc(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 2, CALLOC(mhs_to_CSize(eng, s, 0), mhs_to_CSize(eng, s, 1))); }
 from_t mhs_realloc(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 2, REALLOC(mhs_to_Ptr(eng, s, 0), mhs_to_CSize(eng, s, 1))); }
+void free_bytes(void *p, size_t s) { FREE_SZ(p, s); }
 from_t mhs_free(struct engine *eng, int s) { FREE(mhs_to_Ptr(eng, s, 0)); return mhs_from_Unit(eng, s, 1); }
+static from_t mhs_rt_ffi_free_bytes(struct engine *eng, int s) { FREE_SZ(mhs_to_Ptr(eng, s, 0), mhs_to_CSize(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
 from_t mhs_addr_free(struct engine *eng, int s) { return mhs_from_FunPtr(eng, s, 0, (HsFunPtr)&FREE); }
 from_t mhs_iswindows(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, iswindows()); }
 from_t mhs_ismacos(struct engine *eng, int s) { return mhs_from_Int(eng, s, 0, ismacos()); }
@@ -16784,6 +16851,7 @@ const struct ffi_entry ffi_table[] = {
   { "calloc", 2, mhs_calloc},
   { "realloc", 2, mhs_realloc},
   { "free", 1, mhs_free},
+  { "free_bytes", 2, mhs_rt_ffi_free_bytes},
   { "&free", 0, mhs_addr_free},
   { "iswindows",    0, mhs_iswindows,    "I",    (HsFunPtr)iswindows},
   { "ismacos",      0, mhs_ismacos,      "I",    (HsFunPtr)ismacos},

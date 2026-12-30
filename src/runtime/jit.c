@@ -104,7 +104,7 @@ jc_free_all(void)
   while (jc_chunks) {
     struct jc_chunk *c = jc_chunks;
     jc_chunks = c->next;
-    FREE(c);
+    FREE_SZ(c, sizeof(struct jc_chunk) + c->size);
   }
 }
 
@@ -5637,8 +5637,12 @@ jc_root_candidates(int *out_n)
     bool *seen = CALLOC((size_t)jx_n, sizeof(bool));
     int *queue = MALLOC((size_t)jx_n * sizeof(int));
     if (!head || !edge_to || !edge_next || !seen || !queue) {
-      FREE(head); FREE(edge_to); FREE(edge_next);
-      FREE(seen); FREE(queue); FREE(cands);
+      FREE_SZ(head, (size_t)jx_n * sizeof(int));
+      FREE_SZ(edge_to, (size_t)(2 * jx_n) * sizeof(int));
+      FREE_SZ(edge_next, (size_t)(2 * jx_n) * sizeof(int));
+      FREE_SZ(seen, (size_t)jx_n * sizeof(bool));
+      FREE_SZ(queue, (size_t)jx_n * sizeof(int));
+      FREE_SZ(cands, JC_MAX_ROOT_CANDS * sizeof(NODEPTR));
       return NULL;
     }
     for (int i = 0; i < jx_n; i++)
@@ -5689,8 +5693,11 @@ jc_root_candidates(int *out_n)
       }
       cands[nc++] = r;
     }
-    FREE(head); FREE(edge_to); FREE(edge_next);
-    FREE(seen); FREE(queue);
+    FREE_SZ(head, (size_t)jx_n * sizeof(int));
+    FREE_SZ(edge_to, (size_t)(2 * jx_n) * sizeof(int));
+    FREE_SZ(edge_next, (size_t)(2 * jx_n) * sizeof(int));
+    FREE_SZ(seen, (size_t)jx_n * sizeof(bool));
+    FREE_SZ(queue, (size_t)jx_n * sizeof(int));
   } else {
     for (int i = 1; i < jx_n; i++) {
       if (jx[i].kind != JX_CYCLE)
@@ -5706,7 +5713,7 @@ jc_root_candidates(int *out_n)
     }
   }
   if (nc == 0) {
-    FREE(cands);
+    FREE_SZ(cands, JC_MAX_ROOT_CANDS * sizeof(NODEPTR));
     return NULL;
   }
   *out_n = nc;
@@ -5798,7 +5805,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
         next_copies = jx_copies;
       }
     }
-    FREE(cands);
+    FREE_SZ(cands, JC_MAX_ROOT_CANDS * sizeof(NODEPTR));
     cands = NULL;
     if (is_NIL(next_root))
       break;
@@ -5807,7 +5814,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
     cur_copies = next_copies;
     if (last_extracted.node_bits != best.node_bits) {
       if (!jx_extract(eng, best, slim, false)) {
-        FREE(saved);
+        FREE_SZ(saved, (size_t)saved_n * sizeof(struct jx_entry));
         *ok = false;
         return best;
       }
@@ -5816,7 +5823,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
     }
     cands = jc_root_candidates(&nc);
   }
-  FREE(cands);
+  FREE_SZ(cands, JC_MAX_ROOT_CANDS * sizeof(NODEPTR));
   if (best.node_bits == orig.node_bits && saved) {
     memcpy(jx, saved, (size_t)saved_n * sizeof(struct jx_entry));
     jx_n = saved_n;
@@ -5825,7 +5832,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
     if (!jx_extract(eng, best, JC_LIMIT, false))
       *ok = false;
   }
-  FREE(saved);
+  FREE_SZ(saved, (size_t)saved_n * sizeof(struct jx_entry));
   return best;
 }
 

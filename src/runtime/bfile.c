@@ -60,8 +60,9 @@ void
 bfbuffer_snoc(struct bfbuffer *bf, int byte)
 {
   if (bf->pos >= bf->size) {
+    size_t old_sz = bf->size;
     bf->size *= 2;
-    bf->buf = REALLOC(bf->buf, bf->size);
+    bf->buf = REALLOC_SZ(bf->buf, old_sz, bf->size);
     if (!bf->buf)
       ERR("bfbuffer_snoc");
   }
@@ -85,10 +86,11 @@ size_t
 bfbuffer_write(struct bfbuffer *bf, const uint8_t *str, size_t size)
 {
   if (bf->pos + size > bf->size) {
+    size_t old_sz = bf->size;
     do {
       bf->size *= 2;
     } while (bf->pos + size > bf->size);
-    bf->buf = REALLOC(bf->buf, bf->size);
+    bf->buf = REALLOC_SZ(bf->buf, old_sz, bf->size);
     if (!bf->buf)
       ERR("bfbuffer_write");
   }
@@ -100,7 +102,7 @@ bfbuffer_write(struct bfbuffer *bf, const uint8_t *str, size_t size)
 void
 bfbuffer_free(struct bfbuffer *bf)
 {
-  FREE(bf->buf);
+  FREE_SZ(bf->buf, bf->size);
 }
 
 /*********************************/
@@ -342,8 +344,9 @@ bfmem_fill_gap(struct BFILE_mem *p)
         }
         newsize *= 2;
       }
+      size_t old_sz = p->bf.size;
       p->bf.size = newsize;
-      p->bf.buf = REALLOC(p->bf.buf, p->bf.size);
+      p->bf.buf = REALLOC_SZ(p->bf.buf, old_sz, p->bf.size);
       if (!p->bf.buf)
         ERR("bfmem_fill_gap");
     }
@@ -430,7 +433,7 @@ setfilesizeb_mem(int64_t size, BFILE *bp)
       }
       newsize *= 2;
     }
-    uint8_t *nbuf = REALLOC(p->bf.buf, newsize);
+    uint8_t *nbuf = REALLOC_SZ(p->bf.buf, p->bf.size, newsize);
     if (!nbuf)
       return -1;
     p->bf.buf = nbuf;
@@ -1060,7 +1063,7 @@ add_lz77_decompressor(BFILE *file)
     buf[i] = getb(file);        /* and read data */
   }
   p->bf.size = lz77d(buf, size, &p->bf.buf); /* decompress */
-  FREE(buf);
+  FREE_SZ(buf, size);
   p->bf.pos = 0;
   return (BFILE*)p;
 }
@@ -1469,7 +1472,7 @@ encode_bwt(uint8_t *data, size_t len, uint8_t *last)
     if (offs == 0)
       zero = i;
   }
-  FREE(res);
+  FREE_SZ(res, len * sizeof(uint32_t));
   return zero;
 }
 
@@ -1491,7 +1494,7 @@ flushb_bwt(BFILE *bp)
   putint32(zero, p->bfile);
   for(size_t i = 0; i < p->bf.pos; i++)
     putb(last[i], p->bfile);
-  FREE(last);
+  FREE_SZ(last, p->bf.pos);
   p->bf.pos = 0;
   flushb(p->bfile);
 }
@@ -1520,7 +1523,7 @@ decode_bwt(uint8_t *data, size_t len, uint8_t *odata, size_t zero)
     odata[j - 1] = data[i];
     i = pred[i] + count[data[i]];
   }
-  FREE(pred);
+  FREE_SZ(pred, len * sizeof(uint32_t));
 }
 
 BFILE *
@@ -1561,7 +1564,7 @@ add_bwt_decompressor(BFILE *file)
   }
   bfbuffer_init(&p->bf, size);
   decode_bwt(buf, size, p->bf.buf, zero); /* decode */
-  FREE(buf);
+  FREE_SZ(buf, size);
 
   return (BFILE*)p;
 }
@@ -1919,8 +1922,8 @@ closeb_buf(BFILE *bp)
     flushb(bp);
 
   closeb(p->bfile);
-  FREE(p->buf);
-  FREE(p);
+  FREE_SZ(p->buf, p->size);
+  FREE_SZ(p, sizeof(struct BFILE_buf));
 }
 
 int

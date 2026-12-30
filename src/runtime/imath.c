@@ -40,6 +40,12 @@
 #if !defined(FREE)
 #define FREE free
 #endif
+#if !defined(REALLOC_SZ)
+#define REALLOC_SZ(p, o, n) REALLOC((p), (n))
+#endif
+#if !defined(FREE_SZ)
+#define FREE_SZ(p, s) FREE(p)
+#endif
 
 #define USE_IMATH_INTERNAL_TEMP_MACROS
 #include "macros.c"  // for temp value handling
@@ -183,7 +189,7 @@ void mp_int_multiply_threshold(mp_size thresh) {
 static mp_digit* s_alloc(mp_size num);
 
 /* Release a buffer of digits allocated by s_alloc(). */
-static void s_free(void* ptr);
+static void s_free(void* ptr, mp_size num);
 
 /* Insure that z has at least min digits allocated, resizing if
    necessary.  Returns true if successful, false if out of memory. */
@@ -430,7 +436,7 @@ void mp_int_clear(mp_int z) {
   if (z == NULL) return;
 
   if (MP_DIGITS(z) != NULL) {
-    if (MP_DIGITS(z) != &(z->single)) s_free(MP_DIGITS(z));
+    if (MP_DIGITS(z) != &(z->single)) s_free(MP_DIGITS(z), MP_ALLOC(z));
 
     z->digits = NULL;
   }
@@ -440,7 +446,7 @@ void mp_int_free(mp_int z) {
   assert(z != NULL);
 
   mp_int_clear(z);
-  FREE(z); /* note: NOT s_free() */
+  FREE_SZ(z, sizeof(mpz_t)); /* note: NOT s_free() */
 }
 
 mp_result mp_int_copy(mp_int a, mp_int c) {
@@ -670,7 +676,7 @@ mp_result mp_int_mul(mp_int a, mp_int b, mp_int c) {
      using, and fix up its fields to reflect that.
    */
   if (out != MP_DIGITS(c)) {
-    if ((void*)MP_DIGITS(c) != (void*)c) s_free(MP_DIGITS(c));
+    if ((void*)MP_DIGITS(c) != (void*)c) s_free(MP_DIGITS(c), MP_ALLOC(c));
     c->digits = out;
     c->alloc = p;
   }
@@ -729,7 +735,7 @@ mp_result mp_int_sqr(mp_int a, mp_int c) {
      reflect the new digit array it's using
    */
   if (out != MP_DIGITS(c)) {
-    if ((void*)MP_DIGITS(c) != (void*)c) s_free(MP_DIGITS(c));
+    if ((void*)MP_DIGITS(c) != (void*)c) s_free(MP_DIGITS(c), MP_ALLOC(c));
     c->digits = out;
     c->alloc = p;
   }
@@ -1676,14 +1682,14 @@ static mp_digit* s_realloc(mp_digit* old, mp_size osize, mp_size nsize) {
   for (mp_size ix = 0; ix < nsize; ++ix) new[ix] = fill;
   memcpy(new, old, osize * sizeof(mp_digit));
 #else
-  mp_digit* new = REALLOC(old, nsize * sizeof(mp_digit));
+  mp_digit* new = REALLOC_SZ(old, osize * sizeof(mp_digit), nsize * sizeof(mp_digit));
   assert(new != NULL);
 #endif
 
   return new;
 }
 
-static void s_free(void* ptr) { FREE(ptr); }
+static void s_free(void* ptr, mp_size num) { FREE_SZ(ptr, num * sizeof(mp_digit)); }
 
 static bool s_pad(mp_int z, mp_size min) {
   if (MP_ALLOC(z) < min) {
@@ -1907,7 +1913,7 @@ static int s_kmul(mp_digit* da, mp_digit* db, mp_digit* dc, mp_size size_a,
         s_uadd(t2, dc + 2 * bot_size, dc + 2 * bot_size, buf_size, buf_size);
     assert(carry == 0);
 
-    s_free(t1); /* note t2 and t3 are just internal pointers to t1 */
+    s_free(t1, 4 * buf_size); /* note t2 and t3 are just internal pointers to t1 */
   } else {
     s_umul(da, db, dc, size_a, size_b);
   }
@@ -1979,7 +1985,7 @@ static int s_ksqr(mp_digit* da, mp_digit* dc, mp_size size_a) {
         s_uadd(t2, dc + 2 * bot_size, dc + 2 * bot_size, buf_size, buf_size);
     assert(carry == 0);
 
-    s_free(t1); /* note that t2 and t2 are internal pointers only */
+    s_free(t1, 4 * buf_size); /* note that t2 and t2 are internal pointers only */
 
   } else {
     s_usqr(da, dc, size_a);
