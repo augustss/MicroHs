@@ -2059,6 +2059,7 @@ add_buf(BFILE *file, int bufsize)
 struct BFILE_crlf {
   BFILE    mets;
   BFILE    *bfile;
+  int      unget;
 };
 
 int
@@ -2067,6 +2068,11 @@ getb_crlf(BFILE *bp)
   struct BFILE_crlf *p = (struct BFILE_crlf*)bp;
   CHECKBFILE(bp, getb_crlf);
 
+  if (p->unget >= 0) {
+    int c = p->unget;
+    p->unget = -1;
+    return c;
+  }
   int c = getb(p->bfile);
   if (c != '\r')
     return c;
@@ -2083,7 +2089,9 @@ ungetb_crlf(int c, BFILE *bp)
 {
   struct BFILE_crlf *p = (struct BFILE_crlf*)bp;
   CHECKBFILE(bp, getb_crlf);
-  ungetb(c, p->bfile);
+  if (p->unget >= 0)
+    ERR("ungetb_crlf");
+  p->unget = c;
 }
 
 void
@@ -2161,6 +2169,7 @@ add_crlf(BFILE *file)
   p->mets.setfilesizeb = setfilesizeb_crlf;
   p->mets.seekb = 0;
   p->bfile = file;
+  p->unget = -1;
   return (BFILE*)p;
 }
 #endif  /* WANT_CRLF */
