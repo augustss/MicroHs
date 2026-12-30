@@ -4346,7 +4346,8 @@ checkConstraints = do
         EApp (EApp (EVar eq) a) e | eq == identTypeEq -> mismatchError (getSLoc i) (a, e)
         _ -> do
           c <- head <$> niceTypes [t']
-          tcError (getSLoc i) $ missingInstance c
+          msg <- missingInstance t' c
+          tcError (getSLoc i) msg
 {-
       is <- gets instTable
       traceM $ "Cannot satisfy constraint: " ++ unlines (map (\ (xi, ii) -> show xi ++ ":\n  " ++ showInstInfo ii) (M.toList is))
@@ -4358,10 +4359,30 @@ checkConstraints = do
       traceM (show (length cs, length cs'))
 -}
 
-missingInstance :: EConstraint -> String
-missingInstance (EApp (EApp (EApp (EVar cls) (ELit _ (LStr fld))) rty) _)
-  | unIdent cls == nameSetField || unIdent cls == nameHasField = "record type " ++ showTypeUser rty ++ " has no field " ++ fld
-missingInstance c = "no instance for (" ++ showTypeUser c ++ ")"
+missingInstance :: EConstraint -> EConstraint -> T String
+missingInstance (EApp (EApp (EApp (EVar cls) (ELit _ (LStr fld))) rty) _) c@(EApp (EApp (EApp _ _) rty') _)
+  | unIdent cls == nameSetField || unIdent cls == nameHasField = do
+      rtyE <- expandSyn rty
+      dt <- gets dataTable
+      let constrs = case getAppM rtyE of
+                      Just (i, _) ->
+                        case M.lookup i dt of
+                          Just (Data _ cs _)   -> cs
+                          Just (Newtype _ k _) -> [k]
+                          _                    -> []
+                      Nothing -> []
+          hasFld = fld `elem` [ unIdent f | Constr _ _ _ _ (Right fs) <- constrs, (f, _) <- fs ]
+          largeRec = any (> largeRecordFieldLimit) [ length fs | Constr _ _ _ _ (Right fs) <- constrs ]
+      return $
+        if hasFld then
+          if unIdent cls == nameSetField && largeRec then
+            "cannot update field " ++ fld ++ " of large record type " ++ showTypeUser rty'
+            ++ " without a known type (more than " ++ show largeRecordFieldLimit ++ " fields)"
+          else
+            "no instance for (" ++ showTypeUser c ++ ")"
+        else
+          "record type " ++ showTypeUser rty' ++ " has no field " ++ fld
+missingInstance _ c = return $ "no instance for (" ++ showTypeUser c ++ ")"
 
 -- Add a type equality constraint.
 addEqConstraint :: SLoc -> EType -> EType -> T ()
