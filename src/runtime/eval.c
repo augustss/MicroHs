@@ -6297,20 +6297,6 @@ deref_weak_ptr(struct engine *eng, struct weak_ptr *wp)
   return new_ap(eng, combJust, wp->value);
 }
 
-void
-finalize_weak_ptr(struct engine *eng, struct weak_ptr *wp)
-{
-  NODEPTR final = wp->finalize;
-  wp->value = NIL_NODEPTR;
-  wp->key = NIL_NODEPTR;
-  if (is_NIL(final))
-    return;
-  wp->finalize = NIL_NODEPTR;
-  PUSH(final);
-  (void)evali(eng, TOP(0));
-  POP(1);
-}
-
 /**********************************************************/
 
 /* Throwing, e.g., a UserInterrupt exception, to the main thread
@@ -11981,10 +11967,20 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       GOPAIR(x);
     }
   case T_WKFINAL:
-    CHECK(2);
-    finalize_weak_ptr(eng, evalweak(eng, STKARG(0)));
-    POPN(2);
-    GOPAIRUNIT;
+    {
+      CHECK(2);
+      struct weak_ptr *wp = evalweak(eng, STKARG(0));
+      NODEPTR final = wp->finalize;
+      wp->value = NIL_NODEPTR;
+      wp->key = NIL_NODEPTR;
+      wp->finalize = NIL_NODEPTR;
+      POPN(2);
+      if (is_NIL(final))
+        GOPAIRUNIT;
+      /* Tail-evaluate finalizer directly (no nested evali) so preemption/JIT/MVar
+       * cannot discard the rest of the finalizer. */
+      GOIND(final);
+    }
 
 
   case T_RNF:
@@ -12323,23 +12319,29 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
   case T_FPFINALIZE:
     {
       CHECK(2);
-      struct forptr *xfp = evalforptr(eng, STKARG(0));
-      struct final *fin = xfp->finalizer;
-      bool found;
-      do {
-        found = false;
-        for (struct weak_ptr *wp = eng->allweaks; wp; wp = wp->next) {
-          if (is_NIL(wp->key))
-            continue;
-          NODEPTR k = indir(&wp->key);
-          if (get_XTAG(k) == D_FORPTR && FORPTR(k)->finalizer == fin &&
-              !is_NIL(wp->finalize)) {
-            finalize_weak_ptr(eng, wp);
-            found = true;
-            break;
-          }
+      (void)evalforptr(eng, STKARG(0));
+      GCCHECK(3);
+      NODEPTR fp_node = indir(&STKARG(0));
+      struct final *fin = FORPTR(fp_node)->finalizer;
+      for (struct weak_ptr *wp = eng->allweaks; wp; wp = wp->next) {
+        if (is_NIL(wp->key))
+          continue;
+        NODEPTR k = indir(&wp->key);
+        if (get_XTAG(k) == D_FORPTR && FORPTR(k)->finalizer == fin &&
+            !is_NIL(wp->finalize)) {
+          NODEPTR final = wp->finalize;
+          wp->value = NIL_NODEPTR;
+          wp->key = NIL_NODEPTR;
+          wp->finalize = NIL_NODEPTR;
+          /* Run finalizer directly in the evaluator (no nested evali) and then
+           * re-enter T_FPFINALIZE for any remaining Haskell and C finalizers:
+           *   final (K (T_FPFINALIZE fp_node))  -->  T_FPFINALIZE fp_node w */
+          NODEPTR next = new_ap(eng, mk_TAG(T_FPFINALIZE), fp_node);
+          NODEPTR cont = new_ap(eng, combK, next);
+          POPN(2);
+          GOAP(final, cont);
         }
-      } while (found);
+      }
       run_c_finalizers(fin);
       POPN(2);
       GOPAIRUNIT;
