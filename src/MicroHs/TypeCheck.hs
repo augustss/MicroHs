@@ -1641,22 +1641,16 @@ tcDefsValue adefs = do
   -- Gather up all type signatures, and put them in the environment.
   -- Definitions with no type signature will be missing.
   mapM_ addValueType adefs
-  defs <- concat<$> mapM (dsPatBind <=< dsEFieldsBind) adefs
-  let sccs = fst $ sccDefs defs
-      tcSCC (AcyclicSCC d@Pattern{}) = tcPatSyn d
-      tcSCC (AcyclicSCC d) = tInferDefs [d]
-      tcSCC (CyclicSCC ds) = tInferDefs ds
-  --traceM $ "tcDefsValue: unsigned=" ++ show unsigned
-  -- type infer and enter each SCC in the symbol table
-  -- return inferred Sign
-  signDefs <- mapM tcSCC sccs
+  defs <- concat <$> mapM (dsPatBind <=< dsEFieldsBind) adefs
+  let (sccs, otherDefs) = sccDefs defs
+  signDefs <- tInferDefs sccs otherDefs
   defs' <- concat <$> mapM expandPatSyn defs
 --  traceM $ "tcDefsValue: ------------ expandPatSyn"
 --  traceM $ showEDefs defs'
 --  tcTrace $ "tcDefsValue: ------------ check"
   --  type check all definitions (the inferred ones will be rechecked)
   defs'' <- mapM (\ d -> do { tcReset; tcDefValue d}) defs'
-  let defs''' = concat signDefs ++ defs''
+  let defs''' = signDefs ++ defs''
 --  traceM $ "tcDefsValue: ------------ done"
 --  traceM $ showEDefs defs'''
   pure defs'''
@@ -1681,57 +1675,60 @@ sccDefs defs =
               node _ = undefined
   in  (sccs, signs)
 
--- Infer a type for a strongly connected component of definitions.
--- Enter the deduced types into the global symbol table and return
--- signatures with the deduced types.
-tInferDefs :: [EDef] -> T [EDef]
-tInferDefs fcns = do
---  traceM "tInferDefs"
+-- Type infer unsigned top-level bindings (treating the module like a
+-- group of local bindings so the monomorphism restriction and module-wide
+-- unification/defaulting work identically to local let/where bindings).
+tInferDefs :: [SCC EDef] -> [EDef] -> T [EDef]
+tInferDefs [] _ = pure []
+tInferDefs sccs otherDefs = do
   tcReset
-  -- Invent type variables for the definitions
-  xts <-
-       let f (Fcn i _)            = do t <- newUVar; pure [(i, t)]
-           f (Pattern (i, _) _ _) = do t <- newUVar; pure [(i, t)]
-           f _                    = impossible
-       in  concat <$> mapM f fcns
-  --tcTrace $ "tInferDefs: " ++ show (map fst xts)
-  -- Temporarily extend the local environment with the type variables
-  withExtVals xts $ do
-    -- Infer types for all the Fcns, ignore the new bodies.
-    -- The bodies will be re-typecked in tcDefsValues.
-    let tc (Fcn _ eqns) (_, t)   = do tcEqns False t eqns; return ()
-        tc (Pattern (i,_) _ _) _ = tcError (getSLoc i) "Cannot infer recursive pattern synonym types"
-        tc _ _ = impossible
-    zipWithM_ tc fcns xts
-  -- Solve constraints and default ambiguous type variables (not appearing
-  -- in the inferred types or multi-parameter constraints).
-  _ <- solveConstraints
-  xtsVs <- getMetaTyVars (map snd xts)
-  cs <- mapM (derefUVar . snd) =<< gets constraints
-  let mptcVs = metaTvs [ c | c <- cs, maybe True ((/= 1) . length . snd) (getAppM c) ]
-      ambigVs = (metaTvs cs \\ xtsVs) \\ mptcVs
-  mapM_ defaultOneTyVar ambigVs
-  -- Get the unsolved constraints
-  ctx <- getUnsolved
-  -- For each definition, quantify over the free meta variables, and include
-  -- context mentioning them (transitively).
-  let closeCtx vs = go vs ctx []
-        where go cur rest acc =
-                case partition (\ c -> not (null (cur `intersect` metaTvs [c]))) rest of
-                  ([], _)     -> acc
-                  (hit, rem') -> go (cur `union` metaTvs hit) rem' (acc ++ hit)
-      genTop :: (Ident, EType) -> T EDef
-      genTop (i, t) = do
-        t' <- derefUVar t
-        let vs = metaTvs [t']
-            ctx' = closeCtx vs
-            t'' = addConstraints ctx' t'
-            vs' = metaTvs [t'']
-        t''' <- quantify vs' t''
-        --tcTrace $ "tInferDefs: " ++ showIdent i ++ " :: " ++ showEType t'''
-        extValQTop i t'''
-        return $ Sign [i] t'''
-  mapM genTop xts
+  let sccElems (AcyclicSCC d) = [d]
+      sccElems (CyclicSCC ds) = ds
+      tcTopSCC (AcyclicSCC d@Pattern{}) = do
+        cs <- gets constraints
+        putConstraints []
+        res <- tcPatSyn d
+        putConstraints cs
+        return res
+      tcTopSCC (AcyclicSCC d) = do _ <- tcBindGrp' True [d]; return []
+      tcTopSCC (CyclicSCC ds) =
+        case [ i | Pattern (i, _) _ _ <- ds ] of
+          i : _ -> tcError (getSLoc i) "Cannot infer recursive pattern synonym types"
+          []    -> do _ <- tcBindGrp' True ds; return []
+      unsignFcns = [ i | scc <- sccs, Fcn i _ <- sccElems scc ]
+  patSigns <- concat <$> mapM tcTopSCC sccs
+  -- If any unsigned binding still has open (monomorphic) meta-tyvars,
+  -- check signed definitions that mention them so usages across the
+  -- module unify them before defaulting.
+  let hasOpenTv i = do
+        (_, t) <- tLookupV i
+        not . null <$> getMetaTyVars [t]
+  openFcns <- filterM hasOpenTv unsignFcns
+  unless (null openFcns) $ do
+    mn <- gets moduleName
+    let openSet = M.fromList [ (i, ()) | i <- openFcns ++ map (qualIdent mn) openFcns ]
+        mentionsOpen = any (isJust . (`M.lookup` openSet))
+        tcOther (Fcn i eqns) | mentionsOpen (allVarsEqns eqns) = do
+          (_, tt) <- tLookup "type signature" i
+          void $ tcEqns False tt eqns
+        tcOther (ForExp _ _ e t) | mentionsOpen (allVarsExpr e) =
+          void $ tInferExpr (ESign e t)
+        tcOther _ = return ()
+    mapM_ tcOther otherDefs
+  _ <- solveAndDefault True (return ())
+  checkConstraints
+  fcnSigns <- forM unsignFcns $ \ i -> do
+    (_, t) <- tLookupV i
+    t' <- derefUVar t
+    case freeTyVars [t'] of
+      v : _ -> tcError (getSLoc i) $ "Cannot unify rigid type variable " ++ showIdent v ++ " with top-level " ++ showIdent i
+      [] -> do
+        t'' <- quantify (metaTvs [t']) t'
+        return (i, t'')
+  -- Remove temporary local entries while preserving globals added by tcPatSyn.
+  putValueTable . stClearLcl =<< gets valueTable
+  mapM_ (uncurry extValQTop) fcnSigns
+  return $ patSigns ++ [ Sign [i] t | (i, t) <- fcnSigns ]
 
 getUnsolved :: T [EConstraint]
 getUnsolved = do
@@ -2438,8 +2435,9 @@ isLabel i = do
   env <- gets valueTable
   case stLookup "" i env of
     Left _ -> return True  --
-    Right (Entry e t) ->
-      return $ isGetExpr e || countArrows t == 0
+    Right (Entry e t) -> do
+      t' <- derefUVar t
+      return $ isGetExpr e || countArrows t' == 0
 
 isGetExpr :: Expr -> Bool
 isGetExpr (EVar g) = (getPrefix ++ ".") `isInfixOf` unIdent g
@@ -2662,9 +2660,6 @@ dsPatBind b = return [b]
 
 patBindPrefix :: String
 patBindPrefix = "pb"
-
-isPatBindVar :: Ident -> Bool
-isPatBindVar = isPrefixIdent (patBindPrefix ++ uniqIdentSep)
 
 getAts :: EPat -> ([Ident], EPat)
 getAts (EAt x p) = (x:xs, p') where (xs, p') = getAts p
@@ -3258,88 +3253,110 @@ tcBinds axbs ta =
     ta (concat (nbs : nbss))
 
 tcBindGrp :: SCC EBind -> T [EBind]
-tcBindGrp (AcyclicSCC d) = tcBindGrp' [d]
-tcBindGrp (CyclicSCC ds) = tcBindGrp' ds
+tcBindGrp (AcyclicSCC d) = tcBindGrp' False [d]
+tcBindGrp (CyclicSCC ds) = tcBindGrp' False ds
 
-tcBindGrp' :: [EBind] -> T [EBind]
-tcBindGrp' bs = do
+-- Extend the local value table with inferred/temporary types for a binding group.
+-- For top-level bindings (isTop = True), enter both the unqualified and
+-- module-qualified names so qualified references within the module resolve
+-- to the temporary entries until tInferDefs moves them to the global table.
+extGroupVals :: Bool -> [(Ident, EType)] -> T ()
+extGroupVals False xs = extVals xs
+extGroupVals True xs = do
+  mn <- gets moduleName
+  mapM_ (\ (i, t) -> do extVal i t; extVal (qualIdent mn i) t) xs
+
+tcBindGrp' :: Bool -> [EBind] -> T [EBind]
+tcBindGrp' isTop bs = do
 --  traceM $ "tcBindGrp start: " ++ show (getSLoc bs, bs)
   let def (Fcn i _) = do t <- newUVar; return (i, t)
       def d = impossiblePP d
   oldState <- get
   xts <- mapM def bs                    -- add temporary types
-  extVals xts                           -- Extend the symbol table with the temporary types.
-                                        -- These will be removed by the 'withExtVals' in 'tcBinds'
+  extGroupVals isTop xts                -- Extend the symbol table with the temporary types.
+                                        -- These will be removed by 'withExtVals' in 'tcBinds' or 'stClearLcl' in 'tInferDefs'.
   bs' <- mapM tcBind bs                 -- type check bindings
-  -- The contorted nested ifs are for efficiency.
-  --   first test for monomorphism restriction (cheap),
-  --   next test if there are any new type variables in the return type (a little more expensive),
-  --   finally test for type variables in the environment (expensive).
-  -- Ensure pattern bindings are not polymorphic
-  let isDsPatBind (Fcn i _) = isPatBindVar i
-      isDsPatBind _ = False
-  if any isDsPatBind bs' then do
-     return bs'
+  when isTop $ do
+    _ <- solveConstraints
+    -- Default ambiguous internal meta-tyvars introduced by this SCC
+    -- (not appearing in the inferred types, outer env, or multi-parameter constraints).
+    let u0 = unique oldState
+    xtsVs <- getMetaTyVars (map snd xts)
+    envvs0 <- getMetaTyVars (getEnvTypes' oldState)
+    cs0 <- mapM (derefUVar . snd) =<< gets constraints
+    let mptcVs = metaTvs [ c | c <- cs0, maybe True ((/= 1) . length . snd) (getAppM c) ]
+        ambigVs = filter (>= u0) ((metaTvs cs0 \\ (xtsVs ++ envvs0)) \\ mptcVs)
+    mapM_ defaultOneTyVar ambigVs
+  fvs <- getMetaTyVars (map snd xts)    -- all unification variables used in return type
+  let u = unique oldState               -- first of the new type variables
+      qvs = filter (>= u) fvs           -- variables introduced for the group that can be quantified
+--  traceM $ "tcBindGrp: " ++ show (bs', ts', qvs)
+  if null qvs then                      -- no variables to generalize
+    return bs'
    else do
-    fvs <- getMetaTyVars (map snd xts)  -- all unification variables used in return type
-    let u = unique oldState             -- first of the new type variables
-        qvs = filter (>= u) fvs         -- variables introduced for the group that can be quantified
---    traceM $ "tcBindGrp: " ++ show (bs', ts', qvs)
-    if null qvs then                    -- no variables to generalize
+    let envts = getEnvTypes' oldState   -- types in scope outside the group
+             ++ [ t | Entry t _ <- stElemsLcl (typeTable oldState) ]
+    envvs <- getMetaTyVars envts        -- all unification variables in the environment
+    let qvs' = qvs \\ envvs
+    if null qvs' then                   -- no variables to generalize
       return bs'
      else do
-      let envts = getEnvTypes' oldState -- types in scope outside the group
-               ++ [ t | Entry t _ <- stElemsLcl (typeTable oldState) ]
-      envvs <- getMetaTyVars envts      -- all unification variables in the environment
-      let qvs' = qvs \\ envvs
-      if null qvs' then                 -- no variables to generalize
+      -- Generalize
+      cs <- mapM (derefUVar . snd) =<< gets constraints
+      let closeCtx vs cs0 = go vs cs0 []
+            where go cur rest acc =
+                    case partition (\ c -> not (null (cur `intersect` metaTvs [c]))) rest of
+                      ([], _)     -> acc
+                      (hit, rem') -> go (cur `union` metaTvs hit) rem' (acc ++ hit)
+      -- find constraints involving the local tyvars
+      ctx <- pruneSuperClasses $
+             if isTop then closeCtx qvs' cs
+             else filter (\ c -> not $ null $ intersect qvs' (metaTvs [c])) cs
+      let qvs'' = if isTop then qvs' `union` filter (\ v -> v >= u && v `notElem` envvs) (metaTvs ctx)
+                  else qvs'
+          badCtx ct = (not isTop && maybe True ((/= 1) . length . snd) (getAppM ct))
+                   || any (`notElem` qvs'') (metaTvs [ct])
+      if any badCtx ctx ||              -- temporary workaround for
+         -- Monomorphism restriction: overloaded non-function bind stays monomorphic.
+         -- Desugared pattern bindings (pb$N) have no LHS args so isSynFcn is False,
+         -- keeping overloaded pattern bindings monomorphic (and shared) under MR
+         -- while allowing unconstrained polymorphic pattern bindings to generalize.
+         (not (null ctx) && not (all isSynFcn bs')) then
         return bs'
        else do
-       -- Generalize
-       cs <- mapM (derefUVar . snd) =<< gets constraints
-       -- find constraints involving the local tyvars
-       ctx <- pruneSuperClasses $
-              filter (\ c -> not $ null $ intersect qvs' (metaTvs [c])) cs
-       let badCtx ct = maybe True ((/= 1) . length . snd) (getAppM ct)
-                    || any (`notElem` qvs') (metaTvs [ct])
-       if any badCtx ctx ||       -- temporary workaround for
-          -- Overloaded bind: fallback to monomorphic behavior
-          not (null ctx) && not (all isSynFcn bs') then
-         return bs'
-        else do
---        traceM $ "tcBindGrp: u=" ++ show u ++ " xts=" ++ show xts ++ " ts'=" ++ show ts' ++ " cs=" ++ show cs
---        sub <- gets uvarSubst
---        traceM $ "  subst=" ++ show (WM.toList sub)
+--      traceM $ "tcBindGrp: u=" ++ show u ++ " xts=" ++ show xts ++ " ts'=" ++ show ts' ++ " cs=" ++ show cs
+--      sub <- gets uvarSubst
+--      traceM $ "  subst=" ++ show (WM.toList sub)
         -- Compute actual type signatures.
-        -- Pattern bindings are treated specially.  A binding
-        --   let (x, y) = foo z
-        -- is translated to
-        --   let pb$1 = foo z
-        --       x = case pb$1 of (x, y) -> x
-        --       y = case pb$1 of (x, y) -> y
-        -- It's importand that pb$1 is only evaluated once, so
-        -- we treat it as a mononorphic binding.
         let one (i, t) = do
-              t' <- (generalizeType (getSLoc i) qvs' . addConstraints ctx) =<< derefUVar t
+              t0 <- derefUVar t
+              t' <- if isTop then do
+                      let vs = metaTvs [t0] `intersect` qvs''
+                          ctx' = closeCtx vs ctx
+                          t1 = addConstraints ctx' t0
+                          vs' = metaTvs [t1] `intersect` qvs''
+                      quantify vs' t1
+                    else
+                      generalizeType (getSLoc i) qvs' (addConstraints ctx t0)
 --              traceM $ "tcBindGrp generalize " ++ show (i, t')
               return (i, t')
         rxts <- mapM one xts
---        traceM $ "tcBindGrp done: txts=" ++ show rxts
---        traceM $ "tcBindGrp done: bs'=" ++ show bs'
+--      traceM $ "tcBindGrp done: txts=" ++ show rxts
+--      traceM $ "tcBindGrp done: bs'=" ++ show bs'
         if null ctx then do
           -- There are no added constraints, so the results from tcBind are correct
---          traceM $ "tcBindGrp return"
-          extVals rxts                        -- add correct types to the symbol table
+--        traceM $ "tcBindGrp return"
+          extGroupVals isTop rxts             -- add correct types to the symbol table
           return bs'
          else do
           -- There are constraints, so we need to re-typecheck for dictionary insertion.
           -- Reset to state before type checking the group, but preserve uvarSubst
           -- and unique so outer unifications and meta-tyvars embedded in rxts remain
           -- valid and do not collide with freshly allocated meta-tyvars.
---          traceM $ "tcBindGrp redo"
+--        traceM $ "tcBindGrp redo"
           cur <- get
           put oldState{ uvarSubst = uvarSubst cur, unique = unique cur }
-          extVals rxts                        -- add correct types to the symbol table
+          extGroupVals isTop rxts             -- add correct types to the symbol table
           mapM tcBind bs                      -- and type check again
 
 -- Is this syntactically a function?

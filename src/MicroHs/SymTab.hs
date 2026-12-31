@@ -15,6 +15,7 @@ module MicroHs.SymTab(
   stKeysGlbU,
   stKeysU,
   stInsertLcl,
+  stClearLcl,
   mapMSymTab,
   getLocals,
   ) where
@@ -89,6 +90,9 @@ instance Pretty SymTab where
 
 getLocals :: SymTab -> [Ident]
 getLocals s = map fst (_lcl s)
+
+stClearLcl :: SymTab -> SymTab
+stClearLcl (SymTab _ ug qg) = SymTab [] ug qg
 
 mapMSymTab :: forall m . Monad m => (Entry -> m Entry) -> SymTab -> m SymTab
 mapMSymTab f (SymTab l ug qg) = do
