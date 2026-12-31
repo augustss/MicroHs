@@ -122,6 +122,7 @@ main = do
   TLIO.writeFile fn (TL.fromChunks [T.pack "hello ", T.pack "\955\n"])
   TLIO.appendFile fn (TL.pack "world\n")
   cAll <- TLIO.readFile fn
+  okAll <- return $! cAll == TL.pack "hello \955\nworld\n"
   (l1, l2) <- withFile fn ReadMode $ \ h -> do
     a <- TLIO.hGetLine h
     b <- TLIO.hGetLine h
@@ -131,7 +132,7 @@ main = do
     c <- TLIO.hGetContents h
     return $! c == TL.pack "line1\n"
   removePathForcibly fn
-  print (cAll == TL.pack "hello \955\nworld\n", l1 == TL.pack "hello \955", l2 == TL.pack "world", okLn)
+  print (okAll, l1 == TL.pack "hello \955", l2 == TL.pack "world", okLn)
 
   -- Data.Text.Foreign
   let tf1 = T.pack "a\8364\128512z"   -- 1 + 3 + 4 + 1 = 9 UTF-8 bytes

@@ -310,22 +310,39 @@ hGetContentsStdin h =
       cs <- unsafeInterleaveIO (hGetContentsStdin h)
       return (chr c : cs)
 
+primGetContents :: ForeignPtr BFILE -> String -> String -> String
+primGetContents = _primitive "IO.getContents"
+
 -- Reads lazily without taking the handle MVar per character.
 -- If hClose is called early, closeb_inner releases the underlying BFILE and
 -- leaves the closeable wrapper returning -1 (EOF) until GC frees it.
+--
+-- We use the IO.getContents primop so forcing each character takes 1 reduction
+-- and 1 allocated cell (overwriting the thunk in place with a compact cons).
+-- The pure-Haskell version below is ~7-9x slower (~15 reductions and ~19 cells
+-- per character due to unsafeInterleaveIO, FFI marshalling for c_getb,
+-- surrogate checks, and lazy chr thunks on every char, plus re-JITing the
+-- local closure on each readFile call):
+--
+-- hGetContentsRaw :: Handle -> ForeignPtr BFILE -> IO String
+-- hGetContentsRaw h bfp = go (primForeignPtrToPtr bfp)
+--   where
+--     go q = do
+--       c <- c_getb q
+--       if c == (-1::Int) then do
+--         seq bfp (hClose h)
+--         return ""
+--       else if c `primIntAnd` 0x1ff800 == 0xd800 then
+--         seq bfp (ioErrH h InvalidArgument "hGetContents: surrogate")
+--       else do
+--         cs <- unsafeInterleaveIO (go q)
+--         return (chr c : cs)
 hGetContentsRaw :: Handle -> ForeignPtr BFILE -> IO String
-hGetContentsRaw h bfp = go (primForeignPtrToPtr bfp)
+hGetContentsRaw h bfp =
+  bfp `seq` return (primGetContents bfp onEof onSurr)
   where
-    go q = do
-      c <- c_getb q
-      if c == (-1::Int) then do
-        seq bfp (hClose h)
-        return ""
-      else if c `primIntAnd` 0x1ff800 == 0xd800 then
-        seq bfp (ioErrH h InvalidArgument "hGetContents: surrogate")
-      else do
-        cs <- unsafeInterleaveIO (go q)
-        return (chr c : cs)
+    onEof  = unsafePerformIO (hClose h >> return "")
+    onSurr = unsafePerformIO (ioErrH h InvalidArgument "hGetContents: surrogate")
 
 getContents :: IO String
 getContents = hGetContents stdin

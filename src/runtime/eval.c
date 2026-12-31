@@ -1007,7 +1007,7 @@ enum node_tag { D_NONE,
                 T_IO_MKJITSTUB, T_IO_SETJITREF, T_IO_FFINODE, T_IO_PTRTONODE,
                 T_COMPILE,
                 T_IO_ENGINEID, T_IO_NEWENGINE, T_IO_SENDENGINE, T_IO_MAILBOX, T_IO_STDMVAR,
-                T_FPFINENV, T_FPFINALIZE, T_IO_TOUCH,
+                T_FPFINENV, T_FPFINALIZE, T_IO_TOUCH, T_IO_GETCONTENTS,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
 };
@@ -5855,6 +5855,7 @@ struct {
   { "IO.sendengine", T_IO_SENDENGINE, 3 },
   { "IO.mailbox", T_IO_MAILBOX, 1 },
   { "IO.stdmvar", T_IO_STDMVAR, 3 },
+  { "IO.getContents", T_IO_GETCONTENTS, 3 },
 #if WANT_INT64
   { "I+", T_ADD64, 2, T_ADD64 },
   { "I-", T_SUB64, 2, T_SUBR64 },
@@ -12987,6 +12988,25 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       MVAR(res) = eng->std_mvar[idx];
       POPN(3);
       GOPAIR(res);
+    }
+
+  case T_IO_GETCONTENTS:
+    {
+      if (eng->doing_rnf) rnf_abort(eng);
+      CHECK(3);                 /* arg0 = ForeignPtr BFILE, arg1 = onEof, arg2 = onSurr */
+      struct forptr *xfp = evalforptr(eng, STKARG(0));
+      GCCHECK(2);
+      int c = getb((BFILE *)xfp->payload.bs_array);
+      POPARG3;                  /* n = TOP(-1), z = onSurr, y = onEof, x = bfp */
+      if (c < 0)
+        GOIND(y);
+      if ((c & 0x1ff800) == 0xd800)
+        GOIND(z);
+      NODEPTR fn = TOP(-2);     /* (T_IO_GETCONTENTS bfp) onEof */
+      NODEPTR ch = mkInt(eng, c);
+      NODEPTR tail = new_ap(eng, fn, z);
+      set_COMPACT2(n, 1, ch, tail);
+      RET;
     }
 
   case T_IO_SETMASKINGSTATE:
