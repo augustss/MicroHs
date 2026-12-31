@@ -1353,6 +1353,7 @@ static const char *const jc_hname[] = {
   B(EVAL_UNBOX_SLOT) \
   B(UNBOX_EVALED_DIRECT)        /* reg := the unboxed value of slot a, which is evaluated */ \
   B(EVAL_UNBOX_DIRECT)          /* ditto, fast-path if already value of type ty, else evaluate and update */ \
+  B(EVAL_UNBOX_R0)              /* R0 := the unboxed value of R0 (fast-path if already value of type ty) */ \
   B(EVAL_UNBOX)                 /* R0 := the unboxed value of R0, after evaluating it */ \
   B(SAVE)                       /* save R0, the first operand (on C stack if reg == R0, else reg) */ \
   B(ARITH2_IMM)                 /* R0 := R0 op imm, for the primitive a */ \
@@ -1365,6 +1366,8 @@ static const char *const jc_hname[] = {
   B(ARR_WRITE)                  /* R0=ioarray*, reg/cstack=idx, stk[0]=val; pop val, (bounds-check -> l1); array[idx]:=val */ \
   B(BS_READ)                    /* R0=forptr*, reg/cstack=idx, a=kind; (bounds-check -> l1); R0 := unboxed elem[idx] */ \
   B(BS_WRITE)                   /* R0=forptr*, reg/cstack=idx, cstack=val, a=kind; (bounds-check -> l1); elem[idx]:=val */ \
+  B(PIO_ARR_READ)               /* R0=ioarray*, reg/cstack=idx; CHECK_RNF -> l2; (bounds-check -> l1); R0 := array[idx] */ \
+  B(PIO_BS_READ)                /* R0=forptr*, reg/cstack=idx, a=kind; CHECK_RNF -> l2; (bounds-check -> l1); R0 := elem[idx] */ \
   B(DIVIDE_BY_ZERO) \
   B(OVERFLOW) \
   B(CMP_OP)                     /* compare with the primitive a: */ \
@@ -1777,8 +1780,96 @@ jc_direct_ffi(struct jc_env *env, struct jc_exp *e, const struct ffi_entry **out
   return true;
 }
 
+static void
+jc_bs_kind_info(int kind, int *shift, int *mem_imm, int *val_ty)
+{
+  _Static_assert(sizeof(value_t) == 8 && sizeof(void *) == 8 && sizeof(HsFunPtr) == 8,
+                 "JIT BS.read/BS.write assumes 64-bit words and pointers");
+  switch (kind) {
+  case BSK_WORD8:  *shift = 0; *mem_imm =  1; *val_ty = JT_INT;    break;
+  case BSK_WORD16: *shift = 1; *mem_imm =  2; *val_ty = JT_INT;    break;
+  case BSK_WORD32: *shift = 2; *mem_imm =  4; *val_ty = JT_INT;    break;
+  case BSK_INT8:   *shift = 0; *mem_imm = -1; *val_ty = JT_INT;    break;
+  case BSK_INT16:  *shift = 1; *mem_imm = -2; *val_ty = JT_INT;    break;
+  case BSK_INT32:  *shift = 2; *mem_imm = -4; *val_ty = JT_INT;    break;
+  case BSK_WORD:   *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
+  case BSK_INT64:  *shift = 3; *mem_imm =  8; *val_ty = JT_INT64;  break;
+  case BSK_FLT32:  *shift = 2; *mem_imm =  4; *val_ty = JT_FLT;    break;
+  case BSK_DBL:    *shift = 3; *mem_imm =  8; *val_ty = JT_DBL;    break;
+  case BSK_PTR:    *shift = 3; *mem_imm =  8; *val_ty = JT_PTR;    break;
+  case BSK_FUNPTR: *shift = 3; *mem_imm =  8; *val_ty = JT_FUNPTR; break;
+  default:         *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
+  }
+}
+
+static bool
+jc_bs_kind_ok(int64_t kd)
+{
+  if (kd < 0 || kd > BSK_FUNPTR)
+    return false;
+#if !WANT_INT64
+  if (kd == BSK_INT64) return false;
+#endif
+#if !WANT_FLOAT32
+  if (kd == BSK_FLT32) return false;
+#endif
+#if !WANT_FLOAT64
+  if (kd == BSK_DBL) return false;
+#endif
+  return true;
+}
+
+/* Match IO.performIO (A.read arr idx) or IO.performIO (BS.read kind bs idx). */
+struct jc_pio_read {
+  bool is_bs;
+  int  bs_kind;
+  int  val_ty;                  /* for is_bs: unboxed result type */
+  struct jc_exp *arr;
+  struct jc_exp *idx;
+};
+
+static bool
+jc_match_pio_read(struct jc_exp *e, struct jc_pio_read *r)
+{
+  enum node_tag op;
+  struct jc_exp *inner;
+  if (!jc_prim1(e, &op, &inner) || op != T_IO_PERFORMIO)
+    return false;
+  int n;
+  struct jc_exp *h = jc_head(inner, &n);
+  if (h->kind != JE_PRIM)
+    return false;
+  enum node_tag t = jc_tag(h);
+  if (t == T_ARR_READ && n == 2) {
+    struct jc_exp **as = jc_args(inner, 2, 0);
+    if (r) {
+      r->is_bs   = false;
+      r->bs_kind = 0;
+      r->val_ty  = JT_INT;
+      r->arr     = as[0];
+      r->idx     = as[1];
+    }
+    return true;
+  }
+  if (t == T_BS_READ && n == 3) {
+    struct jc_exp **as = jc_args(inner, 3, 0);
+    if (as[0]->kind != JE_LIT || as[0]->ty != JT_INT || !jc_bs_kind_ok((int64_t)as[0]->bits))
+      return false;
+    if (r) {
+      int shift, mem_imm;
+      r->is_bs   = true;
+      r->bs_kind = (int)as[0]->bits;
+      jc_bs_kind_info(r->bs_kind, &shift, &mem_imm, &r->val_ty);
+      r->arr     = as[1];
+      r->idx     = as[2];
+    }
+    return true;
+  }
+  return false;
+}
+
 /* The type of an expression that jc_unboxed computes itself,
- * i.e., a literal, arithmetic, or a direct unsafe C call. */
+ * i.e., a literal, arithmetic, direct unsafe C call, or performIO (BS.read ...). */
 static bool
 jc_unboxed_ty(struct jc_env *env, struct jc_exp *e, int *ty)
 {
@@ -1799,6 +1890,13 @@ jc_unboxed_ty(struct jc_env *env, struct jc_exp *e, int *ty)
   }
   if (jc_direct_ffi(env, e, 0, 0, 0, ty))
     return true;
+  {
+    struct jc_pio_read pr;
+    if (jc_match_pio_read(e, &pr) && pr.is_bs) {
+      *ty = pr.val_ty;
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1952,6 +2050,11 @@ jc_strict_in(struct jc_env *env, int x, struct jc_exp *e)
         return false;
       }
     }
+    {
+      struct jc_pio_read pr;
+      if (jc_match_pio_read(e, &pr))
+        return jc_strict_in(env, x, pr.arr) || jc_strict_in(env, x, pr.idx);
+    }
     return jc_strict_in(env, x, e->a);
   case JE_CASE:
     if (jc_strict_in(env, x, e->a))
@@ -2040,45 +2143,6 @@ struct jc_arr_io {
   int w_var;
   struct jc_exp *body;
 };
-
-static void
-jc_bs_kind_info(int kind, int *shift, int *mem_imm, int *val_ty)
-{
-  _Static_assert(sizeof(value_t) == 8 && sizeof(void *) == 8 && sizeof(HsFunPtr) == 8,
-                 "JIT BS.read/BS.write assumes 64-bit words and pointers");
-  switch (kind) {
-  case BSK_WORD8:  *shift = 0; *mem_imm =  1; *val_ty = JT_INT;    break;
-  case BSK_WORD16: *shift = 1; *mem_imm =  2; *val_ty = JT_INT;    break;
-  case BSK_WORD32: *shift = 2; *mem_imm =  4; *val_ty = JT_INT;    break;
-  case BSK_INT8:   *shift = 0; *mem_imm = -1; *val_ty = JT_INT;    break;
-  case BSK_INT16:  *shift = 1; *mem_imm = -2; *val_ty = JT_INT;    break;
-  case BSK_INT32:  *shift = 2; *mem_imm = -4; *val_ty = JT_INT;    break;
-  case BSK_WORD:   *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
-  case BSK_INT64:  *shift = 3; *mem_imm =  8; *val_ty = JT_INT64;  break;
-  case BSK_FLT32:  *shift = 2; *mem_imm =  4; *val_ty = JT_FLT;    break;
-  case BSK_DBL:    *shift = 3; *mem_imm =  8; *val_ty = JT_DBL;    break;
-  case BSK_PTR:    *shift = 3; *mem_imm =  8; *val_ty = JT_PTR;    break;
-  case BSK_FUNPTR: *shift = 3; *mem_imm =  8; *val_ty = JT_FUNPTR; break;
-  default:         *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
-  }
-}
-
-static bool
-jc_bs_kind_ok(int64_t kd)
-{
-  if (kd < 0 || kd > BSK_FUNPTR)
-    return false;
-#if !WANT_INT64
-  if (kd == BSK_INT64) return false;
-#endif
-#if !WANT_FLOAT32
-  if (kd == BSK_FLT32) return false;
-#endif
-#if !WANT_FLOAT64
-  if (kd == BSK_DBL) return false;
-#endif
-  return true;
-}
 
 static bool
 jc_match_arr_io(struct jc_exp *e, struct jc_arr_io *m)
@@ -2279,9 +2343,13 @@ jc_has_tail_self_call(int self, int arity, struct jc_exp *e)
 /* Code generation.  arity is the number of arguments on the spine, which is
  * above the slots; it is 0 in a self loop, which has the arguments in slots. */
 
+enum jc_pio_mode { JPR_UNBOX, JPR_NODE, JPR_TAIL };
+
 static void jc_to_r0(int arity, int depth, struct jc_env *env, struct jc_exp *e);
 static void jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e);
 static struct jc_exp *jc_subst(int v, struct jc_exp *repl, struct jc_exp *e);
+static struct jc_env *jc_emit_pio_read(int arity, int depth, struct jc_env *env, struct jc_exp *e,
+                                       const struct jc_pio_read *pr, enum jc_pio_mode mode, int ty);
 
 static NORETURN void
 jc_unsupported(void)
@@ -2399,6 +2467,18 @@ jc_seq_arg(int arity, int depth, struct jc_env *env, struct jc_exp *x)
       b->l2 = depth;
       b->l3 = jc_cg.cpush;
       return jc_mark_evaluated(x->var, env);
+    }
+  }
+  {
+    struct jc_pio_read pr;
+    if (jc_match_pio_read(x, &pr)) {
+      if (pr.is_bs)
+        return jc_emit_pio_read(arity, depth, env, x, &pr, JPR_UNBOX, pr.val_ty);
+      env = jc_emit_pio_read(arity, depth, env, x, &pr, JPR_NODE, 0);
+      struct jc_block *se = jc_emit(JB_SEQ_EVAL);
+      se->a = depth;
+      se->b = jc_cg.cpush;
+      return env;
     }
   }
   jc_emit(JB_SEQ_ARG);
@@ -2687,6 +2767,11 @@ jc_unboxed_sd(int arity, int depth, struct jc_env *env, struct jc_exp *e, int ty
       jc_cg.cpush -= (n > 0 ? n - 1 : 0);
       return env;
     }
+  }
+  {
+    struct jc_pio_read pr;
+    if (jc_match_pio_read(e, &pr))
+      return jc_emit_pio_read(arity, depth, env, e, &pr, JPR_UNBOX, pr.is_bs ? pr.val_ty : ty);
   }
   jc_to_r0(arity, depth, env, e);
   k = jc_emit(JB_EVAL_UNBOX);
@@ -2991,6 +3076,70 @@ jc_tail_app(int arity, int depth, struct jc_env *env, struct jc_exp *e,
   }
 }
 
+/* Open-code IO.performIO (A.read arr idx) or IO.performIO (BS.read kind bs idx).
+ *   JPR_UNBOX: unboxed scalar of type ty in JR_R0 (BS.read, or A.read + EVAL_UNBOX_R0).
+ *   JPR_NODE:  NODEPTR in JR_R0 (!is_bs; for CASE scrutinee, strict LET1, or seq).
+ *   JPR_TAIL:  !is_bs in tail position (SETIND_REDEX + JH_TOP). */
+static struct jc_env *
+jc_emit_pio_read(int arity, int depth, struct jc_env *env, struct jc_exp *e,
+                 const struct jc_pio_read *pr, enum jc_pio_mode mode, int ty)
+{
+  env = jc_unboxed(arity, depth, env, pr->idx, JT_INT);
+  int idx_save_reg = (pr->arr->kind == JE_VAR && jc_is_evaluated(env, pr->arr->var)) ? JR_T2 : JR_R0;
+  jc_emit_r(JB_SAVE, idx_save_reg);
+  if (idx_save_reg == JR_R0)
+    jc_cg.cpush++;
+  env = jc_unboxed_sd(arity, depth, env, pr->arr, pr->is_bs ? JT_FORPTR : JT_ARR,
+                      idx_save_reg == JR_T2 ? 1 : 0);
+  if (idx_save_reg == JR_R0)
+    jc_cg.cpush--;
+  int lrnf = jc_fresh_lbl();
+  struct jc_block *k = jc_emit(pr->is_bs ? JB_PIO_BS_READ : JB_PIO_ARR_READ);
+  k->reg = (uint8_t)idx_save_reg;
+  k->a = pr->bs_kind;
+  k->l2 = lrnf;
+  jc_stub_l(JB_LABEL, lrnf);
+  struct jc_block *ra = jc_emit_to(&jc_cg.stubs, JB_RNF_ABORT);
+  ra->a = depth;
+  ra->b = jc_cg.cpush;
+  if (!pr->is_bs && mode == JPR_UNBOX) {
+    struct jc_block *eu = jc_emit(JB_EVAL_UNBOX_R0);
+    eu->ty = (uint8_t)ty;
+    eu->a = depth;
+    eu->b = jc_cg.cpush;
+  }
+#if WANT_BOUNDSCHECK
+  int lerr = jc_fresh_lbl();
+  k->l1 = lerr;
+  if (mode == JPR_TAIL) {
+    JC_STUB({
+        jc_emit_l(JB_LABEL, lerr);
+        jc_tail_app(arity, depth, env, e, JTK_TOP, 0, 0, NIL_NODEPTR);
+      });
+  } else {
+    int ldone = jc_fresh_lbl();
+    jc_emit_l(JB_LABEL, ldone);
+    JC_STUB({
+        jc_emit_l(JB_LABEL, lerr);
+        jc_to_r0(arity, depth, env, e);
+        if (mode == JPR_UNBOX) {
+          struct jc_block *eb = jc_emit(JB_EVAL_UNBOX);
+          eb->a = depth;
+          eb->b = jc_cg.cpush;
+        }
+        jc_emit_l(JB_JUMP, ldone);
+      });
+  }
+#else
+  (void)e;
+#endif
+  if (mode == JPR_TAIL) {
+    jc_emit_a(JB_SETIND_REDEX, depth + arity);
+    jc_emit_a(JB_TAIL_JUMP, JH_TOP);
+  }
+  return env;
+}
+
 /* The self loop of a function: its name, arity, and the label of the loop. */
 struct jc_loop { int self, arity, label; };
 
@@ -3155,26 +3304,46 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       }
     }
     jc_emit(JB_CASE_SCRUT);
-    jc_to_r0(arity, depth, env, e->a);
-    if (e->a->kind == JE_VAR) {
-      int lslow = jc_fresh_lbl();
-      int ldone = jc_fresh_lbl();
-      k = jc_emit(JB_EVAL_CONSTR);
-      k->l1 = lslow;
-      k->l2 = ldone;
-      jc_emit_l(JB_LABEL, ldone);
-      JC_STUB({
-          jc_emit_l(JB_LABEL, lslow);
-          struct jc_block *cs = jc_emit(JB_EVAL_CONSTR_SLOW);
-          cs->a = depth;
-          cs->b = jc_cg.cpush;
-          jc_emit_l(JB_JUMP, ldone);
-        });
-      env = jc_mark_evaluated(e->a->var, env);
-    } else {
-      k = jc_emit(JB_EVAL);
-      k->a = depth;
-      k->b = jc_cg.cpush;
+    {
+      struct jc_pio_read pr;
+      if (jc_match_pio_read(e->a, &pr) && !pr.is_bs) {
+        env = jc_emit_pio_read(arity, depth, env, e->a, &pr, JPR_NODE, 0);
+        int lslow = jc_fresh_lbl();
+        int ldone = jc_fresh_lbl();
+        k = jc_emit(JB_EVAL_CONSTR);
+        k->l1 = lslow;
+        k->l2 = ldone;
+        jc_emit_l(JB_LABEL, ldone);
+        JC_STUB({
+            jc_emit_l(JB_LABEL, lslow);
+            struct jc_block *cs = jc_emit(JB_EVAL_CONSTR_SLOW);
+            cs->a = depth;
+            cs->b = jc_cg.cpush;
+            jc_emit_l(JB_JUMP, ldone);
+          });
+      } else {
+        jc_to_r0(arity, depth, env, e->a);
+        if (e->a->kind == JE_VAR) {
+          int lslow = jc_fresh_lbl();
+          int ldone = jc_fresh_lbl();
+          k = jc_emit(JB_EVAL_CONSTR);
+          k->l1 = lslow;
+          k->l2 = ldone;
+          jc_emit_l(JB_LABEL, ldone);
+          JC_STUB({
+              jc_emit_l(JB_LABEL, lslow);
+              struct jc_block *cs = jc_emit(JB_EVAL_CONSTR_SLOW);
+              cs->a = depth;
+              cs->b = jc_cg.cpush;
+              jc_emit_l(JB_JUMP, ldone);
+            });
+          env = jc_mark_evaluated(e->a->var, env);
+        } else {
+          k = jc_emit(JB_EVAL);
+          k->a = depth;
+          k->b = jc_cg.cpush;
+        }
+      }
     }
     /* Fast path for list case (C_0_0 and C_1_2, no default): bit 1 of R0
      * distinguishes [] (virtual, bit 1 == 1) from (:) (compact ptr, bit 1 == 0). */
@@ -3306,10 +3475,18 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_cg.r0_var = e->var;
       jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, true), e->b);
     } else {
-      jc_emit(JB_LET1)->var = e->var;
-      jc_to_r0(arity, depth, env, e->a);
-      jc_emit_r(JB_PUSH, JR_R0);
-      jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, jc_is_whnf(e->a)), e->b);
+      struct jc_pio_read pr;
+      if (jc_match_pio_read(e->a, &pr) && !pr.is_bs && jc_strict_in(env, e->var, e->b)) {
+        jc_emit(JB_LET1)->var = e->var;
+        env = jc_emit_pio_read(arity, depth, env, e->a, &pr, JPR_NODE, 0);
+        jc_emit_r(JB_PUSH, JR_R0);
+        jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, false), e->b);
+      } else {
+        jc_emit(JB_LET1)->var = e->var;
+        jc_to_r0(arity, depth, env, e->a);
+        jc_emit_r(JB_PUSH, JR_R0);
+        jc_tail(loop, arity, depth + 1, jc_bind(env, e->var, JN_DIRECT, depth, jc_is_whnf(e->a)), e->b);
+      }
     }
     return;
 
@@ -3470,6 +3647,13 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       k->ty = (uint8_t)ty;
       jc_emit_a(JB_TAIL_JUMP, JH_RET);
       return;
+    }
+    {
+      struct jc_pio_read pr;
+      if (jc_match_pio_read(e, &pr) && !pr.is_bs) {
+        (void)jc_emit_pio_read(arity, depth, env, e, &pr, JPR_TAIL, 0);
+        return;
+      }
     }
     int n;
     struct jc_exp *h = jc_head(e, &n);
@@ -4073,6 +4257,23 @@ jc_expand(struct jc_block *b)
       I_LOAD(JR_R0, JR_R0, ARG_OFF);
     break;
   }
+  case JB_EVAL_UNBOX_R0: {
+    int lslow = jc_fresh_lbl();
+    int ldone = jc_fresh_lbl();
+    jc_i2imm(JI_TBNZW, JR_R0, 0, lslow, 1);
+    I_LOAD(JR_T1, JR_R0, 0);
+    if (ty == JT_INT)
+      I_CMP(JR_T1, JR_DINT);
+    else
+      I_CMPI(JR_T1, (int)MK_DATA_TAG(jc_tytag[ty]));
+    I_BCOND(JC_EQ, ldone);
+    I_LABEL(lslow);
+    int r_insn = jc_ninsns;
+    jc_x_jit_evala(r_insn, b->a, b->b, 0);
+    I_LABEL(ldone);
+    I_LOAD(JR_R0, JR_R0, ARG_OFF);
+    break;
+  }
   case JB_EVAL_UNBOX: {
     int r_insn = jc_ninsns;
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
@@ -4559,6 +4760,45 @@ jc_expand(struct jc_block *b)
     jc_i(JI_STOREM, JR_T2, JR_T0, 0, mem_imm < 0 ? -mem_imm : mem_imm);
     break;
   }
+  case JB_PIO_ARR_READ: {
+    _Static_assert(sizeof(NODEPTR) == 8, "JB_PIO_ARR_READ assumes 8-byte NODEPTR");
+    if (b->reg == JR_R0)
+      I_CPOP(JR_T0);
+    else
+      I_MOV(JR_T0, b->reg);
+    jc_i(JI_CHECK_RNF, 0, 0, 0, b->l2);
+#if WANT_BOUNDSCHECK
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct ioarray, size));
+    I_CMP(JR_T0, JR_T1);
+    I_BCOND(JC_HS, b->l1);
+#endif
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
+    I_LOAD(JR_R0, JR_T0, (int)offsetof(struct ioarray, array));
+    break;
+  }
+  case JB_PIO_BS_READ: {
+    int shift, mem_imm, val_ty;
+    jc_bs_kind_info(b->a, &shift, &mem_imm, &val_ty);
+    if (b->reg == JR_R0)
+      I_CPOP(JR_T0);
+    else
+      I_MOV(JR_T0, b->reg);
+    jc_i(JI_CHECK_RNF, 0, 0, 0, b->l2);
+#if WANT_BOUNDSCHECK
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct forptr, payload.bs_size));
+    if (shift > 0)
+      jc_i(JI_SHRI, JR_T1, JR_T1, 0, shift);
+    I_CMP(JR_T0, JR_T1);
+    I_BCOND(JC_HS, b->l1);
+#endif
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct forptr, payload.bs_array));
+    if (shift > 0)
+      jc_i(JI_SHLI, JR_T0, JR_T0, 0, shift);
+    I_OP3(JI_ADD, JR_T0, JR_T0, JR_T1);
+    jc_i(JI_LOADM, JR_R0, JR_T0, 0, mem_imm);
+    break;
+  }
   case JB_DIVIDE_BY_ZERO:
     if (a > 0)
       jc_x_set_redex_raise(a - 1, exn_dividebyzero, "exn_div0");
@@ -4667,6 +4907,9 @@ jc_pp_block(FILE *f, struct jc_block *b)
             b->l1 ? (b->op == JB_EVAL_UNBOX_ARG ? "ARG" : b->op == JB_EVAL_UNBOX_SLOT ? "SLOT" : "DIRECT") : name,
             jc_varname(b->var));
     break;
+  case JB_EVAL_UNBOX_R0:
+    fprintf(f, "%s_%s", name, jc_tyname[b->ty]);
+    break;
   case JB_SEQ_DIRECT:
   case JB_LET1: case JB_SELF_TAIL_CALL:
     fprintf(f, "%s %s", name, jc_varname(b->var));
@@ -4741,10 +4984,22 @@ jc_pp_block(FILE *f, struct jc_block *b)
   case JB_BS_WRITE:
     fprintf(f, "%s kind=%d err=L%d", name, b->a, b->l1);
     break;
+  case JB_PIO_ARR_READ:
+    fprintf(f, "%s rnf=L%d err=L%d", name, b->l2, b->l1);
+    break;
+  case JB_PIO_BS_READ:
+    fprintf(f, "%s kind=%d rnf=L%d err=L%d", name, b->a, b->l2, b->l1);
+    break;
 #else
   case JB_BS_READ:
   case JB_BS_WRITE:
     fprintf(f, "%s kind=%d", name, b->a);
+    break;
+  case JB_PIO_ARR_READ:
+    fprintf(f, "%s rnf=L%d", name, b->l2);
+    break;
+  case JB_PIO_BS_READ:
+    fprintf(f, "%s kind=%d rnf=L%d", name, b->a, b->l2);
     break;
 #endif
   default:
@@ -5361,6 +5616,41 @@ jc_app_cc(struct jc_exp *f, struct jc_exp *arg)
   return jc_app(f, arg);
 }
 
+/* Commute let/seq/small-case out of the index of IO.performIO (A.read/BS.read arr idx)
+ * when arr is an atom, avoiding lifting the index computation into a thunk. */
+static struct jc_exp *
+jc_pio_read_of(struct jc_exp *pio, struct jc_exp *inner_f, struct jc_exp *arr, struct jc_exp *idx)
+{
+  enum node_tag op;
+  struct jc_exp *sa, *sb;
+  if (idx->kind == JE_LET1 && !jc_has_fv(arr, idx->var)) {
+    jc_ncc++;
+    return jc_let(JE_LET1, idx->var, idx->a, jc_pio_read_of(pio, inner_f, arr, idx->b));
+  }
+  if (jc_prim2(idx, &op, &sa, &sb) && op == T_SEQ) {
+    jc_ncc++;
+    return jc_app(jc_app(idx->a->a, sa), jc_pio_read_of(pio, inner_f, arr, sb));
+  }
+  if (idx->kind == JE_CASE && idx->narms <= 4) {
+    bool captures = false;
+    for (int j = 0; j < idx->narms && !captures; j++)
+      captures = jc_arm_captures(&idx->arms[j], arr);
+    if (!captures) {
+      jc_ncc++;
+      struct jc_exp *r = jc_exp(JE_CASE);
+      *r = *idx;
+      r->arms = jc_alloc((size_t)(idx->narms + 1) * sizeof(struct jc_arm));
+      for (int j = 0; j < idx->narms; j++) {
+        r->arms[j] = idx->arms[j];
+        r->arms[j].rhs = jc_pio_read_of(pio, inner_f, arr, idx->arms[j].rhs);
+      }
+      r->b = idx->b ? jc_pio_read_of(pio, inner_f, arr, idx->b) : 0;
+      return r;
+    }
+  }
+  return jc_app(pio, jc_app(inner_f, idx));
+}
+
 /* The expression with its cases converted, innermost first, eliminating
  * redundant nested cases on variables whose constructor is already known. */
 static struct jc_exp *
@@ -5392,6 +5682,14 @@ jc_cc_kn(struct jc_exp *e, struct jc_known *kn)
       lam1->var = am.res_var;
       lam1->a = lam2;
       return jc_rebuild_arr_io(&am, am.arr, am.idx, am.val, am.world, lam1);
+    }
+    struct jc_pio_read pr;
+    if (jc_match_pio_read(r, &pr) && jc_is_atom(pr.arr)) {
+      enum node_tag sop;
+      struct jc_exp *sa, *sb;
+      if (pr.idx->kind == JE_LET1 || pr.idx->kind == JE_CASE ||
+          (jc_prim2(pr.idx, &sop, &sa, &sb) && sop == T_SEQ))
+        return jc_pio_read_of(r->a, r->b->a, pr.arr, pr.idx);
     }
     return r;
   }
@@ -6096,7 +6394,8 @@ jc_compile(void)
   if (jc_min_work > 0 && jc_nred < jc_min_work &&
       !(e->kind == JE_VAR && ndefs > 0 && defs[0].var == e->var) &&
       e->kind != JE_LETREC && jc_peel_lams(e, &body) > 0 &&
-      !jc_direct_ffi(0, body, 0, 0, 0, 0))
+      !jc_direct_ffi(0, body, 0, 0, 0, 0) &&
+      !jc_match_pio_read(body, 0))
     jc_fail("too small");
   /* What is compiled, before the lambda lifting makes functions of its parts. */
   if (jc_debug & JD_DECOMPILE)
