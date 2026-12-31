@@ -177,7 +177,7 @@ performSTM tlog act =
                            performSTM tlog cont 
     OrElse act1 act2 cont -> do           
                               orElseWithLog tlog -- adjust for left orElse
-                              resl <- performLeft tlog act1
+                              resl <- performLeftSafe tlog act1
                               case resl of
                                 Right a -> do
                                              orCommitWithLog tlog
@@ -191,7 +191,7 @@ performSTM tlog act =
     Throw e -> throwIO e
     Catch act1 h cont -> do
                            orElseWithLog tlog
-                           resl <- performLeft tlog act1
+                           resl <- performLeftSafe tlog act1
                            case resl of
                              Right a -> do
                                           orCommitWithLog tlog
@@ -204,6 +204,21 @@ performSTM tlog act =
                                           case fromException se of
                                             Just e  -> performSTM tlog (h e >>= cont)
                                             Nothing -> throwIO se
+
+-- Run an STM sub-transaction inside an orElse/catchSTM frame, converting
+-- synchronous exceptions (error, div-by-zero, throw, etc.) into Left (Just se)
+-- so nested frames unwind cleanly and catchSTM can handle them.
+-- RetryException and asynchronous exceptions still propagate out to atomically.
+performLeftSafe :: TLOG -> STM a -> IO (Either (Maybe SomeException) a)
+performLeftSafe tlog act =
+  catch (performLeft tlog act)
+        (\ (se :: SomeException) ->
+           case fromException se of
+             Just RetryException -> throwIO se
+             Nothing ->
+               case fromException se of
+                 Just (_ :: SomeAsyncException) -> throwIO se
+                 Nothing -> return (Left (Just se)))
 
 performLeft :: TLOG -> STM a -> IO (Either (Maybe SomeException) a)
 performLeft tlog act =
@@ -221,7 +236,7 @@ performLeft tlog act =
                            performLeft tlog cont
     OrElse act1 act2 cont -> do
                               orElseWithLog tlog
-                              resl <- performLeft tlog act1
+                              resl <- performLeftSafe tlog act1
                               case resl of
                                 Right a -> do
                                              orCommitWithLog tlog
@@ -235,7 +250,7 @@ performLeft tlog act =
     Throw e -> return (Left (Just (toException e)))
     Catch act1 h cont -> do
                            orElseWithLog tlog
-                           resl <- performLeft tlog act1
+                           resl <- performLeftSafe tlog act1
                            case resl of
                              Right a -> do
                                           orCommitWithLog tlog
