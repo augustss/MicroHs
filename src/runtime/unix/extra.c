@@ -559,7 +559,62 @@ get_file_atime(const char *path)
 #include <threads.h>
 #endif
 #include <pthread.h>
+#if WANT_SIGINT
 #include <signal.h>
+#if !defined(__EMSCRIPTEN__)
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+#endif
+
+static void
+mhs_atfork_child(void)
+{
+  sigset_t sigs;
+  sigemptyset(&sigs);
+  sigaddset(&sigs, SIGINT);
+  (void)pthread_sigmask(SIG_UNBLOCK, &sigs, NULL);
+}
+
+static void
+mhs_register_atfork(void)
+{
+  (void)pthread_atfork(NULL, NULL, mhs_atfork_child);
+}
+
+#if !defined(__EMSCRIPTEN__)
+/* Run a shell command like system(cmd), unblocking SIGINT in the child when
+ * called from a worker or child-engine thread where thread_create() blocked it. */
+static int
+mhs_unix_system(const char *cmd)
+{
+  sigset_t cur;
+  if (!cmd || pthread_sigmask(SIG_SETMASK, NULL, &cur) != 0 || !sigismember(&cur, SIGINT))
+    return system(cmd);
+  posix_spawnattr_t attr;
+  if (posix_spawnattr_init(&attr) != 0)
+    return -1;
+  sigdelset(&cur, SIGINT);
+  (void)posix_spawnattr_setsigmask(&attr, &cur);
+  (void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+  char *argv[4] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
+  pid_t pid;
+  int err = posix_spawn(&pid, "/bin/sh", NULL, &attr, argv, environ);
+  (void)posix_spawnattr_destroy(&attr);
+  if (err != 0) {
+    errno = err;
+    return -1;
+  }
+  int status;
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR)
+      return -1;
+  }
+  return status;
+}
+#define MHS_SYSTEM mhs_unix_system
+#endif  /* !__EMSCRIPTEN__ */
+#endif  /* WANT_SIGINT */
 
 struct thread_start {
   void (*fun)(void *);
@@ -587,7 +642,6 @@ thread_create(void (*fun)(void *), void *arg, size_t stack_size)
   struct thread_start *ts;
   pthread_attr_t attr;
   pthread_t thr;
-  sigset_t sigs, old;
   int r;
 
   ts = malloc(sizeof *ts);
@@ -601,18 +655,22 @@ thread_create(void (*fun)(void *), void *arg, size_t stack_size)
   }
   (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   (void)pthread_attr_setstacksize(&attr, stack_size); /* on failure the thread gets the default size */
-  /* The thread starts with the signal mask of its creator.  Block the signals
-   * meant for the process, so they are delivered to the thread that runs
-   * Haskell (SIGINT interrupts its poll()).  A fault stays with its thread. */
-  sigfillset(&sigs);
-  sigdelset(&sigs, SIGSEGV);
-  sigdelset(&sigs, SIGBUS);
-  sigdelset(&sigs, SIGFPE);
-  sigdelset(&sigs, SIGILL);
-  sigdelset(&sigs, SIGTRAP);
+#if WANT_SIGINT
+  /* Block only SIGINT in worker and child-engine threads so Ctrl-C is
+   * delivered to the main thread (interrupting its poll()).  Leave all other
+   * signals (SIGTERM, SIGPIPE, etc.) unblocked so foreign calls and
+   * subprocesses inherit the normal signal mask. */
+  static pthread_once_t atfork_once = PTHREAD_ONCE_INIT;
+  (void)pthread_once(&atfork_once, mhs_register_atfork);
+  sigset_t sigs, old;
+  sigemptyset(&sigs);
+  sigaddset(&sigs, SIGINT);
   (void)pthread_sigmask(SIG_BLOCK, &sigs, &old);
+#endif
   r = pthread_create(&thr, &attr, thread_main, ts);
+#if WANT_SIGINT
   (void)pthread_sigmask(SIG_SETMASK, &old, 0);
+#endif
   (void)pthread_attr_destroy(&attr);
   if (r != 0)
     free(ts);

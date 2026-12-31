@@ -16580,7 +16580,11 @@ mhs_system(struct engine *eng, int s)
   char *cmd = mhs_to_Ptr(eng, s, 0);
   eng->num_system++;
   uvalue_t t0 = GETTIMEMICRO();
+#if defined(MHS_SYSTEM)
+  int r = MHS_SYSTEM(cmd);
+#else
   int r = system(cmd);
+#endif
   eng->sys_micros += (uvalue_t)(GETTIMEMICRO() - t0);
   return mhs_from_Int(eng, s, 1, r);
 }
