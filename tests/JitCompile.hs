@@ -580,6 +580,36 @@ testShareLoop f = do
 tryArith :: a -> IO (Either ArithException a)
 tryArith x = try (evaluate x)
 
+bitOpsInt :: Int -> (Int, Int, Int)
+bitOpsInt x = (countLeadingZeros x, countTrailingZeros x, popCount x)
+
+bitOpsWord :: Word -> (Int, Int, Int)
+bitOpsWord x = (countLeadingZeros x, countTrailingZeros x, popCount x)
+
+bitOpsI64 :: Int64 -> (Int, Int, Int)
+bitOpsI64 x = (countLeadingZeros x, countTrailingZeros x, popCount x)
+
+bitOpsW64 :: Word64 -> (Int, Int, Int)
+bitOpsW64 x = (countLeadingZeros x, countTrailingZeros x, popCount x)
+
+testBitOps :: IO ()
+testBitOps = do
+  let is  = [0, 1, 2, 3, -1, minBound, maxBound, 0x100, 0x55555555] :: [Int]
+      ws  = [0, 1, 2, 3, maxBound, 0x80000000, 0x100, 0xaaaaaaaa] :: [Word]
+      i64 = [0, 1, 2, -1, minBound, maxBound, 0x0123456789abcdef, 0x0010000000000000] :: [Int64]
+      w64 = [0, 1, 2, maxBound, 0x8000000000000000, 0xfedcba9876543210, 0x0000000100000000] :: [Word64]
+  _ <- evaluate (bitOpsInt 1 `seq` bitOpsWord 1 `seq` bitOpsI64 1 `seq` bitOpsW64 1)
+  let cI   = compile bitOpsInt
+      cW   = compile bitOpsWord
+      cI64 = compile bitOpsI64
+      cW64 = compile bitOpsW64
+  print ( map cI is == map bitOpsInt is
+        , map cW ws == map bitOpsWord ws
+        , map cI64 i64 == map bitOpsI64 i64
+        , map cW64 w64 == map bitOpsW64 w64
+        )
+  print (cI64 0, cI64 (-1), cI64 0x0123456789abcdef, cW64 0x0000000100000000)
+
 testDivs :: (Int -> Int -> Int) -> (Int -> Int -> Int) -> (Word -> Word -> Word) ->
             (Int64 -> Int64 -> Int64) -> (Int64 -> Int64 -> Int64) -> (Word64 -> Word64 -> Word64) -> IO ()
 testDivs dI rI dW dI64 rI64 dW64 = do
@@ -781,6 +811,8 @@ main = do
   testJoinAndSeq
   -- Strict constructor wrapper beta-reduction and strictness ordering.
   testStrictCon
+  -- Bit-counting primops (T_CLZ, T_CTZ, T_POPCOUNT, and 64-bit variants).
+  testBitOps
   -- A compiled loop is preempted.
   spin' <- compileIO spinTo
   tid <- forkIO (void (evaluate (spin' (-1) 0)))

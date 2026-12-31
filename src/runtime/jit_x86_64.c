@@ -77,7 +77,7 @@ static const struct { uint8_t code; const char *name; } ja_cond[JC_NUMCOND] = {
 
 #define JA_TXT      96          /* max text length of one machine instruction */
 #define JA_MAXLINES 24          /* max machine instructions per jc_insn */
-#define JA_MAXBYTES 96          /* max bytes per jc_insn */
+#define JA_MAXBYTES 112         /* max bytes per jc_insn */
 
 static const char *
 ja_regname(int r)
@@ -722,6 +722,79 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
     xa_b(b, 0xF7);
     xa_modrm_reg(b, i->op == JI_NEG ? 3 : 2, a);
     xa_end(b, "%s %s", i->op == JI_NEG ? "neg" : "not", xa_r64[a]);
+    return;
+
+  case JI_CLZ:
+    /* bsr sets ZF=1 iff rb==0; 127^63 == 64, and k^63 == 63-k for k in 0..63. */
+    xa_begin(b);
+    xa_b(b, 0xBA);
+    xa_u32(b, 127);
+    xa_end(b, "mov edx, 127");
+    xa_begin(b);
+    xa_rex(b, true, a, 0, rb);
+    xa_b(b, 0x0F);
+    xa_b(b, 0xBD);
+    xa_modrm_reg(b, a, rb);
+    xa_end(b, "bsr %s, %s", xa_r64[a], xa_r64[rb]);
+    xa_begin(b);
+    xa_rex(b, true, a, 0, XA_RDX);
+    xa_b(b, 0x0F);
+    xa_b(b, 0x44);
+    xa_modrm_reg(b, a, XA_RDX);
+    xa_end(b, "cmove %s, rdx", xa_r64[a]);
+    xa_alu64_ri(b, 6, "xor", a, 63);
+    return;
+
+  case JI_CTZ:
+    xa_begin(b);
+    xa_b(b, 0xBA);
+    xa_u32(b, 64);
+    xa_end(b, "mov edx, 64");
+    xa_begin(b);
+    xa_rex(b, true, a, 0, rb);
+    xa_b(b, 0x0F);
+    xa_b(b, 0xBC);
+    xa_modrm_reg(b, a, rb);
+    xa_end(b, "bsf %s, %s", xa_r64[a], xa_r64[rb]);
+    xa_begin(b);
+    xa_rex(b, true, a, 0, XA_RDX);
+    xa_b(b, 0x0F);
+    xa_b(b, 0x44);
+    xa_modrm_reg(b, a, XA_RDX);
+    xa_end(b, "cmove %s, rdx", xa_r64[a]);
+    return;
+
+  case JI_POPCNT:
+#if defined(__POPCNT__)
+    xa_begin(b);
+    xa_b(b, 0xF3);
+    xa_rex(b, true, a, 0, rb);
+    xa_b(b, 0x0F);
+    xa_b(b, 0xB8);
+    xa_modrm_reg(b, a, rb);
+    xa_end(b, "popcnt %s, %s", xa_r64[a], xa_r64[rb]);
+#else
+    xa_mov64(b, a, rb);
+    xa_mov64(b, XA_RDX, a);
+    xa_shift_imm(b, true, 5, "shr", XA_RDX, 1);
+    xa_begin(b); xa_b(b, 0x48); xa_b(b, 0xB9); xa_u64(b, 0x5555555555555555ULL); xa_end(b, "movabs rcx, 0x5555555555555555");
+    xa_alu64_rr(b, 0x21, "and", XA_RDX, XA_RCX);
+    xa_alu64_rr(b, 0x29, "sub", a, XA_RDX);
+    xa_begin(b); xa_b(b, 0x48); xa_b(b, 0xB9); xa_u64(b, 0x3333333333333333ULL); xa_end(b, "movabs rcx, 0x3333333333333333");
+    xa_mov64(b, XA_RDX, a);
+    xa_alu64_rr(b, 0x21, "and", a, XA_RCX);
+    xa_shift_imm(b, true, 5, "shr", XA_RDX, 2);
+    xa_alu64_rr(b, 0x21, "and", XA_RDX, XA_RCX);
+    xa_alu64_rr(b, 0x01, "add", a, XA_RDX);
+    xa_mov64(b, XA_RDX, a);
+    xa_shift_imm(b, true, 5, "shr", XA_RDX, 4);
+    xa_alu64_rr(b, 0x01, "add", a, XA_RDX);
+    xa_begin(b); xa_b(b, 0x48); xa_b(b, 0xB9); xa_u64(b, 0x0f0f0f0f0f0f0f0fULL); xa_end(b, "movabs rcx, 0x0f0f0f0f0f0f0f0f");
+    xa_alu64_rr(b, 0x21, "and", a, XA_RCX);
+    xa_begin(b); xa_b(b, 0x48); xa_b(b, 0xB9); xa_u64(b, 0x0101010101010101ULL); xa_end(b, "movabs rcx, 0x0101010101010101");
+    xa_imul64_rr(b, a, XA_RCX);
+    xa_shift_imm(b, true, 5, "shr", a, 56);
+#endif
     return;
 
   case JI_ADDI:

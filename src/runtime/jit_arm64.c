@@ -307,6 +307,30 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     w = 0xAA2003E0 | (b << 16) | a;
     TXT("mvn x%u, x%u", a, b);
     break;
+  case JI_CLZ:
+    w = 0xDAC01000u | (b << 5) | a;
+    TXT("clz x%u, x%u", a, b);
+    break;
+  case JI_CTZ:
+    ws[0] = 0xDAC00000u | (b << 5) | a;
+    ws[1] = 0xDAC01000u | (a << 5) | a;
+    if (txt) {
+      snprintf(txt[0], JA_TXT, "rbit x%u, x%u", a, b);
+      snprintf(txt[1], JA_TXT, "clz x%u, x%u", a, a);
+    }
+    return 2;
+  case JI_POPCNT:
+    ws[0] = 0x9E670000u | (b << 5);
+    ws[1] = 0x0E205800u;
+    ws[2] = 0x0E31B800u;
+    ws[3] = 0x9E660000u | a;
+    if (txt) {
+      snprintf(txt[0], JA_TXT, "fmov d0, x%u", b);
+      snprintf(txt[1], JA_TXT, "cnt v0.8b, v0.8b");
+      snprintf(txt[2], JA_TXT, "addv b0, v0.8b");
+      snprintf(txt[3], JA_TXT, "fmov x%u, d0", a);
+    }
+    return 4;
   case JI_ADDI:
     RANGE(i->imm >= 0 && i->imm < 4096);
     w = 0x91000000 | (imm << 10) | (b << 5) | a;

@@ -164,6 +164,7 @@ enum jc_iop {
   JI_SHL, JI_SHR, JI_SAR,       /* a := b op c */
   JI_MSUB,                      /* a := d - b * c */
   JI_NEG, JI_NOT,               /* a := op b */
+  JI_CLZ, JI_CTZ, JI_POPCNT,    /* a := clz/ctz/popcount of 64-bit b */
   JI_ADDI, JI_SUBI,             /* a := b op imm */
   JI_SHLI, JI_SHRI, JI_SARI,    /* a := b shift imm (1..63) */
   JI_CMP,                       /* compare a and b */
@@ -1161,8 +1162,14 @@ jc_prim(enum node_tag t)
 
   case T_NEG:    case T_UNEG:    P(JP_ARITH1, JT_INT, JU_INT, JI_NEG);
   case T_INV:                    P(JP_ARITH1, JT_INT, JU_INT, JI_NOT);
+  case T_POPCOUNT:               P(JP_ARITH1, JT_INT, JU_INT, JI_POPCNT);
+  case T_CLZ:                    P(JP_ARITH1, JT_INT, JU_INT, JI_CLZ);
+  case T_CTZ:                    P(JP_ARITH1, JT_INT, JU_INT, JI_CTZ);
   case T_NEG64:  case T_UNEG64:  P(JP_ARITH1, JT_INT64, JU_INT, JI_NEG);
   case T_INV64:                  P(JP_ARITH1, JT_INT64, JU_INT, JI_NOT);
+  case T_POPCOUNT64:             P(JP_ARITH1, JT_INT, JU_INT, JI_POPCNT);
+  case T_CLZ64:                  P(JP_ARITH1, JT_INT, JU_INT, JI_CLZ);
+  case T_CTZ64:                  P(JP_ARITH1, JT_INT, JU_INT, JI_CTZ);
   case T_DNEG:                   P(JP_ARITH1, JT_DBL, JU_FP1, JI_FNEG);
   case T_FNEG:                   P(JP_ARITH1, JT_FLT, JU_FP1, JI_FNEG);
   case T_DTRUNC:                 P(JP_ARITH1, JT_DBL, JU_FP1, JI_FRINTZ);
@@ -1249,6 +1256,7 @@ jc_prim_arg_ty(enum node_tag op, struct jc_prim p, int arg_idx)
       return JT_INT;
     case T_I64TOD: case T_U64TOD: case T_I64TOF: case T_U64TOF:
     case T_I64TOI: case T_U64TOU: case T_TODBL:
+    case T_POPCOUNT64: case T_CLZ64: case T_CTZ64:
       return JT_INT64;
     case T_DTOI:   case T_DTOI64: case T_DTOF:   case T_FROMDBL:
       return JT_DBL;
