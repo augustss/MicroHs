@@ -85,7 +85,10 @@ finalizeForeignPtr :: ForeignPtr a -> IO ()
 finalizeForeignPtr = primFinalizeForeignPtr
 
 withForeignPtr :: ForeignPtr a -> (Ptr a -> IO b) -> IO b
-withForeignPtr fp io = do
+withForeignPtr = flip withForeignPtr'
+
+withForeignPtr' :: (Ptr a -> IO b) -> ForeignPtr a -> IO b
+withForeignPtr' io fp = do
   b <- io (unsafeForeignPtrToPtr fp)
   touchForeignPtr fp
   return b
