@@ -127,7 +127,9 @@ main = do
     b <- TLIO.hGetLine h
     return (a, b)
   withFile fn WriteMode $ \ h -> TLIO.hPutStrLn h (TL.fromChunks [T.pack "line", T.pack "1"])
-  okLn <- withFile fn ReadMode (fmap (== TL.pack "line1\n") . TLIO.hGetContents)
+  okLn <- withFile fn ReadMode $ \ h -> do
+    c <- TLIO.hGetContents h
+    return $! c == TL.pack "line1\n"
   removePathForcibly fn
   print (cAll == TL.pack "hello \955\nworld\n", l1 == TL.pack "hello \955", l2 == TL.pack "world", okLn)
 
