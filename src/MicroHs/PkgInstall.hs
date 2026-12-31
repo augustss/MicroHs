@@ -37,7 +37,7 @@ data IndexEntry = IndexEntry {
   ieId   :: String,    -- e.g. "containers-0.8.1"
   ieName :: String,    -- e.g. "containers"
   ieDeps :: [String],  -- e.g. ["base-0.18.6.0"]
-  ieHasC :: Bool       -- True if package needs C/native files or linker opts not carried in .pkg
+  ieHasC :: Bool       -- True if package needs sidecar files (cbits/include/jsbits/data) not carried in .pkg
   }
 
 splitNameVerMaybe :: String -> Maybe (String, Version)

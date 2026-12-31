@@ -4,9 +4,9 @@
 Usage:
   python3 .github/pkg-index.py <mhs-exe> <pkg-dir> [<install-pkg-dir>]
 
-If <install-pkg-dir> is given (defaults to <pkg-dir>), sidecar native
-directories (<pkg-id>/include, cbits, jsbits) are checked there to detect
-packages that require C/native files not carried in the .pkg file.
+If <install-pkg-dir> is given (defaults to <pkg-dir>), sidecar directories
+(<pkg-id>/include, cbits, jsbits, data) are checked there to detect packages
+that require extra files not carried in the .pkg file.
 """
 
 import hashlib
@@ -16,9 +16,9 @@ import subprocess
 import sys
 
 
-def has_native_sidecars(install_pkg_dir, pkg_id):
+def has_sidecar_files(install_pkg_dir, pkg_id):
     pkg_subdir = os.path.join(install_pkg_dir, pkg_id)
-    for sub in ("include", "cbits", "jsbits"):
+    for sub in ("include", "cbits", "jsbits", "data"):
         d = os.path.join(pkg_subdir, sub)
         if os.path.isdir(d) and any(os.scandir(d)):
             return True
@@ -69,7 +69,9 @@ def inspect_pkg(mhs_exe, pkg_path, install_pkg_dir):
             mod = line.strip()
             if mod:
                 meta["exposedModules"].append(mod)
-    meta["hasC"] = bool(meta["linkerOpts"]) or has_native_sidecars(install_pkg_dir, pkg_id)
+    # Linker options (pkgOptl) are carried inside the .pkg file itself; only
+    # sidecar directories (include, cbits, jsbits, data) are missing from .pkg.
+    meta["hasC"] = has_sidecar_files(install_pkg_dir, pkg_id)
     return meta
 
 
@@ -120,7 +122,7 @@ def main():
         f.write("\n")
 
     # Plain-text index: "<pkg-file> [+c] <dep1> <dep2> ..." per line (easy to parse in Haskell/sh).
-    # "+c" marks packages that require C/native sidecar files or linker options not carried in .pkg.
+    # "+c" marks packages that require sidecar files (include, cbits, jsbits, data) not carried in .pkg.
     index_txt = os.path.join(pkg_dir, "index.txt")
     with open(index_txt, "w", encoding="utf-8") as f:
         for p in packages:
