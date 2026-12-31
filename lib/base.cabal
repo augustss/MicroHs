@@ -250,7 +250,7 @@ library base
         Text.Read
         Text.Read.Lex
         Text.Show
-        Text.Show.Functions
+        -- Text.Show.Functions  -- orphan Show (a -> b) leaks into every program via base.pkg
         Unsafe.Coerce
         -- These should not be exported, but some modules use them
         Control.Monad.ST_Type
