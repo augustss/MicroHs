@@ -1,6 +1,7 @@
 module MicroHs.CompileCache(
   CModule,
-  Cache, addWorking, getWorking, emptyCache, deleteFromCache, workToDone, addBoot, getBoots, lookupBoot,
+  Cache, addWorking, getWorking, emptyCache, deleteFromCache, deleteBoot, workToDone,
+  addBoot, getBoots, lookupBoot, lookupBootChksum, getBootDeps,
   cachedModules, cachedModuleNames, cachedNonPkgModuleNames,
   lookupCache, lookupCacheChksum, getImportDeps,
   addPackage, getCompMdls, getPathPkgs, getPkgs, getEmbedPkgs,
@@ -45,7 +46,7 @@ chksumOf _ = undefined
 
 data Cache = Cache {
   working :: [IdentModule],             -- modules currently being processed (used to detected circular imports)
-  boots   :: [(IdentModule, TModule [LDef])], -- modules where only the boot version has been compiled, and the compiled boot module
+  boots   :: [(IdentModule, CacheEntry)], -- compiled boot modules (CompMdl with imports & checksum)
   cache   :: M.Map CacheEntry,          -- cached compiled modules
   others  :: [TModule [LDef]],          -- invisible package modules
   pkgs    :: [(Maybe FilePath, Package)], -- loaded packages, no filename for embedded
@@ -79,16 +80,34 @@ deleteFromCache mn c =
       let insts = [ i | (i, _) <- tBindingsOf (tModuleOf e), isInstId i ]
       in  c{ cache = M.delete mn (cache c), tables = deleteModuleGlobTables mn insts (tables c) }
 
+-- Remove a boot module from the cache, and what it added to the global tables.
+deleteBoot :: IdentModule -> Cache -> Cache
+deleteBoot mn c =
+  case lookupBoot mn c of
+    Nothing -> c
+    Just t ->
+      let insts = [ i | (i, _) <- tBindingsOf t, isInstId i ]
+      in  c{ boots = filter ((/= mn) . fst) (boots c)
+           , tables = deleteModuleGlobTables mn insts (tables c) }
+
 -- Remember a compiled boot module, so it is compiled once rather than for every
 -- {-# SOURCE #-} import until the real module has been compiled.
-addBoot :: TModule [LDef] -> Cache -> Cache
-addBoot t c = c{ boots = (tModuleName t, t) : boots c }
+addBoot :: CModule -> Cache -> Cache
+addBoot (t, imps, k) c =
+  let mn = tModuleName t
+  in  c{ boots = (mn, CompMdl t imps k) : filter ((/= mn) . fst) (boots c) }
 
 getBoots :: Cache -> [IdentModule]
 getBoots = map fst . boots
 
+getBootDeps :: Cache -> [(IdentModule, [IdentModule])]
+getBootDeps c = [ (m, imps) | (m, CompMdl _ imps _) <- boots c ]
+
 lookupBoot :: IdentModule -> Cache -> Maybe (TModule [LDef])
-lookupBoot mn c = lookup mn (boots c)
+lookupBoot mn c = tModuleOf <$> lookup mn (boots c)
+
+lookupBootChksum :: IdentModule -> Cache -> Maybe MD5CheckSum
+lookupBootChksum mn c = chksumOf <$> lookup mn (boots c)
 
 getWorking :: Cache -> [IdentModule]
 getWorking = working
@@ -156,7 +175,7 @@ addPackage mf p c = c{
 -- must not be read.
 -- Change cacheFormat when the layout of the cache changes.
 cacheFormat :: Int
-cacheFormat = 4
+cacheFormat = 5
 
 -- The first line of the cache file, for a compiler version.
 cacheHeader :: String -> BS.ByteString

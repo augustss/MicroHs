@@ -10,7 +10,7 @@ module MicroHs.Compile(
   maybeSaveCache,
   getCached,
   validateCache,
-  Cache, emptyCache, deleteFromCache,
+  Cache, emptyCache, deleteFromCache, deleteBoot,
   moduleToFile,
   packageDir, packageSuffix, packageTxtSuffix,
   mhsVersion,
@@ -266,7 +266,7 @@ compileModule isTop flags impt mn pathfn file = do
 
   case impt of
     ImpNormal -> modify $ workToDone (cmdl, map snd imported, chksum)
-    ImpBoot   -> modify $ addBoot cmdl
+    ImpBoot   -> modify $ addBoot (cmdl, map snd imported, chksum)
   -- It is possible to do a GC with reductions (System.Mem.performGCWithReduction)
   -- here, after the first module has been compiled.  By then many CAFs and partial
   -- applications in the compiler have been evaluated, and the GC simplifies them.
@@ -330,36 +330,55 @@ addPreludeImport noImpPrel (EModule mn es ds) =
 -------------------------------------------
 
 validateCache :: Flags -> Cache -> IO Cache
-validateCache flags acash = execStateIO (mapM_ (validate . fst) fdeps) acash
+validateCache flags acash = execStateIO (mapM_ (validate . fst) fdeps >> mapM_ (validateBoot . fst) bdeps) acash
   where
-    fdeps = getImportDeps acash                           -- forwards dependencies
-    deps = invertGraph fdeps                              -- backwards dependencies
+    fdeps = getImportDeps acash                           -- forwards dependencies (.hs)
+    bdeps = getBootDeps acash                             -- forwards dependencies (.hs-boot)
+    deps = invertGraph (fdeps ++ bdeps)                   -- backwards dependencies
     invalidate :: IdentModule -> CM ()
     invalidate mn = do
-      b <- gets $ isJust . lookupCache mn
-      when b $ do
-        -- It's still in the cache, so invalidate it, and all modules that import it
+      cash <- get
+      when (isJust (lookupCache mn cash) || isJust (lookupBoot mn cash)) $ do
+        -- Still in the cache (or boots), so invalidate it and everything that imports it
         when (verbosityGT flags 1) $
           liftIO $ putStrLn $ "invalidate cached " ++ show mn
-        modify (deleteFromCache mn)
+        modify (deleteBoot mn . deleteFromCache mn)
         mapM_ invalidate $ fromMaybe [] $ M.lookup mn deps
+    samePath tm pathfn =
+      let SLoc cachedPath _ _ = getSLoc (tModuleName tm)
+      in  null cachedPath || normalise pathfn == normalise cachedPath
     validate :: IdentModule -> CM ()
     validate mn = do
       cash <- get
-      case lookupCacheChksum mn cash of
-        Nothing -> return () -- no longer in the cache, so just ignore.
-        Just chksum -> do
+      case (lookupCache mn cash, lookupCacheChksum mn cash) of
+        (Just tm, Just chksum) -> do
           mhdl <- liftIO $ findModulePath flags ".hs" mn
           case mhdl of
             Nothing ->
               -- Cannot find module, so invalidate it
               invalidate mn
-            Just (_, h) -> do
+            Just (pathfn, h) -> do
               cs <- liftIO $ md5Handle h
               liftIO $ hClose h
-              when (cs /= chksum) $
-                -- bad checksum, invalidate module
+              when (cs /= chksum || not (samePath tm pathfn)) $
+                -- bad checksum or different file path, invalidate module
                 invalidate mn
+        _ -> return () -- no longer in the cache, so just ignore.
+    validateBoot :: IdentModule -> CM ()
+    validateBoot mn = do
+      cash <- get
+      case (lookupBoot mn cash, lookupBootChksum mn cash) of
+        (Just tm, Just chksum) -> do
+          mhdl <- liftIO $ findModulePath flags ".hs-boot" mn
+          case mhdl of
+            Nothing ->
+              invalidate mn
+            Just (pathfn, h) -> do
+              cs <- liftIO $ md5Handle h
+              liftIO $ hClose h
+              when (cs /= chksum || not (samePath tm pathfn)) $
+                invalidate mn
+        _ -> return ()
 
 -- Take a graph in adjencency list form and reverse all the arrow.
 -- Used to invert the import graph.

@@ -9,6 +9,7 @@ module LSP.Check(
   initCache,
   validate,
   checkModule,
+  moduleSourceRoot,
   lookupInfo,
   modulePackage,
   completions,
@@ -17,20 +18,21 @@ module LSP.Check(
 import Control.Exception
 import Data.List
 import Data.Maybe
+import System.Directory(doesFileExist)
 import System.FilePath
 import MicroHs.Compile(Cache, compileModuleCached, compileModuleP, compileToCombinators,
-                       addPreludeImport, validateCache, getCached, loadEmbedded, deleteFromCache)
-import MicroHs.CompileCache(lookupCache, getImportDeps, getPathPkgs)
+                       addPreludeImport, validateCache, getCached, loadEmbedded, deleteFromCache, deleteBoot, moduleToFile)
+import MicroHs.CompileCache(lookupCache, lookupBoot, getImportDeps, getBootDeps, getCompMdls, getPathPkgs)
 import MicroHs.Error(MhsError, errLoc, formatMhsError)
 import MicroHs.Expr(EModule(..), EDef(Import), ImportSpec(..), ImpType(..), Expr(EVar, ECon, EApp, EForall), EType,
-                    IdKind(..), conIdent, showEType, getImplies)
+                    IdKind(..), conIdent, showEType, getImplies, getSLoc)
 import MicroHs.Flags(Flags(..))
 import MicroHs.Ident(Ident, SLoc(..), mkIdent, unIdent, slocIdent, isNoSLoc, isHiddenIdent, isIdentChar, dummyIdent, qualOf)
 import MicroHs.Package(packageModules)
 import MicroHs.Parse(parse, pTop)
 import MicroHs.StateIO(execStateIO, runStateIO)
 import MicroHs.SymTab(Entry(..), STLookup(..), stLookupST, stKeysGlbU)
-import MicroHs.TypeCheck(Symbols)
+import MicroHs.TypeCheck(Symbols, tModuleName)
 
 -- | A diagnostic.  The line and column are as in an SLoc:
 -- line 0 means no location, line -1 means end of file.
@@ -56,6 +58,16 @@ initCache flags = getCached flags >>= loadEmbedded flags
 validate :: Flags -> Cache -> IO Cache
 validate = validateCache
 
+-- | Determine the source root of a module from its file path and text,
+-- falling back to the file's directory if it does not parse.
+moduleSourceRoot :: FilePath -> String -> IO FilePath
+moduleSourceRoot file text = do
+  rparse <- try (evaluate (parse pTop file text))
+  case rparse of
+    Right (Right (EModule mn _ _)) -> return (sourceRoot file (unIdent mn))
+    Left (_ :: SomeException)      -> return (takeDirectory file)
+    _                              -> return (takeDirectory file)
+
 -- | Check the text of a module.
 -- The modules it imports are compiled (from disk, or from packages) and added to the cache.
 -- The module itself is never added to the cache, since it is being edited.
@@ -72,7 +84,9 @@ checkModule flags0 cache0 file text = do
           imports = [ (it, m) | Import (ImportSpec it _ m _ _) <- defs ]
           -- A version of this module in the cache (compiled from disk because some other
           -- module imported it) is stale, and its instances would clash with the ones in the text.
-          cache1 = invalidate mn cache0
+          -- Also evict any cached module whose source path now resolves to a different file
+          -- under flags (e.g. a module with the same name in another project or component).
+      cache1 <- invalidateMoved flags (invalidate mn cache0)
       (cache2, mimpErr) <- compileImports flags cache1 imports
       case mimpErr of
         Just (m, e) -> return (Result cache2 (Just root) (importDiags file m e) Nothing)
@@ -95,12 +109,40 @@ compileImports flags cache ((it, m) : ims) = do
     Left e       -> return (cache, Just (m, e))
     Right cache' -> compileImports flags cache' ims
 
--- Remove a module, and everything that imports it, from the cache.
+-- Remove a module (normal or boot), and everything that imports it, from the cache.
 invalidate :: Ident -> Cache -> Cache
 invalidate mn cache
-  | isJust (lookupCache mn cache) = foldr invalidate (deleteFromCache mn cache) importers
+  | isJust (lookupCache mn cache) || isJust (lookupBoot mn cache) =
+      foldr invalidate (deleteBoot mn (deleteFromCache mn cache)) importers
   | otherwise = cache
-  where importers = [ m | (m, imps) <- getImportDeps cache, mn `elem` imps ]
+  where importers = [ m | (m, imps) <- getImportDeps cache ++ getBootDeps cache, mn `elem` imps ]
+
+-- Evict any cached compiled or boot module whose resolved file path under flags
+-- differs from the file it was originally compiled from.
+invalidateMoved :: Flags -> Cache -> IO Cache
+invalidateMoved flags cache = do
+  let dirs = srcPaths flags
+      check suf c tm = do
+        let mn = tModuleName tm
+            SLoc cachedPath _ _ = getSLoc mn
+        if null cachedPath then
+          return c
+        else do
+          mfound <- findFirst dirs (moduleToFile mn <.> suf)
+          case mfound of
+            Just p | normalise p == normalise cachedPath -> return c
+            _                                            -> return (invalidate mn c)
+  cache1 <- foldM' (check "hs") cache (getCompMdls cache)
+  let bootMdls = mapMaybe (`lookupBoot` cache1) (map fst (getBootDeps cache1))
+  foldM' (check "hs-boot") cache1 bootMdls
+  where
+    findFirst [] _ = return Nothing
+    findFirst (d : ds) fn = do
+      let p = d </> fn
+      ex <- doesFileExist p
+      if ex then return (Just p) else findFirst ds fn
+    foldM' _ acc [] = return acc
+    foldM' f acc (x : xs) = f acc x >>= \ acc' -> foldM' f acc' xs
 
 -- The directory that imports are found relative to: for module A.B.C in /x/y/A/B/C.hs it is /x/y.
 sourceRoot :: FilePath -> String -> FilePath

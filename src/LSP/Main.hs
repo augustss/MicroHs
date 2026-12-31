@@ -40,17 +40,18 @@ data Options = Options {
   }
 
 data Doc = Doc {
-  docText   :: String,
-  docSyms   :: Maybe Symbols,  -- from the last check that type checked
-  docOthers :: [String]        -- URIs of other files that the last check reported errors in
+  docText    :: String,
+  docSyms    :: Maybe Symbols,  -- from the last check that type checked
+  docOthers  :: [String],       -- URIs of other files that the last check reported errors in
+  docProject :: [FilePath]      -- source directories of this document's project
   }
 
 data Server = Server {
-  sOpts     :: Options,
-  sCache    :: Cache,
-  sDocs     :: [(String, Doc)],  -- open documents, by URI
-  sRoots    :: [FilePath],       -- source roots of the documents seen so far, and the source directories of their packages
-  sShutdown :: Bool
+  sOpts      :: Options,
+  sBaseCache :: Cache,                  -- initial package/saved cache shared as baseline
+  sCaches    :: [([FilePath], Cache)],  -- per-project compilation caches, keyed by source dirs
+  sDocs      :: [(String, Doc)],        -- open documents, by URI
+  sShutdown  :: Bool
   }
 
 usage :: String
@@ -75,7 +76,7 @@ main = do
       -- The compiler prints on stdout when verbose, and stdout is the LSP channel.
       let opts' = opts{ optFlags = (optFlags opts){ verbose = 0, loading = False } }
       cache <- initCache (optFlags opts')
-      ref <- newIORef Server{ sOpts = opts', sCache = cache, sDocs = [], sRoots = [], sShutdown = False }
+      ref <- newIORef Server{ sOpts = opts', sBaseCache = cache, sCaches = [], sDocs = [], sShutdown = False }
       logMsg ref 1 $ "mhs-lsp " ++ mhsVersion ++ ", srcPaths=" ++ show (srcPaths (optFlags opts')) ++
                      ", pkgPaths=" ++ show (pkgPaths (optFlags opts'))
       serve ref
@@ -105,12 +106,26 @@ logMsg ref level msg = do
     hPutStrLn stderr ("mhs-lsp: " ++ msg)
     hFlush stderr
 
--- The compiler flags, with the source roots of all documents.
-allFlags :: Server -> Flags
-allFlags s = let f = optFlags (sOpts s) in f{ srcPaths = sRoots s ++ srcPaths f }
+-- The compiler flags for a specific project (its own source dirs plus the base search path).
+projectFlags :: Server -> [FilePath] -> Flags
+projectFlags s proj = let f = optFlags (sOpts s) in f{ srcPaths = proj ++ (srcPaths f \\ proj) }
 
-addRoots :: [FilePath] -> [FilePath] -> [FilePath]
-addRoots rs new = rs ++ (nub new \\ rs)
+projectCache :: Server -> [FilePath] -> Cache
+projectCache s proj = fromMaybe (sBaseCache s) (lookup proj (sCaches s))
+
+setProjectCache :: [FilePath] -> Cache -> Server -> Server
+setProjectCache proj c s = s{ sCaches = (proj, c) : filter ((/= proj) . fst) (sCaches s) }
+
+-- Determine the project source directories for a file: the nearest .cabal's
+-- hs-source-dirs if present, otherwise the module's own source root.
+projectFor :: FilePath -> String -> IO [FilePath]
+projectFor file text = do
+  proj <- cabalSourceDirs file
+  if not (null proj) then
+    return proj
+  else do
+    root <- moduleSourceRoot file text
+    return [root]
 
 tryAll :: IO a -> IO (Either SomeException a)
 tryAll = try
@@ -192,7 +207,7 @@ notification ref m params =
   case m of
     "textDocument/didOpen" -> do
       let text = fromMaybe "" (path ["textDocument", "text"] params >>= getString)
-      modifyIORef ref (\ s -> s{ sDocs = (uri, Doc text Nothing []) : filter ((/= uri) . fst) (sDocs s) })
+      modifyIORef ref (\ s -> s{ sDocs = (uri, Doc text Nothing [] []) : filter ((/= uri) . fst) (sDocs s) })
       checkDoc ref uri
     "textDocument/didChange" ->
       -- With full synchronization the last change has the whole text.
@@ -203,11 +218,11 @@ notification ref m params =
           when onChange $ checkDoc ref uri
         _ -> return ()
     "textDocument/didSave" -> do
-      -- A file changed on disk: drop what depends on it from the cache, and check every open document,
-      -- since any of them could import it.
+      -- A file changed on disk: validate each project's cache with its own search path,
+      -- and re-check every open document.
       s <- readIORef ref
-      cache <- validate (allFlags s) (sCache s)
-      writeIORef ref s{ sCache = cache }
+      caches' <- mapM (\ (proj, c) -> (,) proj <$> validate (projectFlags s proj) c) (sCaches s)
+      writeIORef ref s{ sCaches = caches' }
       mapM_ (checkDoc ref . fst) (sDocs s)
     "textDocument/didClose" -> do
       s <- readIORef ref
@@ -230,9 +245,10 @@ checkDoc ref uri = do
   case lookup uri (sDocs s) of
     Just doc | ".hs" `isSuffixOf` file -> do
       t0 <- getTimeMilli
-      -- A module of a package can import from all the source directories of the package.
-      proj <- cabalSourceDirs file
-      res <- checkModule (allFlags s{ sRoots = addRoots (sRoots s) proj }) (sCache s) file (docText doc)
+      -- Keep each project's source directories and compilation cache separate so
+      -- modules with the same name in different projects do not collide.
+      proj <- projectFor file (docText doc)
+      res <- checkModule (projectFlags s proj) (projectCache s proj) file (docText doc)
       t1 <- getTimeMilli
       logMsg ref 1 $ "checked " ++ file ++ " in " ++ show (t1 - t0) ++ "ms, " ++ show (length (resDiags res)) ++ " errors"
       let openFiles = [ uriToPath u | (u, _) <- sDocs s ]
@@ -242,9 +258,8 @@ checkDoc ref uri = do
           elsewhere = nub [ diagFile d | d <- diags, diagFile d /= file, diagFile d `notElem` openFiles ]
           others = map pathToUri elsewhere
           gone = docOthers doc \\ others
-          roots = addRoots (sRoots s) (maybeToList (resRoot res) ++ proj)
-          doc' = doc{ docSyms = resSymbols res <|> docSyms doc, docOthers = others }
-      modifyIORef ref (\ s' -> (updateDoc uri (const doc') s'){ sCache = resCache res, sRoots = roots })
+          doc' = doc{ docSyms = resSymbols res <|> docSyms doc, docOthers = others, docProject = proj }
+      modifyIORef ref (\ s' -> setProjectCache proj (resCache res) (updateDoc uri (const doc') s'))
       publish uri (map (diagJSON (docText doc)) here)
       mapM_ (\ f -> do text <- readFileSafe f
                        publish (pathToUri f) [ diagJSON text d | d <- diags, diagFile d == f ]) elsewhere
@@ -328,7 +343,7 @@ definition :: IORef Server -> JSON -> IO JSON
 definition ref params = withPosition ref params $ \ doc _ line i ->
   case (docSyms doc, identAt line i) of
     (Just syms, Just (name, _, _)) -> do
-      locs <- mapM (definedAt ref) (lookupInfo syms name)
+      locs <- mapM (definedAt ref (docProject doc)) (lookupInfo syms name)
       return $ case catMaybes locs of
                  []  -> JNull
                  [l] -> l
@@ -340,15 +355,15 @@ definition ref params = withPosition ref params $ \ doc _ line i ->
 -- relative to the directory it was built in, e.g., ./Data/List.hs for base,
 -- which is built in lib.  Look for it in the sources installed with the
 -- package, in DIR/packages/base-VERSION/src, and in the --lib-source directories.
-definedAt :: IORef Server -> Info -> IO (Maybe JSON)
-definedAt ref i =
+definedAt :: IORef Server -> [FilePath] -> Info -> IO (Maybe JSON)
+definedAt ref proj i =
   case infoDef i of
     Nothing -> return Nothing
     Just loc@(SLoc f _ _) -> do
       s <- readIORef ref
-      let dirs = case modulePackage (sCache s) (infoModule i) of
+      let dirs = case modulePackage (projectCache s proj) (infoModule i) of
                    Just pkg -> (dropExtension pkg </> "src") : optSources (sOpts s)
-                   Nothing  -> "" : mhsdir (optFlags (sOpts s)) : sRoots s
+                   Nothing  -> "" : mhsdir (optFlags (sOpts s)) : proj
       location ref (if isAbsolute f then [f] else [ normalise (d </> f) | d <- dirs ]) loc
 
 -- An LSP Location for an SLoc in the first of the files that exists.
