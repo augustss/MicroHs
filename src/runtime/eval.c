@@ -15328,18 +15328,13 @@ free_engine_ex(struct engine *eng, bool clean)
   struct engine *prev_eng = get_this_engine();
   set_this_engine(eng);
 #if WANT_ENGINES
-  if (eng->entry) {
-    mtx_lock(&runtime_mtx);
-    eng->entry->ee_eng = 0;
-    mtx_unlock(&runtime_mtx);
-  }
+  /* Unregister before ffi_shutdown() so sends fail as soon as main ends,
+   * rather than queueing messages while waiting for in-flight C calls. */
+  registry_remove(eng->entry);
+  eng->entry = 0;
 #endif
 #if WANT_THREADS
   ffi_shutdown(eng);
-#endif
-#if WANT_ENGINES
-  registry_remove(eng->entry);
-  eng->entry = 0;
 #endif
   if (eng->is_glob_engine) {
 #if WANT_THREADS
