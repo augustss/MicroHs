@@ -44,6 +44,10 @@
 #define JC_MAX_NODES  16384     /* the most nodes a compilation allocates: its functions, and the graphs of the lifted ones */
 #define JC_CHUNK      ((size_t)1 << 16)
 
+#if !defined(WANT_BOUNDSCHECK)
+#define WANT_BOUNDSCHECK 0      /* bounds-check A.read/A.write in JIT code */
+#endif
+
 #define JD_EXTRACT    1         /* extracted combinator graph */
 #define JD_DECOMPILE  2         /* decompiled lambda expression */
 #define JD_COMMUTE    4         /* after commuting case conversion */
@@ -136,9 +140,9 @@ enum { JF_0, JF_1 };            /* the floating point registers */
  * A Word or a Char is like an Int, and uses the same primitives, except for
  * the unsigned ones; a Word64 is like an Int64.
  * An Int64 is computed like an Int, but its value node has its own tag. */
-enum jc_ty { JT_INT, JT_INT64, JT_DBL, JT_FLT, JT_PTR };
-static const char *const jc_tyname[] = { "INT", "INT64", "DBL", "FLT", "PTR" };
-static const enum node_tag jc_tytag[] = { D_INT, D_INT64, D_DBL, D_FLT32, D_PTR };
+enum jc_ty { JT_INT, JT_INT64, JT_DBL, JT_FLT, JT_PTR, JT_ARR };
+static const char *const jc_tyname[] = { "INT", "INT64", "DBL", "FLT", "PTR", "ARR" };
+static const enum node_tag jc_tytag[] = { D_INT, D_INT64, D_DBL, D_FLT32, D_PTR, D_ARR };
 
 /* The conditions of a branch, after a compare of integers, signed and
  * unsigned, and of floating point numbers.  The latter are false when an
@@ -1355,6 +1359,8 @@ static const char *const jc_hname[] = {
   B(TO_INT_SLOW)                /* cold stub for JU_TO_INT out-of-range/NaN/Inf; l1=ovf, l2=done */ \
   B(CCALL)                      /* R0 := direct C call to ffi_entry imm; RNF abort stub at l1 */ \
   B(RNF_ABORT)                  /* cold stub: enter T_IO_PERFORMIO via L_jit_evala to trigger rnf_abort */ \
+  B(ARR_READ)                   /* R0=ioarray*, reg/cstack=idx; (bounds-check -> l1 if WANT_BOUNDSCHECK); push array[idx] */ \
+  B(ARR_WRITE)                  /* R0=ioarray*, reg/cstack=idx, stk[0]=val; pop val, (bounds-check -> l1); array[idx]:=val */ \
   B(DIVIDE_BY_ZERO) \
   B(OVERFLOW) \
   B(CMP_OP)                     /* compare with the primitive a: */ \
@@ -2010,6 +2016,83 @@ jc_is_whnf(struct jc_exp *e)
          jc_is_con_app(e, &k, &n, &args);
 }
 
+/* Saturated CPS call to A.read (4 args: arr idx world cont) or
+ * A.write (5 args: arr idx val world cont). */
+struct jc_arr_io {
+  bool is_write;
+  struct jc_exp *head;
+  struct jc_exp *arr;
+  struct jc_exp *idx;
+  struct jc_exp *val;
+  struct jc_exp *world;
+  struct jc_exp *cont;
+  int nlams;
+  int res_var;
+  int w_var;
+  struct jc_exp *body;
+};
+
+static bool
+jc_match_arr_io(struct jc_exp *e, struct jc_arr_io *m)
+{
+  int n;
+  struct jc_exp *h = jc_head(e, &n);
+  if (h->kind != JE_PRIM)
+    return false;
+  enum node_tag t = jc_tag(h);
+  if (t == T_ARR_READ && n == 4) {
+    struct jc_exp **as = jc_args(e, 4, 0);
+    m->is_write = false;
+    m->head  = h;
+    m->arr   = as[0];
+    m->idx   = as[1];
+    m->val   = 0;
+    m->world = as[2];
+    m->cont  = as[3];
+  } else if (t == T_ARR_WRITE && n == 5) {
+    struct jc_exp **as = jc_args(e, 5, 0);
+    m->is_write = true;
+    m->head  = h;
+    m->arr   = as[0];
+    m->idx   = as[1];
+    m->val   = as[2];
+    m->world = as[3];
+    m->cont  = as[4];
+  } else {
+    return false;
+  }
+  if (m->cont->kind == JE_LAM && m->cont->a->kind == JE_LAM) {
+    m->nlams   = 2;
+    m->res_var = m->cont->var;
+    m->w_var   = m->cont->a->var;
+    m->body    = m->cont->a->a;
+  } else if (m->cont->kind == JE_LAM) {
+    m->nlams   = 1;
+    m->res_var = m->cont->var;
+    m->w_var   = JC_NOVAR;
+    m->body    = m->cont->a;
+  } else {
+    m->nlams   = 0;
+    m->res_var = JC_NOVAR;
+    m->w_var   = JC_NOVAR;
+    m->body    = 0;
+  }
+  return true;
+}
+
+static struct jc_exp *
+jc_rebuild_arr_io(const struct jc_arr_io *m, struct jc_exp *arr, struct jc_exp *idx,
+                  struct jc_exp *val, struct jc_exp *world, struct jc_exp *cont)
+{
+  if (m->is_write) {
+    struct jc_exp *as[5] = { arr, idx, val, world, cont };
+    return jc_apps(m->head, as, 5);
+  } else {
+    struct jc_exp *as[4] = { arr, idx, world, cont };
+    return jc_apps(m->head, as, 4);
+  }
+}
+
 /* True if v only ever appears in e as a bare JE_VAR in tail position
  * (never inside a non-tail expression, lambda, letrec, or case scrutinee). */
 static bool
@@ -2040,10 +2123,20 @@ jc_is_join_var(int v, struct jc_exp *e, int *count)
         return false;
     }
     return e->var == v || jc_is_join_var(v, e->b, count);
-  case JE_APP:
+  case JE_APP: {
     if (jc_prim2(e, &op, &a, &b) && op == T_SEQ)
       return !jc_has_fv(a, v) && jc_is_join_var(v, b, count);
+    struct jc_arr_io am;
+    if (jc_match_arr_io(e, &am)) {
+      if (jc_has_fv(am.arr, v) || jc_has_fv(am.idx, v) ||
+          (am.val && jc_has_fv(am.val, v)) || jc_has_fv(am.world, v))
+        return false;
+      if (am.nlams == 2)
+        return am.res_var == v || am.w_var == v || jc_is_join_var(v, am.body, count);
+      return !jc_has_fv(am.cont, v);
+    }
     return !jc_has_fv(e, v);
+  }
   default:
     return !jc_has_fv(e, v);
   }
@@ -2076,6 +2169,12 @@ jc_has_tail_self_call(int self, int arity, struct jc_exp *e)
   case JE_APP: {
     if (jc_prim2(e, &op, &a, &b) && op == T_SEQ)
       return jc_has_tail_self_call(self, arity, b);
+    struct jc_arr_io am;
+    if (jc_match_arr_io(e, &am)) {
+      if (am.nlams == 2)
+        return am.res_var != self && am.w_var != self && jc_has_tail_self_call(self, arity, am.body);
+      return false;
+    }
     int n;
     struct jc_exp *h = jc_head(e, &n);
     return h->kind == JE_VAR && h->var == self && n == arity;
@@ -2091,6 +2190,7 @@ jc_has_tail_self_call(int self, int arity, struct jc_exp *e)
 
 static void jc_to_r0(int arity, int depth, struct jc_env *env, struct jc_exp *e);
 static void jc_push_exp(int arity, int depth, struct jc_env *env, struct jc_exp *e);
+static struct jc_exp *jc_subst(int v, struct jc_exp *repl, struct jc_exp *e);
 
 static NORETURN void
 jc_unsupported(void)
@@ -3128,6 +3228,81 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
       jc_tail(loop, arity, depth, env, b);
       return;
     }
+    struct jc_arr_io am;
+    if (jc_match_arr_io(e, &am)) {
+      int depth_op = depth;
+      if (am.is_write) {
+        jc_to_r0(arity, depth, env, am.val);
+        jc_emit_r(JB_PUSH, JR_R0);
+        jc_note_depth(depth + 1);
+        jc_cg.r0_var = JC_NOVAR;
+        depth_op = depth + 1;
+      }
+      env = jc_unboxed(arity, depth_op, env, am.idx, JT_INT);
+      int idx_save_reg = (am.arr->kind == JE_VAR && jc_is_evaluated(env, am.arr->var)) ? JR_T2 : JR_R0;
+      jc_emit_r(JB_SAVE, idx_save_reg);
+      if (idx_save_reg == JR_R0)
+        jc_cg.cpush++;
+      env = jc_unboxed_sd(arity, depth_op, env, am.arr, JT_ARR, idx_save_reg == JR_T2 ? 1 : 0);
+      if (idx_save_reg == JR_R0)
+        jc_cg.cpush--;
+      k = jc_emit(am.is_write ? JB_ARR_WRITE : JB_ARR_READ);
+      k->reg = (uint8_t)idx_save_reg;
+      jc_cg.r0_var = JC_NOVAR;
+      if (!am.is_write)
+        jc_note_depth(depth + 1);
+#if WANT_BOUNDSCHECK
+      int lerr = jc_fresh_lbl();
+      k->l1 = lerr;
+      struct jc_exp *err_e;
+      if (am.is_write) {
+        struct jc_exp *eas[4] = { am.arr, am.idx, am.val, am.world };
+        err_e = jc_apps(am.head, eas, 4);
+      } else {
+        struct jc_exp *eas[3] = { am.arr, am.idx, am.world };
+        err_e = jc_apps(am.head, eas, 3);
+      }
+      JC_STUB({
+          jc_emit_l(JB_LABEL, lerr);
+          jc_tail_app(arity, depth, env, err_e, JTK_TOP, 0, 0, NIL_NODEPTR);
+        });
+#endif
+      int depth_next = am.is_write ? depth : depth + 1;
+      struct jc_env *env_next = env;
+      struct jc_exp *res_exp;
+      if (am.is_write) {
+        res_exp = jc_leaf(combUnit);
+      } else {
+        int rv = am.nlams >= 1 ? am.res_var : jc_fresh(1);
+        env_next = jc_bind(env_next, rv, JN_DIRECT, depth, false);
+        res_exp = jc_var(rv);
+      }
+      if (am.nlams == 2) {
+        struct jc_exp *body = am.body;
+        if (am.is_write && am.res_var != am.w_var)
+          body = jc_subst(am.res_var, res_exp, body);
+        if (jc_is_atom(am.world) &&
+            (am.is_write || am.world->kind != JE_VAR || am.world->var != am.res_var)) {
+          body = jc_subst(am.w_var, am.world, body);
+          jc_tail(loop, arity, depth_next, env_next, body);
+        } else {
+          jc_to_r0(arity, depth_next, env, am.world);
+          jc_emit_r(JB_PUSH, JR_R0);
+          jc_note_depth(depth_next + 1);
+          jc_cg.r0_var = JC_NOVAR;
+          env_next = jc_bind(env_next, am.w_var, JN_DIRECT, depth_next, false);
+          jc_tail(loop, arity, depth_next + 1, env_next, body);
+        }
+      } else if (am.nlams == 1) {
+        struct jc_exp *body = am.body;
+        if (am.is_write)
+          body = jc_subst(am.res_var, res_exp, body);
+        jc_tail(loop, arity, depth_next, env_next, jc_app(body, am.world));
+      } else {
+        jc_tail(loop, arity, depth_next, env_next, jc_app(jc_app(am.cont, res_exp), am.world));
+      }
+      return;
+    }
     if (jc_prim2(e, &op, &a, &b) && (p = jc_prim(op)).cls == JP_ORD) {
       bool swapped;
       (void)jc_emit_cmp(arity, depth, env, op, p, a, b, &swapped);
@@ -3339,6 +3514,7 @@ jc_li(int r, uint64_t v, const char *cmt)
 #define I_LOAD(rt, rn, off)  jc_i(JI_LOAD, (rt), (rn), 0, (off))
 #define I_STORE(rt, rn, off) jc_i(JI_STORE, (rt), (rn), 0, (off))
 #define I_PUSH(rt)           jc_i(JI_PUSH, (rt), 0, 0, 0)
+#define I_POP(rt)            jc_i(JI_POP, (rt), 0, 0, 0)
 #define I_CPUSH(rt)          jc_i(JI_CPUSH, (rt), 0, 0, 0)
 #define I_CPOP(rt)           jc_i(JI_CPOP, (rt), 0, 0, 0)
 #define WORD                 ((int)sizeof(NODEPTR))     /* a stack entry */
@@ -3394,7 +3570,7 @@ jc_x_alloc1(struct jc_block *b)
 static void
 jc_x_store_value(int ty, int rb, int off)
 {
-  static const char *const names[] = { "D_INT", "D_INT64", "D_DBL", "D_FLT", "D_PTR" };
+  static const char *const names[] = { "D_INT", "D_INT64", "D_DBL", "D_FLT", "D_PTR", "D_ARR" };
   if (ty == JT_INT) {
     I_STORE(JR_DINT, rb, off);
   } else {
@@ -4169,6 +4345,40 @@ jc_expand(struct jc_block *b)
     jc_x_jit_evala(r_insn, b->a, b->b, 0);
     break;
   }
+  case JB_ARR_READ: {
+    _Static_assert(sizeof(NODEPTR) == 8, "JB_ARR_READ assumes 8-byte NODEPTR");
+    if (b->reg == JR_R0)
+      I_CPOP(JR_T0);
+    else
+      I_MOV(JR_T0, b->reg);
+#if WANT_BOUNDSCHECK
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct ioarray, size));
+    I_CMP(JR_T0, JR_T1);
+    I_BCOND(JC_HS, b->l1);
+#endif
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
+    I_LOAD(JR_R0, JR_T0, (int)offsetof(struct ioarray, array));
+    I_PUSH(JR_R0);
+    break;
+  }
+  case JB_ARR_WRITE: {
+    _Static_assert(sizeof(NODEPTR) == 8, "JB_ARR_WRITE assumes 8-byte NODEPTR");
+    if (b->reg == JR_R0)
+      I_CPOP(JR_T0);
+    else
+      I_MOV(JR_T0, b->reg);
+    I_POP(JR_T2);
+#if WANT_BOUNDSCHECK
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct ioarray, size));
+    I_CMP(JR_T0, JR_T1);
+    I_BCOND(JC_HS, b->l1);
+#endif
+    jc_i(JI_SHLI, JR_T0, JR_T0, 0, 3);
+    I_OP3(JI_ADD, JR_T0, JR_T0, JR_R0);
+    I_STORE(JR_T2, JR_T0, (int)offsetof(struct ioarray, array));
+    break;
+  }
   case JB_DIVIDE_BY_ZERO:
     if (a > 0)
       jc_x_set_redex_raise(a - 1, exn_dividebyzero, "exn_div0");
@@ -4342,6 +4552,12 @@ jc_pp_block(FILE *f, struct jc_block *b)
     fprintf(f, "CCALL %s (%s) rnf=L%d", fe->ffi_name, fe->ffi_sig, b->l1);
     break;
   }
+#if WANT_BOUNDSCHECK
+  case JB_ARR_READ:
+  case JB_ARR_WRITE:
+    fprintf(f, "%s err=L%d", name, b->l1);
+    break;
+#endif
   default:
     fprintf(f, "%s", name);
     break;
@@ -4781,12 +4997,116 @@ jc_case_of(struct jc_exp *s, struct jc_exp *c)
   return r;
 }
 
+/* Known-constructor environment for eliminating redundant nested cases on the
+ * same variable (e.g. repeated record/array unpacking under an outer case).
+ * k < 0 is a shadowing barrier when a variable is rebound. */
+struct jc_known {
+  struct jc_known *next;
+  int var;
+  int k, n;
+  int *vars;
+};
+
+static struct jc_known *
+jc_known_lookup(struct jc_known *kn, int var)
+{
+  for (struct jc_known *p = kn; p; p = p->next) {
+    if (p->var == var) {
+      if (p->k < 0)
+        return 0;
+      /* Ensure none of the recorded field vars was shadowed between p and kn. */
+      for (int i = 0; i < p->n; i++) {
+        for (struct jc_known *q = kn; q != p; q = q->next)
+          if (q->var == p->vars[i])
+            return 0;
+      }
+      return p;
+    }
+  }
+  return 0;
+}
+
+static bool
+jc_arm_captures(struct jc_arm *arm, struct jc_exp *e)
+{
+  for (int i = 0; i < arm->n; i++)
+    if (jc_has_fv(e, arm->vars[i]))
+      return true;
+  return false;
+}
+
+/* Count free occurrences of v in e (capped at 2).  Returns 2 (do not inline)
+ * if v appears inside a JE_LETREC or under a binder that captures a free
+ * variable of repl. */
+static int
+jc_lam_uses(int v, struct jc_exp *e, struct jc_exp *repl)
+{
+  switch (e->kind) {
+  case JE_VAR:
+    return e->var == v ? 1 : 0;
+  case JE_APP: {
+    int n = jc_lam_uses(v, e->a, repl);
+    if (n >= 2)
+      return 2;
+    return n + jc_lam_uses(v, e->b, repl);
+  }
+  case JE_LAM:
+    if (e->var == v)
+      return 0;
+    if (!jc_has_fv(e->a, v))
+      return 0;
+    if (jc_has_fv(repl, e->var))
+      return 2;
+    return jc_lam_uses(v, e->a, repl);
+  case JE_CASE: {
+    int n = jc_lam_uses(v, e->a, repl);
+    if (n >= 2)
+      return 2;
+    for (int j = 0; j < e->narms; j++) {
+      struct jc_arm *arm = &e->arms[j];
+      bool bound = false;
+      for (int i = 0; i < arm->n; i++)
+        bound |= arm->vars[i] == v;
+      if (bound || !jc_has_fv(arm->rhs, v))
+        continue;
+      if (jc_arm_captures(arm, repl))
+        return 2;
+      n += jc_lam_uses(v, arm->rhs, repl);
+      if (n >= 2)
+        return 2;
+    }
+    if (e->b)
+      n += jc_lam_uses(v, e->b, repl);
+    return n >= 2 ? 2 : n;
+  }
+  case JE_LET1: {
+    int n = jc_lam_uses(v, e->a, repl);
+    if (n >= 2)
+      return 2;
+    if (e->var == v || !jc_has_fv(e->b, v))
+      return n;
+    if (jc_has_fv(repl, e->var))
+      return 2;
+    n += jc_lam_uses(v, e->b, repl);
+    return n >= 2 ? 2 : n;
+  }
+  case JE_LETREC:
+    return (e->var != v && jc_has_fv(e->a, v)) ? 2 : 0;
+  default:
+    return 0;
+  }
+}
+
 /* Apply f to arg during commuting conversion:
- *   seq v v                  =>  v
- *   seq (let v = a in b) arg =>  let v = a in seq b arg  (v not free in arg)
- *   seq (seq a b) arg        =>  seq a (seq b arg)
- *   (seq a b) arg            =>  seq a (b arg)
- *   (let v = a in b) arg     =>  let v = a in (b arg)    (v not free in arg) */
+ *   seq v v                        =>  v
+ *   seq (let v = a in b) arg       =>  let v = a in seq b arg    (v not free in arg)
+ *   seq (seq a b) arg              =>  seq a (seq b arg)
+ *   (seq a b) arg                  =>  seq a (b arg)
+ *   (let v = a in b) arg           =>  let v = a in (b arg)      (v not free in arg)
+ *   (case s of C v... -> b) arg    =>  case s of C v... -> b arg (1-arm, no capture)
+ *   (case s of alts) atom          =>  case s of alts @ atom     (no capture)
+ *   (A.read/A.write ... (\r w -> b)) arg => A.read/A.write ... (\r w -> b arg)
+ *   (\ v -> b) arg                 =>  b[arg/v] or let v = arg in b */
 static struct jc_exp *
 jc_app_cc(struct jc_exp *f, struct jc_exp *arg)
 {
@@ -4814,36 +5134,113 @@ jc_app_cc(struct jc_exp *f, struct jc_exp *arg)
     jc_ncc++;
     return jc_let(JE_LET1, f->var, f->a, jc_app_cc(f->b, arg));
   }
+  if (f->kind == JE_CASE && ((f->narms == 1 && !f->b) || jc_is_atom(arg))) {
+    bool captures = false;
+    for (int j = 0; j < f->narms && !captures; j++)
+      captures = jc_arm_captures(&f->arms[j], arg);
+    if (!captures) {
+      jc_ncc++;
+      struct jc_exp *r = jc_exp(JE_CASE);
+      *r = *f;
+      r->arms = jc_alloc((size_t)(f->narms + 1) * sizeof(struct jc_arm));
+      for (int j = 0; j < f->narms; j++) {
+        r->arms[j] = f->arms[j];
+        r->arms[j].rhs = jc_app_cc(f->arms[j].rhs, arg);
+      }
+      r->b = f->b ? jc_app_cc(f->b, arg) : 0;
+      return r;
+    }
+  }
+  struct jc_arr_io am;
+  if (jc_match_arr_io(f, &am) && am.nlams == 2 &&
+      !jc_has_fv(arg, am.res_var) && !jc_has_fv(arg, am.w_var)) {
+    jc_ncc++;
+    struct jc_exp *lam2 = jc_exp(JE_LAM);
+    lam2->var = am.w_var;
+    lam2->a = jc_app_cc(am.body, arg);
+    struct jc_exp *lam1 = jc_exp(JE_LAM);
+    lam1->var = am.res_var;
+    lam1->a = lam2;
+    return jc_rebuild_arr_io(&am, am.arr, am.idx, am.val, am.world, lam1);
+  }
+  if (f->kind == JE_LAM) {
+    jc_ncc++;
+    if (jc_is_atom(arg) || (arg->kind == JE_LAM && jc_lam_uses(f->var, f->a, arg) <= 1))
+      return jc_subst(f->var, arg, f->a);
+    return jc_let(JE_LET1, f->var, arg, f->a);
+  }
   return jc_app(f, arg);
 }
 
-/* The expression with its cases converted, innermost first. */
+/* The expression with its cases converted, innermost first, eliminating
+ * redundant nested cases on variables whose constructor is already known. */
 static struct jc_exp *
-jc_cc(struct jc_exp *e)
+jc_cc_kn(struct jc_exp *e, struct jc_known *kn)
 {
   struct jc_exp *r;
   switch (e->kind) {
-  case JE_LAM:
+  case JE_LAM: {
+    struct jc_known mask = { kn, e->var, -1, 0, 0 };
     r = jc_exp(JE_LAM);
     r->var = e->var;
-    r->a = jc_cc(e->a);
+    r->a = jc_cc_kn(e->a, &mask);
     return r;
-  case JE_APP:
-    r = jc_cc(e->a);
-    return jc_app_cc(r, jc_cc(e->b));
-  case JE_CASE:
+  }
+  case JE_APP: {
+    r = jc_cc_kn(e->a, kn);
+    r = jc_app_cc(r, jc_cc_kn(e->b, kn));
+    /* Normalize 1-lambda continuation (\res -> body) of A.read/A.write to
+     * (\res w' -> body w') so world application commutes into body. */
+    struct jc_arr_io am;
+    if (jc_match_arr_io(r, &am) && am.nlams == 1) {
+      jc_ncc++;
+      int wv = jc_fresh(1);
+      struct jc_exp *b2 = jc_app_cc(am.body, jc_var(wv));
+      struct jc_exp *lam2 = jc_exp(JE_LAM);
+      lam2->var = wv;
+      lam2->a = b2;
+      struct jc_exp *lam1 = jc_exp(JE_LAM);
+      lam1->var = am.res_var;
+      lam1->a = lam2;
+      return jc_rebuild_arr_io(&am, am.arr, am.idx, am.val, am.world, lam1);
+    }
+    return r;
+  }
+  case JE_CASE: {
+    struct jc_exp *s = jc_cc_kn(e->a, kn);
+    if (s->kind == JE_VAR) {
+      struct jc_known *k = jc_known_lookup(kn, s->var);
+      int j;
+      if (k && (j = jc_alt_of(e, k->k, k->n)) >= 0) {
+        jc_ncc++;
+        if (j == e->narms)
+          return jc_cc_kn(e->b, kn);
+        struct jc_arm *arm = &e->arms[j];
+        r = arm->rhs;
+        for (int i = arm->n; i-- > 0; )
+          r = jc_subst(arm->vars[i], jc_var(k->vars[i]), r);
+        return jc_cc_kn(r, kn);
+      }
+    }
     r = jc_exp(JE_CASE);
     *r = *e;
     r->arms = jc_alloc((size_t)(e->narms + 1) * sizeof(struct jc_arm));
     for (int j = 0; j < e->narms; j++) {
       r->arms[j] = e->arms[j];
-      r->arms[j].rhs = jc_cc(e->arms[j].rhs);
+      if (s->kind == JE_VAR) {
+        struct jc_known kn1 = { kn, s->var, e->arms[j].k, e->arms[j].n, e->arms[j].vars };
+        r->arms[j].rhs = jc_cc_kn(e->arms[j].rhs, &kn1);
+      } else {
+        r->arms[j].rhs = jc_cc_kn(e->arms[j].rhs, kn);
+      }
     }
-    r->b = e->b ? jc_cc(e->b) : 0;
-    return jc_case_of(jc_cc(e->a), r);
+    r->b = e->b ? jc_cc_kn(e->b, kn) : 0;
+    return jc_case_of(s, r);
+  }
   case JE_LET1: {
-    r = jc_cc(e->a);
-    struct jc_exp *b = jc_cc(e->b);
+    r = jc_cc_kn(e->a, kn);
+    struct jc_known mask = { kn, e->var, -1, 0, 0 };
+    struct jc_exp *b = jc_cc_kn(e->b, &mask);
     if (b->kind == JE_VAR && b->var == e->var) {
       jc_ncc++;
       return r;
@@ -4858,20 +5255,34 @@ jc_cc(struct jc_exp *e)
         ba->kind == JE_VAR && ba->var == e->var) {
       if (r->kind == JE_LET1 && !jc_has_fv(b, r->var)) {
         jc_ncc++;
-        return jc_let(JE_LET1, r->var, r->a, jc_cc(jc_let(JE_LET1, e->var, r->b, b)));
+        return jc_let(JE_LET1, r->var, r->a, jc_cc_kn(jc_let(JE_LET1, e->var, r->b, b), kn));
       }
       if (jc_prim2(r, &op, &sa, &sb) && op == T_SEQ) {
         jc_ncc++;
-        return jc_app(jc_app(r->a->a, sa), jc_cc(jc_let(JE_LET1, e->var, sb, b)));
+        return jc_app(jc_app(r->a->a, sa), jc_cc_kn(jc_let(JE_LET1, e->var, sb, b), kn));
       }
     }
     return jc_let(JE_LET1, e->var, r, b);
   }
-  case JE_LETREC:
-    return jc_let(JE_LETREC, e->var, jc_cc(e->a), 0);
+  case JE_LETREC: {
+    struct jc_known mask = { kn, e->var, -1, 0, 0 };
+    return jc_let(JE_LETREC, e->var, jc_cc_kn(e->a, &mask), 0);
+  }
   default:
     return e;
   }
+}
+
+static struct jc_exp *
+jc_cc(struct jc_exp *e)
+{
+  for (int iter = 0; iter < 4; iter++) {
+    long prev = jc_ncc;
+    e = jc_cc_kn(e, 0);
+    if (jc_ncc == prev)
+      break;
+  }
+  return e;
 }
 
 /*****************************************************************************/
@@ -5089,6 +5500,36 @@ jc_lift_tail(struct jc_lift *st, struct jc_vars *bound, struct jc_exp *e)
       x = jc_lift_nontail(st, bound, a);
       return jc_app(jc_app(e->a->a, x), jc_lift_tail(st, bound, b));
     }
+    struct jc_arr_io am;
+    if (jc_match_arr_io(e, &am)) {
+      struct jc_exp *arr   = jc_lift_nontail(st, bound, am.arr);
+      struct jc_exp *idx   = jc_lift_nontail(st, bound, am.idx);
+      struct jc_exp *val   = am.val ? jc_lift_nontail(st, bound, am.val) : 0;
+      struct jc_exp *world = jc_lift_nontail(st, bound, am.world);
+      struct jc_exp *cont;
+      if (am.nlams == 2) {
+        struct jc_vars b1 = { bound, am.res_var };
+        struct jc_vars b2 = { &b1, am.w_var };
+        struct jc_exp *body = jc_lift_tail(st, &b2, am.body);
+        struct jc_exp *lam2 = jc_exp(JE_LAM);
+        lam2->var = am.w_var;
+        lam2->a = body;
+        struct jc_exp *lam1 = jc_exp(JE_LAM);
+        lam1->var = am.res_var;
+        lam1->a = lam2;
+        cont = lam1;
+      } else if (am.nlams == 1) {
+        struct jc_vars b1 = { bound, am.res_var };
+        struct jc_exp *body = jc_lift_nontail(st, &b1, am.body);
+        struct jc_exp *lam1 = jc_exp(JE_LAM);
+        lam1->var = am.res_var;
+        lam1->a = body;
+        cont = lam1;
+      } else {
+        cont = jc_lift_nontail(st, bound, am.cont);
+      }
+      return jc_rebuild_arr_io(&am, arr, idx, val, world, cont);
+    }
     return jc_lift_nontail(st, bound, e);
   }
   default:
@@ -5174,10 +5615,22 @@ jc_lifted_uses(struct jc_exp *e, int var, bool tail)
     return jc_lifted_uses(e->a, var, jc_is_join_let(e)) || (e->var != var && jc_lifted_uses(e->b, var, true));
   case JE_LAM:
     return jc_has_fv(e, var);
-  case JE_APP:
+  case JE_APP: {
     if (jc_prim2(e, &op, &a, &b) && op == T_SEQ)
       return jc_lifted_uses(a, var, false) || jc_lifted_uses(b, var, true);
+    struct jc_arr_io am;
+    if (jc_match_arr_io(e, &am)) {
+      if (jc_lifted_uses(am.arr, var, false) || jc_lifted_uses(am.idx, var, false) ||
+          (am.val && jc_lifted_uses(am.val, var, false)) || jc_lifted_uses(am.world, var, false))
+        return true;
+      if (am.nlams == 2)
+        return am.res_var != var && am.w_var != var && jc_lifted_uses(am.body, var, true);
+      if (am.nlams == 1)
+        return am.res_var != var && jc_lifted_uses(am.body, var, false);
+      return jc_lifted_uses(am.cont, var, false);
+    }
     return jc_lifted_uses(e, var, false);
+  }
   default:
     return jc_lifted_uses(e, var, false);
   }

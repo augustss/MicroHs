@@ -16,7 +16,7 @@ import Control.Monad(void)
 import Mhs.Compile
 import System.Directory(removeFile)
 import System.IO.Serialize(writeSerialized, readSerialized)
-import Primitives(IOArray, AnyType, primArrAlloc,
+import Primitives(IOArray, AnyType, primArrAlloc, primArrRead, primArrWrite,
                   primDoubleFromInt, primDoubleFromWord, primDoubleFromInt64, primDoubleToInt,
                   primFloatFromInt, primFloatFromWord, primFloatFromInt64, primFloatToInt,
                   primFloatToDouble, primDoubleToFloat,
@@ -610,6 +610,65 @@ testBitOps = do
         )
   print (cI64 0, cI64 (-1), cI64 0x0123456789abcdef, cW64 0x0000000100000000)
 
+-- Commuting (case s of ...) arg, nested case elimination on a known scrutinee,
+-- and open-coded A.read / A.write (including extra continuation args and GC).
+data ArrWrap a = ArrWrap Int Int (IOArray a)
+
+nestedCase :: ArrWrap Int -> Int -> Int
+nestedCase w x =
+  let a = case w of ArrWrap lo _ _ -> lo
+      b = case w of ArrWrap _ hi _ -> hi
+      f = case w of ArrWrap lo hi _ -> \y -> lo + hi + y
+  in a + b + f x
+
+arrReadStrict :: ArrWrap Int -> Int -> IO Int
+arrReadStrict (ArrWrap _ _ a) i = do
+  v <- primArrRead a i
+  return $! v
+
+arrLoop :: ArrWrap Int -> Int -> Int -> IO Int
+arrLoop w n acc =
+  if n < 0 then return acc
+  else do
+    x <- arrReadStrict w n
+    case w of
+      ArrWrap _ _ a -> primArrWrite a n (x + n)
+    y <- case w of
+      ArrWrap _ _ a -> primArrRead a n
+    arrLoop w (n - 1) (acc + y)
+
+arrWriteLazy :: IOArray Int -> Int -> IO Int
+arrWriteLazy a n = do
+  -- Store a thunk (not evaluated by A.write), trigger GC while writing, then read back.
+  primArrWrite a 0 (error "lazy arr elem")
+  primArrWrite a 1 (gcNow n + 40)
+  primArrWrite a (gcNow n + 2) (n + 2)
+  x <- primArrRead a 1
+  y <- primArrRead a 2
+  return (x + y)
+
+testArrAndCase :: IO ()
+testArrAndCase = do
+  a1 <- primArrAlloc 8 (1 :: Int)
+  a2 <- primArrAlloc 8 (1 :: Int)
+  let w1 = ArrWrap 3 7 a1
+      w2 = ArrWrap 3 7 a2
+  _ <- evaluate (nestedCase w1 5)
+  _ <- arrLoop w1 0 0
+  _ <- arrWriteLazy a1 1
+  a1' <- primArrAlloc 8 (1 :: Int)
+  a2' <- primArrAlloc 8 (1 :: Int)
+  let w1' = ArrWrap 3 7 a1'
+      w2' = ArrWrap 3 7 a2'
+      cNC = compile nestedCase
+      cLoop = compile arrLoop
+      cLazy = compile arrWriteLazy
+  rI <- arrLoop w1' 7 0
+  rC <- cLoop w2' 7 0
+  lI <- arrWriteLazy a1' 10
+  lC <- cLazy a2' 10
+  print (cNC w1' 5 == nestedCase w1' 5, cNC w1' 5, rI == rC, rC, lI == lC, lC)
+
 testDivs :: (Int -> Int -> Int) -> (Int -> Int -> Int) -> (Word -> Word -> Word) ->
             (Int64 -> Int64 -> Int64) -> (Int64 -> Int64 -> Int64) -> (Word64 -> Word64 -> Word64) -> IO ()
 testDivs dI rI dW dI64 rI64 dW64 = do
@@ -813,6 +872,8 @@ main = do
   testStrictCon
   -- Bit-counting primops (T_CLZ, T_CTZ, T_POPCOUNT, and 64-bit variants).
   testBitOps
+  -- Commuted case/app, nested case elimination, and open-coded A.read/A.write.
+  testArrAndCase
   -- A compiled loop is preempted.
   spin' <- compileIO spinTo
   tid <- forkIO (void (evaluate (spin' (-1) 0)))
