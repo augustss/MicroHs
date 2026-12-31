@@ -14953,9 +14953,12 @@ check_mailbox(struct engine *eng)
     mtx_unlock(&runtime_mtx);
     if (!msg)
       break;
-    /* Transfer ownership of msg->em_data directly into the ByteString (zero extra copy). */
+    /* Transfer ownership of msg->em_data directly into the ByteString (zero extra copy),
+     * and account for its bytes in this engine's external-memory GC trigger. */
+    size_t alloc_sz = msg->em_size ? msg->em_size : 1;
     struct bytestring bs = mk_ro_bytestring(msg->em_size, msg->em_data);
     FREE(msg);
+    ext_alloc_add(alloc_sz);
     NODEPTR node = mkStrNode(eng, bs);
     (void)put_mvar(eng, true, eng->mailbox, node);
   }
@@ -15050,11 +15053,12 @@ send_engine_msg(engine_id_t target_id, struct bytestring bs)
   if (target_id <= NO_ENGINE_ID)
     return -2;
 
-  /* Copy bytes outside runtime_mtx. */
-  struct engine_msg *msg = MALLOC(sizeof *msg);
+  /* Copy bytes outside runtime_mtx.  Use RAW_MALLOC because ownership moves to
+   * the receiver, which accounts for the buffer in check_mailbox(). */
+  struct engine_msg *msg = RAW_MALLOC(sizeof *msg);
   if (!msg)
     return -3;
-  uint8_t *data = MALLOC(bs.bs_size ? bs.bs_size : 1);
+  uint8_t *data = RAW_MALLOC(bs.bs_size ? bs.bs_size : 1);
   if (!data) {
     FREE(msg);
     return -3;
