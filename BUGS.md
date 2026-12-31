@@ -65,3 +65,33 @@ main = do
 ```
 
 Running `./Ovf 400000 +RTS -K5M -RTS` segfaults (expected: `80000200000`).
+
+## The JIT decompiler loses sharing on partial applications
+
+- **Introduced by:** `8d7bd085` (`jc_dec` eta-expansion in `src/runtime/jit.c`).
+- **Status:** Open (present since v0.18.0.0; an attempted fix in `b8ce02ee` floated redexes at every eta-expansion, which shattered multi-argument functions like `tak` into nested 1-argument closures and regressed JIT performance heavily, so it was reverted).
+
+### Mechanism
+
+When `jc_dec` eta-expands an under-applied combinator or case combinator (`ar > n`), arguments already present are moved under the newly introduced lambda without first binding redexes outside it. In a function such as `g x = let y = expensive x in \ z -> if z > 0 then y + z else 1`, where `y` occurs once in the body (so bracket abstraction uses `C`/`B`/`C'` rather than `S`/`S'`), `expensive x` ends up inside `\ z -> ...`. When `g a` is partially applied and called multiple times (`let f = g a in f 1 + f 2`), `expensive a` is recomputed on each call (and recursive cases can become exponential).
+
+### Planned Fix (N Entry Points)
+
+An N-argument JIT-compiled function should have N entry points (one for each arity `1 .. N`), with dispatch selecting the entry point matching the number of dynamic arguments actually present on the stack:
+
+- When called fully applied with all N arguments, enter the direct N-argument entry point (no intermediate closures or thunks, keeping full-arity performance).
+- When called partially applied with `k < N` arguments, enter the `k`-argument entry point, which allocates/shares any redexes depending only on the first `k` arguments and returns a closure for the remaining `N - k` arguments.
+
+For now, the JIT only generates the fully applied N-argument entry point.
+
+### Reproducer
+
+```haskell
+g :: Int -> Int -> Int
+g x = let y = expensive x in \ z -> if z > 0 then y + z else 1
+
+shareFun :: Int -> Int
+shareFun a = let f = g a in f 1 + f 2
+```
+
+With `+RTS -j`, `expensive a` runs twice per `shareFun` call once `g` is JIT-compiled. Similarly, a recursive version (`shareRec n = if n == 0 then 1 else let y = shareRec (n - 1) in twice (\ z -> if z > 0 then y + z else 1)`) becomes exponential under `+RTS -j`.

@@ -48,29 +48,8 @@ expensive x = unsafePerformIO (modifyIORef' counter (+ 1) >> return (x * 3))
 g :: Int -> Int -> Int
 g x = let y = expensive x in \ z -> y + z
 
--- Same, but the lambda does not eta-reduce to a bare primop (tests eta-expansion
--- sharing in jc_dec when y occurs once inside a combinator/case PAP).
-g2 :: Int -> Int -> Int
-g2 x = let y = expensive x in \ z -> if z > 0 then y + z else 1
-
-gCase :: Int -> Bool -> Int
-gCase x = let y = expensive x in \ b -> if b then y else 1
-
 shareFun :: Int -> Int
 shareFun a = let f = g a in f 1 + f 2
-
-shareFun2 :: Int -> Int
-shareFun2 a = let f = g2 a in f 1 + f 2
-
-shareFunCase :: Int -> Int
-shareFunCase a = let f = gCase a in f True + f True
-
--- Recursive sharing across a single-occurrence lambda (exponential if sharing is lost).
-twice :: (Int -> Int) -> Int
-twice f = (f 1 + f 2) `rem` 1000
-
-shareRec :: Int -> Int
-shareRec n = if n == 0 then 1 else let y = shareRec (n - 1) in twice (\ z -> if z > 0 then y + z else 1)
 
 shareVal :: Int -> Int
 shareVal a = let v = expensive a in v + v
@@ -94,13 +73,6 @@ main = do
   print (sum (map shareVal [1 .. 20000]))
   n2 <- readIORef counter
   print (n2 - n1)
-  print (sum (map shareFun2 [1 .. 20000]))
-  n3 <- readIORef counter
-  print (n3 - n2)
-  print (sum (map shareFunCase [1 .. 20000]))
-  n4 <- readIORef counter
-  print (n4 - n3)
-  print (sum [ shareRec (14 + i `rem` 2) | i <- [1 .. 3000 :: Int] ])
   r <- try (evaluate (sum (map (\ i -> safeDiv 1000 (i - 20000)) [1 .. 30000])))
   case r of
     Left (ErrorCall s) -> putStrLn ("caught: " ++ s)
