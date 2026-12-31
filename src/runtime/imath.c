@@ -1126,7 +1126,84 @@ mp_result mp_int_invmod(mp_int a, mp_int m, mp_int c) {
   return MP_OK;
 }
 
-/* Binary GCD algorithm due to Josef Stein, 1961 */
+/* Non-destructive remainder |a| % b for a single non-zero digit b. */
+static mp_digit s_drem(mp_int a, mp_digit b) {
+  mp_word w = 0;
+  mp_size ua = MP_USED(a);
+  mp_digit* da = MP_DIGITS(a) + ua - 1;
+
+  for (/* */; ua > 0; --ua, --da) {
+    w = ((w << MP_DIGIT_BIT) | *da) % b;
+  }
+  return (mp_digit)w;
+}
+
+static mp_digit s_gcd_digit(mp_digit a, mp_digit b) {
+  while (b != 0) {
+    mp_digit t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+
+static int s_clz_digit(mp_digit d) {
+  assert(d != 0);
+#if defined(__GNUC__) || defined(__clang__)
+  if (sizeof(mp_digit) <= sizeof(unsigned int)) {
+    return __builtin_clz((unsigned int)d) -
+           (int)((sizeof(unsigned int) - sizeof(mp_digit)) * CHAR_BIT);
+  } else if (sizeof(mp_digit) == sizeof(unsigned long)) {
+    return __builtin_clzl((unsigned long)d);
+  } else {
+    return __builtin_clzll((unsigned long long)d);
+  }
+#else
+  int lz = 0;
+  mp_digit bit = (mp_digit)1 << (MP_DIGIT_BIT - 1);
+  while ((d & bit) == 0) {
+    bit >>= 1;
+    lz++;
+  }
+  return lz;
+#endif
+}
+
+/* Compute out = mx * |x| - my * |y| in one pass, given mx * |x| >= my * |y|. */
+static mp_result s_lincomb_sub(mp_int x, mp_digit mx, mp_int y, mp_digit my,
+                               mp_int out) {
+  mp_size ux = MP_USED(x);
+  mp_size uy = MP_USED(y);
+  mp_size n = MAX(ux, uy) + 1;
+  if (!s_pad(out, n)) return MP_MEMORY;
+
+  mp_digit* dx = MP_DIGITS(x);
+  mp_digit* dy = MP_DIGITS(y);
+  mp_digit* dout = MP_DIGITS(out);
+  mp_word cx = 0, cy = 0, borrow = 0;
+
+  for (mp_size i = 0; i < n; ++i) {
+    mp_word px = (i < ux ? (mp_word)mx * (mp_word)dx[i] : 0) + cx;
+    mp_digit rx = LOWER_HALF(px);
+    cx = UPPER_HALF(px);
+
+    mp_word py = (i < uy ? (mp_word)my * (mp_word)dy[i] : 0) + cy;
+    mp_digit ry = LOWER_HALF(py);
+    cy = UPPER_HALF(py);
+
+    mp_word diff = ((mp_word)MP_DIGIT_MAX + 1) + (mp_word)rx - (mp_word)ry - borrow;
+    dout[i] = LOWER_HALF(diff);
+    borrow = UPPER_HALF(diff) ? 0 : 1;
+  }
+
+  assert(cx == 0 && cy == 0 && borrow == 0);
+  out->used = n;
+  out->sign = MP_ZPOS;
+  CLAMP(out);
+  return MP_OK;
+}
+
+/* Lehmer-Euclid GCD with a zero-allocation single-digit fast path. */
 mp_result mp_int_gcd(mp_int a, mp_int b, mp_int c) {
   assert(a != NULL && b != NULL && c != NULL);
 
@@ -1140,45 +1217,143 @@ mp_result mp_int_gcd(mp_int a, mp_int b, mp_int c) {
     return mp_int_abs(a, c);
   }
 
-  DECLARE_TEMP(3);
-  REQUIRE(mp_int_copy(a, TEMP(0)));
-  REQUIRE(mp_int_copy(b, TEMP(1)));
-
-  TEMP(0)->sign = MP_ZPOS;
-  TEMP(1)->sign = MP_ZPOS;
-
-  int k = 0;
-  { /* Divide out common factors of 2 from u and v */
-    int div2_u = s_dp2k(TEMP(0));
-    int div2_v = s_dp2k(TEMP(1));
-
-    k = MIN(div2_u, div2_v);
-    s_qdiv(TEMP(0), (mp_size)k);
-    s_qdiv(TEMP(1), (mp_size)k);
-  }
-
-  if (mp_int_is_odd(TEMP(0))) {
-    REQUIRE(mp_int_neg(TEMP(1), TEMP(2)));
-  } else {
-    REQUIRE(mp_int_copy(TEMP(0), TEMP(2)));
-  }
-
-  for (;;) {
-    s_qdiv(TEMP(2), s_dp2k(TEMP(2)));
-
-    if (CMPZ(TEMP(2)) > 0) {
-      REQUIRE(mp_int_copy(TEMP(2), TEMP(0)));
+  /* Fast path when either operand fits in a single digit (no allocations). */
+  if (MP_USED(a) == 1 || MP_USED(b) == 1) {
+    mp_digit da, db;
+    if (MP_USED(a) == 1 && MP_USED(b) == 1) {
+      da = a->digits[0];
+      db = b->digits[0];
+    } else if (MP_USED(b) == 1) {
+      db = b->digits[0];
+      da = s_drem(a, db);
     } else {
-      REQUIRE(mp_int_neg(TEMP(2), TEMP(1)));
+      da = a->digits[0];
+      db = s_drem(b, da);
+    }
+    c->digits[0] = s_gcd_digit(da, db);
+    c->used = 1;
+    c->sign = MP_ZPOS;
+    return MP_OK;
+  }
+
+  if (s_ucmp(a, b) < 0) {
+    SWAP(mp_int, a, b);
+  }
+
+  DECLARE_TEMP(4);
+  mp_int u = TEMP(0), v = TEMP(1), t0 = TEMP(2), t1 = TEMP(3);
+
+  /* If a has more digits than b, reduce a mod b first so temps stay small. */
+  if (MP_USED(a) > MP_USED(b)) {
+    REQUIRE(mp_int_div(a, b, NULL, v));
+    v->sign = MP_ZPOS;
+    if (CMPZ(v) == 0) {
+      REQUIRE(mp_int_abs(b, c));
+      goto CLEANUP;
+    }
+    if (MP_USED(v) == 1) {
+      mp_digit dv = v->digits[0];
+      mp_digit du = s_drem(b, dv);
+      c->digits[0] = s_gcd_digit(du, dv);
+      c->used = 1;
+      c->sign = MP_ZPOS;
+      goto CLEANUP;
+    }
+    REQUIRE(mp_int_abs(b, u));
+  } else {
+    REQUIRE(mp_int_abs(a, u));
+    REQUIRE(mp_int_abs(b, v));
+  }
+
+  while (MP_USED(v) > 1) {
+    mp_size uu = MP_USED(u);
+    mp_size uv = MP_USED(v);
+
+    if (uu > uv + 1) {
+      REQUIRE(mp_int_div(u, v, NULL, t0));
+      t0->sign = MP_ZPOS;
+      if (CMPZ(t0) == 0) {
+        REQUIRE(mp_int_copy(v, c));
+        goto CLEANUP;
+      }
+      mp_int tmp = u;
+      u = v;
+      v = t0;
+      t0 = tmp;
+      continue;
     }
 
-    REQUIRE(mp_int_sub(TEMP(0), TEMP(1), TEMP(2)));
+    /* Extract aligned (MP_DIGIT_BIT - 1)-bit prefixes of u and v so that
+       xh + A and yh + D cannot overflow mp_digit in the Lehmer loop. */
+    int lz = s_clz_digit(u->digits[uu - 1]);
+    mp_digit xh, yh;
+    if (lz == 0) {
+      xh = u->digits[uu - 1] >> 1;
+      yh = (uv == uu) ? (v->digits[uu - 1] >> 1) : 0;
+    } else {
+      int sh = lz - 1;
+      xh = (u->digits[uu - 1] << sh) |
+           (sh ? (u->digits[uu - 2] >> (MP_DIGIT_BIT - sh)) : 0);
+      yh = (uv == uu ? (v->digits[uu - 1] << sh) : 0) |
+           (sh ? (v->digits[uu - 2] >> (MP_DIGIT_BIT - sh)) : 0);
+    }
 
-    if (CMPZ(TEMP(2)) == 0) break;
+    mp_digit A = 1, B = 0, C = 0, D = 1;
+    int even = 1;
+    for (;;) {
+      mp_digit q1, q2;
+      if (even) {
+        if (yh <= C || xh < B) break;
+        q1 = (xh - B) / (yh + D);
+        q2 = (xh + A) / (yh - C);
+      } else {
+        if (yh <= D || xh < A) break;
+        q1 = (xh - A) / (yh + C);
+        q2 = (xh + B) / (yh - D);
+      }
+      if (q1 != q2) break;
+      mp_digit t;
+      t = A + q1 * C; A = C; C = t;
+      t = B + q1 * D; B = D; D = t;
+      t = xh - q1 * yh; xh = yh; yh = t;
+      even = !even;
+    }
+
+    if (B == 0) {
+      REQUIRE(mp_int_div(u, v, NULL, t0));
+      t0->sign = MP_ZPOS;
+      if (CMPZ(t0) == 0) {
+        REQUIRE(mp_int_copy(v, c));
+        goto CLEANUP;
+      }
+      mp_int tmp = u;
+      u = v;
+      v = t0;
+      t0 = tmp;
+    } else {
+      if (even) {
+        REQUIRE(s_lincomb_sub(u, A, v, B, t0));
+        REQUIRE(s_lincomb_sub(v, D, u, C, t1));
+      } else {
+        REQUIRE(s_lincomb_sub(v, B, u, A, t0));
+        REQUIRE(s_lincomb_sub(u, C, v, D, t1));
+      }
+      SWAP(mp_int, u, t0);
+      SWAP(mp_int, v, t1);
+      if (CMPZ(v) == 0) {
+        REQUIRE(mp_int_copy(u, c));
+        goto CLEANUP;
+      }
+    }
   }
 
-  REQUIRE(mp_int_abs(TEMP(0), c));
-  if (!s_qmul(c, (mp_size)k)) REQUIRE(MP_MEMORY);
+  {
+    mp_digit dv = v->digits[0];
+    mp_digit du = s_drem(u, dv);
+    c->digits[0] = s_gcd_digit(du, dv);
+    c->used = 1;
+    c->sign = MP_ZPOS;
+  }
 
   CLEANUP_TEMP();
   return MP_OK;
