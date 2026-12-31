@@ -564,12 +564,25 @@ struct BFILE_file {
   int      dirty;               /* buffered write(s) not yet flushed */
 };
 
+#if defined(_WIN32)
+#define mhs_getc(f)    _fgetc_nolock(f)
+#define mhs_putc(c, f) _fputc_nolock((c), (f))
+#elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L) || \
+      (defined(_POSIX_VERSION) && _POSIX_VERSION >= 200112L && !defined(__STRICT_ANSI__)) || \
+      defined(__APPLE__)
+#define mhs_getc(f)    getc_unlocked(f)
+#define mhs_putc(c, f) putc_unlocked((c), (f))
+#else
+#define mhs_getc(f)    fgetc(f)
+#define mhs_putc(c, f) fputc((c), (f))
+#endif
+
 int
 getb_file(BFILE *bp)
 {
   struct BFILE_file *p = (struct BFILE_file *)bp;
   CHECKBFILE(bp, getb_file);
-  return fgetc(p->file);
+  return mhs_getc(p->file);
 }
 
 void
@@ -585,7 +598,7 @@ putb_file(int c, BFILE *bp)
 {
   struct BFILE_file *p = (struct BFILE_file *)bp;
   CHECKBFILE(bp, getb_file);
-  (void)fputc(c, p->file);
+  (void)mhs_putc(c, p->file);
   p->dirty = 1;
 }
 

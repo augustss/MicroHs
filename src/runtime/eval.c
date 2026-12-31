@@ -12992,9 +12992,15 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
 
   case T_IO_GETCONTENTS:
     {
+      /* Assumes arg0 (ForeignPtr BFILE) is already evaluated (seq'd in Haskell). */
       if (eng->doing_rnf) rnf_abort(eng);
       CHECK(3);                 /* arg0 = ForeignPtr BFILE, arg1 = onEof, arg2 = onSurr */
-      struct forptr *xfp = evalforptr(eng, STKARG(0));
+      NODEPTR a0 = indir(&STKARG(0));
+#if SANITY
+      if (get_XTAG(a0) != D_FORPTR)
+        FATAL1("IO.getContents: arg0 not FORPTR (%s)", TAGNAME(get_XTAG(a0)));
+#endif
+      struct forptr *xfp = FORPTR(a0);
       GCCHECK(2);
       int c = getb((BFILE *)xfp->payload.bs_array);
       POPARG3;                  /* n = TOP(-1), z = onSurr, y = onEof, x = bfp */

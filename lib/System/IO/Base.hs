@@ -310,6 +310,8 @@ hGetContentsStdin h =
       cs <- unsafeInterleaveIO (hGetContentsStdin h)
       return (chr c : cs)
 
+-- NOTE: IO.getContents assumes its first argument (ForeignPtr BFILE) is already
+-- evaluated to WHNF; callers must seq it before constructing the thunk.
 primGetContents :: ForeignPtr BFILE -> String -> String -> String
 primGetContents = _primitive "IO.getContents"
 
