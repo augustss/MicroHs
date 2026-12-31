@@ -1965,6 +1965,8 @@ struct engine {
   int                 ffi_num_idle;     /* pool threads waiting for work */
   int                 ffi_num_threads;  /* live pool threads */
   int                 ffi_max_threads;  /* peak pool threads */
+  int                 ffi_num_cb_waiters; /* OS threads currently in ffi_submit_cb_ex() */
+  int                 ffi_num_cb_pending; /* queued or running async callbacks not yet cb_done */
   bool                ffi_scheduling;   /* evaluator is running the scheduler */
   bool                ffi_stopping;     /* engine is shutting down (free_engine) */
   bool                ffi_sleeping;     /* evaluator sleeps until a call/callback arrives */
@@ -2117,7 +2119,8 @@ const struct engine_params default_engine_params = {
 /* The first engine that was created, see new_engine().
  * It is the only engine with foreign exports.  A foreign export is an ordinary
  * C function, with no engine argument, so mhs_ffe_call() runs it on glob_engine.
- * apply_sp, hs_perform_gc, and hs_free_stable_ptr use the thread-local engine
+ * apply_sp and hs_free_stable_ptr resolve the owning engine from the StablePtr
+ * itself (when WANT_ENGINES); hs_perform_gc uses the thread-local engine
  * (falling back to glob_engine on external OS threads). */
 struct engine *glob_engine;
 static engine_id_t next_engine_id = MAIN_ENGINE_ID;
@@ -2666,6 +2669,23 @@ int jit_auto = JIT_DEFAULT;         /* +RTS -j / -nj: compile the nodes that get
 
 /****** StablePtr ******/
 
+#if WANT_ENGINES
+/* Pack (engine_id - 1, slot_index) into a StablePtr word so apply_sp() and
+ * hs_free_stable_ptr() route back to the owning engine even from external OS
+ * threads, and cross-engine misuse is detected.  Because the main engine has
+ * id == 1, its StablePtr values remain 1, 2, ... */
+#if WORD_SIZE >= 64
+#define SP_IDX_BITS 32
+#else
+#define SP_IDX_BITS 16
+#endif
+#define SP_IDX_MASK       (((uvalue_t)1 << SP_IDX_BITS) - 1)
+#define SP_ENG_MAX        (((uvalue_t)1 << (WORD_SIZE - SP_IDX_BITS)) - 1)
+#define SP_MAKE(eid, idx) ((((uvalue_t)((eid) - 1)) << SP_IDX_BITS) | (uvalue_t)(idx))
+#define SP_ENG_ID(sp)     ((engine_id_t)(((uvalue_t)(sp) >> SP_IDX_BITS) + 1))
+#define SP_INDEX(sp)      ((size_t)((uvalue_t)(sp) & SP_IDX_MASK))
+#endif
+
 static void
 init_stableptr(struct engine *eng)
 {
@@ -2686,6 +2706,10 @@ new_stableptr(struct engine *eng, NODEPTR n)
     if (is_NIL(eng->sp_table[i]))
       break;
   }
+#if WANT_ENGINES
+  if (eng->id <= NO_ENGINE_ID || (uvalue_t)(eng->id - 1) > SP_ENG_MAX || i > SP_IDX_MASK)
+    ERR("new_stableptr");
+#endif
   if (i == eng->sp_capacity) {
     /* table is full, so double its size */
     size_t old_sz = eng->sp_capacity * sizeof(NODEPTR);
@@ -2696,24 +2720,42 @@ new_stableptr(struct engine *eng, NODEPTR n)
   }
   eng->sp_table[i] = n;
   eng->sp_count++;
+#if WANT_ENGINES
+  return SP_MAKE(eng->id, i);
+#else
   return (uvalue_t)i;
+#endif
 }
 
 static NODEPTR
 deref_stableptr(struct engine *eng, uvalue_t sp)
 {
-  if (sp >= eng->sp_capacity || is_NIL(eng->sp_table[sp]))
+#if WANT_ENGINES
+  if (SP_ENG_ID(sp) != eng->id)
     ERR("deref_stableptr");
-  return eng->sp_table[sp];
+  size_t idx = SP_INDEX(sp);
+#else
+  size_t idx = (size_t)sp;
+#endif
+  if (idx >= eng->sp_capacity || is_NIL(eng->sp_table[idx]))
+    ERR("deref_stableptr");
+  return eng->sp_table[idx];
 }
 
 static void
 free_stableptr(struct engine *eng, uvalue_t sp)
 {
-  if (sp >= eng->sp_capacity || is_NIL(eng->sp_table[sp]))
+#if WANT_ENGINES
+  if (SP_ENG_ID(sp) != eng->id)
+    ERR("free_stableptr");
+  size_t idx = SP_INDEX(sp);
+#else
+  size_t idx = (size_t)sp;
+#endif
+  if (idx >= eng->sp_capacity || is_NIL(eng->sp_table[idx]))
     ERR("free_stableptr");
   COUNT(eng->num_stable_free);
-  eng->sp_table[sp] = NIL_NODEPTR;
+  eng->sp_table[idx] = NIL_NODEPTR;
   eng->sp_count--;
 }
 
@@ -3282,8 +3324,8 @@ ffi_shutdown(struct engine *eng)
   if (!eng->ffi_active)
     return;
   mtx_lock(&eng->ffi_mtx);
-  if (eng->ffi_num_in_cb > 0 || eng->ffi_cb_queue.cq_head) {
-    /* A pool thread is blocked in ffi_submit_cb() waiting for a Haskell result
+  if (eng->ffi_num_in_cb > 0 || eng->ffi_cb_queue.cq_head || eng->ffi_num_cb_pending > 0) {
+    /* A thread is blocked in ffi_submit_cb() waiting for a Haskell result
      * that can never arrive because this engine is terminating. */
     mtx_unlock(&eng->ffi_mtx);
     FATAL("engine terminated while an FFI pool thread was inside a Haskell callback");
@@ -3291,7 +3333,7 @@ ffi_shutdown(struct engine *eng)
   eng->ffi_scheduling = false;
   eng->ffi_stopping = true;
   (void)cnd_broadcast(&eng->ffi_work);
-  while (eng->ffi_num_threads > 0)
+  while (eng->ffi_num_threads > 0 || eng->ffi_num_cb_waiters > 0)
     (void)cnd_wait(&eng->ffi_stopped, &eng->ffi_mtx);
   struct ffi_job *todo = eng->ffi_todo.fq_head;
   struct ffi_job *done = eng->ffi_done.fq_head;
@@ -3357,28 +3399,46 @@ ffi_submit(struct engine *eng, struct ffi_job *job)
   return ok;
 }
 
-/* Submit a callback from a non-evaluator OS thread and wait for its result. */
+/* Submit a callback from a non-evaluator OS thread and wait for its result.
+ * When unlock_runtime is true, runtime_mtx is held on entry and released once
+ * eng->ffi_mtx is acquired (keeping eng alive until ffi_num_cb_waiters is bumped). */
 static void
-ffi_submit_cb(struct engine *eng, struct ffi_cb *cb)
+ffi_submit_cb_ex(struct engine *eng, struct ffi_cb *cb, bool unlock_runtime)
 {
-  if (cnd_init(&cb->cb_cond) != thrd_success)
+  if (cnd_init(&cb->cb_cond) != thrd_success) {
+    if (unlock_runtime)
+      mtx_unlock(&runtime_mtx);
     FATAL("ffi_submit_cb: cnd_init");
+  }
   cb->cb_done = false;
   cb->cb_async = true;
   cb->cb_from_pool = (get_this_engine() == eng);
   mtx_lock(&eng->ffi_mtx);
+  if (unlock_runtime)
+    mtx_unlock(&runtime_mtx);
   if (!eng->ffi_scheduling || eng->ffi_stopping) {
     /* Nothing would take the callback, so this OS thread would wait for ever. */
     mtx_unlock(&eng->ffi_mtx);
     cnd_destroy(&cb->cb_cond);
     FATAL("Haskell was called from another OS thread while the OS thread of the runtime is not running Haskell");
   }
+  eng->ffi_num_cb_waiters++;
+  eng->ffi_num_cb_pending++;
   ffi_put_cb(&eng->ffi_cb_queue, cb);
   ffi_wake_evaluator(eng);
   while (!cb->cb_done)
     (void)cnd_wait(&cb->cb_cond, &eng->ffi_mtx);
+  eng->ffi_num_cb_waiters--;
+  if (eng->ffi_stopping && eng->ffi_num_cb_waiters == 0)
+    (void)cnd_signal(&eng->ffi_stopped);
   mtx_unlock(&eng->ffi_mtx);
   cnd_destroy(&cb->cb_cond);
+}
+
+static void
+ffi_submit_cb(struct engine *eng, struct ffi_cb *cb)
+{
+  ffi_submit_cb_ex(eng, cb, false);
 }
 
 /* Tell the other OS threads whether the evaluator runs the scheduler, see ffi_submit_cb(). */
@@ -3394,18 +3454,36 @@ ffi_set_scheduling(struct engine *eng, bool on)
   mtx_unlock(&eng->ffi_mtx);
 }
 
-/* Queue hs_free_stable_ptr() from a non-evaluator OS thread. */
+/* Queue hs_free_stable_ptr() from a non-evaluator OS thread.
+ * When unlock_runtime is true, runtime_mtx is held on entry and released once
+ * eng->ffi_mtx is acquired (preventing teardown of eng in between). */
 static void
-ffi_submit_free_sp(struct engine *eng, uvalue_t sp)
+ffi_submit_free_sp_ex(struct engine *eng, uvalue_t sp, bool unlock_runtime)
 {
   struct ffi_free_sp *f = malloc(sizeof *f);
-  if (!f)
+  if (!f) {
+    if (unlock_runtime)
+      mtx_unlock(&runtime_mtx);
     FATAL("ffi_submit_free_sp: malloc");
+  }
   f->fs_sp = sp;
   mtx_lock(&eng->ffi_mtx);
+  if (unlock_runtime)
+    mtx_unlock(&runtime_mtx);
+  if (eng->ffi_stopping) {
+    mtx_unlock(&eng->ffi_mtx);
+    free(f);
+    return;
+  }
   f->fs_next = eng->ffi_free_sp_head;
   eng->ffi_free_sp_head = f;
   mtx_unlock(&eng->ffi_mtx);
+}
+
+static void
+ffi_submit_free_sp(struct engine *eng, uvalue_t sp)
+{
+  ffi_submit_free_sp_ex(eng, sp, false);
 }
 
 /* Process finished foreign calls, pending callbacks, and deferred StablePtr frees. */
@@ -3448,6 +3526,7 @@ check_ffi(struct engine *eng)
     if (cb->cb_kind == CB_GC) {
       gc(eng);
       mtx_lock(&eng->ffi_mtx);
+      eng->ffi_num_cb_pending--;
       cb->cb_done = true;
       (void)cnd_signal(&cb->cb_cond);
       mtx_unlock(&eng->ffi_mtx);
@@ -15058,6 +15137,12 @@ init_engine(struct engine *eng, const struct engine_params *params, BFILE *bf, b
 #if WANT_THREADS
   ffi_init(eng);
 #endif
+#if WANT_ENGINES
+  mtx_lock(&runtime_mtx);
+  if (eng->entry)
+    eng->entry->ee_eng = eng;
+  mtx_unlock(&runtime_mtx);
+#endif
 
 #if WANT_ARGS
   /* Initialize an IORef (i.e., single element IOArray
@@ -15164,9 +15249,7 @@ new_engine(const struct engine_params *params, BFILE *bf)
 #if WANT_THREADS
   mtx_lock(&runtime_mtx);
 #endif
-#if WANT_ENGINES
-  ee->ee_eng = eng;
-#else
+#if !WANT_ENGINES
   eng->id = next_engine_id++;
 #endif
   first = (glob_engine == 0);
@@ -15236,8 +15319,17 @@ free_engine_ex(struct engine *eng, bool clean)
 {
   if (!eng)
     return;
-  if (get_this_engine() == eng)
-    set_this_engine(0);
+  /* Keep this_engine == eng across teardown finalizers so any finalizer
+   * calling hs_free_stable_ptr() targets this engine instead of glob_engine. */
+  struct engine *prev_eng = get_this_engine();
+  set_this_engine(eng);
+#if WANT_ENGINES
+  if (eng->entry) {
+    mtx_lock(&runtime_mtx);
+    eng->entry->ee_eng = 0;
+    mtx_unlock(&runtime_mtx);
+  }
+#endif
 #if WANT_THREADS
   ffi_shutdown(eng);
 #endif
@@ -15391,6 +15483,7 @@ free_engine_ex(struct engine *eng, bool clean)
 #if WANT_ENGINES
   free_owned_argv(eng->owned_argv, eng->owned_argc);
 #endif
+  set_this_engine(prev_eng == eng ? 0 : prev_eng);
   FREE(eng);
 }
 
@@ -15511,10 +15604,6 @@ engine_main(void *p)
   eng->owned_argv = owned_argv;
   eng->owned_argc = owned_argc;
   set_this_engine(eng);
-
-  mtx_lock(&runtime_mtx);
-  ee->ee_eng = eng;
-  mtx_unlock(&runtime_mtx);
 
   /* From here on, any ERR() sees this_engine == eng (non-glob), tears down
    * only this engine (freeing entry, init_bf, owned_code, owned_argv, heap,
@@ -16266,6 +16355,7 @@ ffe_complete_cb(struct engine *eng, struct mthread *mt, NODEPTR res)
     if (cb->cb_from_pool)
       eng->ffi_num_in_cb--;
     mtx_lock(&eng->ffi_mtx);
+    eng->ffi_num_cb_pending--;
     cb->cb_done = true;
     (void)cnd_signal(&cb->cb_cond);
     mtx_unlock(&eng->ffi_mtx);
@@ -16396,9 +16486,6 @@ mhs_ffe_call(int exp_no, int is_io, const char *arg_types, char ret_type, union 
 void *
 apply_sp(uvalue_t sp, void *arg)
 {
-  struct engine *eng = current_engine();
-  if (!eng)
-    FATAL("apply_sp: no engine");
   union mhs_ffi_val vals[2];
   struct ffi_cb cb;
   MHS_FFI_PUT_Ptr(vals[0], arg);
@@ -16410,8 +16497,41 @@ apply_sp(uvalue_t sp, void *arg)
   cb.cb_ret = 'P';
   cb.cb_nargs = 1;
   cb.cb_vals = vals;
+#if WANT_ENGINES
+  engine_id_t eid = SP_ENG_ID(sp);
+  struct engine *eng = get_this_engine();
+  if (eng && eng->id == eid) {
+    ffe_invoke_cb(eng, &cb);
+    return MHS_FFI_GET_Ptr(vals[1]);
+  }
+  init_runtime_once();
+  mtx_lock(&runtime_mtx);
+  struct engine_entry *ee = registry_lookup(eid);
+  eng = ee ? ee->ee_eng : 0;
+  if (!eng) {
+    mtx_unlock(&runtime_mtx);
+    FATAL("apply_sp: no engine");
+  }
+  if (!ffi_on_other_thread(eng)) {
+    mtx_unlock(&runtime_mtx);
+    ffe_invoke_cb(eng, &cb);
+    return MHS_FFI_GET_Ptr(vals[1]);
+  }
+#if WANT_ERRNO
+  cb.cb_errno = errno;
+#endif
+  ffi_submit_cb_ex(eng, &cb, true);
+#if WANT_ERRNO
+  errno = cb.cb_errno;
+#endif
+  return MHS_FFI_GET_Ptr(vals[1]);
+#else  /* !WANT_ENGINES */
+  struct engine *eng = current_engine();
+  if (!eng)
+    FATAL("apply_sp: no engine");
   ffe_invoke_cb(eng, &cb);
   return MHS_FFI_GET_Ptr(vals[1]);
+#endif  /* !WANT_ENGINES */
 }
 
 /*********************/
@@ -17322,6 +17442,34 @@ hs_perform_gc(void)
 void
 hs_free_stable_ptr(void *sp)
 {
+#if WANT_ENGINES
+  uvalue_t usp = (uvalue_t)sp;
+  engine_id_t eid = SP_ENG_ID(usp);
+  struct engine *eng = get_this_engine();
+  if (eng && eng->id == eid) {
+    if (ffi_on_other_thread(eng)) {
+      ffi_submit_free_sp(eng, usp);
+      return;
+    }
+    free_stableptr(eng, usp);
+    return;
+  }
+  init_runtime_once();
+  mtx_lock(&runtime_mtx);
+  struct engine_entry *ee = registry_lookup(eid);
+  eng = ee ? ee->ee_eng : 0;
+  if (!eng) {
+    /* Owning engine has already exited; its StablePtr table is gone. */
+    mtx_unlock(&runtime_mtx);
+    return;
+  }
+  if (!ffi_on_other_thread(eng)) {
+    mtx_unlock(&runtime_mtx);
+    free_stableptr(eng, usp);
+    return;
+  }
+  ffi_submit_free_sp_ex(eng, usp, true);
+#else  /* !WANT_ENGINES */
   struct engine *eng = current_engine();
   if (!eng)
     FATAL("hs_free_stable_ptr: no engine");
@@ -17332,6 +17480,7 @@ hs_free_stable_ptr(void *sp)
   }
 #endif
   free_stableptr(eng, (uvalue_t)sp);
+#endif  /* !WANT_ENGINES */
 }
 
 void
