@@ -1008,8 +1008,25 @@ enum node_tag { D_NONE,
                 T_COMPILE,
                 T_IO_ENGINEID, T_IO_NEWENGINE, T_IO_SENDENGINE, T_IO_MAILBOX, T_IO_STDMVAR,
                 T_FPFINENV, T_FPFINALIZE, T_IO_TOUCH, T_IO_GETCONTENTS,
+                T_BS_READ, T_BS_WRITE,
                 T_LAST_TAG,
                 T_XXX = 0x7fffffff
+};
+
+/* Element kinds for BS.read / BS.write; must match lib/Mhs/MutUArr.hs. */
+enum bs_elem_kind {
+  BSK_WORD8  = 0,
+  BSK_WORD16 = 1,
+  BSK_WORD32 = 2,
+  BSK_INT8   = 3,
+  BSK_INT16  = 4,
+  BSK_INT32  = 5,
+  BSK_WORD   = 6,
+  BSK_INT64  = 7,
+  BSK_FLT32  = 8,
+  BSK_DBL    = 9,
+  BSK_PTR    = 10,
+  BSK_FUNPTR = 11,
 };
 
 /* Most entries are initialized from the primops table. */
@@ -5714,6 +5731,8 @@ struct {
   { "bsnew", T_BSNEW, 3 },
   { "bsread", T_BSREAD, 3 },
   { "bswrite", T_BSWRITE, 4 },
+  { "BS.read", T_BS_READ, 4 },
+  { "BS.write", T_BS_WRITE, 5 },
   { "bsfreeze", T_BSFREEZE, 2 },
   { "bsappbyte", T_BSAPPBYTE, 3 },
   { "bsappchar", T_BSAPPCHAR, 3 },
@@ -12098,6 +12117,102 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
     POPN(4);
     ((uint8_t *)xfp->payload.bs_array)[xi] = (uint8_t)yi;
     GOPAIRUNIT;
+
+  case T_BS_READ:
+    {
+      CHECK(4);
+      value_t kind = evalint(eng, STKARG(0));
+      struct forptr *fp = evalbstr(eng, STKARG(1));
+      value_t idx = evalint(eng, STKARG(2));
+      size_t esz;
+      switch (kind) {
+      case BSK_WORD8:  case BSK_INT8:   esz = 1; break;
+      case BSK_WORD16: case BSK_INT16:  esz = 2; break;
+      case BSK_WORD32: case BSK_INT32:  esz = 4; break;
+      case BSK_WORD:                    esz = sizeof(value_t); break;
+      case BSK_INT64:                   esz = 8; break;
+      case BSK_FLT32:                   esz = 4; break;
+      case BSK_DBL:                     esz = 8; break;
+      case BSK_PTR:                     esz = sizeof(void *); break;
+      case BSK_FUNPTR:                  esz = sizeof(HsFunPtr); break;
+      default: ERR("BS.read kind");
+      }
+      if (idx < 0 || (size_t)idx >= fp->payload.bs_size / esz)
+        ERR("BS.read");
+      GCCHECK(2);                /* PAIR + boxed result; fp rooted on STKARG(1) */
+      uint8_t *p = (uint8_t *)fp->payload.bs_array + (size_t)idx * esz;
+      NODEPTR res;
+      switch (kind) {
+      case BSK_WORD8:  { uint8_t  v; memcpy(&v, p, 1); res = mkInt(eng, (value_t)v); break; }
+      case BSK_WORD16: { uint16_t v; memcpy(&v, p, 2); res = mkInt(eng, (value_t)v); break; }
+      case BSK_WORD32: { uint32_t v; memcpy(&v, p, 4); res = mkInt(eng, (value_t)(uvalue_t)v); break; }
+      case BSK_INT8:   { int8_t   v; memcpy(&v, p, 1); res = mkInt(eng, (value_t)v); break; }
+      case BSK_INT16:  { int16_t  v; memcpy(&v, p, 2); res = mkInt(eng, (value_t)v); break; }
+      case BSK_INT32:  { int32_t  v; memcpy(&v, p, 4); res = mkInt(eng, (value_t)v); break; }
+      case BSK_WORD:   { value_t  v; memcpy(&v, p, sizeof(v)); res = mkInt(eng, v); break; }
+#if WANT_INT64
+      case BSK_INT64:  { int64_t  v; memcpy(&v, p, 8); res = mkInt64(eng, v); break; }
+#endif
+#if WANT_FLOAT32
+      case BSK_FLT32:  { flt32_t  v; memcpy(&v, p, 4); res = mkFlt32(eng, v); break; }
+#endif
+#if WANT_FLOAT64
+      case BSK_DBL:    { flt64_t  v; memcpy(&v, p, 8); res = mkFlt64(eng, v); break; }
+#endif
+      case BSK_PTR:    { void    *v; memcpy(&v, p, sizeof(v)); res = mkPtr(eng, v); break; }
+      case BSK_FUNPTR: { HsFunPtr v; memcpy(&v, p, sizeof(v)); res = mkFunPtr(eng, v); break; }
+      default: ERR("BS.read kind");
+      }
+      POPN(4);
+      GOPAIR(res);
+    }
+
+  case T_BS_WRITE:
+    {
+      CHECK(5);
+      value_t kind = evalint(eng, STKARG(0));
+      struct forptr *fp = evalbstr(eng, STKARG(1));
+      value_t idx = evalint(eng, STKARG(2));
+      size_t esz;
+      switch (kind) {
+      case BSK_WORD8:  case BSK_INT8:   esz = 1; break;
+      case BSK_WORD16: case BSK_INT16:  esz = 2; break;
+      case BSK_WORD32: case BSK_INT32:  esz = 4; break;
+      case BSK_WORD:                    esz = sizeof(value_t); break;
+      case BSK_INT64:                   esz = 8; break;
+      case BSK_FLT32:                   esz = 4; break;
+      case BSK_DBL:                     esz = 8; break;
+      case BSK_PTR:                     esz = sizeof(void *); break;
+      case BSK_FUNPTR:                  esz = sizeof(HsFunPtr); break;
+      default: ERR("BS.write kind");
+      }
+      if (idx < 0 || (size_t)idx >= fp->payload.bs_size / esz)
+        ERR("BS.write");
+      /* Evaluate value before computing p; fp stays rooted on STKARG(1). */
+      switch (kind) {
+      case BSK_WORD8:  { uint8_t  v = (uint8_t)evalint(eng, STKARG(3));  memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx, &v, 1); break; }
+      case BSK_WORD16: { uint16_t v = (uint16_t)evalint(eng, STKARG(3)); memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * 2, &v, 2); break; }
+      case BSK_WORD32: { uint32_t v = (uint32_t)evalint(eng, STKARG(3)); memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * 4, &v, 4); break; }
+      case BSK_INT8:   { int8_t   v = (int8_t)evalint(eng, STKARG(3));   memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx, &v, 1); break; }
+      case BSK_INT16:  { int16_t  v = (int16_t)evalint(eng, STKARG(3));  memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * 2, &v, 2); break; }
+      case BSK_INT32:  { int32_t  v = (int32_t)evalint(eng, STKARG(3));  memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * 4, &v, 4); break; }
+      case BSK_WORD:   { value_t  v = evalint(eng, STKARG(3));           memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * sizeof(v), &v, sizeof(v)); break; }
+#if WANT_INT64
+      case BSK_INT64:  { int64_t  v = evalint64(eng, STKARG(3));         memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * 8, &v, 8); break; }
+#endif
+#if WANT_FLOAT32
+      case BSK_FLT32:  { flt32_t  v = evalflt(eng, STKARG(3));           memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * 4, &v, 4); break; }
+#endif
+#if WANT_FLOAT64
+      case BSK_DBL:    { flt64_t  v = evaldbl(eng, STKARG(3));           memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * 8, &v, 8); break; }
+#endif
+      case BSK_PTR:    { void    *v = evalptr(eng, STKARG(3));           memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * sizeof(v), &v, sizeof(v)); break; }
+      case BSK_FUNPTR: { HsFunPtr v = evalfunptr(eng, STKARG(3));        memcpy((uint8_t *)fp->payload.bs_array + (size_t)idx * sizeof(v), &v, sizeof(v)); break; }
+      default: ERR("BS.write kind");
+      }
+      POPN(5);
+      GOPAIRUNIT;
+    }
 
   case T_RAISE:
     CHKARG1;

@@ -10,14 +10,13 @@ import Data.Double
 import Data.Float
 import Data.Int
 import Data.Word
-import Foreign.Storable
 import Mhs.MutUArr
 import Mhs.UArr
 
 flush :: Builder
 flush = Builder id
 
-host :: (Storable a) => a -> Builder
+host :: (UArrElem a) => a -> Builder
 host x = runST $ do
     arr <- newMutSTUArr 1
     unsafeWriteMutSTUArr arr 0 x

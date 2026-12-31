@@ -140,9 +140,9 @@ enum { JF_0, JF_1 };            /* the floating point registers */
  * A Word or a Char is like an Int, and uses the same primitives, except for
  * the unsigned ones; a Word64 is like an Int64.
  * An Int64 is computed like an Int, but its value node has its own tag. */
-enum jc_ty { JT_INT, JT_INT64, JT_DBL, JT_FLT, JT_PTR, JT_ARR };
-static const char *const jc_tyname[] = { "INT", "INT64", "DBL", "FLT", "PTR", "ARR" };
-static const enum node_tag jc_tytag[] = { D_INT, D_INT64, D_DBL, D_FLT32, D_PTR, D_ARR };
+enum jc_ty { JT_INT, JT_INT64, JT_DBL, JT_FLT, JT_PTR, JT_ARR, JT_FORPTR, JT_FUNPTR };
+static const char *const jc_tyname[] = { "INT", "INT64", "DBL", "FLT", "PTR", "ARR", "FORPTR", "FUNPTR" };
+static const enum node_tag jc_tytag[] = { D_INT, D_INT64, D_DBL, D_FLT32, D_PTR, D_ARR, D_FORPTR, D_FUNPTR };
 
 /* The conditions of a branch, after a compare of integers, signed and
  * unsigned, and of floating point numbers.  The latter are false when an
@@ -178,6 +178,8 @@ enum jc_iop {
   JI_SUBSIW,                    /* the low 32 bits: a := b - imm, and compare the result with 0 */
   JI_LOAD, JI_LOADU,            /* a := [b + imm]; LOADU for a small negative offset */
   JI_STORE,                     /* [b + imm] := a */
+  JI_LOADM,                     /* a := *(width/signed)[b]; imm in {1,2,4,8,-1,-2,-4} */
+  JI_STOREM,                    /* *(width)[b] := a; imm in {1,2,4,8} */
   JI_PUSH, JI_POP,              /* push a on, pop a off, the stack */
   JI_POP2,                      /* pop a, and then b */
   JI_CPUSH, JI_CPOP, JI_CPOP2,  /* push a on, pop a (or a, b) off, the C stack */
@@ -1361,6 +1363,8 @@ static const char *const jc_hname[] = {
   B(RNF_ABORT)                  /* cold stub: enter T_IO_PERFORMIO via L_jit_evala to trigger rnf_abort */ \
   B(ARR_READ)                   /* R0=ioarray*, reg/cstack=idx; (bounds-check -> l1 if WANT_BOUNDSCHECK); push array[idx] */ \
   B(ARR_WRITE)                  /* R0=ioarray*, reg/cstack=idx, stk[0]=val; pop val, (bounds-check -> l1); array[idx]:=val */ \
+  B(BS_READ)                    /* R0=forptr*, reg/cstack=idx, a=kind; (bounds-check -> l1); R0 := unboxed elem[idx] */ \
+  B(BS_WRITE)                   /* R0=forptr*, reg/cstack=idx, cstack=val, a=kind; (bounds-check -> l1); elem[idx]:=val */ \
   B(DIVIDE_BY_ZERO) \
   B(OVERFLOW) \
   B(CMP_OP)                     /* compare with the primitive a: */ \
@@ -2016,10 +2020,15 @@ jc_is_whnf(struct jc_exp *e)
          jc_is_con_app(e, &k, &n, &args);
 }
 
-/* Saturated CPS call to A.read (4 args: arr idx world cont) or
- * A.write (5 args: arr idx val world cont). */
+/* Saturated CPS call to A.read (4 args: arr idx world cont),
+ * A.write (5 args: arr idx val world cont),
+ * BS.read (5 args: kind bs idx world cont), or
+ * BS.write (6 args: kind bs idx val world cont). */
 struct jc_arr_io {
   bool is_write;
+  bool is_bs;
+  int  bs_kind;
+  struct jc_exp *kind_exp;
   struct jc_exp *head;
   struct jc_exp *arr;
   struct jc_exp *idx;
@@ -2032,6 +2041,45 @@ struct jc_arr_io {
   struct jc_exp *body;
 };
 
+static void
+jc_bs_kind_info(int kind, int *shift, int *mem_imm, int *val_ty)
+{
+  _Static_assert(sizeof(value_t) == 8 && sizeof(void *) == 8 && sizeof(HsFunPtr) == 8,
+                 "JIT BS.read/BS.write assumes 64-bit words and pointers");
+  switch (kind) {
+  case BSK_WORD8:  *shift = 0; *mem_imm =  1; *val_ty = JT_INT;    break;
+  case BSK_WORD16: *shift = 1; *mem_imm =  2; *val_ty = JT_INT;    break;
+  case BSK_WORD32: *shift = 2; *mem_imm =  4; *val_ty = JT_INT;    break;
+  case BSK_INT8:   *shift = 0; *mem_imm = -1; *val_ty = JT_INT;    break;
+  case BSK_INT16:  *shift = 1; *mem_imm = -2; *val_ty = JT_INT;    break;
+  case BSK_INT32:  *shift = 2; *mem_imm = -4; *val_ty = JT_INT;    break;
+  case BSK_WORD:   *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
+  case BSK_INT64:  *shift = 3; *mem_imm =  8; *val_ty = JT_INT64;  break;
+  case BSK_FLT32:  *shift = 2; *mem_imm =  4; *val_ty = JT_FLT;    break;
+  case BSK_DBL:    *shift = 3; *mem_imm =  8; *val_ty = JT_DBL;    break;
+  case BSK_PTR:    *shift = 3; *mem_imm =  8; *val_ty = JT_PTR;    break;
+  case BSK_FUNPTR: *shift = 3; *mem_imm =  8; *val_ty = JT_FUNPTR; break;
+  default:         *shift = 3; *mem_imm =  8; *val_ty = JT_INT;    break;
+  }
+}
+
+static bool
+jc_bs_kind_ok(int64_t kd)
+{
+  if (kd < 0 || kd > BSK_FUNPTR)
+    return false;
+#if !WANT_INT64
+  if (kd == BSK_INT64) return false;
+#endif
+#if !WANT_FLOAT32
+  if (kd == BSK_FLT32) return false;
+#endif
+#if !WANT_FLOAT64
+  if (kd == BSK_DBL) return false;
+#endif
+  return true;
+}
+
 static bool
 jc_match_arr_io(struct jc_exp *e, struct jc_arr_io *m)
 {
@@ -2043,6 +2091,9 @@ jc_match_arr_io(struct jc_exp *e, struct jc_arr_io *m)
   if (t == T_ARR_READ && n == 4) {
     struct jc_exp **as = jc_args(e, 4, 0);
     m->is_write = false;
+    m->is_bs    = false;
+    m->bs_kind  = 0;
+    m->kind_exp = 0;
     m->head  = h;
     m->arr   = as[0];
     m->idx   = as[1];
@@ -2052,12 +2103,43 @@ jc_match_arr_io(struct jc_exp *e, struct jc_arr_io *m)
   } else if (t == T_ARR_WRITE && n == 5) {
     struct jc_exp **as = jc_args(e, 5, 0);
     m->is_write = true;
+    m->is_bs    = false;
+    m->bs_kind  = 0;
+    m->kind_exp = 0;
     m->head  = h;
     m->arr   = as[0];
     m->idx   = as[1];
     m->val   = as[2];
     m->world = as[3];
     m->cont  = as[4];
+  } else if (t == T_BS_READ && n == 5) {
+    struct jc_exp **as = jc_args(e, 5, 0);
+    if (as[0]->kind != JE_LIT || as[0]->ty != JT_INT || !jc_bs_kind_ok((int64_t)as[0]->bits))
+      return false;
+    m->is_write = false;
+    m->is_bs    = true;
+    m->bs_kind  = (int)as[0]->bits;
+    m->kind_exp = as[0];
+    m->head  = h;
+    m->arr   = as[1];
+    m->idx   = as[2];
+    m->val   = 0;
+    m->world = as[3];
+    m->cont  = as[4];
+  } else if (t == T_BS_WRITE && n == 6) {
+    struct jc_exp **as = jc_args(e, 6, 0);
+    if (as[0]->kind != JE_LIT || as[0]->ty != JT_INT || !jc_bs_kind_ok((int64_t)as[0]->bits))
+      return false;
+    m->is_write = true;
+    m->is_bs    = true;
+    m->bs_kind  = (int)as[0]->bits;
+    m->kind_exp = as[0];
+    m->head  = h;
+    m->arr   = as[1];
+    m->idx   = as[2];
+    m->val   = as[3];
+    m->world = as[4];
+    m->cont  = as[5];
   } else {
     return false;
   }
@@ -2084,6 +2166,15 @@ static struct jc_exp *
 jc_rebuild_arr_io(const struct jc_arr_io *m, struct jc_exp *arr, struct jc_exp *idx,
                   struct jc_exp *val, struct jc_exp *world, struct jc_exp *cont)
 {
+  if (m->is_bs) {
+    if (m->is_write) {
+      struct jc_exp *as[6] = { m->kind_exp, arr, idx, val, world, cont };
+      return jc_apps(m->head, as, 6);
+    } else {
+      struct jc_exp *as[5] = { m->kind_exp, arr, idx, world, cont };
+      return jc_apps(m->head, as, 5);
+    }
+  }
   if (m->is_write) {
     struct jc_exp *as[5] = { arr, idx, val, world, cont };
     return jc_apps(m->head, as, 5);
@@ -3230,43 +3321,87 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
     }
     struct jc_arr_io am;
     if (jc_match_arr_io(e, &am)) {
-      int depth_op = depth;
-      if (am.is_write) {
-        jc_to_r0(arity, depth, env, am.val);
-        jc_emit_r(JB_PUSH, JR_R0);
-        jc_note_depth(depth + 1);
+      if (am.is_bs) {
+        int shift, mem_imm, val_ty;
+        jc_bs_kind_info(am.bs_kind, &shift, &mem_imm, &val_ty);
+        if (am.is_write) {
+          env = jc_unboxed(arity, depth, env, am.val, val_ty);
+          jc_emit_r(JB_SAVE, JR_R0);
+          jc_cg.cpush++;
+        }
+        env = jc_unboxed(arity, depth, env, am.idx, JT_INT);
+        int idx_save_reg = (am.arr->kind == JE_VAR && jc_is_evaluated(env, am.arr->var)) ? JR_T2 : JR_R0;
+        jc_emit_r(JB_SAVE, idx_save_reg);
+        if (idx_save_reg == JR_R0)
+          jc_cg.cpush++;
+        env = jc_unboxed_sd(arity, depth, env, am.arr, JT_FORPTR, idx_save_reg == JR_T2 ? 1 : 0);
+        if (idx_save_reg == JR_R0)
+          jc_cg.cpush--;
+        if (am.is_write)
+          jc_cg.cpush--;
+        k = jc_emit(am.is_write ? JB_BS_WRITE : JB_BS_READ);
+        k->reg = (uint8_t)idx_save_reg;
+        k->a = am.bs_kind;
         jc_cg.r0_var = JC_NOVAR;
-        depth_op = depth + 1;
-      }
-      env = jc_unboxed(arity, depth_op, env, am.idx, JT_INT);
-      int idx_save_reg = (am.arr->kind == JE_VAR && jc_is_evaluated(env, am.arr->var)) ? JR_T2 : JR_R0;
-      jc_emit_r(JB_SAVE, idx_save_reg);
-      if (idx_save_reg == JR_R0)
-        jc_cg.cpush++;
-      env = jc_unboxed_sd(arity, depth_op, env, am.arr, JT_ARR, idx_save_reg == JR_T2 ? 1 : 0);
-      if (idx_save_reg == JR_R0)
-        jc_cg.cpush--;
-      k = jc_emit(am.is_write ? JB_ARR_WRITE : JB_ARR_READ);
-      k->reg = (uint8_t)idx_save_reg;
-      jc_cg.r0_var = JC_NOVAR;
-      if (!am.is_write)
-        jc_note_depth(depth + 1);
 #if WANT_BOUNDSCHECK
-      int lerr = jc_fresh_lbl();
-      k->l1 = lerr;
-      struct jc_exp *err_e;
-      if (am.is_write) {
-        struct jc_exp *eas[4] = { am.arr, am.idx, am.val, am.world };
-        err_e = jc_apps(am.head, eas, 4);
-      } else {
-        struct jc_exp *eas[3] = { am.arr, am.idx, am.world };
-        err_e = jc_apps(am.head, eas, 3);
-      }
-      JC_STUB({
-          jc_emit_l(JB_LABEL, lerr);
-          jc_tail_app(arity, depth, env, err_e, JTK_TOP, 0, 0, NIL_NODEPTR);
-        });
+        int lerr = jc_fresh_lbl();
+        k->l1 = lerr;
+        struct jc_exp *err_e;
+        if (am.is_write) {
+          struct jc_exp *eas[5] = { am.kind_exp, am.arr, am.idx, am.val, am.world };
+          err_e = jc_apps(am.head, eas, 5);
+        } else {
+          struct jc_exp *eas[4] = { am.kind_exp, am.arr, am.idx, am.world };
+          err_e = jc_apps(am.head, eas, 4);
+        }
+        JC_STUB({
+            jc_emit_l(JB_LABEL, lerr);
+            jc_tail_app(arity, depth, env, err_e, JTK_TOP, 0, 0, NIL_NODEPTR);
+          });
 #endif
+        if (!am.is_write) {
+          jc_box_r0(val_ty);
+          jc_note_depth(depth + 1);
+        }
+      } else {
+        int depth_op = depth;
+        if (am.is_write) {
+          jc_to_r0(arity, depth, env, am.val);
+          jc_emit_r(JB_PUSH, JR_R0);
+          jc_note_depth(depth + 1);
+          jc_cg.r0_var = JC_NOVAR;
+          depth_op = depth + 1;
+        }
+        env = jc_unboxed(arity, depth_op, env, am.idx, JT_INT);
+        int idx_save_reg = (am.arr->kind == JE_VAR && jc_is_evaluated(env, am.arr->var)) ? JR_T2 : JR_R0;
+        jc_emit_r(JB_SAVE, idx_save_reg);
+        if (idx_save_reg == JR_R0)
+          jc_cg.cpush++;
+        env = jc_unboxed_sd(arity, depth_op, env, am.arr, JT_ARR, idx_save_reg == JR_T2 ? 1 : 0);
+        if (idx_save_reg == JR_R0)
+          jc_cg.cpush--;
+        k = jc_emit(am.is_write ? JB_ARR_WRITE : JB_ARR_READ);
+        k->reg = (uint8_t)idx_save_reg;
+        jc_cg.r0_var = JC_NOVAR;
+        if (!am.is_write)
+          jc_note_depth(depth + 1);
+#if WANT_BOUNDSCHECK
+        int lerr = jc_fresh_lbl();
+        k->l1 = lerr;
+        struct jc_exp *err_e;
+        if (am.is_write) {
+          struct jc_exp *eas[4] = { am.arr, am.idx, am.val, am.world };
+          err_e = jc_apps(am.head, eas, 4);
+        } else {
+          struct jc_exp *eas[3] = { am.arr, am.idx, am.world };
+          err_e = jc_apps(am.head, eas, 3);
+        }
+        JC_STUB({
+            jc_emit_l(JB_LABEL, lerr);
+            jc_tail_app(arity, depth, env, err_e, JTK_TOP, 0, 0, NIL_NODEPTR);
+          });
+#endif
+      }
       int depth_next = am.is_write ? depth : depth + 1;
       struct jc_env *env_next = env;
       struct jc_exp *res_exp;
@@ -3274,7 +3409,9 @@ jc_tail(struct jc_loop *loop, int arity, int depth, struct jc_env *env, struct j
         res_exp = jc_leaf(combUnit);
       } else {
         int rv = am.nlams >= 1 ? am.res_var : jc_fresh(1);
-        env_next = jc_bind(env_next, rv, JN_DIRECT, depth, false);
+        env_next = jc_bind(env_next, rv, JN_DIRECT, depth, am.is_bs);
+        if (am.is_bs && (am.nlams != 2 || am.res_var != am.w_var))
+          jc_cg.r0_var = rv;
         res_exp = jc_var(rv);
       }
       if (am.nlams == 2) {
@@ -3570,7 +3707,7 @@ jc_x_alloc1(struct jc_block *b)
 static void
 jc_x_store_value(int ty, int rb, int off)
 {
-  static const char *const names[] = { "D_INT", "D_INT64", "D_DBL", "D_FLT", "D_PTR", "D_ARR" };
+  static const char *const names[] = { "D_INT", "D_INT64", "D_DBL", "D_FLT", "D_PTR", "D_ARR", "D_FORPTR", "D_FUNPTR" };
   if (ty == JT_INT) {
     I_STORE(JR_DINT, rb, off);
   } else {
@@ -4379,6 +4516,49 @@ jc_expand(struct jc_block *b)
     I_STORE(JR_T2, JR_T0, (int)offsetof(struct ioarray, array));
     break;
   }
+  case JB_BS_READ: {
+    int shift, mem_imm, val_ty;
+    jc_bs_kind_info(b->a, &shift, &mem_imm, &val_ty);
+    if (b->reg == JR_R0)
+      I_CPOP(JR_T0);
+    else
+      I_MOV(JR_T0, b->reg);
+#if WANT_BOUNDSCHECK
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct forptr, payload.bs_size));
+    if (shift > 0)
+      jc_i(JI_SHRI, JR_T1, JR_T1, 0, shift);
+    I_CMP(JR_T0, JR_T1);
+    I_BCOND(JC_HS, b->l1);
+#endif
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct forptr, payload.bs_array));
+    if (shift > 0)
+      jc_i(JI_SHLI, JR_T0, JR_T0, 0, shift);
+    I_OP3(JI_ADD, JR_T0, JR_T0, JR_T1);
+    jc_i(JI_LOADM, JR_R0, JR_T0, 0, mem_imm);
+    break;
+  }
+  case JB_BS_WRITE: {
+    int shift, mem_imm, val_ty;
+    jc_bs_kind_info(b->a, &shift, &mem_imm, &val_ty);
+    if (b->reg == JR_R0)
+      I_CPOP(JR_T0);
+    else
+      I_MOV(JR_T0, b->reg);
+    I_CPOP(JR_T2);
+#if WANT_BOUNDSCHECK
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct forptr, payload.bs_size));
+    if (shift > 0)
+      jc_i(JI_SHRI, JR_T1, JR_T1, 0, shift);
+    I_CMP(JR_T0, JR_T1);
+    I_BCOND(JC_HS, b->l1);
+#endif
+    I_LOAD(JR_T1, JR_R0, (int)offsetof(struct forptr, payload.bs_array));
+    if (shift > 0)
+      jc_i(JI_SHLI, JR_T0, JR_T0, 0, shift);
+    I_OP3(JI_ADD, JR_T0, JR_T0, JR_T1);
+    jc_i(JI_STOREM, JR_T2, JR_T0, 0, mem_imm < 0 ? -mem_imm : mem_imm);
+    break;
+  }
   case JB_DIVIDE_BY_ZERO:
     if (a > 0)
       jc_x_set_redex_raise(a - 1, exn_dividebyzero, "exn_div0");
@@ -4556,6 +4736,15 @@ jc_pp_block(FILE *f, struct jc_block *b)
   case JB_ARR_READ:
   case JB_ARR_WRITE:
     fprintf(f, "%s err=L%d", name, b->l1);
+    break;
+  case JB_BS_READ:
+  case JB_BS_WRITE:
+    fprintf(f, "%s kind=%d err=L%d", name, b->a, b->l1);
+    break;
+#else
+  case JB_BS_READ:
+  case JB_BS_WRITE:
+    fprintf(f, "%s kind=%d", name, b->a);
     break;
 #endif
   default:

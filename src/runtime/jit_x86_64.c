@@ -899,6 +899,93 @@ xa_emit(struct xa_buf *b, const struct jc_insn *i)
       xa_store64(b, rb, i->imm, a);
     return;
 
+  case JI_LOADM:
+    switch (i->imm) {
+    case 1:
+      xa_begin(b);
+      xa_rex(b, false, a, 0, rb);
+      xa_b(b, 0x0F); xa_b(b, 0xB6);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "movzx %s, byte ptr [%s]", xa_r32[a], xa_r64[rb]);
+      break;
+    case 2:
+      xa_begin(b);
+      xa_rex(b, false, a, 0, rb);
+      xa_b(b, 0x0F); xa_b(b, 0xB7);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "movzx %s, word ptr [%s]", xa_r32[a], xa_r64[rb]);
+      break;
+    case 4:
+      xa_begin(b);
+      xa_rex(b, false, a, 0, rb);
+      xa_b(b, 0x8B);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "mov %s, dword ptr [%s]", xa_r32[a], xa_r64[rb]);
+      break;
+    case 8:
+      xa_load64(b, a, rb, 0);
+      break;
+    case -1:
+      xa_begin(b);
+      xa_rex(b, true, a, 0, rb);
+      xa_b(b, 0x0F); xa_b(b, 0xBE);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "movsx %s, byte ptr [%s]", xa_r64[a], xa_r64[rb]);
+      break;
+    case -2:
+      xa_begin(b);
+      xa_rex(b, true, a, 0, rb);
+      xa_b(b, 0x0F); xa_b(b, 0xBF);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "movsx %s, word ptr [%s]", xa_r64[a], xa_r64[rb]);
+      break;
+    case -4:
+      xa_begin(b);
+      xa_rex(b, true, a, 0, rb);
+      xa_b(b, 0x63);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "movsxd %s, dword ptr [%s]", xa_r64[a], xa_r64[rb]);
+      break;
+    default:
+      jc_fail("JI_LOADM bad width");
+    }
+    return;
+
+  case JI_STOREM:
+    switch (i->imm) {
+    case 1:
+      xa_begin(b);
+      if (a >= 4)
+        xa_rex_force(b, false, a, 0, rb);
+      else
+        xa_rex(b, false, a, 0, rb);
+      xa_b(b, 0x88);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "mov byte ptr [%s], %s", xa_r64[rb], xa_r8[a]);
+      break;
+    case 2:
+      xa_begin(b);
+      xa_b(b, 0x66);
+      xa_rex(b, false, a, 0, rb);
+      xa_b(b, 0x89);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "mov word ptr [%s], %s", xa_r64[rb], xa_r32[a]);
+      break;
+    case 4:
+      xa_begin(b);
+      xa_rex(b, false, a, 0, rb);
+      xa_b(b, 0x89);
+      xa_modrm_mem(b, a, rb, 0);
+      xa_end(b, "mov dword ptr [%s], %s", xa_r64[rb], xa_r32[a]);
+      break;
+    case 8:
+      xa_store64(b, rb, 0, a);
+      break;
+    default:
+      jc_fail("JI_STOREM bad width");
+    }
+    return;
+
   case JI_PUSH:
     xa_alu64_ri(b, 5, "sub", stk, 8);
     xa_store64(b, stk, 0, a);

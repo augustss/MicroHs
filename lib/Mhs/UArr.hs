@@ -14,23 +14,18 @@ import Control.Monad.ST
 import Control.Monad.ST_Type
 import Data.ByteString(copy)
 import Data.ByteString.Internal
-import Foreign.ForeignPtr
-import Foreign.Ptr
-import Foreign.Storable
 import Mhs.MutUArr
 
 newtype UArr a = UArr ByteString
 
-newUArr :: forall s a . (Storable a) => Int -> [(Int, a)] -> UArr a
+newUArr :: forall s a . (UArrElem a) => Int -> [(Int, a)] -> UArr a
 newUArr n ies = runST $ do
   a <- newMutSTUArr n
   mapM_ (uncurry (unsafeWriteMutSTUArr a)) ies
   unsafeFreezeMutSTUArr a
 
-unsafeReadUArr :: (Storable a) => UArr a -> Int -> a
-unsafeReadUArr (UArr bs) i = primPerformIO $
-  withForeignPtr (primBS2FPtr bs) $ \ p ->
-    peekElemOff (castPtr p) i
+unsafeReadUArr :: (UArrElem a) => UArr a -> Int -> a
+unsafeReadUArr (UArr bs) i = primPerformIO (uarrRead bs i)
 
 copyUArr :: UArr a -> UArr a
 copyUArr (UArr a) = UArr (copy a)

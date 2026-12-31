@@ -401,6 +401,27 @@ ja_encode(const struct jc_insn *i, int pc, uint32_t *ws, char (*txt)[JA_TXT])
     else
       TXT("str x%u, [x%u, #%d]", a, b, i->imm);
     break;
+  case JI_LOADM:
+    switch (i->imm) {
+    case 1:  w = 0x39400000 | (b << 5) | a; TXT("ldrb w%u, [x%u]", a, b); break;
+    case 2:  w = 0x79400000 | (b << 5) | a; TXT("ldrh w%u, [x%u]", a, b); break;
+    case 4:  w = 0xB9400000 | (b << 5) | a; TXT("ldr w%u, [x%u]", a, b); break;
+    case 8:  w = 0xF9400000 | (b << 5) | a; TXT("ldr x%u, [x%u]", a, b); break;
+    case -1: w = 0x39800000 | (b << 5) | a; TXT("ldrsb x%u, [x%u]", a, b); break;
+    case -2: w = 0x79800000 | (b << 5) | a; TXT("ldrsh x%u, [x%u]", a, b); break;
+    case -4: w = 0xB9800000 | (b << 5) | a; TXT("ldrsw x%u, [x%u]", a, b); break;
+    default: jc_fail("JI_LOADM bad width");
+    }
+    break;
+  case JI_STOREM:
+    switch (i->imm) {
+    case 1: w = 0x39000000 | (b << 5) | a; TXT("strb w%u, [x%u]", a, b); break;
+    case 2: w = 0x79000000 | (b << 5) | a; TXT("strh w%u, [x%u]", a, b); break;
+    case 4: w = 0xB9000000 | (b << 5) | a; TXT("str w%u, [x%u]", a, b); break;
+    case 8: w = 0xF9000000 | (b << 5) | a; TXT("str x%u, [x%u]", a, b); break;
+    default: jc_fail("JI_STOREM bad width");
+    }
+    break;
   case JI_PUSH:
     w = 0xF81F8C00 | (stk << 5) | a;
     TXT("str x%u, [x%u, #-8]!", a, stk);
