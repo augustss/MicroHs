@@ -9,6 +9,7 @@ module System.FilePath(
     splitFileName,
     takeDirectory,
     (</>),
+    normalise,
   ) where
 import qualified Prelude(); import MHSPrelude
 import Data.List
@@ -120,3 +121,20 @@ addExtension file xs@(x:_) = res
     where
         res = if isExtSeparator x then file ++ xs
               else file ++ extSeparator : xs
+
+normalise :: FilePath -> FilePath
+normalise "" = ""
+normalise p =
+  let (lead, rest) = span isPathSeparator p
+      parts = filter (\ s -> not (null s) && s /= ".") (splitSeps rest)
+      body = joinSeps parts
+  in  if null lead then (if null body then "." else body)
+      else pathSeparator : body
+  where
+    splitSeps "" = []
+    splitSeps s =
+      let (a, b) = break isPathSeparator s
+      in  a : case b of { "" -> []; _:b' -> splitSeps b' }
+    joinSeps [] = ""
+    joinSeps [x] = x
+    joinSeps (x:xs) = x ++ pathSeparator : joinSeps xs
