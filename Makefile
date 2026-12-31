@@ -7,6 +7,14 @@
 # OR, for Ubuntu Linux (after apt-get install -y libgmp-dev):
 #MHSGMPCCLIBS=-lgmp
 #
+# Define one of these lines to use mimalloc instead of the system malloc.
+# For MacOS on Apple Silicon with homebrew (after brew install mimalloc):
+#MHSMIMALLOCLIBS= -L/opt/homebrew/lib -lmimalloc
+# For MacOS on Intel with homebrew, or FreeBSD (after pkg install mimalloc):
+#MHSMIMALLOCLIBS= -L/usr/local/lib -lmimalloc
+# For Ubuntu/Debian Linux (after apt-get install -y libmimalloc-dev):
+#MHSMIMALLOCLIBS= -lmimalloc
+#
 
 #
 # installation prefix
@@ -24,7 +32,8 @@ CCOPTS= -O3
 # CCOPTS+=  -flto             # useful, but generates harmless warning with gcc
 # CCOPTS+=  -march=native     # useful on x86, but breaks on some platforms
 # -pthread: the runtime starts OS threads for foreign calls (WANT_THREADS), and some C libraries need the flag.
-CCLIBS= $(MHSGMPCCLIBS) -lm -pthread
+CCLIBS_SANE= $(MHSGMPCCLIBS) -lm -pthread
+CCLIBS= $(MHSGMPCCLIBS) $(MHSMIMALLOCLIBS) -lm -pthread
 CCSANITIZE= -fsanitize=undefined -fsanitize=address -fsanitize=pointer-compare -fsanitize=pointer-subtract
 CCEVAL= $(CC) $(CCWARNS) $(CCOPTS) $(MHSGMPCCFLAGS) $(RTSINC) $(MAINC) $(RTS)/eval.c $(RTS)/eval_asm.S
 #
@@ -71,7 +80,7 @@ newmhsz:	newmhs
 	$(CCEVAL) generated/mhs.c $(CCLIBS) -o bin/mhs
 
 sanitizemhs:	ghcgen mhs.conf
-	$(CCEVAL) $(CCSANITIZE) generated/mhs.c $(CCLIBS) -o bin/mhssane
+	$(CCEVAL) $(CCSANITIZE) generated/mhs.c $(CCLIBS_SANE) -o bin/mhssane
 
 bin/cmhs:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h mhs.conf #generated/mhs.c
 	@mkdir -p bin
@@ -116,7 +125,7 @@ bin/mhsevalgdb:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h
 
 bin/mhsevalsane:	$(RTS)/*.c $(RTS)/*.h $(RTS)/*.S $(RTS)/*/*.h
 	@mkdir -p bin
-	$(CCEVAL) $(CCSANITIZE) $(RTSINC) $(RTS)/comb.c $(CCLIBS) -o bin/mhsevalsane
+	$(CCEVAL) $(CCSANITIZE) $(RTSINC) $(RTS)/comb.c $(CCLIBS_SANE) -o bin/mhsevalsane
 
 #######################
 # mhseval, compiled with emscripten. Use in the browser!
@@ -223,7 +232,7 @@ bootstrapcpphs: bin/mhs cpphssrc/malcolm-wallace-universe/.git
 	MHSCPPHS=$(USECPPHS) bin/mhs -z -XCPP '-DMIN_VERSION_base(x,y,z)=((x)<4||(x)==4&&(y)<19||(x)==4&&(y)==19&&(z)<=1)' -icpphscompat -icpphssrc/malcolm-wallace-universe/polyparse-1.12/src -icpphssrc/malcolm-wallace-universe/cpphs-1.20.9 cpphssrc/malcolm-wallace-universe/cpphs-1.20.9/cpphs.hs -ogenerated/cpphs.c
 
 mhs.conf: mhs.conf.in
-	sed -e "s,%GMPFLAGS,$(MHSGMPCCFLAGS)," -e "s,%GMPLIBS,$(MHSGMPCCLIBS)," mhs.conf.in > mhs.conf
+	sed -e "s,%GMPFLAGS,$(MHSGMPCCFLAGS)," -e "s,%GMPLIBS,$(MHSGMPCCLIBS)," -e "s,%MIMALLOCLIBS,$(MHSMIMALLOCLIBS)," mhs.conf.in > mhs.conf
 
 # Run test examples with ghc-compiled compiler
 runtest:	tests/*.hs
@@ -411,7 +420,7 @@ installmsg:
 	@echo ''
 
 minstall: bin/install
-	bin/install -i$(MCABAL) GMPFLAGS=$(MHSGMPCCFLAGS) GMPLIBS=$(MHSGMPCCLIBS)
+	bin/install -i$(MCABAL) GMPFLAGS="$(MHSGMPCCFLAGS)" GMPLIBS="$(MHSGMPCCLIBS)" MIMALLOCLIBS="$(MHSMIMALLOCLIBS)"
 
 oldminstall:	bin/mhs libexec/cpphs bin/mcabal machdep
 	@mkdir -p $(MCABALBIN)
@@ -426,7 +435,7 @@ oldminstall:	bin/mhs libexec/cpphs bin/mcabal machdep
 	@echo $$PATH | tr ':' '\012' | grep -q $(MCABALBIN) || echo '***' Add $(MCABALBIN) to the PATH
 
 install-pgo: bin/install
-	bin/install --pgo -i$(MCABAL) GMPFLAGS=$(MHSGMPCCFLAGS) GMPLIBS=$(MHSGMPCCLIBS)
+	bin/install --pgo -i$(MCABAL) GMPFLAGS="$(MHSGMPCCFLAGS)" GMPLIBS="$(MHSGMPCCLIBS)" MIMALLOCLIBS="$(MHSMIMALLOCLIBS)"
 
 machdep:
 	$(CC) Tools/machdep.c -o machdep.exe && ./machdep.exe > $(RTS)/MachDeps.h && rm machdep.exe
