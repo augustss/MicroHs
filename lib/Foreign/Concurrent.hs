@@ -16,4 +16,4 @@ newForeignPtr p fin = do
   return fp
 
 addForeignPtrFinalizer :: ForeignPtr a -> IO () -> IO ()
-addForeignPtrFinalizer = addFinalizer
+addForeignPtrFinalizer fp fin = seq fp (addFinalizer fp fin)

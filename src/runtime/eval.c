@@ -6300,6 +6300,17 @@ struct weak_ptr {
   NODEPTR finalize;             /* maybe finalizer */
 };
 
+/* Is the key of a weak pointer live?  For ForeignPtr keys, any live alias
+ * produced by plusForeignPtr shares the same struct final and keeps the weak
+ * pointer (and its Haskell finalizers) alive until all aliases are dead. */
+static INLINE bool
+weak_key_alive(struct engine *eng, NODEPTR k)
+{
+  if (is_marked_used(eng, k))
+    return true;
+  return !is_VIRT(k) && get_XTAG(k) == D_FORPTR && FORPTR(k)->finalizer->marked;
+}
+
 /* After GC mark phase, deal with weak pointers */
 void
 sweep_weaks(struct engine *eng)
@@ -6313,11 +6324,15 @@ sweep_weaks(struct engine *eng)
       if (is_NIL(wp->value))
         continue;                 /* the weak pointer is already dead */
       (void)indir(&wp->key);
-      if (is_marked_used(eng, wp->key)) {
-        /* The key is used, so mark the other parts */
-        if (!is_marked_used(eng, wp->value) ||
+      if (weak_key_alive(eng, wp->key)) {
+        /* The key is used, so mark the key cell (if kept alive via a ForeignPtr
+         * alias) and the value/finalizer. */
+        if (!is_marked_used(eng, wp->key) ||
+            !is_marked_used(eng, wp->value) ||
             (!is_NIL(wp->finalize) && !is_marked_used(eng, wp->finalize))) {
           /* Not already marked */
+          if (!is_marked_used(eng, wp->key))
+            mark(eng, &wp->key);
           mark(eng, &wp->value);
           if (!is_NIL(wp->finalize))
             mark(eng, &wp->finalize);
@@ -6331,7 +6346,7 @@ sweep_weaks(struct engine *eng)
   /* Kill all weak pointers whose keys remained unmarked.
    * Done before marking finalizers so finalizers cannot resurrect keys. */
   for (struct weak_ptr *wp = eng->allweaks; wp; wp = wp->next) {
-    if (!is_NIL(wp->value) && !is_marked_used(eng, wp->key)) {
+    if (!is_NIL(wp->value) && !weak_key_alive(eng, wp->key)) {
       wp->value = NIL_NODEPTR;
       wp->key = NIL_NODEPTR;            /* not needed, but for sanity */
     }

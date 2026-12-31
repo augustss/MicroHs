@@ -76,7 +76,7 @@ newForeignPtrEnv f env p = do
   return fp
 
 addForeignPtrConcFinalizer :: ForeignPtr a -> IO () -> IO ()
-addForeignPtrConcFinalizer = addFinalizer
+addForeignPtrConcFinalizer fp fin = seq fp (addFinalizer fp fin)
 
 newForeignPtr_ :: Ptr a -> IO (ForeignPtr a)
 newForeignPtr_ = primNewForeignPtr
