@@ -144,18 +144,19 @@ newTVarIO x = atomically (newTVar x)
    
 -- | 'atomically' executes an 'STM' transaction atomically in the 'IO'-monad
 atomically :: STM a -> IO a
-atomically act =
-  do
-    tlog <- emptyTLOG
-    catch (performSTM tlog act)
-          (\ (e :: SomeException) ->
-             case fromException e of
-               Just RetryException -> do
-                 uninterruptibleMask_ (globalRetry tlog)
-                 atomically act
-               Nothing -> do
-                 uninterruptibleMask_ (globalRetry tlog)
-                 throwIO e)
+atomically act = do
+  tlog <- emptyTLOG
+  res <- catch (Right <$> performSTM tlog act)
+               (\ (e :: SomeException) -> do
+                  deactivateTLOG tlog
+                  uninterruptibleMask_ (globalRetry tlog)
+                  return (Left e))
+  case res of
+    Right a -> return a
+    Left e ->
+      case fromException e of
+        Just RetryException -> atomically act
+        Nothing -> throwIO e
 
 
 performSTM :: TLOG -> STM a -> IO a

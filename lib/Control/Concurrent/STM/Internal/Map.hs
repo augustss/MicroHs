@@ -5,6 +5,8 @@ module Control.Concurrent.STM.Internal.Map(
   lookup,
   insert,
   delete,
+  union,
+  toList,
   ) where
 import Prelude hiding(lookup, null)
 import qualified Prelude as P
@@ -25,3 +27,9 @@ insert k v (Map m) = Map ((k, v):m)
 
 delete :: Ord k => k -> Map k v -> Map k v
 delete k (Map m) = Map $ filter ((k /=) . fst) m
+
+union :: Ord k => Map k v -> Map k v -> Map k v
+union (Map m1) m2 = foldr (\ (k, v) acc -> insert k v (delete k acc)) m2 m1
+
+toList :: Map k v -> [(k, v)]
+toList (Map m) = m

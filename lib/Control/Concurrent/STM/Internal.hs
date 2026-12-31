@@ -16,6 +16,7 @@ module Control.Concurrent.STM.Internal (
   TLOG,
   emptyTLOG,
   RetryException(..),
+  deactivateTLOG,
   globalRetry,
   commit,
   newTVarWithLog,
@@ -65,7 +66,7 @@ newTVarWithLog (TLOG tlog) content =
     pointer_local_content <- newIORef [content]
     let mp = Map.insert mid pointer_local_content Map.empty
     content_local   <- seq mp (newMVar mp)
-    notify_list     <- newMVar Set.empty
+    notify_list     <- newMVar Map.empty
     unset_lock      <- newEmptyMVar
     -- loc <- newIORef (Just mid)
     content_waiting_queue <- newMVar []                  -- empty broadcast list
@@ -127,7 +128,7 @@ tryReadTVarWithLog (TLOG tlog) ptvar@(TVar (TVarA tva,tvany@(TVarAny tx))) = uni
            then 
                 do
                  nl <- takeMVar (notifyList _tva) 
-                 putMVar (notifyList _tva) (Set.insert mid nl) -- add to notifyList
+                 putMVar (notifyList _tva) (Map.insert mid (tlogActive lg) (Map.delete mid nl)) -- add to notifyList
                  globalC <- readMVar  (globalContent _tva) -- read global content
                  content_local <- newIORef [globalC]
                  mp <- takeMVar (localContent _tva)
@@ -283,7 +284,7 @@ iterateClearWithLog (TLOG tlog) ((TVarAny (id,tvany)):xs) =
        _tvany <- takeMVar tvany
        ns <- takeMVar (notifyList _tvany)
        -- remove thread id from notify list:
-       putMVar  (notifyList _tvany) (Set.delete mid ns)
+       putMVar  (notifyList _tvany) (Map.delete mid ns)
        putMVar tvany _tvany
     iterateClearWithLog (TLOG tlog) xs    
 -- iterate clearWrite as long as possible (i.e. until the T-List is empty)
@@ -299,18 +300,18 @@ writeClearWithLog (TLOG tlog) =
 
      
            
-getIds []                       ls = return (Set.elems ls)          
+getIds []                       ls = return (Map.toList ls)
 getIds ((TVarAny (_,tvany)):xs) ls =
  do
   l <- uninterruptibleMask_
    (do 
      _tvany <- takeMVar tvany 
      l <- takeMVar (notifyList _tvany)
-     putMVar (notifyList _tvany) Set.empty
+     putMVar (notifyList _tvany) Map.empty
      putMVar tvany _tvany
      return l
     )
-  getIds xs (Set.union l ls)
+  getIds xs (Map.union l ls)
 -- | 'sendRetryWithLog' sends exceptions to the conflicting threads
   
 sendRetryWithLog :: TLOG -- ^ the transaction log
@@ -320,17 +321,19 @@ sendRetryWithLog (TLOG tlog) =
   uninterruptibleMask_ $ 
    do
     lg <- readIORef tlog  -- access the Log-File
-    mid <- myThreadId
     let ((la,ln,lw):xs) = tripelStack lg
-    openLW <- getIds (Set.elems lw) Set.empty
+    openLW <- getIds (Set.elems lw) Map.empty
     notify openLW
 
 notify [] = return ()
-notify (tid:xs) =
- do        
-   mid <- myThreadId
-   -- ack <- newEmptyMVar 
-   throwTo tid RetryException -- send retry, 
+notify ((tid, active):xs) =
+ do
+   stillActive <- takeMVar active
+   if stillActive then do
+     throwTo tid RetryException
+     putMVar active False
+   else
+     putMVar active False
    notify xs
 
            
@@ -523,7 +526,7 @@ removeNotifyEntries mid ((TVarAny (i,tvany)):xs) =
    do
     _tvany <- takeMVar tvany
     nlist <- takeMVar (notifyList _tvany)
-    putMVar (notifyList _tvany)  (Set.delete mid nlist)
+    putMVar (notifyList _tvany)  (Map.delete mid nlist)
     putMVar tvany _tvany
     removeNotifyEntries mid xs
 
@@ -560,6 +563,24 @@ resetEntries mid ((TVarAny (_,tvany)):xs) =
          resetEntries mid xs
 
          
+-- | Deactivate this transaction's retry token so no committing writer can
+-- deliver 'RetryException' after the transaction aborts or exits.
+-- Must be called outside 'uninterruptibleMask_' so a writer holding the token
+-- to call 'throwTo' can complete delivery immediately.
+deactivateTLOG :: TLOG -> IO ()
+deactivateTLOG (TLOG tlog) = do
+  lg <- readIORef tlog
+  go (tlogActive lg)
+  where
+    go active =
+      catch (mask_ $ do
+               _ <- takeMVar active
+               uninterruptibleMask_ (putMVar active False))
+            (\ (e :: SomeException) ->
+               case fromException e of
+                 Just RetryException -> go active
+                 Nothing -> go active >> throwIO e)
+
 -- ----------------------------
 -- globalRetry should be called when the transaction retries
 -------------------------------
@@ -682,7 +703,7 @@ newGlobalTVar content =
     -- Create the TVar  ...
     content_global <- newMVar content       -- set global content
     content_local   <- newMVar Map.empty     
-    notify_list     <- newMVar Set.empty
+    notify_list     <- newMVar Map.empty
     unset_lock      <- newEmptyMVar
     -- loc <- newIORef Nothing
     content_waiting_queue <- newMVar []                  -- empty broadcast list

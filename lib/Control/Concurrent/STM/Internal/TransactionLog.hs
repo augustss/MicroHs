@@ -18,6 +18,7 @@ module Control.Concurrent.STM.Internal.TransactionLog (
  emptyTLOG 
  ) where
 
+import Control.Concurrent(MVar, newMVar)
 import Control.Concurrent.STM.Internal.TVar 
 import Control.Concurrent.STM.Internal.Set as Set
 import Data.IORef
@@ -42,11 +43,14 @@ data Log  =
        , tripelStack :: [(Set TVarAny, Set TVarAny,Set TVarAny)] 
          -- | List K
        , lockingSet :: Set TVarAny 
+         -- | True while this transaction attempt may receive RetryException
+       , tlogActive :: MVar Bool
    }
  
 -- | 'emptyTLOG' constructs an empty transaction log of type 'TLOG'
 
 emptyTLOG :: IO TLOG
 emptyTLOG =
-  do p <-  newIORef (Log Set.empty [(Set.empty,Set.empty,Set.empty)] Set.empty)
+  do act <- newMVar True
+     p <-  newIORef (Log Set.empty [(Set.empty,Set.empty,Set.empty)] Set.empty act)
      return (TLOG p)

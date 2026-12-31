@@ -80,10 +80,10 @@ data ITVar a =
       globalContent :: MVar a                                
        -- | The local copies: for every Thread a TVar-Stack (protected by a pointer)
      ,localContent  :: MVar (Map.Map ThreadId (IORef [a])) 
-       -- | The notify-List: a set of thread identifiers, for those threads which are inside
-       -- transactions and want to be notfied when their state becomes conflicting.
-       -- If this case occurs all threads in notifyList will receive an exception                                                     
-     ,notifyList    :: MVar (Set.Set ThreadId) -- a channel of thread ids
+       -- | The notify-List: a map from thread identifiers to their active-transaction
+       -- token MVar, for threads inside transactions that want to be notified on conflict.
+       -- A committing writer flips the token from True to False while sending RetryException.
+     ,notifyList    :: MVar (Map.Map ThreadId (MVar Bool))
        -- | The exclusive lock is used to lock the TVar by the committing transaction
      ,lock          :: MVar ThreadId 
        -- | The waitingQueue is used to block, if the TVar is locked, the blocked thread will 
