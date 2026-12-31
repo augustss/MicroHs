@@ -437,8 +437,8 @@ normaliseDrive bs
   | isPosix = [pathSeparator]
   | Just (drv, _) <- readDriveLetter x2 =
       case drv of
-        [x] -> [toUpper x, ':']
-        (x:_) -> [toUpper x, ':', pathSeparator]
+        [x, ':'] -> [toUpper x, ':']
+        (x:':':_) -> [toUpper x, ':', pathSeparator]
         _ -> x2
   | otherwise = x2
     where
