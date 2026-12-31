@@ -2898,3 +2898,55 @@ add_lzma_compressor(BFILE *file)
 }
 
 #endif /* WANT_LZMA */
+
+/***************** Closeable BFILE wrapper *******************/
+/*
+ * Wraps a BFILE so that closeb_inner() can release the underlying BFILE
+ * (and its OS file descriptor) immediately while leaving the wrapper safely
+ * readable (returning EOF) until GC frees the wrapper via closeb().
+ */
+struct BFILE_closeable {
+  BFILE  mets;
+  BFILE *bfile;
+};
+
+static int
+getb_closeable(BFILE *bp)
+{
+  struct BFILE_closeable *p = (struct BFILE_closeable *)bp;
+  CHECKBFILE(bp, getb_closeable);
+  return p->bfile ? getb(p->bfile) : -1;
+}
+
+void
+closeb_inner(void *vbp)
+{
+  BFILE *bp = (BFILE *)vbp;
+  struct BFILE_closeable *p = (struct BFILE_closeable *)bp;
+  CHECKBFILE(bp, getb_closeable);
+  BFILE *inner = p->bfile;
+  if (inner) {
+    p->bfile = 0;
+    closeb(inner);
+  }
+}
+
+static void
+closeb_closeable(BFILE *bp)
+{
+  closeb_inner(bp);
+  FREE_SZ(bp, sizeof(struct BFILE_closeable));
+}
+
+void *
+add_closeable(void *file)
+{
+  struct BFILE_closeable *p = MALLOC(sizeof(struct BFILE_closeable));
+  if (!p)
+    memerr();
+  memset(p, 0, sizeof(struct BFILE_closeable));
+  p->mets.getb   = getb_closeable;
+  p->mets.closeb = closeb_closeable;
+  p->bfile       = (BFILE *)file;
+  return p;
+}

@@ -7,6 +7,7 @@ module System.IO.Internal(
   withHandleRd, withHandleWr, withHandleAny, withHandleLocked,
   getHandleState, getHandleMVar, modifyHandleMVar,
   killHandle,
+  mkCloseable, closeCloseable,
   addTransducer) where
 import qualified Prelude()
 import Primitives
@@ -124,6 +125,8 @@ modifyHandleMVar :: Handle -> ((HandleState, BufferMode) -> IO ((HandleState, Bu
 modifyHandleMVar (Handle _ st _) = modifyMVarH st
 
 foreign import ccall "&closeb" c_close :: FunPtr (Ptr BFILE -> IO ())
+foreign import ccall unsafe "add_closeable" c_add_closeable :: Ptr BFILE -> IO (Ptr BFILE)
+foreign import ccall unsafe "closeb_inner"  c_closeb_inner  :: Ptr BFILE -> IO ()
 
 {-
 primSetDesc :: [Char] -> ForeignPtr BFILE -> IO ()
@@ -145,6 +148,24 @@ mkHandle desc p mode = do
 killHandle :: Handle -> IO ()
 killHandle (Handle fp _ _) =
   primAddFinalizer (primIntToFunPtr (0::Int)) fp
+
+-- Wrap the handle's BFILE in a closeable wrapper and transfer ownership
+-- from the handle's ForeignPtr to the returned ForeignPtr.  Calling
+-- closeCloseable closes the underlying BFILE immediately while leaving the
+-- wrapper safely readable (returning EOF) until GC frees it.
+mkCloseable :: Handle -> IO (ForeignPtr BFILE)
+mkCloseable h =
+  withHandleAny h $ \ p -> do
+    q <- c_add_closeable p
+    bfp <- primNewForeignPtr q
+    primAddFinalizer c_close bfp
+    killHandle h
+    return bfp
+
+closeCloseable :: ForeignPtr BFILE -> IO ()
+closeCloseable bfp = do
+  c_closeb_inner (primForeignPtrToPtr bfp)
+  seq bfp (return ())
 
 addTransducer :: (Ptr BFILE -> IO (Ptr BFILE)) -> Handle -> IO Handle
 addTransducer trans h@(Handle _ st desc) =

@@ -138,7 +138,7 @@ hIsOpen h = do
   s <- getHandleState h
   return $
     case s of
-      HSemiClosed -> False
+      HSemiClosed _ -> False
       HClosed -> False
       _ -> True
 
@@ -174,9 +174,9 @@ withOpenBFILE :: String -> Handle -> (Ptr BFILE -> IO a) -> IO a
 withOpenBFILE loc h io =
   withHandleLocked h $ \ st p ->
     case st of
-      HClosed     -> ioError (mkIOError illegalOperationErrorType loc (Just h) Nothing)
-      HSemiClosed -> ioError (mkIOError illegalOperationErrorType loc (Just h) Nothing)
-      _           -> io p
+      HClosed       -> ioError (mkIOError illegalOperationErrorType loc (Just h) Nothing)
+      HSemiClosed _ -> ioError (mkIOError illegalOperationErrorType loc (Just h) Nothing)
+      _             -> io p
 
 hIsSeekable :: Handle -> IO Bool
 hIsSeekable h = withOpenBFILE "hIsSeekable" h (fmap (>= 0) . c_seekb 0 1)

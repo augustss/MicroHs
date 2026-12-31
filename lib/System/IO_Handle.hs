@@ -15,8 +15,15 @@ data BFILE  -- tag used for C pointers to BFILE structs
 
 data Handle = Handle (ForeignPtr BFILE) (MVar (HandleState, BufferMode)) [Char]
 
-data HandleState = HRead | HWrite | HReadWrite | HSemiClosed | HClosed
-  deriving (Eq)
+data HandleState = HRead | HWrite | HReadWrite | HSemiClosed (Maybe (ForeignPtr BFILE)) | HClosed
+
+instance Eq HandleState where
+  HRead          == HRead          = True
+  HWrite         == HWrite         = True
+  HReadWrite     == HReadWrite     = True
+  HSemiClosed _  == HSemiClosed _  = True
+  HClosed        == HClosed        = True
+  _              == _              = False
 
 data BufferMode = NoBuffering | LineBuffering | BlockBuffering (Maybe Int)
   deriving (Eq)

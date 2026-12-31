@@ -100,6 +100,8 @@ hCloseReal h =
   modifyHandleMVar h $ \ (m, b) -> do
     case m of
       HClosed -> return ()
+      HSemiClosed (Just bfp) -> closeCloseable bfp
+      HSemiClosed Nothing -> return ()
       _ -> do
         killHandle h
         withHandleAny h c_closeb
@@ -285,38 +287,45 @@ readBinaryFile p = do
 -- Lazy hGetContents
 hGetContents :: Handle -> IO String
 hGetContents h = do
-  modifyHandleMVar h $ \ (m, b) -> do
+  mbfp <- modifyHandleMVar h $ \ (m, b) -> do
     unless (m == HRead || m == HReadWrite) (error "Bad Handle mode")
-    return ((HSemiClosed, b), ())
-  hGetContentsRaw h
+    if h == stdin then
+      return ((HSemiClosed Nothing, b), Nothing)
+    else do
+      bfp <- mkCloseable h
+      return ((HSemiClosed (Just bfp), b), Just bfp)
+  case mbfp of
+    Nothing  -> hGetContentsStdin h
+    Just bfp -> hGetContentsRaw h bfp
 
-hGetContentsRaw :: Handle -> IO String
-hGetContentsRaw h = do
-  mc <- modifyHandleMVar h $ \ st@(m, b) ->
-    case m of
-      HSemiClosed ->
-        withHandleAny h $ \ p -> do
-          c <- c_getb p
-          if c == (-1::Int) then do
-            -- EOF, so close the handle (unless stdin).
-            if h == stdin then
-              return (st, Nothing)
-            else do
-              killHandle h
-              c_closeb p
-              return ((HClosed, b), Nothing)
-          else if c `primIntAnd` 0x1ff800 == 0xd800 then
-            ioErrH h InvalidArgument "hGetContents: surrogate"
-          else
-            return (st, Just (chr c))
-      _ ->
-        -- Handle was closed (e.g. by hClose); stop reading.
-        return (st, Nothing)
-  case mc of
-    Nothing -> return ""
-    Just c -> do
-      cs <- unsafeInterleaveIO (hGetContentsRaw h)
-      return (c : cs)
+hGetContentsStdin :: Handle -> IO String
+hGetContentsStdin h =
+  withHandleAny h $ \ p -> do
+    c <- c_getb p
+    if c == (-1::Int) then
+      return ""
+    else if c `primIntAnd` 0x1ff800 == 0xd800 then
+      ioErrH h InvalidArgument "hGetContents: surrogate"
+    else do
+      cs <- unsafeInterleaveIO (hGetContentsStdin h)
+      return (chr c : cs)
+
+-- Reads lazily without taking the handle MVar per character.
+-- If hClose is called early, closeb_inner releases the underlying BFILE and
+-- leaves the closeable wrapper returning -1 (EOF) until GC frees it.
+hGetContentsRaw :: Handle -> ForeignPtr BFILE -> IO String
+hGetContentsRaw h bfp = go (primForeignPtrToPtr bfp)
+  where
+    go q = do
+      c <- c_getb q
+      if c == (-1::Int) then do
+        seq bfp (hClose h)
+        return ""
+      else if c `primIntAnd` 0x1ff800 == 0xd800 then
+        seq bfp (ioErrH h InvalidArgument "hGetContents: surrogate")
+      else do
+        cs <- unsafeInterleaveIO (go q)
+        return (chr c : cs)
 
 getContents :: IO String
 getContents = hGetContents stdin
@@ -424,8 +433,8 @@ hFileSize :: Handle -> IO Integer
 hFileSize h =
   withHandleLocked h $ \ st p ->
     case st of
-      HClosed     -> ioError (mkIOError illegalOperationErrorType "hFileSize" (Just h) Nothing)
-      HSemiClosed -> ioError (mkIOError illegalOperationErrorType "hFileSize" (Just h) Nothing)
+      HClosed       -> ioError (mkIOError illegalOperationErrorType "hFileSize" (Just h) Nothing)
+      HSemiClosed _ -> ioError (mkIOError illegalOperationErrorType "hFileSize" (Just h) Nothing)
       _ -> do
         i <- c_filesizeb p
         if i < 0 then

@@ -16744,6 +16744,8 @@ from_t mhs_add_base64_decoder(struct engine *eng, int s) { return mhs_from_Ptr(e
 #endif  /* WANT_BASE64 */
 from_t mhs_closeb(struct engine *eng, int s) { closeb(mhs_to_Ptr(eng, s, 0)); return mhs_from_Unit(eng, s, 1); }
 from_t mhs_addr_closeb(struct engine *eng, int s) { return mhs_from_FunPtr(eng, s, 0, (HsFunPtr)&closeb); }
+static from_t mhs_rt_ffi_add_closeable(struct engine *eng, int s) { return mhs_from_Ptr(eng, s, 1, add_closeable(mhs_to_Ptr(eng, s, 0))); }
+static from_t mhs_rt_ffi_closeb_inner(struct engine *eng, int s) { closeb_inner(mhs_to_Ptr(eng, s, 0)); return mhs_from_Unit(eng, s, 1); }
 from_t mhs_flushb(struct engine *eng, int s) { flushb(mhs_to_Ptr(eng, s, 0)); return mhs_from_Unit(eng, s, 1); }
 from_t mhs_getb(struct engine *eng, int s) { return mhs_from_Int(eng, s, 1, getb(mhs_to_Ptr(eng, s, 0))); }
 from_t mhs_putb(struct engine *eng, int s) { putb(mhs_to_Int(eng, s, 0), mhs_to_Ptr(eng, s, 1)); return mhs_from_Unit(eng, s, 2); }
@@ -17066,6 +17068,8 @@ const struct ffi_entry ffi_table[] = {
 #endif  /* WANT_BASE64 */
   { "closeb", 1, mhs_closeb},
   { "&closeb", 0, mhs_addr_closeb},
+  { "add_closeable", 1, mhs_rt_ffi_add_closeable},
+  { "closeb_inner", 1, mhs_rt_ffi_closeb_inner},
   { "flushb", 1, mhs_flushb},
   { "getb", 1, mhs_getb},
   { "putb", 2, mhs_putb},
