@@ -69,17 +69,17 @@ catch io handler = primCatch io handler'
 rtsExn :: SomeException -> SomeException
 rtsExn e =
   let n = primIsInt e
-  in       if primIntEQ n (0::Int) then SomeException StackOverflow
-      else if primIntEQ n (1::Int) then SomeException HeapOverflow
-      else if primIntEQ n (2::Int) then SomeException ThreadKilled
-      else if primIntEQ n (3::Int) then SomeException UserInterrupt
-      else if primIntEQ n (4::Int) then SomeException DivideByZero
-      else if primIntEQ n (5::Int) then SomeException BlockedIndefinitelyOnMVar
-      else if primIntEQ n (6::Int) then SomeException BlockedIndefinitelyOnSTM
-      else if primIntEQ n (7::Int) then SomeException Overflow
-      else if primIntEQ n (8::Int) then SomeException Serialize
-      else if primIntEQ n (9::Int) then SomeException Deserialize
-      else if primIntEQ n (10::Int) then SomeException NonTermination
+  in       if primIntEQ n (0::Int) then toException StackOverflow
+      else if primIntEQ n (1::Int) then toException HeapOverflow
+      else if primIntEQ n (2::Int) then toException ThreadKilled
+      else if primIntEQ n (3::Int) then toException UserInterrupt
+      else if primIntEQ n (4::Int) then toException DivideByZero
+      else if primIntEQ n (5::Int) then toException BlockedIndefinitelyOnMVar
+      else if primIntEQ n (6::Int) then toException BlockedIndefinitelyOnSTM
+      else if primIntEQ n (7::Int) then toException Overflow
+      else if primIntEQ n (8::Int) then toException Serialize
+      else if primIntEQ n (9::Int) then toException Deserialize
+      else if primIntEQ n (10::Int) then toException NonTermination
       else e
 
 -- Throw an exception when executed, not when evaluated
