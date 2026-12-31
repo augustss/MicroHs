@@ -133,7 +133,7 @@ invalidateMoved flags cache = do
             Just p | normalise p == normalise cachedPath -> return c
             _                                            -> return (invalidate mn c)
   cache1 <- foldM' (check "hs") cache (getCompMdls cache)
-  let bootMdls = mapMaybe (`lookupBoot` cache1) (map fst (getBootDeps cache1))
+  let bootMdls = mapMaybe ((`lookupBoot` cache1) . fst) (getBootDeps cache1)
   foldM' (check "hs-boot") cache1 bootMdls
   where
     findFirst [] _ = return Nothing

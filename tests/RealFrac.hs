@@ -158,7 +158,7 @@ main = do
   r2 <- try (evaluate (floor    (0/0 :: Double) :: Integer)) :: IO (Either ArithException Integer)
   r3 <- try (evaluate (tTruncD  (1/0)))                      :: IO (Either ArithException Int)
   r4 <- try (evaluate (tFloorD  (0/0)))                      :: IO (Either ArithException Int)
-  r5 <- try (evaluate (tTruncF  (-1/0)))                     :: IO (Either ArithException Int)
+  r5 <- try (evaluate (tTruncF  (-(1/0))))                   :: IO (Either ArithException Int)
   r6 <- try (evaluate (tTruncD64 (0/0)))                     :: IO (Either ArithException Int64)
   print (r1, r2, r3, r4, r5, r6)
   let !h1 = hotSum 1 0

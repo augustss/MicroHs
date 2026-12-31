@@ -78,7 +78,7 @@ sumLazy acc (x:xs) = let a = acc + x in a `seq` sumLazy a xs
 -- during preemption turns x into D_IND -> intTable.
 sumEven :: [Int] -> Int
 sumEven []     = 0
-sumEven (x:xs) = if x `rem` 2 == 0 then sumEven xs + x else sumEven xs
+sumEven (x:xs) = if even x then sumEven xs + x else sumEven xs
 
 -- Virtual pointer (e.g. []) held live in a JIT slot across preemption.
 virtSlot :: [Int] -> Int -> Int

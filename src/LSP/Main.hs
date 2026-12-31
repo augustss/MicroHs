@@ -259,7 +259,7 @@ checkDoc ref uri = do
           others = map pathToUri elsewhere
           gone = docOthers doc \\ others
           doc' = doc{ docSyms = resSymbols res <|> docSyms doc, docOthers = others, docProject = proj }
-      modifyIORef ref (\ s' -> setProjectCache proj (resCache res) (updateDoc uri (const doc') s'))
+      modifyIORef ref (setProjectCache proj (resCache res) . updateDoc uri (const doc'))
       publish uri (map (diagJSON (docText doc)) here)
       mapM_ (\ f -> do text <- readFileSafe f
                        publish (pathToUri f) [ diagJSON text d | d <- diags, diagFile d == f ]) elsewhere

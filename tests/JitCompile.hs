@@ -217,8 +217,8 @@ testConvs cD cF cI = do
       tryI = try . evaluate
       isLeft (Left _) = True
       isLeft _        = False
-  ovfC <- mapM tryI [cI (0 / 0) 0, cI 0 (0 / 0), cI (1 / 0) 0, cI 0 (-1 / 0)]
-  ovfI <- mapM tryI [convI (0 / 0) 0, convI 0 (0 / 0), convI (1 / 0) 0, convI 0 (-1 / 0)]
+  ovfC <- mapM tryI [cI (0 / 0) 0, cI 0 (0 / 0), cI (1 / 0) 0, cI 0 (-(1 / 0))]
+  ovfI <- mapM tryI [convI (0 / 0) 0, convI 0 (0 / 0), convI (1 / 0) 0, convI 0 (-(1 / 0))]
   print ([cD (-1) maxBound (-3) 1.5e10, cD minBound 0 minBound (-0.25)] ==
          [convD (-1) maxBound (-3) 1.5e10, convD minBound 0 minBound (-0.25)],
          [cF (-1) maxBound (-3) 1.5e10, cF minBound 0 minBound (-0.25)] ==

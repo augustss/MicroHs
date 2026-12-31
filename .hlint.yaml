@@ -21,6 +21,7 @@
 - ignore: {name: "Use >>", within: [Control.Monad.Internal]}
 - ignore: {name: "Use <$>", within: [Control.Monad.Internal]}
 - ignore: {name: Use id, within: [Control.Exception.Internal]}
+- ignore: {name: Use nonTermination, within: [Control.Exception.Internal]}
 - ignore: {name: Use bimap, within: [Data.Bifunctor]}
 - ignore: {name: Use first, within: [Data.Bifunctor,Numeric.Natural,Text.ParserCombinators.ReadP,Text.Read.Internal]}
 - ignore: {name: Use concatMap, within: [Data.ByteString]}
