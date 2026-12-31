@@ -5,4 +5,4 @@ module MicroHs.Version(
 import qualified Prelude(); import MHSPrelude
 
 version :: Version
-version = makeVersion [0,18,8,0]
+version = makeVersion [0,18,9,0]
