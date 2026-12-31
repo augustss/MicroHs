@@ -100,7 +100,6 @@ hCloseReal h =
   modifyHandleMVar h $ \ (m, b) -> do
     case m of
       HClosed -> return ()
-      HSemiClosed -> return ()
       _ -> do
         killHandle h
         withHandleAny h c_closeb
@@ -292,21 +291,32 @@ hGetContents h = do
   hGetContentsRaw h
 
 hGetContentsRaw :: Handle -> IO String
-hGetContentsRaw h =
-  withHandleAny h $ \ p -> do
-    c <- c_getb p
-    if c == (-1::Int) then do
-      -- EOF, so close the handle (unless stdin).
-      -- The handle state is already HSemiClosed.
-      unless (h == stdin) $ do
-        killHandle h
-        c_closeb p
-      return ""
-    else if c `primIntAnd` 0x1ff800 == 0xd800 then
-      ioErrH h InvalidArgument "hGetContents: surrogate"
-    else do
+hGetContentsRaw h = do
+  mc <- modifyHandleMVar h $ \ st@(m, b) ->
+    case m of
+      HSemiClosed ->
+        withHandleAny h $ \ p -> do
+          c <- c_getb p
+          if c == (-1::Int) then do
+            -- EOF, so close the handle (unless stdin).
+            if h == stdin then
+              return (st, Nothing)
+            else do
+              killHandle h
+              c_closeb p
+              return ((HClosed, b), Nothing)
+          else if c `primIntAnd` 0x1ff800 == 0xd800 then
+            ioErrH h InvalidArgument "hGetContents: surrogate"
+          else
+            return (st, Just (chr c))
+      _ ->
+        -- Handle was closed (e.g. by hClose); stop reading.
+        return (st, Nothing)
+  case mc of
+    Nothing -> return ""
+    Just c -> do
       cs <- unsafeInterleaveIO (hGetContentsRaw h)
-      return (chr c : cs)
+      return (c : cs)
 
 getContents :: IO String
 getContents = hGetContents stdin
