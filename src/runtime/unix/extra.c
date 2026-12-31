@@ -355,6 +355,7 @@ get_executable_path(void)
 #endif
 
 /* Encoding shared with the Haskell side */
+#define PERM_ISDIR  16
 #define PERM_SEARCH 8
 #define PERM_READ   4
 #define PERM_WRITE  2
@@ -370,6 +371,8 @@ get_permissions(const char *path)
     return -1;
   }
 
+  if (S_ISDIR(st.st_mode))
+    perms |= PERM_ISDIR;
   if (st.st_mode & S_IRUSR)
     perms |= PERM_READ;
   if (st.st_mode & S_IWUSR)

@@ -294,6 +294,7 @@ unsetenv(const char *name)
 #include <sys/types.h>
 #include <io.h>
 
+#define PERM_ISDIR  16
 #define PERM_SEARCH 8
 #define PERM_READ   4
 #define PERM_WRITE  2
@@ -314,7 +315,7 @@ get_permissions(const char *path)
   if (st.st_mode & _S_IWRITE)
     perms |= PERM_WRITE;
   if (st.st_mode & _S_IFDIR) {
-    perms |= PERM_SEARCH; 
+    perms |= PERM_ISDIR | PERM_SEARCH; 
   } else {
     if (st.st_mode & _S_IEXEC) {
       perms |= PERM_EXEC; 

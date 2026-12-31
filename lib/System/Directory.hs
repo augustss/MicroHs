@@ -187,36 +187,28 @@ renameDirectory old new = renameWithPath old new False
 renamePath :: FilePath -> FilePath -> IO ()
 renamePath old new = renameWithPath old new True
 
+-- Uses stat via get_permissions (bit 16 = PERM_ISDIR) so FIFOs do not block
+-- and unreadable files/directories are still detected.
+statPath :: FilePath -> IO Int
+statPath fn = withCAString fn c_getPermissions
+
 -- OK on Windows
 doesFileExist :: FilePath -> IO Bool
-doesFileExist fn = do
-  isDir <- doesDirectoryExist fn
-  if isDir then
-    return False
-   else
-    canOpenRead fn
-
-canOpenRead :: FilePath -> IO Bool
-canOpenRead fn = do
-  mh <- openFileM fn ReadMode
-  case mh of
-    Nothing -> return False
-    Just h  -> do { hClose h; return True }
+doesFileExist fn
+  | _isWindows && not (null fn) && isPathSeparator (last fn) = return False
+  | otherwise = do
+      p <- statPath fn
+      return (p >= 0 && (p .&. 16) == 0)
 
 doesPathExist :: FilePath -> IO Bool
-doesPathExist p = do
-  isDir <- doesDirectoryExist p
-  if isDir then return True else canOpenRead p
+doesPathExist fn = do
+  p <- statPath (if _isWindows then dropTrailingPathSeparator fn else fn)
+  return (p >= 0)
 
--- Uses emulation in windows/extra.c
 doesDirectoryExist :: FilePath -> IO Bool
-doesDirectoryExist fn = withCAString fn $ \ cfn -> do
-  dp <- c_opendir cfn
-  if dp == nullPtr then
-    return False
-   else do
-    c_closedir dp
-    return True
+doesDirectoryExist fn = do
+  p <- statPath (if _isWindows then dropTrailingPathSeparator fn else fn)
+  return (p >= 0 && (p .&. 16) /= 0)
 
 -- Uses emulation in windows/extra.c
 getDirectoryContents :: FilePath -> IO [String]
