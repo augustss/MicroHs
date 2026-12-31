@@ -118,21 +118,31 @@ compileEval flags = do
             asmFlags flags ++
             ["-c", rts </> "eval.c", getD ccf "-o" "cobj" ++ evalObj])
 
--- Install eval.o next to the installed eval.c.  mhs links with eval.o
--- instead of compiling eval.c when eval.o is not older than eval.c, the
--- target is the default one, and there are no extra C flags (see
--- mainCompileC in MicroHs.Main).  So it is only installed for the default
--- target.  It is copied after eval.c, so it is not the older one.
+-- Install eval.o next to the installed eval.c, along with eval.o.flags recording
+-- the cc, ccflags, and conf used to build it.  mhs links with eval.o instead of
+-- compiling eval.c when eval.o is not older than eval.c, eval.o.flags matches
+-- the section in mhs.conf, the target is the default one, and there are no extra
+-- C flags (see mainCompileC in MicroHs.Main).  So it is only installed for the
+-- default target.  It is copied after eval.c, so it is not the older one.
 -- An old eval.o is removed first, copyDir may have brought one.
 instEval :: Flags -> FilePath -> IO ()
 instEval flags rts = do
   let evalO = rts </> "eval.o"
+      evalFlags = rts </> "eval.o.flags"
+      ccf = cconf flags
   old <- doesFileExist evalO
   when old $ do
     msg flags $ "rm " ++ evalO
     unless (dryRun flags) $ removeFile evalO
-  when (target flags == target defaultFlags) $
+  oldF <- doesFileExist evalFlags
+  when oldF $ do
+    msg flags $ "rm " ++ evalFlags
+    unless (dryRun flags) $ removeFile evalFlags
+  when (target flags == target defaultFlags) $ do
     copy flags evalObj evalO
+    let info = unlines [getD ccf "cc" "cc", getD ccf "" "ccflags", getD ccf "unix" "conf"]
+    msg flags $ "create " ++ evalFlags
+    unless (dryRun flags) $ writeFile evalFlags info
 
 copyBase :: Flags -> IO ()
 copyBase flags = do

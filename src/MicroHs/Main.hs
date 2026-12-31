@@ -470,13 +470,27 @@ mainCompileC flags pkgs infile = do
       cpps = concatMap (\ a -> "'" ++ a ++ "' ") (cppArgs flags)  -- Use all CPP args from the command line
       rtdir = dir ++ "/src/runtime"
   sect <- findSection flags
-  -- Installing compiles eval.c to eval.o, for the default target (see Tools/Install.hs).
-  -- Use it if it is not older than eval.c, and no flags could make it differ from compiling eval.c.
+  let vjs      = getSectionKey sect "js" ""
+      jsFs     = pkgJs ++ jsFiles flags
+      jsOpts   = if null vjs then [] else concatMap (\ f -> [vjs, f]) jsFs
+      optls    = concatMap pkgOptl poptls -- optl from pkgs
+      vcc      = getSectionKey sect "cc"      "cc"
+      vccflags = getSectionKey sect "ccflags" ""
+      vcclibs  = getSectionKey sect "cclibs"  ""
+      vconf    = getSectionKey sect "conf"    "unix"
+      vcout    = getSectionKey sect "cout"    "-o"
+      useAsm   = hasASM && vconf /= "windows"
+  -- Installing compiles eval.c to eval.o, for the default target (see Tools/Install.hs),
+  -- and records cc, ccflags, and conf in eval.o.flags.
+  -- Use eval.o if it is not older than eval.c, eval.o.flags matches the current section,
+  -- and no command-line flags could make it differ from compiling eval.c.
   -- Same age counts, since the times are in seconds and installing with, e.g., ghcup copies
   -- both files at the same time.
   -- (cArgs also has the extra C files from the command line, they do not matter.)
   let evalC = rtdir </> "eval.c"
       evalO = rtdir </> "eval.o"
+      evalF = rtdir </> "eval.o.flags"
+      curEvalFlags = unlines [vcc, vccflags, vconf]
       sameFlags = target flags == target defaultFlags && null (cppArgs flags) &&
                   not (any ("-" `isPrefixOf`) (cArgs flags))
   hasEvalO <- if sameFlags then doesFileExist evalO else return False
@@ -484,22 +498,20 @@ mainCompileC flags pkgs infile = do
     if hasEvalO then do
       tc <- getModificationTime evalC
       to <- getModificationTime evalO
-      return $ if to >= tc then evalO else evalC
+      hasFlags <- doesFileExist evalF
+      flagsOk <-
+        if hasFlags then
+          (== curEvalFlags) <$> readFile evalF
+        else do
+          let confF = dir </> "mhs.conf"
+          hasConf <- doesFileExist confF
+          if hasConf then (to >=) <$> getModificationTime confF else return False
+      return $ if to >= tc && flagsOk then evalO else evalC
     else
       return evalC
-  let vjs = getSectionKey sect "js" ""
-      jsFs = pkgJs ++ jsFiles flags
-      jsOpts = if null vjs then [] else concatMap (\ f -> [vjs, f]) jsFs
   when (not (null jsFs) && null vjs && verbosityGT flags 0) $
     putStrLn $ "Warning: JavaScript files ignored, target " ++ target flags ++ " has no js option: " ++ unwords jsFs
-  let optls = concatMap pkgOptl poptls -- optl from pkgs
-      vcc      = getSectionKey sect "cc"      "cc"
-      vccflags = getSectionKey sect "ccflags" ""
-      vcclibs  = getSectionKey sect "cclibs"  ""
-      vconf    = getSectionKey sect "conf"    "unix"
-      vcout    = getSectionKey sect "cout"    "-o"
-      useAsm   = hasASM && vconf /= "windows"
-      cmd = unwords $ [vcc,
+  let cmd = unwords $ [vcc,
                        vccflags,
                        "-I" ++ rtdir,
                        "-I" ++ rtdir </> vconf,
