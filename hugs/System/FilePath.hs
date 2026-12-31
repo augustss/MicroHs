@@ -3,7 +3,7 @@ module System.FilePath(
     FilePath,
 --    splitSearchPath,
     pathSeparator,
---    takeExtension,
+    takeExtension,
     dropExtension,
     (<.>),
     splitFileName,
@@ -95,7 +95,6 @@ extSeparator = '.'
 isExtSeparator :: Char -> Bool
 isExtSeparator = (extSeparator ==)
 
-{-
 splitExtension :: FilePath -> (String, String)
 splitExtension x = case nameDot of
                        "" -> (x,"")
@@ -106,7 +105,6 @@ splitExtension x = case nameDot of
 
 takeExtension :: FilePath -> String
 takeExtension = snd . splitExtension
--}
 
 dropExtension :: FilePath -> FilePath
 --dropExtension = fst . splitExtension
