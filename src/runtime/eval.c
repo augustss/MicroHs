@@ -13012,7 +13012,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       NODEPTR ch = mkInt(eng, c);
       NODEPTR tail = new_ap(eng, fn, z);
       set_COMPACT2(n, 1, ch, tail);
-      RET;
+      GOTOP(n);                 /* top: dispatches waiting V_LOOKD/V_LOOKS in !HAS_ASM */
     }
 
   case T_IO_SETMASKINGSTATE:
