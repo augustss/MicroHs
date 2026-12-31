@@ -142,7 +142,7 @@ isPrint c =
 isSpace :: Char -> Bool
 isSpace c =
   if isAscii c then
-    c `xelem` " \t\n\v\f\r"
+    c == ' ' || (c <= '\r' && '\t' <= c)
   else
     U.isSpace c
 
