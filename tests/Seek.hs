@@ -228,6 +228,18 @@ runTests fn = do
   print =<< readN hrw 6
   hClose hrw
 
+  -- ReadWrite with BFILE_buf switching directly between read and write without hSeek
+  writeFile fn "abcdef"
+  hrw2a <- openBinaryFile fn ReadWriteMode
+  hrw2 <- addBuffer (BlockBuffering (Just 4)) hrw2a
+  c1 <- hGetChar hrw2
+  hPutStr hrw2 "XY"
+  c2 <- hGetChar hrw2
+  hPutChar hrw2 'Z'
+  hClose hrw2
+  print (c1, c2)
+  print =<< readFile fn
+
   -- Buffer wrapping non-seekable transducer must be non-seekable
   hbn0 <- openBinaryFile fn ReadMode
   hbn1 <- addUTF8 hbn0

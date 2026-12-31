@@ -1838,16 +1838,27 @@ struct BFILE_buf {
   size_t   cur;
   size_t   pos;
   int      linebuf;
-  int      read;
+  int      mode;                /* 0 = idle, 1 = reading, 2 = writing */
   uint8_t *buf;
 };
+
+int64_t seekb_buf(int64_t off, int mode, BFILE *bp);
 
 int
 getb_buf(BFILE *bp)
 {
   struct BFILE_buf *p = (struct BFILE_buf*)bp;
   CHECKBFILE(bp, getb_buf);
-  p->read = 1;
+  if (p->mode == 2) {
+    if (p->pos > 0) {
+      if (writeb(p->buf, p->pos, p->bfile) != p->pos)
+        ERR("getb_buf");
+      p->pos = 0;
+    }
+    flushb(p->bfile);
+    p->cur = 0;
+  }
+  p->mode = 1;
   if (p->unget >= 0) {
     int c = p->unget;
     p->unget = -1;
@@ -1873,6 +1884,8 @@ ungetb_buf(int c, BFILE *bp)
   CHECKBFILE(bp, getb_buf);
   if (p->unget >= 0)
     ERR("ungetb_buf");
+  if (p->mode == 0)
+    p->mode = 1;
   p->unget = c;
 }
 
@@ -1881,19 +1894,27 @@ putb_buf(int c, BFILE *bp)
 {
   struct BFILE_buf *p = (struct BFILE_buf *)bp;
   CHECKBFILE(bp, getb_buf);
+  if (p->mode == 1) {
+    if (!p->bfile->seekb || seekb_buf(0, 1, bp) < 0) {
+      p->pos = 0;
+      p->cur = 0;
+      p->unget = -1;
+    }
+  }
+  p->mode = 2;
   if (p->size == 0) {
     putb(c, p->bfile);
     return;
   }
   if (p->pos >= p->size) {
-    int r = writeb(p->buf, p->size, p->bfile);
-    if (r != p->size)
+    if (writeb(p->buf, p->size, p->bfile) != p->size)
       ERR("putb_buf");
     p->pos = 0;
   }
   p->buf[p->pos++] = c;
   if (p->linebuf && c == '\n') {
-    writeb(p->buf, p->pos, p->bfile);
+    if (writeb(p->buf, p->pos, p->bfile) != p->pos)
+      ERR("putb_buf");
     p->pos = 0;
   }
 }
@@ -1904,12 +1925,14 @@ flushb_buf(BFILE *bp)
   struct BFILE_buf *p = (struct BFILE_buf*)bp;
   CHECKBFILE(bp, getb_buf);
 
-  if (!p->read && p->pos > 0) {
+  if (p->mode == 2 && p->pos > 0) {
     (void)writeb(p->buf, p->pos, p->bfile);
     p->pos = 0;
   }
 
   flushb(p->bfile);
+  if (p->mode == 2)
+    p->mode = 0;
 }
 
 void
@@ -1918,7 +1941,7 @@ closeb_buf(BFILE *bp)
   struct BFILE_buf *p = (struct BFILE_buf*)bp;
   CHECKBFILE(bp, getb_buf);
 
-  if (!p->read)
+  if (p->mode == 2)
     flushb(bp);
 
   closeb(p->bfile);
@@ -1940,7 +1963,7 @@ filesizeb_buf(BFILE *bp)
 {
   struct BFILE_buf *p = (struct BFILE_buf*)bp;
   CHECKBFILE(bp, getb_buf);
-  if (!p->read && p->pos > 0) {
+  if (p->mode == 2 && p->pos > 0) {
     if (writeb(p->buf, p->pos, p->bfile) != p->pos)
       return -1;
     p->pos = 0;
@@ -1955,15 +1978,18 @@ seekb_buf(int64_t off, int mode, BFILE *bp)
   CHECKBFILE(bp, getb_buf);
   if (!p->bfile->seekb || mode < 0 || mode > 2)
     return -1;
-  if (!p->read) {
-    if (p->pos > 0) {
+  if (p->mode != 1) {
+    if (p->mode == 2 && p->pos > 0) {
       if (seekb(0, 1, p->bfile) < 0)
         return -1;
       if (writeb(p->buf, p->pos, p->bfile) != p->pos)
         return -1;
       p->pos = 0;
     }
-    return seekb(off, mode, p->bfile);
+    int64_t r = seekb(off, mode, p->bfile);
+    if (r >= 0)
+      p->mode = 0;
+    return r;
   } else {
     int64_t target = off;
     if (mode == 1) {
@@ -1981,7 +2007,7 @@ seekb_buf(int64_t off, int mode, BFILE *bp)
     p->pos = 0;
     p->cur = 0;
     p->unget = -1;
-    p->read = 0;
+    p->mode = 0;
     return r;
   }
 }
@@ -1993,12 +2019,13 @@ setfilesizeb_buf(int64_t size, BFILE *bp)
   CHECKBFILE(bp, getb_buf);
   if (!p->bfile->setfilesizeb || size < 0)
     return -1;
-  if (!p->read) {
-    if (p->pos > 0) {
+  if (p->mode != 1) {
+    if (p->mode == 2 && p->pos > 0) {
       if (writeb(p->buf, p->pos, p->bfile) != p->pos)
         return -1;
       p->pos = 0;
     }
+    p->mode = 0;
   } else if (p->bfile->seekb) {
     if (seekb_buf(0, 1, bp) < 0)
       return -1;
@@ -2006,7 +2033,7 @@ setfilesizeb_buf(int64_t size, BFILE *bp)
     p->pos = 0;
     p->cur = 0;
     p->unget = -1;
-    p->read = 0;
+    p->mode = 0;
   }
   return setfilesizeb(size, p->bfile);
 }
@@ -2034,7 +2061,7 @@ add_buf(BFILE *file, int bufsize)
   p->unget = -1;
   p->pos = 0;
   p->cur = 0;
-  p->read = 0;
+  p->mode = 0;
   if (bufsize < 0) {
     p->size = -bufsize;
     p->linebuf = 1;

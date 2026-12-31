@@ -95,6 +95,8 @@ buf neg abs: illegal=True
 'j'
 "01"
 "01X345"
+('a','d')
+"aXYdZf"
 buf+utf8 seekable=False
 buf+utf8 tell: illegal=True
 buf+utf8 seek: illegal=True
