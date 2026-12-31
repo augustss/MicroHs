@@ -35,7 +35,14 @@ class Ord a => Ix a where
 instance Ix Int where
   range (m,n) = [m..n]
   unsafeIndex (m,_n) i = i - m
+  index (m,n) i
+    | m <= i && i <= n = i - m
+    | otherwise        = error "Ix.index: out of bound"
   inRange (m, n) i = m <= i && i <= n
+  unsafeRangeSize (m,n) = n - m + 1
+  rangeSize (m,n)
+    | m <= n    = n - m + 1
+    | otherwise = 0
 
 instance Ix Int8 where
   range (m,n) = [m..n]
@@ -125,8 +132,12 @@ instance Ix a => Ix (Solo a) where -- as derived
 instance (Ix a, Ix b) => Ix (a, b) where -- as derived
   range ((l1,l2),(u1,u2)) =
     [ (i1,i2) | i1 <- range (l1,u1), i2 <- range (l2,u2) ]
+  index ((l1,l2),(u1,u2)) (i1,i2) =
+    let b2 = (l2,u2)
+    in  index (l1,u1) i1 * unsafeRangeSize b2 + index b2 i2
   unsafeIndex ((l1,l2),(u1,u2)) (i1,i2) =
-    unsafeIndex (l1,u1) i1 * unsafeRangeSize (l2,u2) + unsafeIndex (l2,u2) i2
+    let b2 = (l2,u2)
+    in  unsafeIndex (l1,u1) i1 * unsafeRangeSize b2 + unsafeIndex b2 i2
   inRange ((l1,l2),(u1,u2)) (i1,i2) =
     inRange (l1,u1) i1 && inRange (l2,u2) i2
 

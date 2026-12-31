@@ -23,7 +23,7 @@ module Mhs.Array(
 --  freezeIOArray,
   ) where
 import qualified Prelude()
-import Primitives(primPerformIO, primArrCopy, primArrEQ)
+import Primitives(primPerformIO, primArrCopy, primArrEQ, primIntToWord, primWordLT)
 import Control.Error
 import Control.Monad
 import Data.Bool
@@ -121,7 +121,14 @@ instance (Ix a, Read a, Read b) => Read (Array a b)  where
 array :: (Ix a) => (a,a) -> [(a,b)] -> Array a b
 array b ies =
   let n = safeRangeSize b
-  in  unsafeArray' b n [(safeIndex b n i, e) | (i, e) <- ies]
+  in  primPerformIO $ do
+        a <- newMutIOArr n arrEleBottom
+        let go [] = return ()
+            go ((i, e) : xs) = do
+              unsafeWriteMutIOArr a (safeIndex b n i) e
+              go xs
+        go ies
+        return $ Array b n a
 
 listArray  :: (Ix a) => (a,a) -> [b] -> Array a b
 listArray b es =
@@ -129,10 +136,22 @@ listArray b es =
   in  if List.length es > n then error "listArray: list too long" else unsafeArray' b n (zip [0..] es)
 
 accumArray :: (Ix a) => (b -> c -> b) -> b -> (a,a) -> [(a,c)] -> Array a b
-accumArray f z b = accum f (array b [(i, z) | i <- range b])
+accumArray f z b ies =
+  let n = safeRangeSize b
+  in  primPerformIO $ do
+        a <- newMutIOArr n z
+        let go [] = return ()
+            go ((i, e) : xs) = do
+              let j = safeIndex b n i
+              x <- unsafeReadMutIOArr a j
+              let x' = f x e
+              seq x' (unsafeWriteMutIOArr a j x')
+              go xs
+        go ies
+        return $ Array b n a
 
 (!) :: (Ix a) => Array a b -> a -> b
-(!) arr@(Array b n _) i = unsafeAt arr (safeIndex b n i)
+(!) (Array b n a) i = primPerformIO $ unsafeReadMutIOArr a (safeIndex b n i)
 
 unsafeAt :: Array a b -> Int -> b
 unsafeAt (Array _ _ a) i = primPerformIO $ unsafeReadMutIOArr a i
@@ -147,23 +166,45 @@ indices :: (Ix a) => Array a b -> [a]
 indices (Array b _ _) = range b
 
 elems :: Array a b -> [b]
-elems (Array _ _ a) = primPerformIO $ elemsIOArr a
+elems (Array _ n a) = go 0
+  where go i | i == n    = []
+             | otherwise = primPerformIO (unsafeReadMutIOArr a i) : go (i + 1)
 
 assocs :: (Ix a) => Array a b -> [(a,b)]
 assocs a = zip (indices a) (elems a)
 
 (//) :: (Ix a) => Array a b -> [(a,b)] -> Array a b
-(//) arr@(Array b n _) ies = unsafeReplace arr [(safeIndex b n i, e) | (i, e) <- ies ]
+(//) (Array b n oa) ies = primPerformIO $ do
+  a <- primArrCopy oa
+  let go [] = return ()
+      go ((i, e) : xs) = do
+        unsafeWriteMutIOArr a (safeIndex b n i) e
+        go xs
+  go ies
+  return $ Array b n a
 
 unsafeReplace :: Array a b -> [(Int,b)] -> Array a b
 unsafeReplace (Array b n oa) ies = primPerformIO $ do
   a <- primArrCopy oa
-  let adj (i, e) = unsafeWriteMutIOArr a i e
-  mapM_ adj ies
+  let go [] = return ()
+      go ((i, e) : xs) = do
+        unsafeWriteMutIOArr a i e
+        go xs
+  go ies
   return $ Array b n a
 
 accum :: (Ix a) => (b -> c -> b) -> Array a b -> [(a,c)] -> Array a b
-accum f arr@(Array b n _) ies = unsafeAccum f arr [(safeIndex b n i, e) | (i, e) <- ies]
+accum f (Array b n oa) ies = primPerformIO $ do
+  a <- primArrCopy oa
+  let go [] = return ()
+      go ((i, e) : xs) = do
+        let j = safeIndex b n i
+        x <- unsafeReadMutIOArr a j
+        let x' = f x e
+        seq x' (unsafeWriteMutIOArr a j x')
+        go xs
+  go ies
+  return $ Array b n a
 
 ixmap :: (Ix a, Ix b) => (a,a) -> (a -> b) -> Array b c -> Array a c
 ixmap b f a = array b [(i, a ! f i) | i <- range b]
@@ -173,11 +214,13 @@ ixmap b f a = array b [(i, a ! f i) | i <- range b]
 unsafeAccum :: (e -> a -> e) -> Array i e -> [(Int, a)] -> Array i e
 unsafeAccum f (Array b n oa) ies = primPerformIO $ do
   a <- primArrCopy oa
-  let adj (i, e) = do
+  let go [] = return ()
+      go ((i, e) : xs) = do
         x <- unsafeReadMutIOArr a i
         let x' = f x e
         seq x' (unsafeWriteMutIOArr a i x')
-  mapM_ adj ies
+        go xs
+  go ies
   return $ Array b n a
 
 unsafeArray :: Ix i => (i,i) -> [(Int, e)] -> Array i e
@@ -186,16 +229,20 @@ unsafeArray lu ies = unsafeArray' lu (unsafeRangeSize lu) ies
 unsafeArray' :: (i,i) -> Int -> [(Int, e)] -> Array i e
 unsafeArray' b n ies = primPerformIO $ do
   a <- newMutIOArr n arrEleBottom
-  mapM_ (uncurry (unsafeWriteMutIOArr a)) ies
+  let go [] = return ()
+      go ((i, e) : xs) = do
+        unsafeWriteMutIOArr a i e
+        go xs
+  go ies
   return $ Array b n a
 
 arrEleBottom :: a
 arrEleBottom = error "(Array.!): undefined array element"
 
 safeIndex :: Ix i => (i, i) -> Int -> i -> Int
-safeIndex (l,u) n i | 0 <= i' && i' < n = i'
-                    | otherwise         = badSafeIndex i' n
-  where i' = index (l,u) i
+safeIndex b n i | primWordLT (primIntToWord i') (primIntToWord n) = i'
+                | otherwise                                       = badSafeIndex i' n
+  where i' = index b i
 
 badSafeIndex :: Int -> Int -> a
 badSafeIndex i n = error $ ("Error in array index; "::String) ++ show i ++ (" not in range [0.."::String) ++ show n ++ (")"::String)
@@ -204,11 +251,6 @@ safeRangeSize :: Ix i => (i, i) -> Int
 safeRangeSize b =
   let r = rangeSize b
   in  if r < 0 then error "Negative range size" else r
-
-elemsIOArr :: forall a . MutIOArr a -> IO [a]
-elemsIOArr a = do
-  s <- sizeMutIOArr a
-  mapM (unsafeReadMutIOArr a) [0::Int .. s - 1]
 
 {-
 freezeIOArray :: IOArray a -> IO (Array Int a)

@@ -38,16 +38,10 @@ class IArray a e where
   unsafeAccumArray f e lu ies = runST (unsafeAccumArrayST f e lu ies >>= unsafeFreeze)
 
 safeRangeSize :: Ix i => (i, i) -> Int
-safeRangeSize (l,u) = let r = rangeSize (l, u)
-                      in if r < 0 then error "Negative range size"
-                                  else r
+safeRangeSize = Arr.safeRangeSize
 
 safeIndex :: Ix i => (i, i) -> Int -> i -> Int
-safeIndex (l,u) n i = let i' = index (l,u) i
-                      in if (0 <= i') && (i' < n)
-                         then i'
-                         else error ("Error in array index; " ++ show i' ++
-                                     " not in range [0.." ++ show n ++ ")")
+safeIndex = Arr.safeIndex
 
 unsafeReplaceST :: (IArray a e, Ix i) => a i e -> [(Int, e)] -> ST s (STArray s i e)
 unsafeReplaceST arr ies = do
@@ -96,8 +90,7 @@ listUArrayST :: (MArray (STUArray s) e (ST s), Ix i)
 listUArrayST = newListArray
 
 (!) :: (IArray a e, Ix i) => a i e -> i -> e
-(!) arr i = case bounds arr of
-              (l,u) -> unsafeAt arr $ safeIndex (l,u) (numElements arr) i
+(!) arr i = unsafeAt arr $ safeIndex (bounds arr) (numElements arr) i
 
 (!?) :: (IArray a e, Ix i) => a i e -> i -> Maybe e
 (!?) arr i = let b = bounds arr in
