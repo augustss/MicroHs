@@ -109,6 +109,17 @@ extern char L_jit_resume[];
 #include <string.h>
 #include <ctype.h>
 #include <setjmp.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+/* On macOS and BSDs, setjmp()/longjmp() save and restore the signal mask.
+ * Child engines start with signals blocked (see thread_create()), and on macOS
+ * longjmp() restores that mask process-wide, blocking SIGINT/SIGTERM.
+ * None of our jumps cross a signal handler, so skip the signal mask. */
+#define MHS_SETJMP(buf)      _setjmp(buf)
+#define MHS_LONGJMP(buf, v)  _longjmp((buf), (v))
+#else
+#define MHS_SETJMP(buf)      setjmp(buf)
+#define MHS_LONGJMP(buf, v)  longjmp((buf), (v))
+#endif
 #if WANT_MATH
 #include <math.h>
 #endif  /* WANT_MATH */
@@ -3042,7 +3053,7 @@ resched(struct engine *eng, struct mthread *mt, enum th_state ts)
     jit_checkpoint_frames(eng);
 #endif
   cleanup(eng, mt, ts);
-  longjmp(eng->sched, mt_resched);
+  MHS_LONGJMP(eng->sched, mt_resched);
 }
 
 #if THREAD_DEBUG
@@ -4677,7 +4688,7 @@ rnf_abort(struct engine *eng)
   if (eng->jit_frame_top && eng->jit_frame_top != eng->rnf_jf)
     jit_restore_self_loops(eng, eng->rnf_jf);
 #endif
-  longjmp(eng->rnf_skip, 1);
+  MHS_LONGJMP(eng->rnf_skip, 1);
 }
 
 NORETURN void
@@ -4713,12 +4724,12 @@ raise_exn(struct engine *eng, NODEPTR exn)
   if (eng->cur_handler) {
     /* Pass the exception to the handler */
     eng->cur_handler->hdl_exn = exn;
-    longjmp(eng->cur_handler->hdl_buf, 1);
+    MHS_LONGJMP(eng->cur_handler->hdl_buf, 1);
   } else {
     /* No exception handler, jump to the scheduler */
     eng->jit_frame_top = NULL;
     eng->the_exn = exn;
-    longjmp(eng->sched, mt_raise);
+    MHS_LONGJMP(eng->sched, mt_raise);
   }
 }
 
@@ -5360,7 +5371,7 @@ run_threads(struct engine *eng)
   struct engine * const prev_eng = get_this_engine();
   set_this_engine(eng);
 
-  switch(setjmp(eng->sched)) {
+  switch(MHS_SETJMP(eng->sched)) {
   case mt_main:
     break;
   case mt_resched:
@@ -8585,7 +8596,7 @@ find_label(struct parse_ctx *pc, heapoffs_t label)
   }
 }
 
-#define DESER_ERR(s) do { pc->message = (s); longjmp(pc->deser_err, 1); } while(0)
+#define DESER_ERR(s) do { pc->message = (s); MHS_LONGJMP(pc->deser_err, 1); } while(0)
 
 /* Read a token terminated by ' ' or '\n' into buf[j..size-1], NUL-terminated. */
 static void
@@ -8907,7 +8918,7 @@ parse_top(struct engine *eng, BFILE *f, struct ffe_entry *ffe)
   struct parse_ctx spc, *pc = &spc;
 
   pc->shared_table = 0;
-  if (setjmp(pc->deser_err)) {
+  if (MHS_SETJMP(pc->deser_err)) {
     /* exception */
     eng->stack_ptr = ostack;
     eng->cur_parse_ctx = 0;
@@ -9124,7 +9135,7 @@ print_string(BFILE *f, struct bytestring bs)
   putb('"', f);
 }
 
-#define SER_ERR(s) do { pb->message = (s); longjmp(pb->ser_err, 1); } while(0)
+#define SER_ERR(s) do { pb->message = (s); MHS_LONGJMP(pb->ser_err, 1); } while(0)
 /*
  * Recursively print an expression.
  * This assumes that the shared nodes has been marked as such.
@@ -9462,7 +9473,7 @@ printb(struct engine *eng, BFILE *f, NODEPTR n, bool header)
     putdecb(num_shared, f);
     putb('\n', f);
   }
-  if (setjmp(pb.ser_err)) {
+  if (MHS_SETJMP(pb.ser_err)) {
     /* exception */
     FREE_SZ(pb.marked_bits, eng->free_map_nwords * sizeof(bits_t));
     FREE_SZ(pb.shared_bits, eng->free_map_nwords * sizeof(bits_t));
@@ -9510,7 +9521,7 @@ sample_dump(struct engine *eng, const char *name, NODEPTR n)
   putsb(VERSION, bf);
   putdecb(num_shared, bf);
   putb('\n', bf);
-  if (setjmp(pb.ser_err)) {
+  if (MHS_SETJMP(pb.ser_err)) {
     putsb("\ncannot serialize: ", bf);
     putsb(pb.message, bf);
     putb('\n', bf);
@@ -10526,7 +10537,7 @@ rnf_rec(struct engine *eng, bits_t *done, NODEPTR n)
     struct handler *ohdl = eng->cur_handler;
     struct jit_frame *ojf = eng->jit_frame_top;
     eng->rnf_jf = ojf;
-    if (setjmp(eng->rnf_skip)) {
+    if (MHS_SETJMP(eng->rnf_skip)) {
       eng->stack_ptr = stk;
       eng->jit_frame_top = ojf;
       while (eng->cur_handler != ohdl) {
@@ -12909,7 +12920,7 @@ evalprimop(struct engine *eng, NODEPTR n, enum node_tag tag, NODEPTR *stk)
       h->hdl_jf = eng->jit_frame_top;
       eng->cur_handler = h;
       NODEPTR *ostack = eng->stack_ptr;      /* old stack pointer */
-      if (setjmp(h->hdl_buf)) {
+      if (MHS_SETJMP(h->hdl_buf)) {
         /* An exception occurred: */
         eng->stack_ptr = ostack;
         eng->jit_frame_top = h->hdl_jf;
@@ -16284,7 +16295,7 @@ run_direct_callback(struct engine *eng, struct ffi_cb *cb)
   eng->glob_slice = SLICE_LEN;
   eng->num_reductions += eng->glob_slice - 1;
   eng->in_direct_callback++;
-  switch (setjmp(eng->sched)) {
+  switch (MHS_SETJMP(eng->sched)) {
   case mt_main: {
     NODEPTR res = evali(eng, TOP(0));
     ffe_store_val(cb->cb_ret, res, &cb->cb_vals[cb->cb_nargs]);

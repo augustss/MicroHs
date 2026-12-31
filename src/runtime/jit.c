@@ -73,7 +73,7 @@ static NORETURN void
 jc_fail(const char *why)
 {
   jc_why = why;
-  longjmp(jc_failed, 1);
+  MHS_LONGJMP(jc_failed, 1);
 }
 
 /* Allocate zeroed memory. */
@@ -5901,7 +5901,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
 
   struct jc_cost best_cost;
   bool have_cost = false;
-  if (setjmp(jc_failed) == 0) {
+  if (MHS_SETJMP(jc_failed) == 0) {
     best_cost = jc_code_cost();
     have_cost = true;
   }
@@ -5935,7 +5935,7 @@ jc_find_best_root(struct engine *eng, NODEPTR best, bool *ok)
         continue;
       struct jc_cost cost;
       bool cok = false;
-      if (setjmp(jc_failed) == 0) {
+      if (MHS_SETJMP(jc_failed) == 0) {
         cost = jc_code_cost();
         cok = true;
       }
@@ -6174,7 +6174,7 @@ jit_compile_ex(struct engine *eng, NODEPTR f, bool no_ticks, int min_work,
         break;
     }
     if (extracted) {
-      if (setjmp(jc_failed) == 0) {
+      if (MHS_SETJMP(jc_failed) == 0) {
         res = jc_compile();
         if (!is_NIL(res) && kind_counts) {
           for (int i = 0; i < jx_n; i++)
